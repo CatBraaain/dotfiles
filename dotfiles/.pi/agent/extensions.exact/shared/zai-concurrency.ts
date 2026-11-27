@@ -6,13 +6,6 @@
 //   1305  "The service may be temporarily overloaded, please try again later"
 // pi-ai surfaces that body text (sometimes as raw JSON) in the final assistant
 // errorMessage, so detection is a wording match on that string.
-//
-// Single source of the Z.AI concurrency knowledge (provider IDs, business
-// codes, code-field extraction, wording patterns) for two consumers: the
-// agents extension skips its model-fallback/cooldown path for these errors
-// (Z.AI concurrency is account-wide, so switching models cannot help), and
-// the provider-error-retry extension builds its fail-closed detector on the
-// same evidence.
 
 export const ZAI_PROVIDER_IDS = ["zai", "zai-coding-cn"] as const;
 
@@ -42,9 +35,4 @@ export function extractErrorCodes(errorMessage: string): Set<string> {
 export function isZaiConcurrencyEvidence(codes: Set<string>, errorMessage: string): boolean {
   if ([...codes].some((code) => ZAI_CONCURRENCY_CODES.has(code))) return true;
   return ZAI_MESSAGE_PATTERNS.some((pattern) => pattern.test(errorMessage));
-}
-
-export function isZaiConcurrencyLimited(errorMessage: string | undefined): boolean {
-  if (errorMessage === undefined || errorMessage === "") return false;
-  return isZaiConcurrencyEvidence(extractErrorCodes(errorMessage), errorMessage);
 }

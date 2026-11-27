@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "bun:test";
 import { convertToLlm } from "@earendil-works/pi-coding-agent";
-import { normalizeContext, type Api } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  normalizeContext,
+  type Api,
+} from "@earendil-works/pi-ai";
 import {
   AUTO_COMPACTION_REQUEST,
   installProviderGates,
+  registerProviderDispatchLayer,
   type AutoCompactionRequest,
 } from "./provider-gate.ts";
 import { pendingProjection, REPLACEMENT_STATE } from "./projection.ts";
@@ -14,7 +19,13 @@ import {
   requestFits,
   type CompactionOptions,
 } from "./auto-compaction.ts";
-import { commitDrafts, fakeProvider, gateFixture, seedConversation } from "./test-fixture.ts";
+import {
+  assistant,
+  commitDrafts,
+  fakeProvider,
+  gateFixture,
+  seedConversation,
+} from "./test-fixture.ts";
 
 async function send(
   h: Awaited<ReturnType<typeof gateFixture>>,
@@ -888,6 +899,106 @@ describe("automatic compaction request history", () => {
         h.state.requests.map((request) => request.kind),
         ["summary", "normal"],
       );
+    } finally {
+      h.gates.close();
+    }
+  });
+});
+
+describe("provider dispatch layers", () => {
+  it("calls an applicable layer once immediately before dispatching to the provider", async () => {
+    const h = await gateFixture();
+    const sessionId = h.manager.getSessionId();
+    registerProviderDispatchLayer({
+      name: "recording dispatch layer",
+      appliesTo(providerId, options) {
+        return providerId === h.provider.id && options.sessionId === sessionId;
+      },
+      wrap(model, options, next) {
+        assert.equal(model.id, h.model.id);
+        assert.equal(options.sessionId, sessionId);
+        assert.ok(options.signal);
+        h.state.timeline.push("layer:wrap");
+        return next();
+      },
+    });
+    try {
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(h.state.timeline, ["layer:wrap", "normal:start", "normal:end"]);
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("dispatches without calling a layer that does not apply to the request", async () => {
+    const h = await gateFixture();
+    const sessionId = h.manager.getSessionId();
+    registerProviderDispatchLayer({
+      name: "session-scoped test layer",
+      appliesTo(providerId, options) {
+        return providerId === h.provider.id && options.sessionId === sessionId;
+      },
+      wrap() {
+        throw new Error("layer must not wrap another session");
+      },
+    });
+    try {
+      assert.equal((await send(h, { sessionId: "other-session" })).stopReason, "stop");
+      assert.equal(h.state.requests.length, 1);
+      assert.deepEqual(h.notices, []);
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("forwards a layer's terminal error event without sending to the provider", async () => {
+    const h = await gateFixture();
+    const sessionId = h.manager.getSessionId();
+    const error = assistant(h.model, "", "error");
+    error.errorMessage = "synthetic slot error";
+    const event = { type: "error", reason: "error", error } as const;
+    registerProviderDispatchLayer({
+      name: "rejecting dispatch layer",
+      appliesTo(providerId, options) {
+        return providerId === h.provider.id && options.sessionId === sessionId;
+      },
+      wrap() {
+        const stream = createAssistantMessageEventStream();
+        stream.push(event);
+        stream.end();
+        return stream;
+      },
+    });
+    try {
+      const stream = h.registry.streamSimple(h.model, { messages: [] }, { sessionId });
+      const events = [];
+      for await (const received of stream) events.push(received);
+      assert.deepEqual(events, [event]);
+      assert.deepEqual(h.state.requests, []);
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("uses the existing pre-dispatch failure path when a layer throws", async () => {
+    const h = await gateFixture();
+    const sessionId = h.manager.getSessionId();
+    registerProviderDispatchLayer({
+      name: "throwing dispatch layer",
+      appliesTo(providerId, options) {
+        return providerId === h.provider.id && options.sessionId === sessionId;
+      },
+      wrap() {
+        throw new Error("synthetic layer failure");
+      },
+    });
+    try {
+      const result = await send(h);
+      const message = "recontext extension: synthetic layer failure";
+      assert.equal(result.stopReason, "aborted");
+      assert.equal(result.errorMessage, message);
+      assert.deepEqual(h.notices, [message]);
+      assert.deepEqual(h.state.requests, []);
     } finally {
       h.gates.close();
     }

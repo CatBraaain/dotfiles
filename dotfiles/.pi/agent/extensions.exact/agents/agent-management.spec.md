@@ -16,6 +16,9 @@ agent定義・設定検証・選択・状態表示と、実行できない場合
 default: main
 defaultMode: standard
 
+providerConcurrencyLimits:
+  zai: 2
+
 settings:
   zai:
     - multiply: zai.urgency
@@ -90,6 +93,7 @@ agents:
 | 候補の `weight` | usage スコアリング（[モデル選択](model-routing.spec.md)）での静的な重み。正の有限数。省略時は `1` |
 | 候補の `settings` | この候補だけで使うルール配列（[モデル選択](model-routing.spec.md)）。指定した場合はその provider の設定を丸ごと置き換える。省略時は provider設定を使う |
 | `settings` | providerごとのルール配列（[モデル選択](model-routing.spec.md)）。省略可。候補から参照されない provider の定義も許可する |
+| `providerConcurrencyLimits` | [同じホストの pi が共有する同時実行枠](model-routing.spec.md#provider-ごとの同時実行枠)。省略可。キーはモデルの provider ID、値は正の安全な整数。省略した provider は枠の対象外 |
 | `class` | agent の既定class。必須 |
 | `tools` | pi標準ツールと拡張機能の allowlist。指定したツールを実行し、未指定のツールを拒否してセッションを継続する。`["*"]` はすべてのツール、`[]` はツールなしを許可する。`"!<tool-name>"` は `"*"` を含んでもそのツールを除外する。`["*", "!<tool-name>"]` は有効である。 |
 | `subagents` | subagentツールでの起動を許可する子agent の一覧。定義済みの agent が一覧に含まれる場合は起動し、含まれない場合や一覧が空の場合は起動せずセッションを継続する |
@@ -123,6 +127,7 @@ agents:
 - class の値が配列でない
 - 候補が `model` / `weight` / `settings` 以外のキーを持つ
 - 候補の `model` がない・文字列でない・最初の `/` で空にならない provider と model に分割できない、`weight` が正の有限数でない、`settings` が配列でない
+- `providerConcurrencyLimits` がマップでない、キーが空または空白のみ、値が正の安全な整数でない
 - `settings` がオブジェクトでない、provider のルールが配列でない、ルールがオブジェクトでない
 - ルールが `cron` / `multiply` 以外のキーを持つ、`multiply` が非負の有限数でも `<provider>.urgency` 形式でもない
 - ルールの `cron` が文字列でない、5フィールドの標準構文として不正（フィールド数が違う・値がフィールド範囲外・範囲の下限が上限より大きい・名前やマクロを含む）
@@ -151,7 +156,7 @@ class が未選択のときは agent行のみを表示する。class行の末尾
 | `(auto)` | セッション初期化・新規開始・再開・分岐時の初期選択 |
 | `(agent)` | `recontext` のクラス指定を適用したとき |
 
-この表示はモデルルーティングの自動・手動状態とは別に管理する。`/class:<name>`・`/mode:<name>`・`/agent:<name>` の操作後は `(manual)` と表示するが、候補の自動再評価は従来どおり行う。候補再評価・429フォールバックでは表示を変更せず、`/reload` では保存した表示を維持する。無視された要求・同じクラスへの変更なしの要求では表示を変更しない。
+この表示はモデルルーティングの自動・手動状態とは別に管理する。`/class:<name>`・`/mode:<name>`・`/agent:<name>` の操作後は `(manual)` と表示するが、選んだモデルは自動状態で維持する。利用不可による自動切り替えでは表示を変更せず、`/reload` では保存した表示を維持する。無視された要求・同じクラスへの変更なしの要求では表示を変更しない。
 
 ## 実行できない場合の報告
 

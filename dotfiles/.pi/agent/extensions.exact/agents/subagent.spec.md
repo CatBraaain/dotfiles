@@ -6,7 +6,7 @@
 
 subagentツールは常に利用できる。子セッションを起動できるかは、現在の agent の `subagents` で決まる。
 
-subagentツールは子セッションを起動するとき `--agent <name>` と保存先の `--session-dir <dir>` を渡し、モデルと `--class` を指定しない。既存の子セッションを引き継ぐときは `--session <path>` を、フォークするときは `--fork <path>` を渡す。親は呼出し開始時の実効mode を、slot待機より前に捕捉し、子の環境変数 `PI_AGENT_MODE` へ渡す。新規・resume・forkと自動vision委譲に同じ継承を適用する。子セッションは継承modeと指定agent の既定class から候補を選んで適用する。起動済みの子へ親の後続mode変更は配信しない。子セッションでも[モデル選択](model-routing.spec.md) と [レート制限時の再試行](rate-limit.spec.md)（自動選択、429フォールバック）が同じように働く。
+subagentツールは子セッションを起動するとき `--agent <name>` と保存先の `--session-dir <dir>` を渡し、モデルと `--class` を指定しない。既存の子セッションを引き継ぐときは `--session <path>` を、フォークするときは `--fork <path>` を渡す。親は呼出し開始時の実効mode を、slot待機より前に捕捉し、子の環境変数 `PI_AGENT_MODE` へ渡す。新規・resume・forkと自動vision委譲に同じ継承を適用する。子セッションは継承modeと指定agent の既定class に従い、最初の送信前に[モデルを選ぶ](model-routing.spec.md#セッション中のモデル維持)。起動済みの子へ親の後続mode変更は配信しない。[レート制限時の再試行](rate-limit.spec.md)は親と同じ規則に従う。
 
 Windows では、新規・resume・fork と自動 vision の子セッションを、PATH の絶対ディレクトリから見つかった最初の `pi.exe` で起動する。現在のディレクトリを暗黙に探索せず、`pi.cmd` や `pi.ps1` にも戻らない。`pi.exe` が見つからなければ、子を起動せず起動エラーを返す。
 

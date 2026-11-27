@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
-import { describe, it, spyOn } from "bun:test";
+import { beforeEach, describe, it, spyOn } from "bun:test";
 import { stringify as stringifyYaml } from "yaml";
 import { CombinedAutocompleteProvider, Container, Text } from "@earendil-works/pi-tui";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai";
@@ -41,6 +41,8 @@ import { parseCronExpression } from "./cron.ts";
 import { runUsage, scoreCandidates } from "./usage.ts";
 import { parseUsageJson } from "../provider-usage/index.ts";
 import type { ModelCandidate } from "./routing.ts";
+import { __resetSlotState, __slotStore } from "./provider-slots.ts";
+import type { ProviderSlotStore } from "./provider-concurrency.ts";
 
 function runUsageThroughMockExec(pi: Pick<ExtensionAPI, "exec">, signal?: AbortSignal) {
   return runUsage(pi, signal, { platform: "win32" });
@@ -220,6 +222,7 @@ interface CaptureOptions {
   branch?: ReturnType<SessionManager["getBranch"]>;
   signal?: AbortSignal;
   usageExec?: ExtensionAPI["exec"];
+  slotStore?: ProviderSlotStore;
 }
 
 function captureAgentsExtension(
@@ -253,8 +256,15 @@ function captureAgentsExtension(
   const classChangeRequests: unknown[] = [];
   const titleManager = SessionManager.inMemory("/parent");
   const titleModels: Array<{ provider: string; id: string }> = [];
+  const statuses: Array<[key: string, text: string | undefined]> = [];
+  const modelQueries: string[] = [];
+  const builtinProviders = new Map<string, unknown>();
+  const nativeProviders = new Map<string, unknown>();
 
   const originalSpawn = { ...__spawn };
+  const originalSlotStoreOpen = __slotStore.open;
+  if (options.slotStore) __slotStore.open = () => options.slotStore!;
+  __resetSlotState();
   __spawn.resolvePiInvocation = (args) => ({ command: "node", args: ["fake-pi.js", ...args] });
   __spawn.current = ((
     command: string,
@@ -366,6 +376,9 @@ function captureAgentsExtension(
       notifications.push(message);
       notificationEvents.push({ message, level });
     },
+    setStatus(key: string, text: string | undefined) {
+      statuses.push([key, text]);
+    },
   };
   const context = {
     cwd: "/parent",
@@ -388,8 +401,17 @@ function captureAgentsExtension(
       hasConfiguredAuth: options.hasConfiguredAuth ?? (() => true),
       getApiKeyAndHeaders: options.resolveAuth ?? (async () => ({ ok: true as const })),
       find: options.findModel ?? ((provider: string, id: string) => ({ provider, id })),
-      getModelsOfType: (_type: string, provider?: string) =>
-        (options.models ?? []).filter((model) => model.provider === provider),
+      getModelsOfType: (_type: string, provider?: string) => {
+        modelQueries.push(provider ?? "");
+        return (options.models ?? []).filter((model) => model.provider === provider);
+      },
+      getRegisteredNativeProvider: (id: string) => nativeProviders.get(id),
+      getRegisteredProviderConfig: () => undefined,
+      getProvider: (id: string) => builtinProviders.get(id),
+      registerProvider(providerOrName: unknown, _config?: unknown) {
+        if (typeof providerOrName === "string") nativeProviders.delete(providerOrName);
+        else nativeProviders.set((providerOrName as { id: string }).id, providerOrName);
+      },
     },
   };
 
@@ -400,6 +422,8 @@ function captureAgentsExtension(
     context,
     notifications,
     notificationEvents,
+    statuses,
+    modelQueries,
     activeTools,
     selectedModels,
     registeredFlags,
@@ -437,17 +461,20 @@ function captureAgentsExtension(
     restore() {
       Object.assign(__spawn, originalSpawn);
       __resetRoutingState();
+      __resetSlotState();
+      __slotStore.open = originalSlotStoreOpen;
+    },
+    registerBuiltinProvider(providerId: string, provider: unknown) {
+      builtinProviders.set(providerId, provider);
+    },
+    registerNativeProvider(providerId: string, provider: unknown) {
+      nativeProviders.set(providerId, provider);
     },
     respondToChild(responder: (child: FakeChild) => void) {
       spawnResponder = responder;
     },
     async sessionStart(reason?: string) {
       for (const handler of handlers.get("session_start") ?? []) await handler({ reason }, context);
-      await this.resourcesDiscover();
-    },
-    async resourcesDiscover() {
-      for (const handler of handlers.get("resources_discover") ?? [])
-        await handler({ type: "resources_discover" }, context);
     },
     async sessionTree(branch: ReturnType<SessionManager["getBranch"]>) {
       const oldLeafId = options.branch?.at(-1)?.id ?? null;
@@ -461,6 +488,11 @@ function captureAgentsExtension(
     async turnStart() {
       for (const handler of handlers.get("turn_start") ?? [])
         await handler({ type: "turn_start", turnIndex: 0, timestamp: 0 }, context);
+    },
+    async turnEnd() {
+      const message = { role: "user", content: "done", timestamp: 0 };
+      for (const handler of handlers.get("turn_end") ?? [])
+        await handler({ type: "turn_end", turnIndex: 0, timestamp: 0, message }, context);
     },
     requestClassChange(className: string) {
       return requestClassChange(
@@ -565,50 +597,36 @@ function captureAgentsExtension(
 }
 describe("best-effort rate-limit observations", () => {
   const scenarios = [
-    { kind: "http_success", records: 5 },
-    { kind: "text_success", records: 4 },
+    { kind: "http_429", records: 1 },
     { kind: "missing_model", records: 1 },
-    { kind: "defer_zai", records: 1 },
+    { kind: "quota_switch", records: 4 },
     { kind: "zai_concurrency", records: 1 },
-    { kind: "already_switched", records: 1 },
-    { kind: "awaiting_http_message", records: 1 },
-    { kind: "http_no_fallback", records: 1 },
-    { kind: "misattributed_http_429", records: 2 },
+    { kind: "unknown", records: 1 },
     { kind: "unavailable", records: 3 },
     { kind: "switch_throws", records: 3 },
-    { kind: "http_switch_throws", records: 3 },
     { kind: "aborted", records: 3 },
   ] as const;
+  type Scenario = (typeof scenarios)[number]["kind"];
   const switchFailure = new Error("original switch failure");
+  const quotaMessage = {
+    role: "assistant",
+    stopReason: "error",
+    provider: "zai",
+    model: "glm-5.2",
+    errorMessage: 'secret-token {"code":"1310","message":"Weekly/Monthly Limit Exhausted"}',
+  };
 
-  async function runScenario(kind: (typeof scenarios)[number]["kind"], throwAt = -1) {
+  async function runScenario(kind: Scenario, throwAt = -1) {
     const attempts: Record<string, unknown>[] = [];
     let recordingEnabled = false;
     let failSwitch = false;
     const controller = new AbortController();
-    const injected =
-      kind === "misattributed_http_429"
-        ? {
-            ...config,
-            modes: {
-              standard: {
-                middle: [
-                  { provider: "amazon-bedrock", model: "original" },
-                  { provider: "commandcode", model: "next" },
-                ],
-              },
-            },
-          }
-        : config;
     const extension = captureAgentsExtension(
-      { config: injected },
+      { config },
       {
         signal: controller.signal,
-        findModel: (provider, id) => {
-          if (kind === "unavailable" && provider === "commandcode") return undefined;
-          if (kind === "http_no_fallback" && provider !== "commandcode") return undefined;
-          return { provider, id };
-        },
+        findModel: (provider, id) =>
+          kind === "unavailable" && provider === "commandcode" ? undefined : { provider, id },
         beforeSetModel: async () => {
           if (failSwitch) throw switchFailure;
         },
@@ -620,78 +638,45 @@ describe("best-effort rate-limit observations", () => {
       },
     );
     try {
-      if (kind !== "missing_model") await extension.sessionStart("startup");
-      if (["already_switched", "awaiting_http_message", "http_no_fallback"].includes(kind)) {
-        extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-        await extension.providerResponse(429);
-      }
-      if (kind === "misattributed_http_429") {
-        await extension.providerResponse(429);
-        await extension.providerResponse(200);
-      }
+      await extension.sessionStart("startup");
       extension.appendedEntries.length = 0;
       const initialNotifications = extension.notifications.length;
       const initialSelections = extension.selectedModels.length;
       recordingEnabled = true;
       let result: unknown;
-      const message = {
-        role: "assistant",
-        stopReason: "error",
-        provider: "zai",
-        model: "glm-5.2",
-        errorMessage: '{"code":"1310","message":"Weekly/Monthly Limit Exhausted"}',
-      };
       switch (kind) {
-        case "http_success":
+        case "http_429":
           extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-          await extension.providerResponse(429);
-          result = await extension.messageEnd(message);
+          result = await extension.providerResponse(429, { "retry-after": "60" });
           break;
         case "missing_model":
-        case "defer_zai":
-          result = await extension.providerResponse(429);
-          break;
-        case "already_switched":
-          extension.context.model = { provider: "openai", id: "next" };
           result = await extension.providerResponse(429);
           break;
         case "zai_concurrency":
-          result = await extension.messageEnd({ ...message, errorMessage: '{"code":"1302"}' });
-          break;
-        case "awaiting_http_message":
-          result = await extension.messageEnd({ ...message, errorMessage: "context overflow" });
-          break;
-        case "http_no_fallback":
           result = await extension.messageEnd({
-            ...message,
-            provider: "commandcode",
-            model: "gpt-5.6-luna",
-            errorMessage: "original failure",
+            ...quotaMessage,
+            errorMessage: '{"error":{"code":"1302","message":"secret-token"}}',
           });
           break;
-        case "misattributed_http_429":
+        case "unknown":
           result = await extension.messageEnd({
-            ...message,
-            provider: "commandcode",
-            model: "next",
-            errorMessage: "ThrottlingException",
+            ...quotaMessage,
+            errorMessage: "service unavailable",
           });
           break;
         case "switch_throws":
           failSwitch = true;
-          await assert.rejects(extension.messageEnd(message), (error) => error === switchFailure);
-          break;
-        case "http_switch_throws":
-          failSwitch = true;
-          extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-          await assert.rejects(extension.providerResponse(429), (error) => error === switchFailure);
+          await assert.rejects(
+            extension.messageEnd(quotaMessage),
+            (error) => error === switchFailure,
+          );
           break;
         case "aborted":
           controller.abort();
-          result = await extension.messageEnd(message);
+          result = await extension.messageEnd(quotaMessage);
           break;
         default:
-          result = await extension.messageEnd(message);
+          result = await extension.messageEnd(quotaMessage);
       }
       return {
         attempts,
@@ -728,7 +713,7 @@ describe("best-effort rate-limit observations", () => {
 });
 
 describe("rate-limit session observations", () => {
-  const rateLimitMessage = {
+  const quotaMessage = {
     role: "assistant",
     stopReason: "error",
     provider: "zai",
@@ -736,43 +721,93 @@ describe("rate-limit session observations", () => {
     errorMessage: 'secret-token {"code":"1310","message":"Weekly/Monthly Limit Exhausted"}',
   };
 
-  it("records HTTP status, source model, cooldown and selected fallback without copying headers", async () => {
+  function rateLimitEntries(extension: ReturnType<typeof captureAgentsExtension>) {
+    return extension.appendedEntries.filter((entry) => entry.customType === "agents-rate-limit");
+  }
+
+  it("records the HTTP status and the observed model without deciding or copying headers", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart("startup");
       extension.context.hasUI = false;
       extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      const before = Date.now();
       await extension.providerResponse(429, {
         "retry-after": "120",
         authorization: "secret-token",
       });
-      const after = Date.now();
-      const entries = extension.appendedEntries.filter(
-        (entry) => entry.customType === "agents-rate-limit",
+      const entries = rateLimitEntries(extension);
+      assert.deepEqual(
+        entries.map((entry) => entry.data),
+        [
+          {
+            event: "http_429",
+            status: 429,
+            modelKey: "commandcode/gpt-5.6-luna",
+            decision: "deferred",
+          },
+        ],
       );
+      assert.equal(JSON.stringify(entries).includes("secret-token"), false);
+      assert.deepEqual(extension.selectedModels, []);
+      assert.equal(extension.sentMessages.length, 0);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("uses the failed request's Retry-After as the cooldown of its quota fallback", async () => {
+    const extension = captureAgentsExtension();
+    try {
+      await extension.sessionStart("startup");
+      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerResponse(429, {
+        "retry-after": "120",
+        authorization: "secret-token",
+      });
+      const before = Date.now();
+      await extension.messageEnd({
+        ...quotaMessage,
+        provider: "commandcode",
+        model: "gpt-5.6-luna",
+        errorMessage: "insufficient_quota",
+      });
+      const after = Date.now();
+      const entries = rateLimitEntries(extension);
       assert.deepEqual(
         entries.map((entry) => entry.data.event),
-        ["http_429", "fallback_started", "fallback_finished"],
+        [
+          "http_429",
+          "assistant_error",
+          "fallback_started",
+          "fallback_finished",
+          "retryable_rewrite",
+        ],
       );
-      assert.deepEqual(entries[0]?.data, {
-        event: "http_429",
-        status: 429,
-        modelKey: "commandcode/gpt-5.6-luna",
-        decision: "fallback",
+      assert.deepEqual(entries[1]?.data, {
+        event: "assistant_error",
+        messageModelKey: "commandcode/gpt-5.6-luna",
+        classification: "quota_exhausted",
+        decision: "switch",
       });
-      const started = entries[1]!.data;
-      assert.equal(started.source, "http_response");
+      const started = entries[2]?.data;
+      assert.ok(started);
+      assert.equal(started.source, "assistant_error");
       assert.equal(started.rateLimitedModelKey, "commandcode/gpt-5.6-luna");
       assert.equal(started.cooldownMs, 120_000);
       assert.ok(Number(started.cooldownUntil) >= before + 120_000);
       assert.ok(Number(started.cooldownUntil) <= after + 120_000);
-      assert.deepEqual(entries[2]?.data, {
+      assert.deepEqual(entries[3]?.data, {
         event: "fallback_finished",
-        source: "http_response",
+        source: "assistant_error",
         rateLimitedModelKey: "commandcode/gpt-5.6-luna",
         switchedTo: "zai/glm-5.2",
         outcome: "switched",
+      });
+      assert.deepEqual(entries[4]?.data, {
+        event: "retryable_rewrite",
+        source: "assistant_error",
+        messageModelKey: "commandcode/gpt-5.6-luna",
+        rateLimitedModelKey: "commandcode/gpt-5.6-luna",
       });
       assert.equal(JSON.stringify(entries).includes("secret-token"), false);
       assert.equal(extension.sentMessages.length, 0);
@@ -781,14 +816,12 @@ describe("rate-limit session observations", () => {
     }
   });
 
-  it("records string classification before a successful generic rewrite without inventing an HTTP status", async () => {
+  it("records the string classification before a rewrite without inventing an HTTP status", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart("startup");
-      const replacement = await extension.messageEnd(rateLimitMessage);
-      const entries = extension.appendedEntries.filter(
-        (entry) => entry.customType === "agents-rate-limit",
-      );
+      const replacement = await extension.messageEnd(quotaMessage);
+      const entries = rateLimitEntries(extension);
       assert.deepEqual(
         entries.map((entry) => entry.data.event),
         ["assistant_error", "fallback_started", "fallback_finished", "retryable_rewrite"],
@@ -796,8 +829,8 @@ describe("rate-limit session observations", () => {
       assert.deepEqual(entries[0]?.data, {
         event: "assistant_error",
         messageModelKey: "zai/glm-5.2",
-        classification: "rate_limit_pattern",
-        decision: "fallback",
+        classification: "quota_exhausted",
+        decision: "switch",
       });
       assert.equal(entries[1]?.data.source, "assistant_error");
       assert.equal(entries[1]?.data.cooldownMs, 30 * 60_000);
@@ -816,195 +849,69 @@ describe("rate-limit session observations", () => {
     }
   });
 
-  it("records deferred Z.AI HTTP 429 and its fixed concurrency classification without switching", async () => {
+  it("keeps the model for a Z.AI concurrency error after an HTTP 429", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart("startup");
+      extension.context.model = { provider: "zai", id: "glm-5.2" };
       await extension.providerResponse(429);
-      await extension.messageEnd({
-        ...rateLimitMessage,
+      const replacement = await extension.messageEnd({
+        ...quotaMessage,
         errorMessage: '{"error":{"code":"1302","message":"secret-token"}}',
       });
-      const entries = extension.appendedEntries.filter(
-        (entry) => entry.customType === "agents-rate-limit",
-      );
+      assert.equal(replacement, undefined);
       assert.deepEqual(
-        entries.map((entry) => entry.data),
+        rateLimitEntries(extension).map((entry) => entry.data),
         [
-          { event: "http_429", status: 429, modelKey: "zai/glm-5.2", decision: "defer_zai" },
+          { event: "http_429", status: 429, modelKey: "zai/glm-5.2", decision: "deferred" },
           {
             event: "assistant_error",
             messageModelKey: "zai/glm-5.2",
-            classification: "zai_concurrency",
-            decision: "concurrency_retry",
+            classification: "concurrency_limit",
+            decision: "keep",
           },
         ],
       );
-      assert.equal(extension.selectedModels.length, 1);
+      assert.deepEqual(extension.selectedModels, []);
     } finally {
       extension.restore();
     }
   });
 
-  it("distinguishes the HTTP source model from a relabelled final error", async () => {
+  it("records an unknown final error and keeps the model", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart("startup");
-      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await extension.providerResponse(429);
-      await extension.messageEnd({
-        ...rateLimitMessage,
-        errorMessage: "429 too many requests secret-token",
-      });
-      const entries = extension.appendedEntries.filter(
-        (entry) => entry.customType === "agents-rate-limit",
-      );
-      assert.deepEqual(entries.at(-2)?.data, {
-        event: "assistant_error",
-        classification: "rate_limit_pattern",
-        decision: "http_fallback_applied",
-        messageModelKey: "zai/glm-5.2",
-        rateLimitedModelKey: "commandcode/gpt-5.6-luna",
-      });
-      assert.deepEqual(entries.at(-1)?.data, {
-        event: "retryable_rewrite",
-        source: "http_response",
-        messageModelKey: "zai/glm-5.2",
-        rateLimitedModelKey: "commandcode/gpt-5.6-luna",
-      });
-      assert.equal(entries.filter((entry) => entry.data.event === "fallback_started").length, 1);
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("records an unrelated error only while waiting for the HTTP failure message", async () => {
-    const extension = captureAgentsExtension();
-    try {
-      await extension.sessionStart("startup");
-      const otherError = { ...rateLimitMessage, errorMessage: "private context overflow" };
-      await extension.messageEnd(otherError);
-      assert.equal(extension.appendedEntries.length, 0);
-      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await extension.providerResponse(429);
-      const replacement = await extension.messageEnd(otherError);
-      assert.equal(replacement, undefined);
-      assert.deepEqual(extension.appendedEntries.at(-1)?.data, {
-        event: "assistant_error",
-        messageModelKey: "zai/glm-5.2",
-        classification: "other",
-        rateLimitedModelKey: "commandcode/gpt-5.6-luna",
-        decision: "awaiting_http_message",
-      });
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("records later HTTP suppression and a missing model without applying a cooldown", async () => {
-    const extension = captureAgentsExtension();
-    try {
-      await extension.providerResponse(429);
-      assert.deepEqual(extension.appendedEntries.at(-1)?.data, {
-        event: "http_429",
-        status: 429,
-        modelKey: null,
-        decision: "missing_model",
-      });
-      await extension.sessionStart("startup");
-      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await extension.providerResponse(429);
-      extension.context.model = { provider: "openai", id: "other" };
-      await extension.providerResponse(429);
-      assert.deepEqual(extension.appendedEntries.at(-1)?.data, {
-        event: "http_429",
-        status: 429,
-        modelKey: "openai/other",
-        decision: "already_switched",
-      });
-      assert.equal(
-        extension.appendedEntries.filter((entry) => entry.data.event === "fallback_started").length,
-        1,
-      );
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("records the uniquely inferred HTTP origin after the pending HTTP message has cleared", async () => {
-    const injected = {
-      ...config,
-      modes: {
-        standard: {
-          middle: [
-            { provider: "amazon-bedrock", model: "original" },
-            { provider: "commandcode", model: "next" },
-          ],
-        },
-      },
-    };
-    const extension = captureAgentsExtension({ config: injected });
-    try {
-      await extension.sessionStart("startup");
-      await extension.providerResponse(429);
-      await extension.providerResponse(200);
-      await extension.messageEnd({
-        ...rateLimitMessage,
-        provider: "commandcode",
-        model: "next",
-        errorMessage: "ThrottlingException secret-token",
-      });
-      assert.deepEqual(extension.appendedEntries.at(-2)?.data, {
-        event: "assistant_error",
-        messageModelKey: "commandcode/next",
-        classification: "rate_limit_pattern",
-        decision: "misattributed_http_429",
-        rateLimitedModelKey: "amazon-bedrock/original",
-      });
-      assert.deepEqual(extension.appendedEntries.at(-1)?.data, {
-        event: "retryable_rewrite",
-        source: "http_response",
-        messageModelKey: "commandcode/next",
-        rateLimitedModelKey: "amazon-bedrock/original",
-      });
-      assert.equal(
-        extension.appendedEntries.filter((entry) => entry.data.event === "fallback_started").length,
-        1,
-      );
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("records the original-model HTTP failure even without a rate-limit error string", async () => {
-    const extension = captureAgentsExtension(
-      { config },
-      {
-        findModel: (provider, id) => (provider === "commandcode" ? { provider, id } : undefined),
-      },
-    );
-    try {
-      await extension.sessionStart("startup");
-      await extension.providerResponse(429);
       const replacement = await extension.messageEnd({
-        ...rateLimitMessage,
-        provider: "commandcode",
-        model: "gpt-5.6-luna",
-        errorMessage: "secret-token failure",
+        ...quotaMessage,
+        errorMessage: "private context overflow",
       });
       assert.equal(replacement, undefined);
-      assert.deepEqual(extension.appendedEntries.at(-1)?.data, {
-        event: "assistant_error",
-        messageModelKey: "commandcode/gpt-5.6-luna",
-        classification: "other",
-        rateLimitedModelKey: "commandcode/gpt-5.6-luna",
-        decision: "http_no_fallback",
-      });
-      assert.equal(
-        extension.appendedEntries.some((entry) => entry.data.event === "retryable_rewrite"),
-        false,
+      assert.deepEqual(
+        rateLimitEntries(extension).map((entry) => entry.data),
+        [
+          {
+            event: "assistant_error",
+            messageModelKey: "zai/glm-5.2",
+            classification: "unknown",
+            decision: "keep",
+          },
+        ],
       );
-      assert.equal(JSON.stringify(extension.appendedEntries).includes("secret-token"), false);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("records a missing model for an HTTP 429 without storing a Retry-After", async () => {
+    const extension = captureAgentsExtension();
+    try {
+      await extension.sessionStart("startup");
+      await extension.providerResponse(429, { "retry-after": "120" });
+      assert.deepEqual(
+        rateLimitEntries(extension).map((entry) => entry.data),
+        [{ event: "http_429", status: 429, modelKey: null, decision: "missing_model" }],
+      );
     } finally {
       extension.restore();
     }
@@ -1017,9 +924,9 @@ describe("rate-limit session observations", () => {
     );
     try {
       await extension.sessionStart("startup");
-      const result = await extension.messageEnd(rateLimitMessage);
+      const result = await extension.messageEnd(quotaMessage);
       assert.equal(result, undefined);
-      assert.deepEqual(extension.appendedEntries.at(-1)?.data, {
+      assert.deepEqual(rateLimitEntries(extension).at(-1)?.data, {
         event: "fallback_finished",
         source: "assistant_error",
         rateLimitedModelKey: "zai/glm-5.2",
@@ -1046,8 +953,8 @@ describe("rate-limit session observations", () => {
     try {
       await extension.sessionStart("startup");
       failSwitch = true;
-      await assert.rejects(extension.messageEnd(rateLimitMessage), (error) => error === failure);
-      assert.deepEqual(extension.appendedEntries.at(-1)?.data, {
+      await assert.rejects(extension.messageEnd(quotaMessage), (error) => error === failure);
+      assert.deepEqual(rateLimitEntries(extension).at(-1)?.data, {
         event: "fallback_finished",
         source: "assistant_error",
         rateLimitedModelKey: "zai/glm-5.2",
@@ -1510,6 +1417,60 @@ agents:
   vision: {class: vision, tools: ["*"], subagents: [], systemPrompt: []}`);
     assert.match(result.error ?? "", /both allows and negates tool read/);
   });
+
+  describe("providerConcurrencyLimits", () => {
+    const document = {
+      default: "manager",
+      defaultMode: "standard",
+      modes: { standard: { middle: [], vision: [] } },
+      agents: {
+        manager: { class: "middle", tools: [], subagents: [], systemPrompt: [] },
+        vision: { class: "vision", tools: [], subagents: [], systemPrompt: [] },
+      },
+    };
+
+    it("provider ID と正の安全な整数のマップを読み込み、省略時は undefined にする", () => {
+      const limited = parseAgentConfig(
+        stringifyYaml({ ...document, providerConcurrencyLimits: { zai: 2, "openai-codex": 1 } }),
+      );
+      assert.equal(limited.error, undefined);
+      assert.deepEqual(limited.config?.providerConcurrencyLimits, { zai: 2, "openai-codex": 1 });
+      const omitted = parseAgentConfig(stringifyYaml(document));
+      assert.equal(omitted.error, undefined);
+      assert.equal(omitted.config?.providerConcurrencyLimits, undefined);
+    });
+
+    it.each([
+      { name: "マップでない", value: [2], error: /providerConcurrencyLimits must be a map/ },
+      { name: "空の provider ID", value: { "": 1 }, error: /blank provider ID/ },
+      { name: "空白のみの provider ID", value: { "  ": 1 }, error: /blank provider ID/ },
+      {
+        name: "0",
+        value: { zai: 0 },
+        error: /providerConcurrencyLimits\.zai must be a positive safe integer/,
+      },
+      {
+        name: "負の値",
+        value: { zai: -1 },
+        error: /providerConcurrencyLimits\.zai must be a positive safe integer/,
+      },
+      {
+        name: "小数",
+        value: { zai: 1.5 },
+        error: /providerConcurrencyLimits\.zai must be a positive safe integer/,
+      },
+      {
+        name: "文字列",
+        value: { zai: "2" },
+        error: /providerConcurrencyLimits\.zai must be a positive safe integer/,
+      },
+    ])("$name の設定を拒否する", ({ value, error }) => {
+      const result = parseAgentConfig(
+        stringifyYaml({ ...document, providerConcurrencyLimits: value }),
+      );
+      assert.match(result.error ?? "", error);
+    });
+  });
 });
 
 describe("mode configuration", () => {
@@ -1773,17 +1734,20 @@ describe("拡張の接続", () => {
     }
   });
 
-  it("起動時に default agent の class 候補を適用し、agent 表示と allowlist を更新する", async () => {
+  it("起動時はモデルを選ばず agent 表示と allowlist を更新し、最初のプロンプトで class 候補を適用する", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, []);
+      assert.deepEqual(extension.notifications, []);
+      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
+      assert.deepEqual(extension.activeTools.at(-1), ["read", "bash", "subagent"]);
+      assert.deepEqual(await extension.input("hello"), { action: "continue" });
       assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
       assert.deepEqual(extension.notifications, ["agent model → zai/glm-5.2"]);
       assert.deepEqual(extension.notificationEvents, [
         { message: "agent model → zai/glm-5.2", level: "info" },
       ]);
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
-      assert.deepEqual(extension.activeTools.at(-1), ["read", "bash", "subagent"]);
     } finally {
       extension.restore();
     }
@@ -1794,7 +1758,9 @@ describe("拡張の接続", () => {
     try {
       extension.context.hasUI = false;
       await extension.sessionStart();
+      await extension.input("hello");
 
+      assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.2" });
       assert.deepEqual(extension.notifications, []);
     } finally {
       extension.restore();
@@ -1807,6 +1773,7 @@ describe("拡張の接続", () => {
       assert.deepEqual(extension.registeredFlags, ["agent", "class", "max"]);
       await extension.sessionStart();
       assert.deepEqual(extension.agentWidget(), ["🤖 agent: chat", "💎 class: low (auto)"]);
+      await extension.input("hello");
       assert.deepEqual(extension.selectedModels, [{ provider: "commandcode", id: "gpt-5.6-luna" }]);
     } finally {
       extension.restore();
@@ -1863,6 +1830,7 @@ describe("拡張の接続", () => {
     const extension = captureAgentsExtension({ config }, { setModelSucceeds: [false, true] });
     try {
       await extension.sessionStart();
+      await extension.input("hello");
       assert.deepEqual(extension.selectedModels, [
         { provider: "zai", id: "glm-5.2" },
         { provider: "commandcode", id: "gpt-5.6-luna" },
@@ -1873,18 +1841,19 @@ describe("拡張の接続", () => {
     }
   });
 
-  it("class の全候補に失敗したら現在のモデルを維持し warning で通知する", async () => {
+  it("最初のプロンプトで全候補に失敗したら error を通知してプロンプトを実行しない", async () => {
     const extension = captureAgentsExtension({ config }, { setModelSucceeds: false });
     try {
       await extension.sessionStart();
+      assert.deepEqual(await extension.input("hello"), { action: "handled" });
       assert.deepEqual(extension.selectedModels, [
         { provider: "zai", id: "glm-5.2" },
         { provider: "commandcode", id: "gpt-5.6-luna" },
       ]);
-      assert.deepEqual(
-        extension.notifications.at(-1),
-        "no available model for agent manager: class middle",
-      );
+      assert.deepEqual(extension.notificationEvents.at(-1), {
+        message: "no available model for agent manager: class middle",
+        level: "error",
+      });
     } finally {
       extension.restore();
     }
@@ -1952,20 +1921,21 @@ describe("拡張の接続", () => {
 });
 
 describe("class によるモデルルーティング", () => {
-  it("プロンプト送信前に候補を再評価し、同じモデルなら切り替えない", async () => {
+  it("最初のプロンプトで class 候補を選び、2回目以降は同じモデルを使い続ける", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
-      const modelCountBefore = extension.selectedModels.length;
-      const result = await extension.input("hello");
-      assert.deepEqual(result, { action: "continue" });
-      assert.equal(extension.selectedModels.length, modelCountBefore);
+      assert.deepEqual(extension.selectedModels, []);
+      assert.deepEqual(await extension.input("hello"), { action: "continue" });
+      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
+      await extension.input("again");
+      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
     } finally {
       extension.restore();
     }
   });
 
-  it("プロンプト送信前に成立した別候補へ切り替える", async () => {
+  it("最初のプロンプトで現在のモデルと異なる候補を選んだときは切り替える", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
@@ -1995,7 +1965,7 @@ describe("class によるモデルルーティング", () => {
     }
   });
 
-  it("class の候補が不成立でも別 class へ降格せず現在のモデルを維持する", async () => {
+  it("class の候補が不成立でも別 class へ降格せずプロンプトを実行しない", async () => {
     const noDowngradeConfig: AgentConfig = {
       default: "highProfile",
       defaultMode: "standard",
@@ -2017,11 +1987,12 @@ describe("class によるモデルルーティング", () => {
       extension.context.model = { provider: "external", id: "kept" };
       await extension.sessionStart();
       assert.deepEqual(extension.selectedModels, []);
+      assert.deepEqual(await extension.input("hello"), { action: "handled" });
       assert.deepEqual(extension.context.model, { provider: "external", id: "kept" });
-      assert.equal(
-        extension.notifications.at(-1),
-        "no available model for agent highProfile: class high",
-      );
+      assert.deepEqual(extension.notificationEvents.at(-1), {
+        message: "no available model for agent highProfile: class high",
+        level: "error",
+      });
     } finally {
       extension.restore();
     }
@@ -2050,14 +2021,15 @@ describe("class によるモデルルーティング", () => {
     }
   });
 
-  it("keeps an eligible model for extension follow-up input", async () => {
+  it("applies the same selection rules to extension follow-up input", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
-      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      const modelCountBefore = extension.selectedModels.length;
-      await extension.input("hello", "extension");
-      assert.equal(extension.selectedModels.length, modelCountBefore);
+      await extension.input("first", "extension");
+      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
+      extension.context.model = { provider: "external", id: "other" };
+      await extension.input("second", "extension");
+      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
     } finally {
       extension.restore();
     }
@@ -2076,6 +2048,7 @@ describe("class によるモデルルーティング", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("hello");
       // class はデフォルトフォールバックの候補順序であり、モデルの種類による制限は
       // しない。仮に画像対応除外が復活すると先頭候補が飛ばされて次候補
       // （gpt-5.6-luna）へ変わり、この assert が失敗する。
@@ -2114,6 +2087,7 @@ describe("class によるモデルルーティング", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("hello");
       assert.deepEqual(extension.selectedModels, [
         { provider: "zai", id: "glm-5.2", input: ["text", "image"] },
       ]);
@@ -2131,10 +2105,257 @@ describe("class によるモデルルーティング", () => {
       await extension.sessionStart();
       await extension.runCommand("vision");
       assert.deepEqual(extension.selectedModels, [
-        { provider: "zai", id: "glm-5.2", input: ["text"] },
         { provider: "zai", id: "glm-5.3-flash", input: ["text"] },
       ]);
       assert.ok(!extension.notifications.some((message) => message.includes("no available model")));
+    } finally {
+      extension.restore();
+    }
+  });
+});
+
+describe("provider ごとの同時実行枠", () => {
+  beforeEach(() => {
+    const loadedKey = Symbol.for("dotfiles.recontext.loaded.v1");
+    const shared = globalThis as typeof globalThis & { [loadedKey]?: boolean };
+    delete shared[loadedKey];
+  });
+
+  const limitsConfig: AgentConfig = {
+    ...config,
+    providerConcurrencyLimits: { zai: 1, commandcode: 1 },
+    modes: {
+      standard: {
+        ...config.modes.standard!,
+        middle: [
+          { provider: "zai", model: "glm-5.2" },
+          { provider: "commandcode", model: "gpt-5.6-luna" },
+          { provider: "zai", model: "glm-5.1" },
+        ],
+      },
+    },
+  };
+
+  function slotStore(free: Record<string, boolean>): {
+    store: ProviderSlotStore;
+    checked: string[];
+  } {
+    const checked: string[] = [];
+    return {
+      checked,
+      store: {
+        async hasFreeSlot(provider) {
+          checked.push(provider);
+          if (provider in free) return free[provider]!;
+          throw new Error(`provider slot store: cannot tell for ${provider}`);
+        },
+        acquire() {
+          throw new Error("not used in routing tests");
+        },
+        close() {},
+      },
+    };
+  }
+
+  it("最初の自動選択は満員の provider より空きのある候補を優先し、各グループ内の順序を保つ", async () => {
+    const { store, checked } = slotStore({ zai: false, commandcode: true });
+    const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    try {
+      await extension.sessionStart();
+      await extension.input("hello");
+      assert.deepEqual(extension.selectedModels, [{ provider: "commandcode", id: "gpt-5.6-luna" }]);
+      assert.deepEqual(checked, ["zai", "commandcode"]);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("空きを確認できない provider は優先せず、確認できない provider 同士は候補順を保つ", async () => {
+    const { store, checked } = slotStore({});
+    const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    try {
+      await extension.sessionStart();
+      await extension.input("hello");
+      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
+      assert.deepEqual(checked, ["zai", "commandcode"]);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("手動選択では空き優先を使わずモデルを変えない", async () => {
+    const { store, checked } = slotStore({ zai: false });
+    const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    try {
+      await extension.sessionStart();
+      await extension.modelSelect("set");
+      extension.context.model = { provider: "zai", id: "glm-5.2" };
+      assert.deepEqual(await extension.input("hello"), { action: "continue" });
+      assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.2" });
+      assert.deepEqual(extension.selectedModels, []);
+      assert.deepEqual(checked, []);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("明示的な class 変更では空き優先を使わない", async () => {
+    const { store, checked } = slotStore({ zai: false });
+    const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    try {
+      await extension.sessionStart();
+      await extension.runClassCommand("middle");
+      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
+      assert.deepEqual(checked, []);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("利用枠切れによる切り替えでは空き優先を使わない", async () => {
+    const { store, checked } = slotStore({ zai: false });
+    const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    try {
+      await extension.sessionStart();
+      await extension.input("hello");
+      assert.deepEqual(checked, ["zai", "commandcode"]);
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "commandcode",
+        model: "gpt-5.6-luna",
+        errorMessage: "insufficient_quota",
+      });
+      assert.deepEqual(extension.selectedModels.at(-1), { provider: "zai", id: "glm-5.2" });
+      assert.deepEqual(checked, ["zai", "commandcode"]);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("セッション開始時に上限のある provider の wrapper を registry へ登録する", async () => {
+    const { store } = slotStore({});
+    const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    const builtin = { id: "zai", stream: () => undefined, streamSimple: () => undefined };
+    try {
+      extension.registerBuiltinProvider("zai", builtin);
+      await extension.sessionStart();
+      const registered = extension.context.modelRegistry.getRegisteredNativeProvider("zai") as
+        | { id: string; stream: unknown }
+        | undefined;
+      assert.ok(registered);
+      assert.equal(registered.id, "zai");
+      assert.equal(typeof registered.stream, "function");
+      assert.equal(
+        extension.context.modelRegistry.getRegisteredNativeProvider("commandcode"),
+        undefined,
+      );
+      await extension.sessionStart("reload");
+      assert.equal(extension.context.modelRegistry.getRegisteredNativeProvider("zai"), registered);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("他拡張の再登録で wrapper が外れたら before_agent_start で載せ直す", async () => {
+    const { store } = slotStore({});
+    const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    const builtin = { id: "zai", stream: () => undefined, streamSimple: () => undefined };
+    try {
+      extension.registerBuiltinProvider("zai", builtin);
+      await extension.sessionStart();
+      const first = extension.context.modelRegistry.getRegisteredNativeProvider("zai");
+      assert.ok(first);
+
+      extension.context.modelRegistry.registerProvider("zai", {});
+      assert.equal(extension.context.modelRegistry.getRegisteredNativeProvider("zai"), undefined);
+
+      await extension.beforeAgentStart();
+      const restored = extension.context.modelRegistry.getRegisteredNativeProvider("zai") as
+        | { id: string }
+        | undefined;
+      assert.ok(restored);
+      assert.equal(restored.id, "zai");
+      assert.notEqual(restored, first);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  const slotWarning =
+    "could not install the registry slot wrapper for zai: another extension wrapped the provider first";
+
+  for (const selection of ["automatic", "manual"] as const) {
+    it(`lets ${selection} prompts continue and warns once when the registry slot wrapper cannot be installed`, async () => {
+      const { store } = slotStore({ zai: true });
+      const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+      const foreign = new Proxy({ id: "zai", stream: () => undefined }, {});
+      try {
+        extension.registerNativeProvider("zai", foreign);
+        await extension.sessionStart();
+        if (selection === "manual") {
+          await extension.modelSelect("set");
+          extension.context.model = { provider: "zai", id: "glm-5.2" };
+        }
+        await extension.beforeAgentStart();
+        await extension.beforeAgentStart();
+
+        assert.notDeepEqual(await extension.input("hello"), { action: "handled" });
+        assert.equal(extension.context.modelRegistry.getRegisteredNativeProvider("zai"), foreign);
+        assert.deepEqual(
+          extension.notificationEvents.filter(({ level }) => level !== "info"),
+          [{ message: slotWarning, level: "warning" }],
+        );
+      } finally {
+        extension.restore();
+      }
+    });
+  }
+
+  it("does not set an exit code or write to stderr when a registry wrapper cannot be installed without a UI", async () => {
+    const { store } = slotStore({ zai: true });
+    const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    const stderr: string[] = [];
+    const originalWrite = process.stderr.write;
+    const originalExitCode = process.exitCode;
+    process.stderr.write = ((chunk: Uint8Array | string) => {
+      stderr.push(Buffer.from(chunk).toString());
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      extension.context.hasUI = false;
+      extension.registerNativeProvider("zai", new Proxy({ id: "zai" }, {}));
+      await extension.sessionStart();
+
+      assert.notDeepEqual(await extension.input("hello"), { action: "handled" });
+
+      assert.deepEqual(extension.notifications, []);
+      assert.deepEqual(stderr, []);
+      assert.equal(process.exitCode, originalExitCode);
+    } finally {
+      process.stderr.write = originalWrite;
+      process.exitCode = originalExitCode ?? 0;
+      extension.restore();
+    }
+  });
+
+  it("does not block manual prompts for a proxied provider without a configured limit", async () => {
+    const { store } = slotStore({});
+    const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    const foreign = new Proxy({ id: "unlimited" }, {});
+    try {
+      extension.registerNativeProvider("unlimited", foreign);
+      await extension.sessionStart();
+      await extension.modelSelect("set");
+      extension.context.model = { provider: "unlimited", id: "physical" };
+
+      assert.notDeepEqual(await extension.input("hello"), { action: "handled" });
+
+      assert.deepEqual(extension.notificationEvents, []);
+      assert.equal(
+        extension.context.modelRegistry.getRegisteredNativeProvider("unlimited"),
+        foreign,
+      );
     } finally {
       extension.restore();
     }
@@ -2245,7 +2466,6 @@ describe("configured slash commands", () => {
         extension.classChangeRequests.map((request: any) => request.class),
         [name],
       );
-      extension.context.model = { provider: "external", id: "after-command" };
       await extension.input("automatic routing resumes");
       assert.deepEqual(extension.context.model, model);
     } finally {
@@ -2275,7 +2495,6 @@ describe("configured slash commands", () => {
       assert.deepEqual(await extension.beforeAgentStart("base"), prompt);
       assert.deepEqual(extension.sentMessages, []);
       assert.equal(extension.notifications.at(-1), `agent mode → ${name}`);
-      extension.context.model = { provider: "external", id: "after-command" };
       await extension.input("automatic routing resumes");
       assert.deepEqual(extension.context.model, model);
     } finally {
@@ -2416,6 +2635,7 @@ describe("mode selection", () => {
     const extension = captureAgentsExtension({ config: modeConfig }, { flags, inheritedMode });
     try {
       await extension.sessionStart("startup");
+      await extension.input("run");
       assert.deepEqual(extension.context.model, { provider, id });
     } finally {
       extension.restore();
@@ -2426,6 +2646,7 @@ describe("mode selection", () => {
     const extension = captureAgentsExtension({ config: { ...modeConfig, defaultMode: "batch" } });
     try {
       await extension.sessionStart("startup");
+      await extension.input("run");
       assert.deepEqual(extension.context.model, { provider: "batch", id: "middle" });
     } finally {
       extension.restore();
@@ -2444,6 +2665,7 @@ describe("mode selection", () => {
     );
     try {
       await extension.sessionStart("startup");
+      await extension.input("run");
       assert.deepEqual(extension.context.model, { provider: "batch", id: "middle" });
       assert.deepEqual(extension.notificationEvents[0], {
         message: "unknown mode flag: max",
@@ -2463,6 +2685,7 @@ describe("mode selection", () => {
     );
     try {
       await extension.sessionStart("startup");
+      await extension.input("run");
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "astra" });
       assert.deepEqual(extension.agentWidget(), ["🤖 agent: worker", "💎 class: high (auto)"]);
       assert.deepEqual(extension.activeTools.at(-1), ["bash", "subagent"]);
@@ -2497,7 +2720,6 @@ describe("mode selection", () => {
       extension.context.model = { provider: "external", id: "manual" };
       await extension.runModeCommand("max");
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "astra" });
-      extension.context.model = { provider: "external", id: "after-command" };
       await extension.input("next");
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "astra" });
     } finally {
@@ -2534,6 +2756,7 @@ describe("mode selection", () => {
     });
     try {
       await extension.sessionStart("startup");
+      await extension.input("first");
       const count = extension.selectedModels.length;
       await extension.runModeCommand("max");
       assert.equal(extension.selectedModels.length, count);
@@ -2633,7 +2856,7 @@ describe("mode lifecycle", () => {
           await before.sessionShutdown();
           after = captureAgentsExtension({ config: modeConfig }, options);
           await after.sessionStart(reason);
-          assert.deepEqual(after.context.model, expected);
+          assert.deepEqual(after.selectedModels, []);
           assert.deepEqual(after.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
           after.context.model = { provider: "external", id: "other" };
           await after.input("automatic routing is active");
@@ -2653,7 +2876,13 @@ describe("mode lifecycle", () => {
       await before.sessionStart("startup");
       await before.runModeCommand("max");
       await before.runClassCommand("low");
-      await before.providerResponse(429, { "retry-after": "3600" });
+      await before.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "openai-codex",
+        model: "sol",
+        errorMessage: "insufficient_quota: You exceeded your current quota",
+      });
       await before.modelSelect("set");
       await before.sessionShutdown();
       after = captureAgentsExtension({ config: modeConfig }, { inheritedMode: "batch" });
@@ -2694,8 +2923,10 @@ describe("mode lifecycle", () => {
       after.context.model = before.context.model;
       await after.sessionStart("reload");
       assert.deepEqual(after.selectedModels, []);
-      await after.input("route with the new default");
-      assert.deepEqual(after.context.model, { provider: "batch", id: "middle" });
+      await after.input("route with the current model");
+      assert.deepEqual(after.context.model, { provider: "openai-codex", id: "astra" });
+      await after.runClassCommand("high");
+      assert.deepEqual(after.context.model, { provider: "batch", id: "high" });
     } finally {
       after?.restore();
       before.restore();
@@ -2754,7 +2985,13 @@ describe("mode routing boundaries", () => {
         extension.context.model = { provider: "external", id: "kept" };
         await extension.sessionStart("startup");
         if (failure === "cooldown")
-          await extension.providerResponse(429, { "retry-after": "3600" });
+          await extension.messageEnd({
+            role: "assistant",
+            stopReason: "error",
+            provider: "openai-codex",
+            model: "astra",
+            errorMessage: "insufficient_quota",
+          });
         extension.context.model = { provider: "external", id: "kept" };
         const result = await extension.input("no cross-mode fallback");
         assert.deepEqual(result, { action: "handled" });
@@ -2857,29 +3094,32 @@ describe("mode routing boundaries", () => {
       );
       try {
         await extension.sessionStart("startup");
+        await extension.input("start");
         assert.deepEqual(extension.context.model, {
           provider: "openai-codex",
           id: "gpt-6.2-astra",
         });
         assert.equal(queries, 1);
         if (manual) await extension.modelSelect("set");
-        await extension.providerResponse(429);
+        const replacement = await extension.messageEnd({
+          role: "assistant",
+          provider: "openai-codex",
+          model: "gpt-6.2-astra",
+          stopReason: "error",
+          errorMessage: "insufficient_quota",
+        });
         assert.equal(extension.context.model?.provider, expectedProvider);
         assert.equal(queries, 2);
         if (expectedProvider === "openai-codex") {
-          await extension.messageEnd({
-            role: "assistant",
-            provider: "openai-codex",
-            model: "gpt-6.2-astra",
-            stopReason: "error",
-            errorMessage: "HTTP 429",
-          });
+          assert.equal(replacement, undefined);
           assert.ok(
             extension.notifications.some((message) => message.includes("no fallback available")),
           );
         } else {
-          await extension.providerResponse(429);
-          assert.equal(extension.context.model?.provider, expectedProvider);
+          assert.equal(
+            replacement.message.errorMessage,
+            "429 rate limit error; already switched to a fallback model",
+          );
         }
       } finally {
         extension.restore();
@@ -2903,7 +3143,7 @@ describe("mode routing boundaries", () => {
       await extension.sessionStart("startup");
       await extension.runClassCommand("low");
       await extension.input("next");
-      assert.equal(queries, 3);
+      assert.equal(queries, 2);
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "sol" });
     } finally {
       extension.restore();
@@ -2952,6 +3192,7 @@ describe("mode inheritance", () => {
         );
         try {
           await child.sessionStart("startup");
+          await child.input("work");
           assert.deepEqual(child.context.model, { provider: "batch", id: "low" });
           assert.deepEqual(child.agentWidget(), ["🤖 agent: worker", "💎 class: low (auto)"]);
         } finally {
@@ -3015,6 +3256,7 @@ describe("mode inheritance", () => {
       );
       try {
         await vision.sessionStart("startup");
+        await vision.input("inspect");
         assert.deepEqual(vision.context.model, { provider: "max-vision", id: "image" });
       } finally {
         vision.restore();
@@ -3047,11 +3289,14 @@ describe("class 選択", () => {
     try {
       await extension.sessionStart();
       await extension.modelSelect("set");
+      extension.context.model = { provider: "external", id: "manual" };
       await extension.runClassCommand("low");
-      // 手動状態が解除されていれば、モデルが実効 class の候補と異なるときに再評価で切替わる
-      extension.context.model = { provider: "external", id: "other" };
+      assert.deepEqual(extension.context.model, {
+        provider: "commandcode",
+        id: "gpt-5.6-luna",
+      });
       await extension.input("hello");
-      assert.deepEqual(extension.selectedModels.at(-1), {
+      assert.deepEqual(extension.context.model, {
         provider: "commandcode",
         id: "gpt-5.6-luna",
       });
@@ -3093,6 +3338,7 @@ describe("class 選択", () => {
     try {
       await extension.sessionStart();
       assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (auto)"]);
+      await extension.input("hello");
       assert.deepEqual(extension.selectedModels, [{ provider: "commandcode", id: "gpt-5.6-luna" }]);
     } finally {
       extension.restore();
@@ -3107,6 +3353,7 @@ describe("class 選択", () => {
     try {
       await extension.sessionStart();
       assert.deepEqual(extension.agentWidget(), ["🤖 agent: chat", "💎 class: middle (auto)"]);
+      await extension.input("hello");
       assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
     } finally {
       extension.restore();
@@ -3118,11 +3365,12 @@ describe("class 選択", () => {
     try {
       await extension.sessionStart();
       assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
-      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
+      await extension.input("hello");
       assert.deepEqual(extension.notificationEvents.at(-2), {
         message: "unknown class flag: nope",
         level: "warning",
       });
+      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
     } finally {
       extension.restore();
     }
@@ -3169,6 +3417,7 @@ describe("class 選択", () => {
       assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (manual)"]);
       await extension.sessionStart("new");
       assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (auto)"]);
+      await extension.input("hello");
       assert.deepEqual(extension.selectedModels.at(-1), {
         provider: "commandcode",
         id: "gpt-5.6-luna",
@@ -3236,21 +3485,22 @@ describe("class 選択", () => {
     }
   });
 
-  it("プロンプト送信前の再評価は実効 class の候補に対して行われる", async () => {
+  it("最初のプロンプトは実効 class の候補から選ぶ", async () => {
     const extension = captureAgentsExtension({ config }, { flags: { class: "low" } });
     try {
       await extension.sessionStart("startup");
-      // 実効 class（low）の候補と一致しているため、既定 class（middle）への再評価・切替は起きない
-      const modelCountBefore = extension.selectedModels.length;
       await extension.input("hello");
-      assert.equal(extension.selectedModels.length, modelCountBefore);
+      assert.deepEqual(extension.context.model, {
+        provider: "commandcode",
+        id: "gpt-5.6-luna",
+      });
       assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (auto)"]);
     } finally {
       extension.restore();
     }
   });
 
-  it("429 のフォールバックは実効 class 内の次候補へ切り替える", async () => {
+  it("利用枠切れのフォールバックは実効 class 内の次候補へ切り替える", async () => {
     const twoCandidateLow: AgentConfig = {
       ...config,
       defaultMode: "standard",
@@ -3270,13 +3520,12 @@ describe("class 選択", () => {
     );
     try {
       await extension.sessionStart("startup");
-      await extension.providerResponse(429);
       const replacement = await extension.messageEnd({
         role: "assistant",
         stopReason: "error",
         provider: "commandcode",
         model: "gpt-5.6-luna",
-        errorMessage: "provider error",
+        errorMessage: "insufficient_quota",
       });
       assert.equal(
         replacement.message.errorMessage,
@@ -3292,9 +3541,15 @@ describe("class 選択", () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
-      // HTTP 429 経路の cooldown は z-ai 以外のモデルで作る（z-ai は provider-error-retry 拡張の担当）
+      await extension.input("hello");
       extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await extension.providerResponse(429); // commandcode/gpt-5.6-luna が cooldown、fallback で zai へ戻る
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "commandcode",
+        model: "gpt-5.6-luna",
+        errorMessage: "insufficient_quota",
+      });
       await extension.runClassCommand("low");
       await extension.runClassCommand("middle");
       // cooldown 中の commandcode は候補から除外され続けるため、class 切り替えで setModel は発生しない
@@ -3599,33 +3854,39 @@ describe("手動モデル選択", () => {
   });
 });
 
-describe("レート制限（429）時のフォールバック", () => {
-  it("429 の fallback 成功時は最終エラーを retryable に置換し、user message を送らない", async () => {
+describe("利用枠切れによる切り替え", () => {
+  const quotaError = "insufficient_quota: You exceeded your current quota";
+
+  function fallbackStarts(extension: ReturnType<typeof captureAgentsExtension>) {
+    return extension.appendedEntries.filter(
+      (entry) =>
+        entry.customType === "agents-rate-limit" && entry.data.event === "fallback_started",
+    );
+  }
+
+  it("fallback 成功時は最終エラーを retryable に置換し、user message を送らない", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
-      // HTTP 429 経路の fallback は z-ai 以外のモデルで検証する（z-ai は同時実行系の
-      // 可能性があるため provider-error-retry 拡張の担当）
-      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await extension.providerResponse(429);
+      await extension.input("hello");
       const replacement = await extension.messageEnd({
         role: "assistant",
         stopReason: "error",
-        provider: "commandcode",
-        model: "gpt-5.6-luna",
-        errorMessage: "provider error",
+        provider: "zai",
+        model: "glm-5.2",
+        errorMessage: quotaError,
       });
       assert.equal(
         replacement.message.errorMessage,
         "429 rate limit error; already switched to a fallback model",
       );
-      assert.equal(replacement.message.errorMessage.includes("provider error"), false);
+      assert.equal(replacement.message.errorMessage.includes(quotaError), false);
       assert.deepEqual(extension.selectedModels.at(-1), {
-        provider: "zai",
-        id: "glm-5.2",
+        provider: "commandcode",
+        id: "gpt-5.6-luna",
       });
       assert.deepEqual(extension.notificationEvents.at(-1), {
-        message: "rate limited on commandcode/gpt-5.6-luna; switched to zai/glm-5.2",
+        message: "rate limited on zai/glm-5.2; switched to commandcode/gpt-5.6-luna",
         level: "warning",
       });
       assert.equal(extension.sentMessages.length, 0);
@@ -3634,15 +3895,36 @@ describe("レート制限（429）時のフォールバック", () => {
     }
   });
 
-  it("z-ai モデルの HTTP 429 は fallback せず最終エラー文言の判定に委ねる", async () => {
+  it("HTTP 429 だけでは fallback や cooldown をしない", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
-      await extension.providerResponse(429);
-
-      // sessionStart で選ばれた zai から切り替わらない（cooldown も記録されない）
+      await extension.input("hello");
+      extension.context.model = { provider: "zai", id: "glm-5.2" };
+      await extension.providerResponse(429, { "retry-after": "60" });
       assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
       assert.deepEqual(extension.notifications, ["agent model → zai/glm-5.2"]);
+      await extension.input("next");
+      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("HTTP 429 の原因が判別できない最終エラーではモデルを維持する", async () => {
+    const extension = captureAgentsExtension();
+    try {
+      await extension.sessionStart();
+      await extension.input("hello");
+      const replacement = await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "zai",
+        model: "glm-5.2",
+        errorMessage: "Error: 429: too many requests",
+      });
+      assert.equal(replacement, undefined);
+      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
     } finally {
       extension.restore();
     }
@@ -3652,6 +3934,7 @@ describe("レート制限（429）時のフォールバック", () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
+      await extension.input("hello");
       const replacement = await extension.messageEnd({
         role: "assistant",
         stopReason: "error",
@@ -3667,10 +3950,11 @@ describe("レート制限（429）時のフォールバック", () => {
     }
   });
 
-  it("z-ai の quota 系エラー（1310）は従来どおり fallback する", async () => {
+  it("z-ai の quota 系エラー（1310）は fallback し、最終エラーから元のコードを除く", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
+      await extension.input("hello");
       const replacement = await extension.messageEnd({
         role: "assistant",
         stopReason: "error",
@@ -3679,15 +3963,16 @@ describe("レート制限（429）時のフォールバック", () => {
         errorMessage:
           '{"error":{"code":"1310","message":"Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-01-01 00:00"}}',
       });
-
       assert.equal(
         replacement.message.errorMessage,
         "429 rate limit error; already switched to a fallback model",
       );
+      assert.equal(replacement.message.errorMessage.includes("1310"), false);
       assert.deepEqual(extension.selectedModels.at(-1), {
         provider: "commandcode",
         id: "gpt-5.6-luna",
       });
+      assert.equal(extension.sentMessages.length, 0);
     } finally {
       extension.restore();
     }
@@ -3697,21 +3982,20 @@ describe("レート制限（429）時のフォールバック", () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
-      const quotaError =
-        "OpenAI API error: 429 insufficient_quota: You exceeded your current quota, please check your plan and billing details.";
+      await extension.input("hello");
       const erroredMessage = {
         role: "assistant",
         stopReason: "error",
         provider: "zai",
         model: "glm-5.2",
-        errorMessage: quotaError,
+        errorMessage: `OpenAI API error: 429 ${quotaError}, please check your plan and billing details.`,
       };
       // pi-ai の実パターン判定: 置換前の quota 系メッセージは再試行不可
       assert.equal(isRetryableAssistantError(erroredMessage as never), false);
 
       const replacement = await extension.messageEnd(erroredMessage);
       const replacedErrorMessage: string = replacement.message.errorMessage;
-      assert.equal(replacedErrorMessage.includes(quotaError), false);
+      assert.equal(replacedErrorMessage.includes(erroredMessage.errorMessage), false);
       assert.equal(replacedErrorMessage.includes("insufficient_quota"), false);
       // pi-ai の実パターン判定: 置換後のメッセージは再試行可能
       assert.equal(isRetryableAssistantError(replacement.message), true);
@@ -3725,35 +4009,105 @@ describe("レート制限（429）時のフォールバック", () => {
     try {
       extension.context.hasUI = false;
       await extension.sessionStart();
-      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await extension.providerResponse(429);
-
+      await extension.input("hello");
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "zai",
+        model: "glm-5.2",
+        errorMessage: quotaError,
+      });
+      assert.deepEqual(extension.context.model, {
+        provider: "commandcode",
+        id: "gpt-5.6-luna",
+      });
       assert.deepEqual(extension.notifications, []);
     } finally {
       extension.restore();
     }
   });
 
-  it("HTTP 429 の Retry-After を cooldown に適用してセッション切替後の候補選択へ反映する", async () => {
-    const before = captureAgentsExtension();
-    let after: ReturnType<typeof captureAgentsExtension> | undefined;
+  it("失敗したリクエストの Retry-After を quota fallback の cooldown に使う", async () => {
+    const extension = captureAgentsExtension();
     try {
-      await before.sessionStart("startup");
-      before.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await before.providerResponse(429, { "retry-after": "120" });
-      await before.sessionShutdown();
-
-      after = captureAgentsExtension();
-      await after.sessionStart("resume");
-      // commandcode が cooldown 中なので、cooldown 外の zai が選ばれる
-      assert.deepEqual(after.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
+      await extension.sessionStart();
+      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerResponse(429, { "retry-after": "120" });
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "commandcode",
+        model: "gpt-5.6-luna",
+        errorMessage: quotaError,
+      });
+      assert.equal(fallbackStarts(extension).length, 1);
+      assert.equal(fallbackStarts(extension)[0]!.data.cooldownMs, 120_000);
     } finally {
-      after?.restore();
-      before.restore();
+      extension.restore();
     }
   });
 
-  it("3候補では最大2回だけ再試行し、user message の履歴を増やさない", async () => {
+  it("保持した Retry-After は失敗したターンが終わったら消す", async () => {
+    const extension = captureAgentsExtension();
+    try {
+      await extension.sessionStart();
+      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerResponse(429, { "retry-after": "120" });
+      await extension.turnEnd();
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "commandcode",
+        model: "gpt-5.6-luna",
+        errorMessage: quotaError,
+      });
+      assert.equal(fallbackStarts(extension)[0]!.data.cooldownMs, 30 * 60_000);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("Z.AI の利用枠切れは Retry-After に関わらず 30 分の cooldown にする", async () => {
+    const extension = captureAgentsExtension();
+    try {
+      await extension.sessionStart();
+      await extension.input("hello");
+      extension.context.model = { provider: "zai", id: "glm-5.2" };
+      await extension.providerResponse(429, { "retry-after": "60" });
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "zai",
+        model: "glm-5.2",
+        errorMessage: '{"error":{"code":"1310","message":"Weekly/Monthly Limit Exhausted"}}',
+      });
+      assert.equal(fallbackStarts(extension)[0]!.data.cooldownMs, 30 * 60_000);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("非 429 の応答で保持した Retry-After を消す", async () => {
+    const extension = captureAgentsExtension();
+    try {
+      await extension.sessionStart();
+      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerResponse(429, { "retry-after": "120" });
+      await extension.providerResponse(200);
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "commandcode",
+        model: "gpt-5.6-luna",
+        errorMessage: quotaError,
+      });
+      assert.equal(fallbackStarts(extension)[0]!.data.cooldownMs, 30 * 60_000);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("3候補では最大2回だけ切り替え、user message の履歴を増やさない", async () => {
     const threeCandidateConfig: AgentConfig = {
       default: "manager",
       defaultMode: "standard",
@@ -3771,31 +4125,18 @@ describe("レート制限（429）時のフォールバック", () => {
     const extension = captureAgentsExtension({ config: threeCandidateConfig });
     try {
       await extension.sessionStart();
-      await extension.providerResponse(429);
-      await extension.messageEnd({
+      await extension.input("start");
+      const quotaFailure = (model: string) => ({
         role: "assistant",
         stopReason: "error",
         provider: "zai",
-        model: "first",
-        errorMessage: "429",
+        model,
+        errorMessage: quotaError,
       });
-      await extension.providerResponse(429);
-      await extension.messageEnd({
-        role: "assistant",
-        stopReason: "error",
-        provider: "zai",
-        model: "second",
-        errorMessage: "429",
-      });
-      await extension.providerResponse(429);
-      const finalRetry = await extension.messageEnd({
-        role: "assistant",
-        stopReason: "error",
-        provider: "zai",
-        model: "third",
-        errorMessage: "429",
-      });
-      assert.equal(finalRetry, undefined);
+      await extension.messageEnd(quotaFailure("first"));
+      await extension.messageEnd(quotaFailure("second"));
+      const finalAttempt = await extension.messageEnd(quotaFailure("third"));
+      assert.equal(finalAttempt, undefined);
       assert.deepEqual(extension.selectedModels, [
         { provider: "zai", id: "first" },
         { provider: "zai", id: "second" },
@@ -3807,32 +4148,11 @@ describe("レート制限（429）時のフォールバック", () => {
     }
   });
 
-  it("1310 の fallback 成功時は最終エラーを retryable に置換する", async () => {
+  it("非利用枠切れの最終assistantエラーでは切り替えない", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
-      const replacement = await extension.messageEnd({
-        role: "assistant",
-        stopReason: "error",
-        provider: "zai",
-        model: "glm-5.2",
-        errorMessage: 'Error: {"code":"1310","message":"Weekly/Monthly Limit Exhausted"}',
-      });
-      assert.equal(
-        replacement.message.errorMessage,
-        "429 rate limit error; already switched to a fallback model",
-      );
-      assert.equal(replacement.message.errorMessage.includes("1310"), false);
-      assert.equal(extension.sentMessages.length, 0);
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("非レート制限の最終assistantエラーでは切り替えない", async () => {
-    const extension = captureAgentsExtension();
-    try {
-      await extension.sessionStart();
+      await extension.input("hello");
       const selectedModelCount = extension.selectedModels.length;
       const replacement = await extension.messageEnd({
         role: "assistant",
@@ -3849,269 +4169,55 @@ describe("レート制限（429）時のフォールバック", () => {
     }
   });
 
-  describe("same-turn later HTTP 429 suppression", () => {
-    const http429Config: AgentConfig = {
-      default: "main",
-      defaultMode: "standard",
-      modes: {
-        standard: {
-          middle: [
-            { provider: "amazon-bedrock", model: "global.anthropic.claude-opus-4-6-v1" },
-            { provider: "cursor", model: "composer-2.5:slow" },
-            { provider: "openai-codex", model: "gpt-6-luna" },
-          ],
-        },
-      },
-      agents: { main: { class: "middle", tools: [], subagents: [], systemPrompt: [] } },
-    };
-    const cursorModel = { provider: "cursor", id: "composer-2.5:slow" };
-    const codexModel = { provider: "openai-codex", id: "gpt-6-luna" };
-
-    it("ignores later HTTP 429s without cooling down the fallback model", async () => {
-      const extension = captureAgentsExtension({ config: http429Config });
-      try {
-        await extension.sessionStart("startup");
-        await extension.providerResponse(429);
-        assert.deepEqual(extension.selectedModels.at(-1), cursorModel);
-        assert.equal(
-          extension.notificationEvents.filter(
-            (event) => event.level === "warning" && event.message.includes("switched to"),
-          ).length,
-          1,
-        );
-        extension.context.model = cursorModel;
-        await extension.providerResponse(429);
-        assert.deepEqual(extension.selectedModels.at(-1), cursorModel);
-        assert.equal(
-          extension.notificationEvents.filter(
-            (event) => event.level === "warning" && event.message.includes("switched to"),
-          ).length,
-          1,
-        );
-        await extension.input("again");
-        assert.deepEqual(extension.context.model, cursorModel);
-        assert.ok(
-          !extension.notifications.some((message) => message.includes("no available model")),
-        );
-      } finally {
-        extension.restore();
-      }
-    });
-
-    it("preserves suppression across non-429 responses and extension input until user input", async () => {
-      const extension = captureAgentsExtension({ config: http429Config });
-      try {
-        await extension.sessionStart("startup");
-        await extension.providerResponse(429);
-        await extension.providerResponse(200);
-        await extension.input("continue", "extension");
-        await extension.providerResponse(429);
-        assert.deepEqual(extension.context.model, cursorModel);
-        assert.equal(extension.selectedModels.length, 2);
-        await extension.input("again");
-        await extension.providerResponse(429);
-        assert.deepEqual(extension.context.model, codexModel);
-        assert.equal(extension.selectedModels.length, 3);
-      } finally {
-        extension.restore();
-      }
-    });
-
-    it("resets suppression when a session starts", async () => {
-      const extension = captureAgentsExtension({ config: http429Config });
-      try {
-        await extension.sessionStart("startup");
-        await extension.providerResponse(429);
-        await extension.sessionStart("new");
-        await extension.providerResponse(429);
-        assert.deepEqual(extension.context.model, cursorModel);
-        assert.equal(
-          extension.notifications.filter((message) => message.includes("switched to")).length,
-          2,
-        );
-      } finally {
-        extension.restore();
-      }
-    });
-
-    it("allows another HTTP 429 fallback after an unsuccessful attempt", async () => {
-      let fallbackAvailable = false;
-      const extension = captureAgentsExtension(
-        { config: http429Config },
-        {
-          findModel: (provider, id) =>
-            provider === "amazon-bedrock" || fallbackAvailable ? { provider, id } : undefined,
-        },
-      );
-      try {
-        await extension.sessionStart("startup");
-        await extension.providerResponse(429);
-        assert.equal(extension.selectedModels.length, 1);
-        fallbackAvailable = true;
-        await extension.providerResponse(429);
-        assert.deepEqual(extension.context.model, cursorModel);
-        assert.equal(extension.selectedModels.length, 2);
-      } finally {
-        extension.restore();
-      }
-    });
-  });
-
-  it("HTTP 429 の後の同一最終エラーでは二重に fallback しない", async () => {
+  it("HTTP 429 の後の利用枠切れエラーでは二重に fallback しない", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
+      await extension.input("hello");
       extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await extension.providerResponse(429);
-      const selectedModelCount = extension.selectedModels.length;
-      const replacement = await extension.messageEnd({
-        role: "assistant",
-        stopReason: "error",
-        provider: "commandcode",
-        model: "gpt-5.6-luna",
-        errorMessage: "Error: 429: too many requests",
-      });
-      assert.equal(
-        replacement.message.errorMessage,
-        "429 rate limit error; already switched to a fallback model",
-      );
-      assert.equal(replacement.message.errorMessage.includes("too many requests"), false);
-      assert.equal(extension.selectedModels.length, selectedModelCount);
-      assert.equal(extension.sentMessages.length, 0);
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("429 フォールバック後の失敗メッセージが切替先の provider を名乗っても誤 fallback しない", async () => {
-    const extension = captureAgentsExtension();
-    try {
-      await extension.sessionStart();
-      // HTTP 429 の主体: commandcode。経路 A で cooldown され、切替先 zai へ setModel される
-      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await extension.providerResponse(429);
-      assert.deepEqual(extension.selectedModels.at(-1), { provider: "zai", id: "glm-5.2" });
-      const switchedModelCount = extension.selectedModels.length;
-      // pi 本体は失敗メッセージの provider/model を失敗処理時点のセッションモデルで
-      // 記録するため、429 を受けた commandcode の失敗が切替先 zai を名乗って届く
-      const replacement = await extension.messageEnd({
-        role: "assistant",
-        stopReason: "error",
-        provider: "zai",
-        model: "glm-5.2",
-        errorMessage: "Provider error: ThrottlingException: Too many tokens per day",
-      });
-      // 切替先を cooldown せず、fallback 済みの置換文言へ差み替える
-      assert.equal(
-        replacement.message.errorMessage,
-        "429 rate limit error; already switched to a fallback model",
-      );
-      assert.equal(extension.selectedModels.length, switchedModelCount);
-      assert.equal(extension.sentMessages.length, 0);
-      assert.ok(
-        !extension.notifications.some((message) => message.includes("rate limited on zai/glm-5.2")),
-      );
-      // 次のプロンプトでも切替先 zai を cooldown せずに使い続ける
-      await extension.input("again");
-      assert.equal(extension.selectedModels.length, switchedModelCount);
-      assert.ok(!extension.notifications.some((message) => message.includes("no available model")));
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("429 フォールバック後に別の HTTP レスポンスが来たら抑止を解除する", async () => {
-    const extension = captureAgentsExtension();
-    try {
-      await extension.sessionStart();
-      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await extension.providerResponse(429);
-      // 切替先 zai で次のリクエストが飛んだ（HTTP は成功）→ 抑止を解除
-      extension.context.model = { provider: "zai", id: "glm-5.2" };
-      await extension.providerResponse(200);
-      // 解除後は provider ベースの通常判定: zai 自身の in-band throttle は fallback 対象。
-      // class middle の次候補 commandcode は cooldown 中のため fallback できず no fallback 通知
-      const replacement = await extension.messageEnd({
-        role: "assistant",
-        stopReason: "error",
-        provider: "zai",
-        model: "glm-5.2",
-        errorMessage: "usage limit reached",
-      });
-      assert.equal(replacement, undefined);
-      const noFallback = extension.notificationEvents.at(-1);
-      assert.ok(noFallback);
-      assert.equal(noFallback.level, "error");
-      assert.match(noFallback.message, /^rate limited on zai\/glm-5\.2; no fallback available/);
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("フォールバック済みターンでレート制限以外のエラーが来ても抑止を維持する", async () => {
-    const extension = captureAgentsExtension();
-    try {
-      await extension.sessionStart();
-      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await extension.providerResponse(429);
-      const switchedModelCount = extension.selectedModels.length;
-      // レート制限と無関係なエラーは抑止を消費しない
-      const nonRateLimited = await extension.messageEnd({
-        role: "assistant",
-        stopReason: "error",
-        provider: "zai",
-        model: "glm-5.2",
-        errorMessage: "prompt is too long: context overflow",
-      });
-      assert.equal(nonRateLimited, undefined);
-      assert.equal(extension.selectedModels.length, switchedModelCount);
-      // 抑止が維持されるため、後続の throttle 文言も誤 fallback しない
-      const replacement = await extension.messageEnd({
-        role: "assistant",
-        stopReason: "error",
-        provider: "zai",
-        model: "glm-5.2",
-        errorMessage: "Error: 429: too many requests",
-      });
-      assert.equal(
-        replacement.message.errorMessage,
-        "429 rate limit error; already switched to a fallback model",
-      );
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("次候補がない場合は retryable に置換せず user message を送らない", async () => {
-    const extension = captureAgentsExtension();
-    try {
-      await extension.sessionStart();
-      await extension.runCommand("worker");
       await extension.providerResponse(429);
       const replacement = await extension.messageEnd({
         role: "assistant",
         stopReason: "error",
         provider: "commandcode",
         model: "gpt-5.6-luna",
-        errorMessage: "Error: 429: too many requests",
+        errorMessage: quotaError,
       });
-      assert.equal(replacement, undefined);
-      assert.equal(extension.sentMessages.length, 0);
-      const noFallback = extension.notificationEvents.at(-1);
-      assert.ok(noFallback);
-      assert.equal(noFallback.level, "error");
-      assert.match(
-        noFallback.message,
-        /^rate limited on commandcode\/gpt-5.6-luna; no fallback available/,
+      assert.equal(
+        replacement.message.errorMessage,
+        "429 rate limit error; already switched to a fallback model",
       );
-      assert.ok(noFallback.message.includes("Error: 429: too many requests"));
-      assert.match(noFallback.message, /resend your message/i);
+      assert.equal(fallbackStarts(extension).length, 1);
+      assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.2" });
+      assert.equal(extension.sentMessages.length, 0);
     } finally {
       extension.restore();
     }
   });
 
-  it("in-band エラーで次候補がない場合も元エラーと再送案内を通知する", async () => {
+  it("別モデルの HTTP 429 を失敗したリクエストの判定に使わない", async () => {
+    const extension = captureAgentsExtension();
+    try {
+      await extension.sessionStart();
+      await extension.input("hello");
+      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerResponse(429, { "retry-after": "120" });
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "zai",
+        model: "glm-5.2",
+        errorMessage: quotaError,
+      });
+      const started = fallbackStarts(extension)[0]!.data;
+      assert.equal(started.rateLimitedModelKey, "zai/glm-5.2");
+      assert.equal(started.cooldownMs, 30 * 60_000);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("次候補がない場合は retryable に置換せず元エラーと再送案内を通知する", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
@@ -4121,7 +4227,7 @@ describe("レート制限（429）時のフォールバック", () => {
         stopReason: "error",
         provider: "commandcode",
         model: "gpt-5.6-luna",
-        errorMessage: "Error: insufficient_quota: You exceeded your current quota",
+        errorMessage: `Error: ${quotaError}`,
       });
       assert.equal(replacement, undefined);
       assert.equal(extension.sentMessages.length, 0);
@@ -4130,11 +4236,9 @@ describe("レート制限（429）時のフォールバック", () => {
       assert.equal(noFallback.level, "error");
       assert.match(
         noFallback.message,
-        /^rate limited on commandcode\/gpt-5.6-luna; no fallback available/,
+        /^rate limited on commandcode\/gpt-5\.6-luna; no fallback available/,
       );
-      assert.ok(
-        noFallback.message.includes("Error: insufficient_quota: You exceeded your current quota"),
-      );
+      assert.ok(noFallback.message.includes(`Error: ${quotaError}`));
       assert.match(noFallback.message, /resend your message/i);
     } finally {
       extension.restore();
@@ -4145,14 +4249,43 @@ describe("レート制限（429）時のフォールバック", () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
+      await extension.input("hello");
       await extension.modelSelect("set");
       extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await extension.providerResponse(429);
-      assert.deepEqual(extension.selectedModels.at(-1), {
-        provider: "zai",
-        id: "glm-5.2",
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "commandcode",
+        model: "gpt-5.6-luna",
+        errorMessage: quotaError,
       });
+      assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.2" });
       assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (manual)"]);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("フォールバック先は次のプロンプトでも維持される", async () => {
+    const extension = captureAgentsExtension();
+    try {
+      await extension.sessionStart();
+      await extension.input("hello");
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "zai",
+        model: "glm-5.2",
+        errorMessage: quotaError,
+      });
+      const switchedModelCount = extension.selectedModels.length;
+      await extension.input("next");
+      assert.deepEqual(extension.context.model, {
+        provider: "commandcode",
+        id: "gpt-5.6-luna",
+      });
+      assert.equal(extension.selectedModels.length, switchedModelCount);
+      assert.ok(!extension.notifications.some((message) => message.includes("no available model")));
     } finally {
       extension.restore();
     }
@@ -4162,6 +4295,7 @@ describe("レート制限（429）時のフォールバック", () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
+      await extension.input("hello");
       const modelCountBefore = extension.selectedModels.length;
       await extension.providerResponse(500);
       assert.equal(extension.selectedModels.length, modelCountBefore);
@@ -4173,13 +4307,26 @@ describe("レート制限（429）時のフォールバック", () => {
 });
 
 describe("セッションライフサイクル", () => {
+  const quotaError = {
+    role: "assistant",
+    stopReason: "error",
+    provider: "zai",
+    model: "glm-5.2",
+    errorMessage: "insufficient_quota",
+  };
+
   it("/reload では手動選択状態と cooldown を維持し、モデルを変更しない", async () => {
     const before = captureAgentsExtension({ config }, { flags: { agent: "chat" } });
     let after: ReturnType<typeof captureAgentsExtension> | undefined;
     try {
       await before.sessionStart("startup");
+      await before.input("hello");
       await before.modelSelect("set");
-      await before.providerResponse(429); // cooldown を 1 つ作る
+      await before.messageEnd({
+        ...quotaError,
+        provider: "commandcode",
+        model: "gpt-5.6-luna",
+      });
       await before.sessionShutdown();
 
       after = captureAgentsExtension();
@@ -4203,6 +4350,7 @@ describe("セッションライフサイクル", () => {
     };
     try {
       await before.sessionStart("startup");
+      await before.input("hello");
       await before.modelSelect("set");
       await before.sessionShutdown();
 
@@ -4221,29 +4369,33 @@ describe("セッションライフサイクル", () => {
     let after: ReturnType<typeof captureAgentsExtension> | undefined;
     try {
       await before.sessionStart("startup");
+      await before.input("hello");
       await before.modelSelect("set");
       await before.sessionShutdown();
 
       after = captureAgentsExtension();
       await after.sessionStart("fork");
       assert.deepEqual(after.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
+      await after.input("hello");
+      assert.deepEqual(after.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
     } finally {
       after?.restore();
       before.restore();
     }
   });
 
-  it("/new では cooldown を破棄して初期 agent の候補を適用する", async () => {
+  it("/new では cooldown を破棄して最初のプロンプトで候補を選び直す", async () => {
     const before = captureAgentsExtension();
     let after: ReturnType<typeof captureAgentsExtension> | undefined;
     try {
       await before.sessionStart("startup");
-      before.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await before.providerResponse(429); // commandcode/gpt-5.6-luna が cooldown
+      await before.input("hello");
+      await before.messageEnd(quotaError);
       await before.sessionShutdown();
 
       after = captureAgentsExtension();
       await after.sessionStart("new");
+      await after.input("hello");
       assert.deepEqual(after.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
     } finally {
       after?.restore();
@@ -4251,19 +4403,19 @@ describe("セッションライフサイクル", () => {
     }
   });
 
-  it("セッション切替（resume）では cooldown を維持して次候補を適用する", async () => {
+  it("セッション切替（resume）では cooldown を維持して最初のプロンプトで次候補を選ぶ", async () => {
     const before = captureAgentsExtension();
     let after: ReturnType<typeof captureAgentsExtension> | undefined;
     try {
       await before.sessionStart("startup");
-      before.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
-      await before.providerResponse(429); // commandcode/gpt-5.6-luna が cooldown
+      await before.input("hello");
+      await before.messageEnd(quotaError); // zai/glm-5.2 が cooldown
       await before.sessionShutdown();
 
       after = captureAgentsExtension();
       await after.sessionStart("resume");
-      // cooldown 維持で commandcode は除外され、cooldown 外の zai が選ばれる
-      assert.deepEqual(after.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
+      await after.input("hello");
+      assert.deepEqual(after.selectedModels, [{ provider: "commandcode", id: "gpt-5.6-luna" }]);
     } finally {
       after?.restore();
       before.restore();
@@ -4274,6 +4426,7 @@ describe("セッションライフサイクル", () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart("startup");
+      await extension.input("hello");
       await extension.modelSelect("set");
       await extension.sessionShutdown();
       await extension.sessionStart("new");
@@ -4283,50 +4436,25 @@ describe("セッションライフサイクル", () => {
     }
   });
 
-  it("/new で全候補が不成立でも既存モデルを維持し warning を通知する", async () => {
-    const extension = captureAgentsExtension({ config }, { findModel: () => undefined });
-    try {
-      extension.context.model = { provider: "external", id: "kept" };
-      await extension.sessionStart("new");
-      assert.deepEqual(extension.context.model, { provider: "external", id: "kept" });
-      assert.equal(
-        extension.notifications.at(-1),
-        "no available model for agent manager: class middle",
-      );
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("/resume で全候補が不成立でも既存モデルを維持し warning を通知する", async () => {
-    const extension = captureAgentsExtension({ config }, { findModel: () => undefined });
-    try {
-      extension.context.model = { provider: "external", id: "kept" };
-      await extension.sessionStart("resume");
-      assert.deepEqual(extension.context.model, { provider: "external", id: "kept" });
-      assert.equal(
-        extension.notifications.at(-1),
-        "no available model for agent manager: class middle",
-      );
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("/fork で全候補が不成立でも既存モデルを維持し warning を通知する", async () => {
-    const extension = captureAgentsExtension({ config }, { findModel: () => undefined });
-    try {
-      extension.context.model = { provider: "external", id: "kept" };
-      await extension.sessionStart("fork");
-      assert.deepEqual(extension.context.model, { provider: "external", id: "kept" });
-      assert.equal(
-        extension.notifications.at(-1),
-        "no available model for agent manager: class middle",
-      );
-    } finally {
-      extension.restore();
-    }
-  });
+  it.each(["new", "resume", "fork"])(
+    "%s 後の最初のプロンプトで全候補が不成立なら error を通知してプロンプトを実行しない",
+    async (reason) => {
+      const extension = captureAgentsExtension({ config }, { findModel: () => undefined });
+      try {
+        extension.context.model = { provider: "external", id: "kept" };
+        await extension.sessionStart(reason);
+        assert.deepEqual(extension.notifications, []);
+        assert.deepEqual(await extension.input("hello"), { action: "handled" });
+        assert.deepEqual(extension.context.model, { provider: "external", id: "kept" });
+        assert.deepEqual(extension.notificationEvents.at(-1), {
+          message: "no available model for agent manager: class middle",
+          level: "error",
+        });
+      } finally {
+        extension.restore();
+      }
+    },
+  );
 
   it("/agent 切り替えで全候補が不成立でも既存モデルを維持し warning を通知する", async () => {
     const extension = captureAgentsExtension({ config }, { findModel: () => undefined });
@@ -6378,9 +6506,8 @@ describe("recontext によるクラス指定", () => {
       assert.match(extension.agentWidget()!.join("\n"), /class: middle \(auto\)/);
       await extension.runClassCommand("high");
       assert.match(extension.agentWidget()!.join("\n"), /class: high \(manual\)/);
-      extension.context.model = { provider: "external", id: "other" };
       await extension.input("continue");
-      assert.equal(extension.context.model.id, "gpt-5.6-luna");
+      assert.equal(extension.context.model!.id, "gpt-5.6-luna");
       assert.match(extension.agentWidget()!.join("\n"), /class: high \(manual\)/);
       await extension.runCommand("worker");
       assert.match(extension.agentWidget()!.join("\n"), /class: low \(manual\)/);
@@ -6413,7 +6540,13 @@ describe("recontext によるクラス指定", () => {
       await extension.requestClassChange("high");
       assert.match(extension.agentWidget()!.join("\n"), /class: high \(agent\)/);
       await extension.input("continue");
-      await extension.providerResponse(429);
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "commandcode",
+        model: "gpt-5.6-luna",
+        errorMessage: "insufficient_quota",
+      });
       assert.equal(extension.context.model!.id, "glm-5.2");
       assert.match(extension.agentWidget()!.join("\n"), /class: high \(agent\)/);
     } finally {
@@ -6570,7 +6703,7 @@ describe("recontext によるクラス指定", () => {
     );
     try {
       await extension.sessionStart();
-      assert.deepEqual(extension.selectedModels[0], { provider: "zai", id: "glm-5.2" });
+      assert.deepEqual(extension.selectedModels, []);
       await extension.requestClassChange("high");
       assert.deepEqual(extension.selectedModels.at(-1), {
         provider: "commandcode",
@@ -6622,8 +6755,7 @@ describe("recontext によるクラス指定", () => {
     try {
       await extension.sessionStart();
       await extension.requestClassChange("high");
-      assert.equal(extension.selectedModels.length, 1);
-      assert.deepEqual(extension.selectedModels[0], { provider: "zai", id: "glm-5.2" });
+      assert.deepEqual(extension.selectedModels, []);
     } finally {
       extension.restore();
     }
@@ -6638,11 +6770,7 @@ describe("recontext によるクラス指定", () => {
       await extension.sessionStart();
       await extension.requestClassChange("high");
       await extension.requestClassChange("ultra");
-      assert.equal(extension.selectedModels.length, 1);
-      assert.deepEqual(extension.selectedModels[0], {
-        provider: "commandcode",
-        id: "gpt-5.6-luna",
-      });
+      assert.deepEqual(extension.selectedModels, []);
     } finally {
       extension.restore();
     }
@@ -7125,6 +7253,7 @@ describe("usage scoring and ordering", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.deepEqual(extension.selectedModels, [{ provider: "u", id: "m" }]);
     } finally {
       clock.mockRestore();
@@ -7132,7 +7261,7 @@ describe("usage scoring and ordering", () => {
     }
   });
 
-  it("orders by score from CLI facts, not by the CLI output order, and iterates the same array after a failure", async () => {
+  it("orders by score from CLI facts, not by the CLI output order, and keeps the applied model after a failure", async () => {
     let calls = 0;
     const extension = captureAgentsExtension(
       { config: routedConfig },
@@ -7150,6 +7279,7 @@ describe("usage scoring and ordering", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("next");
       assert.equal(calls, 1);
       assert.deepEqual(extension.selectedModels, [
         { provider: "u", id: "m" },
@@ -7157,7 +7287,11 @@ describe("usage scoring and ordering", () => {
       ]);
       await extension.input("next");
       assert.equal(calls, 2);
-      assert.deepEqual(extension.selectedModels[2], { provider: "a", id: "m" });
+      assert.deepEqual(extension.selectedModels, [
+        { provider: "u", id: "m" },
+        { provider: "b", id: "m" },
+      ]);
+      assert.deepEqual(extension.context.model, { provider: "b", id: "m" });
     } finally {
       extension.restore();
     }
@@ -7177,6 +7311,7 @@ describe("usage scoring and ordering", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.equal(calls, 1);
       assert.deepEqual(
         extension.selectedModels,
@@ -7199,6 +7334,7 @@ describe("usage scoring and ordering", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.deepEqual(
         extension.selectedModels,
         ["a", "u", "b", "d"].map((provider) => ({ provider, id: "m" })),
@@ -7220,6 +7356,7 @@ describe("usage scoring and ordering", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.deepEqual(
         extension.selectedModels,
         ["a", "u", "b", "d"].map((provider) => ({ provider, id: "m" })),
@@ -7272,6 +7409,7 @@ describe("usage scoring and ordering", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.deepEqual(
         extension.selectedModels.map((model) => {
           const { provider, id } = model as { provider: string; id: string };
@@ -7338,6 +7476,7 @@ describe("usage scoring and ordering", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.deepEqual(
         extension.selectedModels.map((model) => (model as { provider: string; id: string }).id),
         ["flash", "glm-5.2", "luna"],
@@ -7384,6 +7523,7 @@ describe("usage scoring and ordering", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.deepEqual(
         extension.selectedModels.map((model) => (model as { provider: string; id: string }).id),
         ["a"],
@@ -7430,6 +7570,7 @@ describe("usage scoring and ordering", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.deepEqual(
         extension.selectedModels.map((model) => (model as { provider: string; id: string }).id),
         ["b", "a"],
@@ -7477,6 +7618,7 @@ describe("usage scoring and ordering", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.deepEqual(
         extension.selectedModels.map((model) => {
           const { provider, id } = model as { provider: string; id: string };
@@ -7539,6 +7681,8 @@ describe("usage scoring and ordering", () => {
       await extension.input("same session");
       assert.equal(calls, 1);
       await extension.sessionStart("new");
+      assert.equal(calls, 1);
+      await extension.input("new session");
       assert.equal(calls, 2);
       assert.deepEqual(extension.selectedModels, [
         { provider: "a", id: "m" },
@@ -7550,7 +7694,7 @@ describe("usage scoring and ordering", () => {
   });
 
   it.each(["nonzero exit", "timeout"])(
-    "retries routing on the next input after a transient %s",
+    "queries usage again on the next input after a transient %s and re-selects while no model could be applied",
     async (failure) => {
       let calls = 0;
       const extension = captureAgentsExtension(
@@ -7568,13 +7712,11 @@ describe("usage scoring and ordering", () => {
       );
       try {
         await extension.sessionStart();
+        await extension.input("next");
         assert.deepEqual(extension.selectedModels, [{ provider: "a", id: "m" }]);
         await extension.input("next");
         assert.equal(calls, 2);
-        assert.deepEqual(extension.selectedModels, [
-          { provider: "a", id: "m" },
-          { provider: "d", id: "m" },
-        ]);
+        assert.deepEqual(extension.selectedModels, [{ provider: "a", id: "m" }]);
       } finally {
         extension.restore();
       }
@@ -7582,7 +7724,7 @@ describe("usage scoring and ordering", () => {
   );
 });
 
-describe("automatic model retention", () => {
+describe("セッション中のモデル維持", () => {
   const minute = 60_000;
   const start = Date.UTC(2026, 9, 30, 5, 59);
   const candidates: ModelCandidate[] = [
@@ -7593,93 +7735,48 @@ describe("automatic model retention", () => {
     ...config,
     modes: {
       ...config.modes,
-      [config.defaultMode]: { ...config.modes[config.defaultMode], middle: candidates },
+      [config.defaultMode]: { ...config.modes[config.defaultMode]!, middle: candidates },
     },
   };
 
-  it.each([59, 60, 61])("reevaluates after %s idle minutes", async (idleMinutes) => {
-    let now = start;
-    let preferB = false;
-    const clock = spyOn(Date, "now").mockImplementation(() => now);
-    const extension = captureAgentsExtension(
-      { config: policy },
-      {
-        async executeUsage() {
-          return {
-            exitCode: 0,
-            stdout: usageFixture([
-              { provider: "a", long: preferB ? 100 : 50, remainingFraction: preferB ? 1 : 0.5 },
-              { provider: "b", long: preferB ? 50 : 100, remainingFraction: preferB ? 0.5 : 1 },
-            ]),
-          };
-        },
-      },
-    );
-    try {
-      await extension.sessionStart();
-      await extension.messageStart({
-        role: "assistant",
-        provider: "a",
-        model: "m",
-        timestamp: now,
-      });
-      preferB = true;
-      now += idleMinutes * minute;
-      await extension.input("next");
-      assert.equal(extension.context.model?.provider, idleMinutes < 60 ? "a" : "b");
-    } finally {
-      clock.mockRestore();
-      extension.restore();
-    }
-  });
+  function rankedUsage(preferB: boolean): string {
+    return usageFixture([
+      { provider: "a", long: preferB ? 100 : 50, remainingFraction: preferB ? 1 : 0.5 },
+      { provider: "b", long: preferB ? 50 : 100, remainingFraction: preferB ? 0.5 : 1 },
+    ]);
+  }
 
-  it("renews retention on each assistant call, not on selection", async () => {
-    let now = start;
-    let preferB = false;
-    const clock = spyOn(Date, "now").mockImplementation(() => now);
-    const extension = captureAgentsExtension(
-      { config: policy },
-      {
-        async executeUsage() {
-          return {
-            exitCode: 0,
-            stdout: usageFixture([
-              { provider: "a", long: preferB ? 100 : 50, remainingFraction: preferB ? 1 : 0.5 },
-              { provider: "b", long: preferB ? 50 : 100, remainingFraction: preferB ? 0.5 : 1 },
-            ]),
-          };
+  it.each([0, 59, 61, 120])(
+    "keeps the selected model after %s idle minutes even when the ranking changes",
+    async (idleMinutes) => {
+      let now = start;
+      let preferB = false;
+      const clock = spyOn(Date, "now").mockImplementation(() => now);
+      const extension = captureAgentsExtension(
+        { config: policy },
+        {
+          async executeUsage() {
+            return { exitCode: 0, stdout: rankedUsage(preferB) };
+          },
         },
-      },
-    );
-    try {
-      await extension.sessionStart();
-      await extension.messageStart({
-        role: "assistant",
-        provider: "a",
-        model: "m",
-        timestamp: now,
-      });
-      now += 50 * minute;
-      await extension.messageStart({
-        role: "assistant",
-        provider: "a",
-        model: "m",
-        timestamp: now,
-      });
-      preferB = true;
-      now += 50 * minute;
-      await extension.input("next");
-      assert.equal(extension.context.model?.provider, "a");
-      now += 10 * minute;
-      await extension.input("no intervening call");
-      assert.equal(extension.context.model?.provider, "b");
-    } finally {
-      clock.mockRestore();
-      extension.restore();
-    }
-  });
+      );
+      try {
+        await extension.sessionStart();
+        await extension.input("first");
+        assert.equal(extension.context.model?.provider, "a");
+        preferB = true;
+        now += idleMinutes * minute;
+        await extension.input("next");
+        assert.equal(extension.context.model?.provider, "a");
+        assert.deepEqual(extension.selectedModels, [{ provider: "a", id: "m" }]);
+      } finally {
+        clock.mockRestore();
+        extension.restore();
+      }
+    },
+  );
 
-  it("switches on peak zero even within retention", async () => {
+  it("switches to the next candidate when the current model's score becomes 0", async () => {
     let now = start;
     const clock = spyOn(Date, "now").mockImplementation(() => now);
     const peakPolicy: AgentConfig = {
@@ -7687,7 +7784,7 @@ describe("automatic model retention", () => {
       modes: {
         ...policy.modes,
         [policy.defaultMode]: {
-          ...policy.modes[policy.defaultMode],
+          ...policy.modes[policy.defaultMode]!,
           middle: [
             {
               provider: "a",
@@ -7703,43 +7800,175 @@ describe("automatic model retention", () => {
     const extension = captureAgentsExtension({ config: peakPolicy });
     try {
       await extension.sessionStart();
-      await extension.messageStart({
-        role: "assistant",
-        provider: "a",
-        model: "m",
-        timestamp: now,
-      });
+      await extension.input("first");
+      assert.equal(extension.context.model?.provider, "a");
       now += minute;
       await extension.input("peak");
       assert.equal(extension.context.model?.provider, "b");
+      assert.deepEqual(extension.selectedModels, [
+        { provider: "a", id: "m" },
+        { provider: "b", id: "m" },
+      ]);
     } finally {
       clock.mockRestore();
       extension.restore();
     }
   });
 
-  it.each(["class", "agent", "429"])("does not prevent an explicit %s change", async (change) => {
+  it("switches to the next candidate when the current model's short quota becomes 0", async () => {
+    let shortA: number | null = null;
+    const extension = captureAgentsExtension(
+      { config: policy },
+      {
+        async executeUsage() {
+          return {
+            exitCode: 0,
+            stdout: usageFixture([
+              { provider: "a", short: shortA, long: 50, remainingFraction: 0.5 },
+              { provider: "b", short: 100, long: 100, remainingFraction: 1 },
+            ]),
+          };
+        },
+      },
+    );
+    try {
+      await extension.sessionStart();
+      await extension.input("first");
+      assert.equal(extension.context.model?.provider, "a");
+      shortA = 0;
+      await extension.input("next");
+      assert.equal(extension.context.model?.provider, "b");
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("switches to the next candidate when the current model is cooling down", async () => {
+    let shortB: number | null = 0;
+    const extension = captureAgentsExtension(
+      { config: policy },
+      {
+        async executeUsage() {
+          return {
+            exitCode: 0,
+            stdout: usageFixture([
+              { provider: "a", short: 100, long: 50, remainingFraction: 0.5 },
+              { provider: "b", short: shortB, long: 100, remainingFraction: 1 },
+            ]),
+          };
+        },
+      },
+    );
+    try {
+      await extension.sessionStart();
+      await extension.input("first");
+      assert.equal(extension.context.model?.provider, "a");
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "a",
+        model: "m",
+        errorMessage: "insufficient_quota",
+      });
+      assert.equal(extension.context.model?.provider, "a");
+      shortB = 100;
+      await extension.input("next");
+      assert.equal(extension.context.model?.provider, "b");
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("does not send and notifies an error when the current model is unavailable and no candidate is left", async () => {
+    let shortA: number | null = null;
+    const singlePolicy: AgentConfig = {
+      ...policy,
+      modes: {
+        ...policy.modes,
+        [policy.defaultMode]: {
+          ...policy.modes[policy.defaultMode]!,
+          middle: [{ provider: "a", model: "m" }],
+        },
+      },
+    };
+    const extension = captureAgentsExtension(
+      { config: singlePolicy },
+      {
+        async executeUsage() {
+          return {
+            exitCode: 0,
+            stdout: usageFixture([
+              { provider: "a", short: shortA, long: 50, remainingFraction: 0.5 },
+            ]),
+          };
+        },
+      },
+    );
+    try {
+      await extension.sessionStart();
+      await extension.input("first");
+      shortA = 0;
+      assert.deepEqual(await extension.input("next"), { action: "handled" });
+      assert.deepEqual(extension.context.model, { provider: "a", id: "m" });
+      assert.deepEqual(extension.notificationEvents.at(-1), {
+        message: "no available model for agent manager: class middle",
+        level: "error",
+      });
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("keeps the current model when no configured candidate matches it", async () => {
+    const extension = captureAgentsExtension({ config: policy });
+    try {
+      await extension.sessionStart();
+      await extension.input("first");
+      extension.context.model = { provider: "external", id: "other" };
+      await extension.input("next");
+      assert.deepEqual(extension.context.model, { provider: "external", id: "other" });
+      assert.deepEqual(extension.selectedModels, [{ provider: "a", id: "m" }]);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("keeps the current model when its usage is unknown", async () => {
+    const extension = captureAgentsExtension(
+      { config: policy },
+      {
+        async executeUsage() {
+          return { exitCode: 1, stdout: "[]" };
+        },
+      },
+    );
+    try {
+      await extension.sessionStart();
+      await extension.input("first");
+      await extension.input("next");
+      assert.deepEqual(extension.context.model, { provider: "a", id: "m" });
+      assert.deepEqual(extension.selectedModels, [{ provider: "a", id: "m" }]);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it.each(["class", "agent", "quota"])("does not prevent an explicit %s change", async (change) => {
     const clock = spyOn(Date, "now").mockReturnValue(start);
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
-      await extension.messageStart({
-        role: "assistant",
-        provider: "zai",
-        model: "glm-5.2",
-        timestamp: start,
-      });
+      await extension.input("hello");
       if (change === "class") await extension.runClassCommand("low");
       if (change === "agent") await extension.runCommand("worker");
-      if (change === "429") {
+      if (change === "quota")
         await extension.messageEnd({
           role: "assistant",
           provider: "zai",
           model: "glm-5.2",
           stopReason: "error",
-          errorMessage: "429 rate limit",
+          errorMessage: "insufficient_quota",
         });
-      }
       assert.equal(extension.context.model?.provider, "commandcode");
     } finally {
       clock.mockRestore();
@@ -7747,273 +7976,73 @@ describe("automatic model retention", () => {
     }
   });
 
-  it.each(["startup", "resume", "fork"])(
-    "restores active-branch call times on %s",
+  it.each(["new", "resume", "fork"])(
+    "forgets the decision on %s and selects again on the first prompt",
     async (reason) => {
-      const clock = spyOn(Date, "now").mockReturnValue(start);
-      const manager = SessionManager.inMemory("/parent");
-      manager.appendMessage({
-        role: "assistant",
-        api: "openai-completions",
-        provider: "commandcode",
-        model: "gpt-5.6-luna",
-        content: [],
-        stopReason: "stop",
-        timestamp: start,
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 0,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
-      });
-      let available = false;
-      const extension = captureAgentsExtension(
-        { config },
-        {
-          branch: manager.getBranch(),
-          findModel(provider, id) {
-            return provider === "zai" && !available ? undefined : { provider, id };
-          },
-        },
-      );
+      const extension = captureAgentsExtension();
       try {
+        await extension.sessionStart("startup");
+        await extension.input("hello");
         await extension.sessionStart(reason);
-        available = true;
-        await extension.input("next");
-        assert.equal(extension.context.model?.provider, "commandcode");
+        extension.context.model = { provider: "external", id: "other" };
+        await extension.input("hello");
+        assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.2" });
       } finally {
-        clock.mockRestore();
         extension.restore();
       }
     },
   );
 
-  it.each([false, true])("retains fallback B only after a real B response: %s", async (calledB) => {
-    let now = start;
-    const clock = spyOn(Date, "now").mockImplementation(() => now);
-    const extension = captureAgentsExtension(
-      { config: policy },
-      {
-        async executeUsage() {
-          return {
-            exitCode: 0,
-            stdout: usageFixture([
-              { provider: "a", long: 50, remainingFraction: 0.5 },
-              { provider: "b", long: 100, remainingFraction: 1 },
-            ]),
-          };
-        },
-      },
-    );
-    try {
-      await extension.sessionStart();
-      await extension.messageStart({
-        role: "assistant",
-        provider: "a",
-        model: "m",
-        timestamp: now,
-        stopReason: "pending",
-      });
-      await extension.providerResponse(429);
-      assert.equal(extension.context.model?.provider, "b");
-      const synthetic = {
-        role: "assistant",
-        provider: "b",
-        model: "m",
-        timestamp: now,
-        stopReason: "error",
-        errorMessage: "429 rate limit",
-      };
-      await extension.messageStart(synthetic);
-      await extension.messageEnd(synthetic);
-      if (calledB) {
-        await extension.messageStart({
-          role: "assistant",
-          provider: "b",
-          model: "m",
-          timestamp: now,
-          stopReason: "pending",
-        });
-      }
-      now += 31 * minute;
-      await extension.input("after A cooldown");
-      assert.equal(extension.context.model?.provider, calledB ? "b" : "a");
-    } finally {
-      clock.mockRestore();
-      extension.restore();
-    }
-  });
-
-  it("retains a completed response without provider-specific hooks or partial events", async () => {
-    const clock = spyOn(Date, "now").mockReturnValue(start);
+  it("keeps the decision across a tree move within the session", async () => {
     let preferB = false;
+    const manager = SessionManager.inMemory("/parent");
+    manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
     const extension = captureAgentsExtension(
       { config: policy },
-      {
-        async executeUsage() {
-          return {
-            exitCode: 0,
-            stdout: usageFixture([
-              { provider: "a", long: preferB ? 100 : 50, remainingFraction: preferB ? 1 : 0.5 },
-              { provider: "b", long: preferB ? 50 : 100, remainingFraction: preferB ? 0.5 : 1 },
-            ]),
-          };
-        },
-      },
-    );
-    try {
-      await extension.sessionStart();
-      const message = {
-        role: "assistant",
-        provider: "a",
-        model: "m",
-        timestamp: start,
-        stopReason: "stop",
-      };
-      await extension.messageStart(message);
-      await extension.messageEnd(message);
-      preferB = true;
-      await extension.input("next");
-      assert.equal(extension.context.model?.provider, "a");
-    } finally {
-      clock.mockRestore();
-      extension.restore();
-    }
-  });
-
-  it("ignores synthetic errors when restoring call times", async () => {
-    const clock = spyOn(Date, "now").mockReturnValue(start);
-    const manager = SessionManager.inMemory("/parent");
-    manager.appendMessage({
-      role: "assistant",
-      api: "openai-completions",
-      provider: "commandcode",
-      model: "gpt-5.6-luna",
-      content: [{ type: "text", text: "" }],
-      stopReason: "error",
-      errorMessage: "429 rate limit",
-      timestamp: start,
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 0,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-    });
-    let available = false;
-    const extension = captureAgentsExtension(
-      { config },
       {
         branch: manager.getBranch(),
-        findModel(provider, id) {
-          return provider === "zai" && !available ? undefined : { provider, id };
+        async executeUsage() {
+          return { exitCode: 0, stdout: rankedUsage(preferB) };
         },
       },
     );
     try {
-      await extension.sessionStart("resume");
-      available = true;
-      await extension.input("next");
-      assert.equal(extension.context.model?.provider, "zai");
+      await extension.sessionStart();
+      await extension.input("first");
+      assert.equal(extension.context.model?.provider, "a");
+      manager.appendMessage({ role: "user", content: "second", timestamp: Date.now() });
+      preferB = true;
+      await extension.sessionTree(manager.getBranch());
+      await extension.input("after navigation");
+      assert.equal(extension.context.model?.provider, "a");
     } finally {
-      clock.mockRestore();
       extension.restore();
     }
   });
 
-  it.each(["old", "recent"])(
-    "rebuilds call times after session_tree to %s",
-    async (destination) => {
-      const now = start + 61 * minute;
-      const clock = spyOn(Date, "now").mockReturnValue(now);
-      const manager = SessionManager.inMemory("/parent");
-      function appendCall(timestamp: number) {
-        manager.appendMessage({
-          role: "assistant",
-          api: "openai-completions",
-          provider: "a",
-          model: "m",
-          content: [],
-          stopReason: "stop",
-          timestamp,
-          usage: {
-            input: 0,
-            output: 0,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 0,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-          },
-        });
-      }
-      appendCall(start);
-      const oldLeaf = manager.getLeafId()!;
-      appendCall(now);
-      const recentLeaf = manager.getLeafId()!;
-      manager.branch(destination === "old" ? recentLeaf : oldLeaf);
-      let preferB = false;
-      const extension = captureAgentsExtension(
-        { config: policy },
-        {
-          branch: manager.getBranch(),
-          async executeUsage() {
-            return {
-              exitCode: 0,
-              stdout: usageFixture([
-                { provider: "a", long: preferB ? 100 : 50, remainingFraction: preferB ? 1 : 0.5 },
-                { provider: "b", long: preferB ? 50 : 100, remainingFraction: preferB ? 0.5 : 1 },
-              ]),
-            };
-          },
-        },
-      );
-      try {
-        await extension.sessionStart();
-        manager.branch(destination === "old" ? oldLeaf : recentLeaf);
-        await extension.sessionTree(manager.getBranch());
-        preferB = true;
-        await extension.input("after navigation");
-        assert.equal(extension.context.model?.provider, destination === "old" ? "b" : "a");
-      } finally {
-        clock.mockRestore();
-        extension.restore();
-      }
-    },
-  );
-
-  it("preserves call times across reload", async () => {
-    const clock = spyOn(Date, "now").mockReturnValue(start);
-    const before = captureAgentsExtension();
-    const after = captureAgentsExtension(
-      { config },
-      {
-        async executeUsage() {
-          return { exitCode: 0, stdout: "[]" };
-        },
-      },
-    );
+  it("keeps the decision across /reload", async () => {
+    let preferB = false;
+    const executeUsage: typeof runUsage = async () => ({
+      exitCode: 0,
+      stdout: rankedUsage(preferB),
+    });
+    const before = captureAgentsExtension({ config: policy }, { executeUsage });
+    let after: ReturnType<typeof captureAgentsExtension> | undefined;
     try {
-      await before.sessionStart();
-      await before.messageStart({
-        role: "assistant",
-        provider: "commandcode",
-        model: "gpt-5.6-luna",
-        timestamp: start,
-      });
+      await before.sessionStart("startup");
+      await before.input("first");
+      assert.equal(before.context.model?.provider, "a");
       await before.sessionShutdown();
-      after.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      preferB = true;
+      after = captureAgentsExtension({ config: policy }, { executeUsage });
+      after.context.model = before.context.model;
       await after.sessionStart("reload");
       await after.input("next");
-      assert.equal(after.context.model.provider, "commandcode");
+      assert.equal(after.context.model?.provider, "a");
+      assert.deepEqual(after.selectedModels, []);
     } finally {
-      clock.mockRestore();
+      after?.restore();
       before.restore();
-      after.restore();
     }
   });
 });
@@ -8063,16 +8092,10 @@ describe("zero-score input gates", () => {
       try {
         await extension.sessionStart();
         extension.context.model = { provider: "a", id: "numeric" };
-        await extension.messageStart({
-          role: "assistant",
-          provider: "a",
-          model: "numeric",
-          timestamp: Date.now(),
-        });
         assert.deepEqual(await extension.input("next"), { action: "handled" });
         assert.deepEqual(await extension.input("again"), { action: "handled" });
         assert.deepEqual(extension.selectedModels, []);
-        assert.equal(calls, failure === "missing" || failure === "invalid" ? 1 : 3);
+        assert.equal(calls, failure === "missing" || failure === "invalid" ? 1 : 2);
       } finally {
         extension.restore();
       }
@@ -8116,7 +8139,7 @@ describe("zero-score input gates", () => {
         );
         assert.deepEqual(result, { action: "handled" });
         assert.deepEqual(extension.selectedModels, []);
-        assert.equal(calls, 2);
+        assert.equal(calls, 1);
       } finally {
         extension.restore();
       }
@@ -8170,6 +8193,7 @@ describe("short quota routing", () => {
       );
       try {
         await extension.sessionStart();
+        await extension.input("start");
         assert.equal(extension.context.model?.id, selected);
       } finally {
         extension.restore();
@@ -8199,6 +8223,7 @@ describe("short quota routing", () => {
       );
       try {
         await extension.sessionStart();
+        await extension.input("first");
         assert.equal(extension.context.model?.provider, "commandcode");
         if (selection === "manual") await extension.modelSelect("set");
         const before = queries;
@@ -8259,6 +8284,7 @@ describe("provider urgency routing boundaries", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.deepEqual(extension.selectedModels, [
         { provider: "a", id: "null" },
         { provider: "a", id: "missing" },
@@ -8309,12 +8335,19 @@ describe("provider urgency routing boundaries", () => {
       );
       try {
         await extension.sessionStart();
+        await extension.input("next");
         assert.deepEqual(extension.selectedModels, [
           { provider: "b", id: "m" },
           { provider: "a", id: "m" },
         ]);
         await extension.input("next");
         assert.equal(calls, 2);
+        assert.deepEqual(extension.selectedModels, [
+          { provider: "b", id: "m" },
+          { provider: "a", id: "m" },
+          { provider: "b", id: "m" },
+          { provider: "a", id: "m" },
+        ]);
       } finally {
         extension.restore();
       }
@@ -8369,6 +8402,7 @@ describe("provider urgency routing boundaries", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.deepEqual(
         extension.selectedModels.map((model) => (model as { id: string }).id),
         ["outside", "canonical", "plain", "m"],
@@ -8406,7 +8440,31 @@ describe("<LATEST> モデルの解決", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.3" }]);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("維持状態の送信前確認では <LATEST> を1回だけ解決する", async () => {
+    const extension = captureAgentsExtension(
+      { config: latestBase },
+      {
+        models: [
+          { provider: "zai", id: "glm-5.2" },
+          { provider: "zai", id: "glm-5.3" },
+        ],
+      },
+    );
+    try {
+      await extension.sessionStart();
+      await extension.input("first");
+      assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.3" });
+      const queriesBefore = extension.modelQueries.length;
+      await extension.input("next");
+      assert.deepEqual(extension.modelQueries.slice(queriesBefore), ["zai"]);
+      assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.3" });
     } finally {
       extension.restore();
     }
@@ -8419,9 +8477,10 @@ describe("<LATEST> モデルの解決", () => {
     const extension = captureAgentsExtension({ config: latestBase }, { models: registry });
     try {
       await extension.sessionStart();
+      await extension.input("first");
       assert.deepEqual(extension.selectedModels, [{ provider: "commandcode", id: "gpt-5.6-luna" }]);
       registry.push({ provider: "zai", id: "glm-5.4" });
-      extension.context.model = { provider: "external", id: "other" };
+      await extension.sessionStart("new");
       await extension.input("next");
       assert.deepEqual(extension.selectedModels.at(-1), { provider: "zai", id: "glm-5.4" });
     } finally {
@@ -8506,6 +8565,7 @@ describe("shipped agents.yaml through the shared usage entry", () => {
     );
     try {
       await extension.sessionStart("startup");
+      await extension.input("start");
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: model });
       assert.equal(queries, 1);
     } finally {
@@ -8566,6 +8626,7 @@ describe("shipped agents.yaml through the shared usage entry", () => {
     const clock = spyOn(Date, "now").mockReturnValue(nowMs);
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.equal(usageCalls, 1);
       assert.deepEqual(appliedModelKeys(), [
         "openai-codex/gpt-6.1-sol",
@@ -8759,6 +8820,7 @@ describe("shared owner candidate selection for titles", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.equal(extension.context.model?.id, "preferred");
       const before = [...extension.selectedModels];
       assert.equal((await extension.retitle())?.id, "preferred");
@@ -8798,8 +8860,15 @@ describe("shared owner candidate selection for titles", () => {
     );
     try {
       await extension.sessionStart();
+      await extension.input("start");
       assert.equal(extension.context.model?.id, "cooling");
-      await extension.providerResponse(429);
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "test",
+        model: "cooling",
+        errorMessage: "insufficient_quota",
+      });
       assert.equal(extension.context.model?.id, "preferred");
       const before = queries;
       const resolved = await extension.retitle();

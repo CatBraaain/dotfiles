@@ -3,10 +3,6 @@ import { describe, it } from "bun:test";
 import {
   compareVersionStrings,
   isManualSelect,
-  isRateLimitedError,
-  isRecentModelCall,
-  MODEL_RETENTION_MS,
-  misattributedHttp429ModelKey,
   pickCandidates,
   resolveCandidates,
   resolveLatestModel,
@@ -63,44 +59,6 @@ describe("class の候補選択", () => {
     ];
     const selectedModel = await route(candidates);
     assert.strictEqual(selectedModel?.id, "glm-5.1");
-  });
-});
-
-describe("レート制限エラーの判定", () => {
-  it("429 をレート制限として扱う", () => {
-    assert.equal(isRateLimitedError("HTTP 429 Too Many Requests"), true);
-  });
-
-  it("関係のないエラーをレート制限として扱わない", () => {
-    assert.equal(isRateLimitedError("some network error"), false);
-  });
-
-  it("undefined をレート制限として扱わない", () => {
-    assert.equal(isRateLimitedError(undefined), false);
-  });
-
-  it("Z.AI の usage quota コードをレート制限として扱う", () => {
-    assert.equal(isRateLimitedError('{"error":{"code":"1310"}}'), true);
-  });
-});
-
-describe("HTTP 429 error model attribution", () => {
-  it("keeps a model's own HTTP 429 error attributed to that model", () => {
-    const sourceModelKey = misattributedHttp429ModelKey(
-      "Codex error: The usage limit has been reached",
-      "zai/glm-5.2",
-      new Set(["zai/glm-5.2"]),
-    );
-    assert.equal(sourceModelKey, null);
-  });
-
-  it("does not attribute generic usage limits to a previous HTTP 429 model", () => {
-    const sourceModelKey = misattributedHttp429ModelKey(
-      "Codex error: The usage limit has been reached",
-      "zai/glm-5.2",
-      new Set(["commandcode/gpt-5.6-luna"]),
-    );
-    assert.equal(sourceModelKey, null);
   });
 });
 
@@ -194,20 +152,6 @@ describe("usage スコアによる候補の並べ替え", () => {
       { provider: "zai", model: "glm-5.1" },
       { provider: "zai", model: "x" },
     ]);
-  });
-});
-
-describe("recent model calls", () => {
-  it.each([
-    { elapsed: MODEL_RETENTION_MS - 1, expected: true },
-    { elapsed: MODEL_RETENTION_MS, expected: false },
-    { elapsed: MODEL_RETENTION_MS + 1, expected: false },
-  ])("retains a call after $elapsed milliseconds: $expected", ({ elapsed, expected }) => {
-    assert.equal(isRecentModelCall(0, elapsed), expected);
-  });
-
-  it("does not retain a model that has not been called", () => {
-    assert.equal(isRecentModelCall(undefined, 0), false);
   });
 
   it("excludes a zero-scored single candidate", async () => {

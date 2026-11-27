@@ -1,6 +1,6 @@
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import { isQuotaExhaustedError } from "../shared/quota-exhaustion.ts";
 import {
   extractErrorCodes,
   isZaiConcurrencyEvidence,
@@ -27,37 +27,8 @@ export function isUnknownFinishErrorMessage(errorMessage: string): boolean {
 
 // ---- concurrency detection (fail-closed) --------------------------------------
 
-// Quota codes are deliberately NOT matched: they recover only at a reset time,
-// so they must keep flowing into the agents extension's rate-limit fallback
-// instead of an unbounded retry loop.
-const ZAI_QUOTA_CODES = new Set([
-  "1113",
-  "1308",
-  "1309",
-  "1310",
-  "1311",
-  "1312",
-  "1313",
-  "1314",
-  "1315",
-  "1316",
-  "1317",
-  "1318",
-  "1319",
-  "1320",
-  "1321",
-]);
-
-const QUOTA_WORDING_PATTERN =
-  /\b(?:quota|billing|balance|credit|insufficient_quota|usage[\s-]*(?:limit|window)|(?:monthly|weekly|daily)\s+limit|resets?)\b/i;
 const GENERIC_CONCURRENCY_PATTERN =
   /\b(?:concurrent\s+requests?|concurrency\s+limit|too\s+many\s+concurrent|connection\s+limit\s+reached)\b/i;
-
-function hasQuotaEvidence(errorMessage: string, codes: Set<string>): boolean {
-  return (
-    [...codes].some((code) => ZAI_QUOTA_CODES.has(code)) || QUOTA_WORDING_PATTERN.test(errorMessage)
-  );
-}
 
 function isGenericConcurrencyEvidence(errorMessage: string): boolean {
   return GENERIC_CONCURRENCY_PATTERN.test(errorMessage);
@@ -70,17 +41,11 @@ const PROVIDER_DETECTORS = new Map<string, ConcurrencyDetector>(
   ZAI_PROVIDER_IDS.map((providerId) => [providerId, isZaiConcurrencyEvidence]),
 );
 
-/**
- * True only on explicit concurrency evidence. Quota/billing evidence wins
- * first; a provider with a dedicated rule never falls through to the generic
- * matcher, so wording-specific guarantees stay per-provider.
- */
 export function isConcurrencyError(provider: string, errorMessage: string | undefined): boolean {
   if (errorMessage === undefined || errorMessage === "") return false;
-  const codes = extractErrorCodes(errorMessage);
-  if (hasQuotaEvidence(errorMessage, codes)) return false;
+  if (isQuotaExhaustedError(errorMessage)) return false;
   const detector = PROVIDER_DETECTORS.get(provider);
-  if (detector) return detector(codes, errorMessage);
+  if (detector) return detector(extractErrorCodes(errorMessage), errorMessage);
   return isGenericConcurrencyEvidence(errorMessage);
 }
 
@@ -125,7 +90,41 @@ export function parseRetryAfterMs(
 
 let consecutiveConcurrencyErrors = 0;
 let lastRetryAfterMs: number | null = null;
-let settledRetryModel: { provider: string; model: string } | null = null;
+let lastErrorTurnEntryId: string | null = null;
+let settledFailure: SettledFailure | null = null;
+let settledWaitAbort: AbortController | null = null;
+
+interface SettledFailure {
+  provider: string;
+  model: string;
+  messageEntryId: string | null;
+}
+
+type ResendSkipReason =
+  | "pending_messages"
+  | "busy"
+  | "session_changed"
+  | "model_changed"
+  | "turn_changed";
+
+function resendSkipReason(ctx: ExtensionContext, failure: SettledFailure): ResendSkipReason | null {
+  if (!ctx.isIdle()) return "busy";
+  const currentModel = ctx.model;
+  if (
+    currentModel === undefined ||
+    currentModel.provider !== failure.provider ||
+    currentModel.id !== failure.model
+  ) {
+    return "model_changed";
+  }
+  const lastMessageEntry = ctx.sessionManager
+    .getBranch()
+    .findLast((entry) => entry.type === "message");
+  if (failure.messageEntryId === null || lastMessageEntry?.id !== failure.messageEntryId) {
+    return "turn_changed";
+  }
+  return null;
+}
 
 /** Replace the error text with a form pi's built-in retry treats as retryable. */
 export function makeRetryableMessage(message: AssistantMessage): AssistantMessage {
@@ -179,6 +178,7 @@ export default function providerErrorRetryExtension(pi: ExtensionAPI): void {
       (message.stopReason !== "error" && message.stopReason !== "aborted")
     )
       return;
+    if (message.stopReason === "error") lastErrorTurnEntryId = event.messageEntryId;
     recordRetryEvent({
       event: "assistant_failure",
       phase: "turn_end",
@@ -261,28 +261,28 @@ export default function providerErrorRetryExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_end", (event) => {
-    const last = event.messages.at(-1) as AgentMessage | undefined;
-    const message = last as Message | undefined;
-    settledRetryModel =
+    const message = event.messages.at(-1) as Message | undefined;
+    const isConcurrencyFailure =
       message?.role === "assistant" &&
       message.stopReason === "error" &&
-      isConcurrencyError(message.provider, message.errorMessage)
-        ? { provider: message.provider, model: message.model }
-        : null;
+      isConcurrencyError(message.provider, message.errorMessage);
+    settledFailure = isConcurrencyFailure
+      ? { provider: message.provider, model: message.model, messageEntryId: lastErrorTurnEntryId }
+      : null;
   });
 
   pi.on("agent_settled", async (_event, ctx) => {
-    if (settledRetryModel === null) return;
-    const model = settledRetryModel;
-    const { provider } = model;
-    settledRetryModel = null;
+    const failure = settledFailure;
+    if (failure === null) return;
+    settledFailure = null;
+    const model = { provider: failure.provider, model: failure.model };
+
+    function recordResendSkipped(reason: ResendSkipReason): void {
+      recordRetryEvent({ ...model, event: "resend_skipped", phase: "agent_settled", reason });
+    }
+
     if (ctx.hasPendingMessages()) {
-      recordRetryEvent({
-        ...model,
-        event: "resend_skipped",
-        phase: "agent_settled",
-        reason: "pending_messages",
-      });
+      recordResendSkipped("pending_messages");
       return;
     }
 
@@ -298,25 +298,27 @@ export default function providerErrorRetryExtension(pi: ExtensionAPI): void {
     recordRetryEvent({ ...wait, event: "concurrency_wait_start" });
     if (ctx.hasUI) {
       ctx.ui.notify(
-        `${provider} concurrency limit; retrying in ${Math.ceil(delayMs / 1000)}s (attempt ${consecutiveConcurrencyErrors})`,
+        `${failure.provider} concurrency limit; retrying in ${Math.ceil(delayMs / 1000)}s (attempt ${consecutiveConcurrencyErrors})`,
         "info",
       );
     }
-    // No abort signal while idle; the isIdle() check below covers a user who
-    // types during the wait.
-    const waitCompleted = await __sleep.current(delayMs, undefined);
+
+    const abort = new AbortController();
+    settledWaitAbort = abort;
+    const waitCompleted = await __sleep.current(delayMs, abort.signal);
+    if (settledWaitAbort === abort) settledWaitAbort = null;
     recordRetryEvent({
       ...wait,
       event: "concurrency_wait_end",
       outcome: waitCompleted ? "completed" : "interrupted",
     });
-    if (!ctx.isIdle()) {
-      recordRetryEvent({
-        ...model,
-        event: "resend_skipped",
-        phase: "agent_settled",
-        reason: "busy",
-      });
+    if (!waitCompleted) {
+      recordResendSkipped("session_changed");
+      return;
+    }
+    const skipReason = resendSkipReason(ctx, failure);
+    if (skipReason !== null) {
+      recordResendSkipped(skipReason);
       return;
     }
     // A fresh turn resets Pi's bounded agent retry budget after it runs out.
@@ -331,11 +333,17 @@ export default function providerErrorRetryExtension(pi: ExtensionAPI): void {
       { triggerTurn: true },
     );
   });
+
+  pi.on("session_shutdown", () => {
+    settledWaitAbort?.abort();
+  });
 }
 
 /** Reset module state between tests. */
 export function __resetRetryState(): void {
   consecutiveConcurrencyErrors = 0;
   lastRetryAfterMs = null;
-  settledRetryModel = null;
+  lastErrorTurnEntryId = null;
+  settledFailure = null;
+  settledWaitAbort = null;
 }

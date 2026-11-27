@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, resolve, sep, win32 } from "node:path";
-import type { AgentMessage, AgentToolResult } from "@earendil-works/pi-agent-core";
+import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, ImageContent, Message, Model } from "@earendil-works/pi-ai";
 import {
   getAgentDir,
@@ -26,10 +26,8 @@ export { spinnerTimers as __spinnerTimers } from "../shared/spinner-timers.ts";
 import { parse as parseYaml } from "yaml";
 import {
   DEFAULT_COOLDOWN_MS,
+  isCoolingDown,
   isManualSelect,
-  isRateLimitedError,
-  isRecentModelCall,
-  misattributedHttp429ModelKey,
   modelKey,
   modelSupportsImages,
   parseRetryAfter,
@@ -53,12 +51,24 @@ import {
 } from "./class-change.ts";
 import { MAX_HANDOFF_EVENT, type MaxHandoffRequest } from "./max-handoff.ts";
 import { truncateErrorOutput } from "../shared/tool-text.ts";
-import { isZaiConcurrencyLimited, isZaiProvider } from "../shared/zai-concurrency.ts";
+import { isQuotaExhaustedError } from "../shared/quota-exhaustion.ts";
+import { isZaiProvider } from "../shared/zai-concurrency.ts";
+import { isConcurrencyError } from "../provider-error-retry/index.ts";
 import { parseUsageFacts, runUsage, scoreCandidates, type ProviderUsageFacts } from "./usage.ts";
+import { providerSlotStoreScope } from "./provider-concurrency.ts";
+import {
+  installProviderSlots,
+  providersWithFreeSlotFirst,
+  type ProviderConcurrencyLimits,
+} from "./provider-slots.ts";
+
+export { __slotStore, __resetSlotState } from "./provider-slots.ts";
 
 export { subagentSessionDir } from "./session-path.ts";
 
 export type Agent = string;
+
+type AssistantErrorClassification = "quota_exhausted" | "concurrency_limit" | "unknown";
 
 export interface AgentDefinition {
   class: string;
@@ -71,6 +81,7 @@ export interface AgentConfig {
   default: Agent;
   settings?: Record<string, readonly SettingsRule[]>;
   defaultMode: string;
+  providerConcurrencyLimits?: ProviderConcurrencyLimits;
   modes: Record<string, Record<string, readonly ModelCandidate[]>>;
   agents: Record<Agent, AgentDefinition>;
 }
@@ -135,6 +146,20 @@ function parseSettingsRules(raw: unknown, context: string): readonly SettingsRul
     });
   }
   return rules;
+}
+
+function parseConcurrencyLimits(raw: unknown): ProviderConcurrencyLimits | string | undefined {
+  if (raw === undefined) return undefined;
+  if (!isRecord(raw)) return "providerConcurrencyLimits must be a map of provider IDs to limits";
+  const limits: Record<string, number> = {};
+  for (const [provider, limit] of Object.entries(raw)) {
+    if (provider.trim() === "") return "providerConcurrencyLimits has a blank provider ID";
+    if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) {
+      return `providerConcurrencyLimits.${provider} must be a positive safe integer`;
+    }
+    limits[provider] = limit;
+  }
+  return limits;
 }
 
 function parseCandidates(raw: unknown, className: string): ModelCandidate[] | string {
@@ -285,10 +310,13 @@ export function parseAgentConfig(source: string): ConfigLoadResult {
       }
     }
 
+    const providerConcurrencyLimits = parseConcurrencyLimits(document.providerConcurrencyLimits);
+    if (typeof providerConcurrencyLimits === "string") return { error: providerConcurrencyLimits };
     return {
       config: {
         default: document.default,
         ...(Object.keys(settings).length === 0 ? {} : { settings }),
+        ...(providerConcurrencyLimits === undefined ? {} : { providerConcurrencyLimits }),
         defaultMode: document.defaultMode,
         modes,
         agents,
@@ -393,11 +421,11 @@ export const __abortTimer: {
 interface SavedRoutingState {
   agent: Agent;
   manual: boolean;
+  modelResolved: boolean;
   selectionSource: SelectionSource;
   mode: string;
   class: string | undefined;
   cooldowns: Map<string, number>;
-  lastModelCalls: Map<string, number>;
 }
 
 const ROUTING_STATE_KEY = "__piAgentRoutingState";
@@ -454,11 +482,8 @@ function saveAttachedImages(images: ImageContent[]): Array<{ path: string; clean
   return saved;
 }
 
-// SPEC「レート制限（429）時のフォールバック」: フォールバック済みであることを示す置換文言。
-// 元のエラー文言は含めない。quota・課金系の文言（insufficient_quota 等）が残ったまま
-// 再試行されると、pi 本体（pi-ai の isRetryableAssistantError）がそのメッセージを再試行
-// 不可と判定してターンがエラー終了するためである。文言は pi-ai の RETRYABLE パターン
-// （"429"、"rate limit"）に一致し、NON_RETRYABLE パターンには一致しない。
+// pi-ai の isRetryableAssistantError (utils/retry.js) が再試行可能と判定する文言にする。quota・課金系の
+// 元の文言が残ったまま再試行されると、pi 本体はそのメッセージを再試行不可と判定してターンがエラー終了する。
 const RATE_LIMIT_FALLBACK_APPLIED_MESSAGE =
   "429 rate limit error; already switched to a fallback model";
 
@@ -1126,6 +1151,10 @@ function registerAgentWidget(
   );
 }
 
+function listChatModelIds(ctx: ExtensionContext): (provider: string) => readonly string[] {
+  return (provider) => ctx.modelRegistry.getModelsOfType("chat", provider).map((model) => model.id);
+}
+
 export default function agentsExtension(
   pi: ExtensionAPI,
   injectedConfig: ConfigLoadResult = loadAgentConfig(),
@@ -1135,6 +1164,10 @@ export default function agentsExtension(
     throw new Error(`agents.yaml: ${injectedConfig.error ?? "configuration is invalid"}`);
   const config = injectedConfig.config;
   registerAgentTool(pi);
+  const providerSlots = installProviderSlots(
+    () => config.providerConcurrencyLimits,
+    () => providerSlotStoreScope(agentConfigPath()),
+  );
   let currentAgent = config.default;
   let currentMode = config.defaultMode;
   const inheritedMode = process.env.PI_AGENT_MODE;
@@ -1276,17 +1309,14 @@ export default function agentsExtension(
 
   // ── model routing state ─────────────────────────────────────────────
   let manual = false; // user picked a model manually -> suspend auto-routing
+  let modelResolved = false; // this extension settled on a model for the session
   let selectionSource: SelectionSource = "auto";
   let switching = false; // our own setModel is in flight (NOT "manual")
   let cooldowns = new Map<string, number>(); // modelKey -> expiry epoch ms
   // /class で切り替えた class。undefined は currentAgent の既定 class を使う（SPEC「class によるモデル選択」）。
   let currentClass: string | undefined;
   let routingChangeQueue: Promise<unknown> = Promise.resolve();
-  let httpRateLimitAwaitingMessage: { modelKey: string; fallbackSucceeded: boolean } | undefined;
-  const http429ModelKeys = new Set<string>();
-  let http429TurnFallbackDone = false;
-
-  let lastModelCalls = new Map<string, number>();
+  const http429RetryAfterMs = new Map<string, number | null>();
   let routingUsageDisabled = false;
 
   async function routeCandidates(
@@ -1340,15 +1370,19 @@ export default function agentsExtension(
 
   registerSessionTitle(pi, resolveClassModels);
 
-  async function resolveClassModels(
+  function resolveClassCandidates(
     className: string,
     ctx: ExtensionContext,
-    signal?: AbortSignal,
     mode = currentMode,
+  ): ModelCandidate[] {
+    return resolveCandidates(config.modes[mode]![className] ?? [], listChatModelIds(ctx));
+  }
+
+  function scoreResolvedCandidates(
+    candidates: readonly ModelCandidate[],
+    ctx: ExtensionContext,
+    signal?: AbortSignal,
   ): Promise<Model<Api>[]> {
-    const candidates = resolveCandidates(config.modes[mode]![className] ?? [], (provider) =>
-      ctx.modelRegistry.getModelsOfType("chat", provider).map((model) => model.id),
-    );
     return pickCandidates(
       candidates,
       cooldowns,
@@ -1358,32 +1392,21 @@ export default function agentsExtension(
     );
   }
 
-  async function applyClassModel(
-    agent: Agent,
+  async function resolveClassModels(
+    className: string,
     ctx: ExtensionContext,
-    options: {
-      signal?: AbortSignal;
-      notifySwitch?: boolean;
-      reason?: "input" | "extension-input";
-      mode?: string;
-      className?: string;
-      isCurrent?: () => boolean;
-    } = {},
+    signal?: AbortSignal,
+    mode = currentMode,
+  ): Promise<Model<Api>[]> {
+    return scoreResolvedCandidates(resolveClassCandidates(className, ctx, mode), ctx, signal);
+  }
+
+  async function applyModels(
+    models: readonly Model<Api>[],
+    ctx: ExtensionContext,
+    options: { signal?: AbortSignal; notifySwitch?: boolean; isCurrent?: () => boolean },
   ): Promise<string | null> {
-    const { signal, notifySwitch = true, reason, mode, isCurrent } = options;
-    const className = options.className ?? effectiveClass(agent);
-    if (!className) return null;
-    const models = await resolveClassModels(className, ctx, signal, mode);
-    if (signal?.aborted || isCurrent?.() === false) return null;
-    const currentModelKey = ctx.model ? modelKey(ctx.model) : undefined;
-    const retainCurrent =
-      reason === "extension-input" ||
-      (reason === "input" &&
-        currentModelKey !== undefined &&
-        isRecentModelCall(lastModelCalls.get(currentModelKey), Date.now()));
-    if (retainCurrent && models.some((model) => modelKey(model) === currentModelKey)) {
-      return currentModelKey!;
-    }
+    const { signal, notifySwitch = true, isCurrent } = options;
     for (const model of models) {
       if (signal?.aborted || isCurrent?.() === false) return null;
       if (ctx.model && ctx.model.provider === model.provider && ctx.model.id === model.id) {
@@ -1398,18 +1421,58 @@ export default function agentsExtension(
     return null;
   }
 
+  async function applyClassModel(
+    agent: Agent,
+    ctx: ExtensionContext,
+    options: {
+      signal?: AbortSignal;
+      notifySwitch?: boolean;
+      mode?: string;
+      className?: string;
+      isCurrent?: () => boolean;
+      freeSlotFirst?: boolean;
+    } = {},
+  ): Promise<string | null> {
+    const { signal, notifySwitch = true, mode, isCurrent, freeSlotFirst = false } = options;
+    const className = options.className ?? effectiveClass(agent);
+    if (!className) return null;
+    const scored = await resolveClassModels(className, ctx, signal, mode);
+    const models = freeSlotFirst
+      ? await providersWithFreeSlotFirst(scored, config.providerConcurrencyLimits)
+      : scored;
+    return applyModels(models, ctx, { signal, notifySwitch, isCurrent });
+  }
+
+  async function retainModelOrSwitch(
+    ctx: ExtensionContext,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    const className = effectiveClass(currentAgent);
+    const current = ctx.model;
+    if (!className || !current) {
+      return applyClassModel(currentAgent, ctx, { signal, freeSlotFirst: true });
+    }
+    const currentKey = modelKey(current);
+    const candidates = resolveClassCandidates(className, ctx);
+    const isConfigured = candidates.some(
+      (candidate) => modelKey({ provider: candidate.provider, id: candidate.model }) === currentKey,
+    );
+    const isCooling = isCoolingDown(currentKey, cooldowns, Date.now());
+    if (!isConfigured && !isCooling) return currentKey;
+    const models = await scoreResolvedCandidates(candidates, ctx, signal);
+    if (signal?.aborted) return null;
+    if (!isCooling && models.some((model) => modelKey(model) === currentKey)) return currentKey;
+    return applyModels(models, ctx, { signal });
+  }
+
   function notifyNoModel(agent: Agent, ctx: ExtensionContext, level: "warning" | "error"): void {
     const className = effectiveClass(agent) ?? "unknown";
     const message = `no available model for agent ${agent}: class ${className}`;
-    if (!ctx.hasUI) {
-      // UI のない子プロセスでは通知が見えないまま終わるため、stderr と終了コードで伝える
-      if (level === "error") {
-        process.stderr.write(`${message}\n`);
-        process.exitCode = 1;
-      }
-      return;
+    if (ctx.hasUI) ctx.ui.notify(message, level);
+    else if (level === "error") {
+      process.stderr.write(`${message}\n`);
+      process.exitCode = 1;
     }
-    ctx.ui.notify(message, level);
   }
 
   function applyAgentTools(ctx: ExtensionContext, agent: Agent): void {
@@ -1448,28 +1511,6 @@ export default function agentsExtension(
     return undefined;
   }
 
-  function restoreModelCalls(ctx: ExtensionContext): void {
-    lastModelCalls = new Map();
-    for (const entry of ctx.sessionManager.getBranch()) {
-      if (entry.type === "message") recordModelCall(entry.message);
-    }
-  }
-
-  function recordModelCall(message: AgentMessage): void {
-    if (
-      message.role !== "assistant" ||
-      message.stopReason === "error" ||
-      message.stopReason === "aborted"
-    )
-      return;
-    const { provider, model, timestamp } = message;
-    lastModelCalls.set(modelKey({ provider, id: model }), timestamp);
-  }
-
-  pi.on("session_tree", async (_event, ctx) => {
-    restoreModelCalls(ctx);
-  });
-
   function resolveInitialMode(ctx: ExtensionContext): string {
     if (pi.getFlag("max") === true) {
       if (Object.hasOwn(config.modes, "max")) return "max";
@@ -1480,11 +1521,8 @@ export default function agentsExtension(
       : config.defaultMode;
   }
 
-  let initialModelSelectionPending = false;
   pi.on("session_start", async (event, ctx) => {
-    initialModelSelectionPending = event.reason !== "reload";
-    http429ModelKeys.clear();
-    http429TurnFallbackDone = false;
+    providerSlots.activate(ctx);
     if (event.reason === "reload") {
       // 設定を読み込み直す。手動選択状態・実効 class・cooldown は維持し、モデルは変更しない。
       const saved = takeSavedRoutingState();
@@ -1494,6 +1532,7 @@ export default function agentsExtension(
           : initialAgent(config, pi.getFlag("agent") as string | undefined);
         currentMode = Object.hasOwn(config.modes, saved.mode) ? saved.mode : config.defaultMode;
         manual = saved.manual;
+        modelResolved = saved.modelResolved;
         selectionSource = saved.selectionSource ?? (saved.manual ? "manual" : "auto");
         // 保存済み class が reload 後の設定に存在しない場合は既定 class へ戻す（agent の default 戻しと同じ扱い）。
         currentClass =
@@ -1501,14 +1540,13 @@ export default function agentsExtension(
             ? saved.class
             : undefined;
         cooldowns = saved.cooldowns;
-        lastModelCalls = saved.lastModelCalls ?? new Map();
       }
       applyAgentTools(ctx, currentAgent);
       return;
     }
 
     manual = false;
-    restoreModelCalls(ctx);
+    modelResolved = false;
     routingUsageDisabled = false;
     selectionSource = "auto";
     currentMode = resolveInitialMode(ctx);
@@ -1522,40 +1560,27 @@ export default function agentsExtension(
     applyAgentTools(ctx, currentAgent);
   });
 
-  pi.on("resources_discover", async (_event, ctx) => {
-    if (!initialModelSelectionPending) return;
-    initialModelSelectionPending = false;
-    await applyCurrentClass(ctx);
-  });
-
   pi.on("session_shutdown", async () => {
+    providerSlots.deactivate();
     saveRoutingState({
       agent: currentAgent,
       manual,
+      modelResolved,
       selectionSource,
       mode: currentMode,
       class: currentClass,
       cooldowns,
-      lastModelCalls,
     });
   });
 
-  pi.on("message_start", async (event) => {
-    recordModelCall(event.message);
-  });
-
-  // ── pre-prompt re-evaluation ────────────────────────────────────────
+  // ── pre-prompt model selection ──────────────────────────────────────
 
   pi.on("input", async (event, ctx) => {
-    if (event.source !== "extension") {
-      http429ModelKeys.clear();
-      http429TurnFallbackDone = false;
-    }
     if (!manual) {
-      const applied = await applyClassModel(currentAgent, ctx, {
-        signal: ctx.signal,
-        reason: event.source === "extension" ? "extension-input" : "input",
-      });
+      const applied = modelResolved
+        ? await retainModelOrSwitch(ctx, ctx.signal)
+        : await applyClassModel(currentAgent, ctx, { signal: ctx.signal, freeSlotFirst: true });
+      modelResolved = applied !== null;
       if (!applied) {
         notifyNoModel(currentAgent, ctx, "error");
         return { action: "handled" };
@@ -1647,6 +1672,7 @@ export default function agentsExtension(
   }
 
   pi.on("before_agent_start", ({ systemPromptOptions }) => {
+    providerSlots.ensure();
     const instructions = buildAgentInstructions(currentAgent, config);
     if (!instructions) {
       delete systemPromptOptions.sections.agent_instructions;
@@ -1668,7 +1694,7 @@ export default function agentsExtension(
     tuiHandle?.requestRender();
   });
 
-  // ── 429 detection + fallback ────────────────────────────────────────
+  // ── quota exhaustion fallback ───────────────────────────────────────
 
   function recordRateLimitEvent(data: Record<string, unknown>): void {
     try {
@@ -1678,14 +1704,13 @@ export default function agentsExtension(
     }
   }
 
-  async function fallbackAfterRateLimit(
+  async function fallbackAfterQuotaExhaustion(
     rateLimitedModelKey: string,
     cooldownMs: number,
     ctx: ExtensionContext,
-    source: "http_response" | "assistant_error",
   ): Promise<boolean> {
     recordCooldown(cooldowns, rateLimitedModelKey, cooldownMs, Date.now());
-    const observation = { source, rateLimitedModelKey };
+    const observation = { source: "assistant_error", rateLimitedModelKey };
     recordRateLimitEvent({
       ...observation,
       event: "fallback_started",
@@ -1715,6 +1740,7 @@ export default function agentsExtension(
       outcome: switchedTo ? "switched" : "unavailable",
     });
     if (switchedTo) {
+      modelResolved = true;
       if (ctx.hasUI)
         ctx.ui.notify(
           `rate limited on ${rateLimitedModelKey}; switched to ${switchedTo}`,
@@ -1725,10 +1751,6 @@ export default function agentsExtension(
     return false;
   }
 
-  // SPEC「レート制限（429）時のフォールバック」: 次候補がない場合の error 通知。元の
-  // エラー文言とユーザーによるメッセージ再送の案内を含める。フォールバックの可否は
-  // after_provider_response（HTTP 429）の時点でも決まるが、元のエラー文言は最終
-  // assistant メッセージにしか現れないため、通知は message_end で行う。
   function notifyNoFallback(
     rateLimitedModelKey: string,
     errorMessage: string | undefined,
@@ -1745,20 +1767,26 @@ export default function agentsExtension(
   function makeFallbackAppliedMessage(
     message: AssistantMessage,
     rateLimitedModelKey: string,
-    source: "http_response" | "assistant_error",
   ): AssistantMessage {
     recordRateLimitEvent({
       event: "retryable_rewrite",
-      source,
+      source: "assistant_error",
       messageModelKey: modelKey({ provider: message.provider, id: message.model }),
       rateLimitedModelKey,
     });
     return { ...message, errorMessage: RATE_LIMIT_FALLBACK_APPLIED_MESSAGE };
   }
 
+  function classifyAssistantError(message: AssistantMessage): AssistantErrorClassification {
+    if (isQuotaExhaustedError(message.errorMessage)) return "quota_exhausted";
+    return isConcurrencyError(message.provider, message.errorMessage)
+      ? "concurrency_limit"
+      : "unknown";
+  }
+
   pi.on("after_provider_response", async (event, ctx) => {
     if (event.status !== 429) {
-      httpRateLimitAwaitingMessage = undefined;
+      http429RetryAfterMs.clear();
       return;
     }
     const observation = {
@@ -1770,118 +1798,42 @@ export default function agentsExtension(
       recordRateLimitEvent({ ...observation, decision: "missing_model" });
       return;
     }
+    recordRateLimitEvent({ ...observation, decision: "deferred" });
+    http429RetryAfterMs.set(modelKey(ctx.model), parseRetryAfter(event.headers["retry-after"]));
+  });
 
-    // Z.AI は 429 の body に同時実行系（1302/1305）と quota 系（1113, 1308-1321）の
-    // 両方を返し、HTTP レスポンスだけでは区別できない。z-ai モデルはここで fallback
-    // せず、最終 assistant エラーの文言判定（message_end）に任せる。同時実行系は
-    // provider-error-retry 拡張が待機リトライする。
-    if (isZaiProvider(ctx.model.provider)) {
-      recordRateLimitEvent({ ...observation, decision: "defer_zai" });
-      return;
-    }
-    if (http429TurnFallbackDone) {
-      recordRateLimitEvent({ ...observation, decision: "already_switched" });
-      return;
-    }
-    recordRateLimitEvent({ ...observation, decision: "fallback" });
-
-    const rateLimitedModelKey = modelKey(ctx.model);
-    http429ModelKeys.add(rateLimitedModelKey);
-    const cooldownMs = parseRetryAfter(event.headers["retry-after"]) ?? DEFAULT_COOLDOWN_MS;
-    const fallbackSucceeded = await fallbackAfterRateLimit(
-      rateLimitedModelKey,
-      cooldownMs,
-      ctx,
-      "http_response",
-    );
-    if (fallbackSucceeded) http429TurnFallbackDone = true;
-    httpRateLimitAwaitingMessage = { modelKey: rateLimitedModelKey, fallbackSucceeded };
+  pi.on("turn_end", async () => {
+    http429RetryAfterMs.clear();
   });
 
   pi.on("message_end", async (event, ctx) => {
     const message = event.message;
     if (message.role !== "assistant" || message.stopReason !== "error") return;
 
-    // z-ai の同時実行系エラー（1302/1305）は別モデルに切り替えても解決しないため
-    // fallback 対象外。provider-error-retry 拡張が待機リトライする。
     const messageModelKey = modelKey({ provider: message.provider, id: message.model });
-    const rateLimitPattern = isRateLimitedError(message.errorMessage);
-    const observation = {
+    const classification = classifyAssistantError(message);
+    if (classification !== "quota_exhausted") {
+      recordRateLimitEvent({
+        event: "assistant_error",
+        messageModelKey,
+        classification,
+        decision: "keep",
+      });
+      return;
+    }
+
+    recordRateLimitEvent({
       event: "assistant_error",
       messageModelKey,
-      classification: rateLimitPattern ? "rate_limit_pattern" : "other",
-    };
-    if (isZaiProvider(message.provider) && isZaiConcurrencyLimited(message.errorMessage)) {
-      recordRateLimitEvent({
-        ...observation,
-        classification: "zai_concurrency",
-        decision: "concurrency_retry",
-      });
-      return;
-    }
-
-    // SPEC「フォールバック済みターンのエラー判定」: HTTP 429 でフォールバック済みの
-    // ターンでは、pi 本体（handleRunFailure）が失敗メッセージの provider/model を
-    // 失敗処理時点のセッションモデルで記録することがある。そのため文言だけ throttle
-    // 系のメッセージは、429 を受けたモデルの失敗が provider だけ付け替わって届いた
-    // 可能性があり、provider で fallback 対象を同定できない。cooldown を行わず、
-    // 429 を受けたモデル（httpRateLimitAwaitingMessage.modelKey）を正として扱う。
-    if (httpRateLimitAwaitingMessage) {
-      const { modelKey: rateLimitedModelKey, fallbackSucceeded } = httpRateLimitAwaitingMessage;
-      if (messageModelKey === rateLimitedModelKey || rateLimitPattern) {
-        recordRateLimitEvent({
-          ...observation,
-          rateLimitedModelKey,
-          decision: fallbackSucceeded ? "http_fallback_applied" : "http_no_fallback",
-        });
-        httpRateLimitAwaitingMessage = undefined;
-        if (!fallbackSucceeded) {
-          notifyNoFallback(rateLimitedModelKey, message.errorMessage, ctx);
-          return;
-        }
-        return {
-          message: makeFallbackAppliedMessage(message, rateLimitedModelKey, "http_response"),
-        };
-      }
-      // レート制限と無関係なエラー（context overflow 等）: 抑止は次の HTTPレスポンスまで維持する。
-      recordRateLimitEvent({
-        ...observation,
-        rateLimitedModelKey,
-        decision: "awaiting_http_message",
-      });
-      return;
-    }
-
-    const rateLimitedModelKey = modelKey({ provider: message.provider, id: message.model });
-    if (!rateLimitPattern) return;
-    const misattributedModelKey = misattributedHttp429ModelKey(
-      message.errorMessage,
-      rateLimitedModelKey,
-      http429ModelKeys,
-    );
-    if (misattributedModelKey) {
-      recordRateLimitEvent({
-        ...observation,
-        rateLimitedModelKey: misattributedModelKey,
-        decision: "misattributed_http_429",
-      });
-      return {
-        message: makeFallbackAppliedMessage(message, misattributedModelKey, "http_response"),
-      };
-    }
-
-    recordRateLimitEvent({ ...observation, decision: "fallback" });
-    const fallbackSucceeded = await fallbackAfterRateLimit(
-      rateLimitedModelKey,
-      DEFAULT_COOLDOWN_MS,
-      ctx,
-      "assistant_error",
-    );
-    if (fallbackSucceeded)
-      return {
-        message: makeFallbackAppliedMessage(message, rateLimitedModelKey, "assistant_error"),
-      };
-    notifyNoFallback(rateLimitedModelKey, message.errorMessage, ctx);
+      classification,
+      decision: "switch",
+    });
+    const cooldownMs = isZaiProvider(message.provider)
+      ? DEFAULT_COOLDOWN_MS
+      : (http429RetryAfterMs.get(messageModelKey) ?? DEFAULT_COOLDOWN_MS);
+    const fallbackSucceeded = await fallbackAfterQuotaExhaustion(messageModelKey, cooldownMs, ctx);
+    if (fallbackSucceeded) return { message: makeFallbackAppliedMessage(message, messageModelKey) };
+    notifyNoFallback(messageModelKey, message.errorMessage, ctx);
   });
 
   // ── tool gating & agent commands ─────────────────────────────────────
@@ -1896,7 +1848,11 @@ export default function agentsExtension(
   // warning で通知してモデルを維持する。
   async function applyCurrentClass(ctx: ExtensionContext): Promise<void> {
     const applied = await applyClassModel(currentAgent, ctx);
-    if (!applied) notifyNoModel(currentAgent, ctx, "warning");
+    if (!applied) {
+      notifyNoModel(currentAgent, ctx, "warning");
+      return;
+    }
+    modelResolved = true;
   }
 
   async function handleClassChange(
@@ -1918,8 +1874,11 @@ export default function agentsExtension(
     if (className !== undefined && !Object.hasOwn(config.modes[currentMode]!, className))
       return "ignored";
     if (preserveManualSelection && effectiveClass(currentAgent) === className) return "unchanged";
-    if (handoff && (!className || !(await applyHandoffModel(currentMode, className, handoff)))) {
-      return "unavailable";
+    if (handoff) {
+      if (!className || !(await applyHandoffModel(currentMode, className, handoff))) {
+        return "unavailable";
+      }
+      modelResolved = true;
     }
     currentClass = className;
     manual = false;
@@ -1954,6 +1913,7 @@ export default function agentsExtension(
       const className = handoff.class ?? effectiveClass(currentAgent);
       if (!className || !Object.hasOwn(config.modes[mode]!, className)) return false;
       if (!(await applyHandoffModel(mode, className, handoff))) return false;
+      modelResolved = true;
       currentClass = handoff.class ?? currentClass;
     }
     currentMode = mode;

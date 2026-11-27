@@ -46,12 +46,16 @@ function createHarness(beforeAppendEntry?: (data: Record<string, unknown>) => vo
   const abortController = new AbortController();
   let isIdle = true;
   let hasPendingMessages = false;
+  let model = { provider: "zai", id: "glm-5.2" };
   const context = {
     hasUI: true,
     signal: abortController.signal,
     isIdle: () => isIdle,
     hasPendingMessages: () => hasPendingMessages,
-    model: { provider: "zai", id: "glm-5.2" },
+    sessionManager: session,
+    get model() {
+      return model;
+    },
     ui: {
       setStatus: (key: string, text: string | undefined) => statuses.push({ key, text }),
       notify: (message: string) => notifications.push(message),
@@ -59,9 +63,9 @@ function createHarness(beforeAppendEntry?: (data: Record<string, unknown>) => vo
   };
 
   providerErrorRetryExtension(pi);
-  __sleep.current = async (ms: number) => {
+  __sleep.current = async (ms: number, signal: AbortSignal | undefined) => {
     waitedMs.push(ms);
-    return !abortController.signal.aborted;
+    return signal?.aborted !== true;
   };
   __random.current = () => 0.5;
 
@@ -86,6 +90,7 @@ function createHarness(beforeAppendEntry?: (data: Record<string, unknown>) => vo
     waitedMs,
     setIsIdle: (value: boolean) => (isIdle = value),
     setHasPendingMessages: (value: boolean) => (hasPendingMessages = value),
+    setModel: (value: { provider: string; id: string }) => (model = value),
     abort: () => abortController.abort(),
   };
 }
@@ -117,6 +122,13 @@ async function messageEnd(harness: ReturnType<typeof createHarness>, message: un
   return result as { message: { errorMessage: string } } | undefined;
 }
 
+// Persists the final message and runs the events pi emits after a turn ends.
+async function settleTurn(harness: ReturnType<typeof createHarness>, message: unknown) {
+  const messageEntryId = harness.session.appendMessage(message as never);
+  await harness.call("turn_end", { message, messageEntryId });
+  await harness.call("agent_end", { messages: [message] });
+}
+
 describe("best-effort session observations", () => {
   const scenarios = [
     { kind: "turn_error", records: 1 },
@@ -124,9 +136,9 @@ describe("best-effort session observations", () => {
     { kind: "unknown_finish", records: 1 },
     { kind: "concurrency", records: 3 },
     { kind: "aborted_wait", records: 2 },
-    { kind: "settled", records: 3 },
-    { kind: "pending", records: 1 },
-    { kind: "busy", records: 3 },
+    { kind: "settled", records: 4 },
+    { kind: "pending", records: 2 },
+    { kind: "busy", records: 4 },
   ] as const;
 
   async function runScenario(kind: (typeof scenarios)[number]["kind"], throwAt = -1) {
@@ -150,7 +162,7 @@ describe("best-effort session observations", () => {
     } else {
       harness.setHasPendingMessages(kind === "pending");
       harness.setIsIdle(kind !== "busy");
-      await harness.call("agent_end", { messages: [concurrencyError()] });
+      await settleTurn(harness, concurrencyError());
       result = await harness.call("agent_settled", {});
     }
     return {
@@ -310,8 +322,8 @@ describe("session observations", () => {
   it("records settled waits and resend requests without claiming a core retry", async () => {
     const harness = createHarness();
     await messageEnd(harness, concurrencyError());
+    await settleTurn(harness, concurrencyError());
     harness.entries.length = 0;
-    await harness.call("agent_end", { messages: [concurrencyError()] });
     await harness.call("agent_settled", {});
     const wait = {
       phase: "agent_settled",
@@ -338,12 +350,81 @@ describe("session observations", () => {
     assert.equal(harness.sentMessages.length, 1);
   });
 
-  for (const reason of ["pending_messages", "busy"] as const) {
+  it("records an interrupted settled wait and the session change when the session shuts down", async () => {
+    const harness = createHarness();
+    await settleTurn(harness, concurrencyError());
+    harness.entries.length = 0;
+    __sleep.current = async (ms: number, signal: AbortSignal | undefined) => {
+      harness.waitedMs.push(ms);
+      await harness.call("session_shutdown", { type: "session_shutdown", reason: "new" });
+      return signal?.aborted !== true;
+    };
+    await harness.call("agent_settled", {});
+
+    const wait = {
+      phase: "agent_settled",
+      provider: "zai",
+      model: "glm-5.2",
+      concurrencyCount: 1,
+      delayMs: 5_000,
+      delaySource: "backoff",
+    };
+    assert.deepEqual(
+      harness.entries.map((entry) => entry.data),
+      [
+        { ...wait, event: "concurrency_wait_start" },
+        { ...wait, event: "concurrency_wait_end", outcome: "interrupted" },
+        {
+          provider: "zai",
+          model: "glm-5.2",
+          phase: "agent_settled",
+          event: "resend_skipped",
+          reason: "session_changed",
+        },
+      ],
+    );
+    assert.deepEqual(harness.sentMessages, []);
+  });
+
+  const resendSkips: ReadonlyArray<{
+    reason: string;
+    duringWait: (harness: ReturnType<typeof createHarness>) => unknown;
+    beforeSettle: (harness: ReturnType<typeof createHarness>) => void;
+  }> = [
+    {
+      reason: "pending_messages",
+      duringWait: () => {},
+      beforeSettle: (harness) => harness.setHasPendingMessages(true),
+    },
+    {
+      reason: "busy",
+      duringWait: () => {},
+      beforeSettle: (harness) => harness.setIsIdle(false),
+    },
+    {
+      reason: "model_changed",
+      duringWait: (harness) => harness.setModel({ provider: "zai", id: "glm-5.1" }),
+      beforeSettle: () => {},
+    },
+    {
+      reason: "turn_changed",
+      duringWait: (harness) =>
+        harness.session.appendMessage({ role: "user", content: "next", timestamp: 2 } as never),
+      beforeSettle: () => {},
+    },
+  ];
+
+  for (const { reason, duringWait, beforeSettle } of resendSkips) {
     it(`records the ${reason} resend skip`, async () => {
       const harness = createHarness();
-      harness.setHasPendingMessages(reason === "pending_messages");
-      harness.setIsIdle(reason !== "busy");
-      await harness.call("agent_end", { messages: [concurrencyError()] });
+      await settleTurn(harness, concurrencyError());
+      beforeSettle(harness);
+      harness.entries.length = 0;
+      __sleep.current = async (ms: number, signal: AbortSignal | undefined) => {
+        harness.waitedMs.push(ms);
+        await duringWait(harness);
+        return signal?.aborted !== true;
+      };
       await harness.call("agent_settled", {});
       assert.deepEqual(harness.entries.at(-1)?.data, {
         provider: "zai",
@@ -455,6 +536,34 @@ describe("isConcurrencyError", () => {
     assert.equal(isConcurrencyError("zai", weekly), false);
     assert.equal(isConcurrencyError("zai", balance), false);
     assert.equal(isConcurrencyError("zai", "You have exceeded your monthly quota"), false);
+  });
+
+  it("lets quota exhaustion win over concurrency evidence", () => {
+    const quotaCodeWithConcurrencyWording =
+      '{"error":{"code":"1310","message":"Rate limit reached for requests"}}';
+    assert.equal(isConcurrencyError("zai", quotaCodeWithConcurrencyWording), false);
+    assert.equal(
+      isConcurrencyError(
+        "openai-codex",
+        "Too many concurrent requests; you have exceeded your quota",
+      ),
+      false,
+    );
+  });
+
+  it("matches concurrency evidence even when the message mentions a reset", () => {
+    const zaiReset =
+      '{"error":{"code":"1302","message":"Rate limit reached for requests. Your limit will reset at 2026-01-01 00:00"}}';
+    assert.equal(isConcurrencyError("zai", zaiReset), true);
+    assert.equal(
+      isConcurrencyError("openai-codex", "concurrency limit reached; limit resets at 12:00"),
+      true,
+    );
+  });
+
+  it("does not exclude Z.AI codes outside the quota set", () => {
+    const otherCode = '{"error":{"code":"1315","message":"Rate limit reached for requests"}}';
+    assert.equal(isConcurrencyError("zai", otherCode), true);
   });
 
   it("does not apply the generic matcher to providers with a dedicated rule", () => {
@@ -723,7 +832,7 @@ describe("agent_settled での turn 再実行", () => {
 
   it("同時実行エラーで終わった turn を待機後に再実行する", async () => {
     const harness = createHarness();
-    await harness.call("agent_end", { messages: [concurrencyError()] });
+    await settleTurn(harness, concurrencyError());
     await harness.call("agent_settled", {});
 
     assert.equal(harness.sentMessages.length, 1);
@@ -738,15 +847,15 @@ describe("agent_settled での turn 再実行", () => {
 
   it("他プロバイダの汎用 concurrency エラーでも再実行する", async () => {
     const harness = createHarness();
-    await harness.call("agent_end", {
-      messages: [
-        concurrencyError({
-          provider: "openai-codex",
-          model: "gpt-5.6",
-          errorMessage: "Too many concurrent requests; please retry later",
-        }),
-      ],
-    });
+    harness.setModel({ provider: "openai-codex", id: "gpt-5.6" });
+    await settleTurn(
+      harness,
+      concurrencyError({
+        provider: "openai-codex",
+        model: "gpt-5.6",
+        errorMessage: "Too many concurrent requests; please retry later",
+      }),
+    );
     await harness.call("agent_settled", {});
 
     assert.deepEqual(harness.notifications, [
@@ -760,7 +869,7 @@ describe("agent_settled での turn 再実行", () => {
     for (let attempt = 1; attempt <= 5; attempt++) {
       await messageEnd(harness, concurrencyError());
     }
-    await harness.call("agent_end", { messages: [concurrencyError()] });
+    await settleTurn(harness, concurrencyError());
     await harness.call("agent_settled", {});
 
     assert.deepEqual(harness.waitedMs.at(-1), 60000);
@@ -768,9 +877,7 @@ describe("agent_settled での turn 再実行", () => {
 
   it("abort で終わった turn は再実行しない", async () => {
     const harness = createHarness();
-    await harness.call("agent_end", {
-      messages: [concurrencyError({ stopReason: "aborted", errorMessage: undefined })],
-    });
+    await settleTurn(harness, concurrencyError({ stopReason: "aborted", errorMessage: undefined }));
     await harness.call("agent_settled", {});
 
     assert.deepEqual(harness.sentMessages, []);
@@ -778,9 +885,7 @@ describe("agent_settled での turn 再実行", () => {
 
   it("他のエラーで終わった turn は再実行しない", async () => {
     const harness = createHarness();
-    await harness.call("agent_end", {
-      messages: [concurrencyError({ errorMessage: "Connection refused" })],
-    });
+    await settleTurn(harness, concurrencyError({ errorMessage: "Connection refused" }));
     await harness.call("agent_settled", {});
 
     assert.deepEqual(harness.sentMessages, []);
@@ -788,7 +893,7 @@ describe("agent_settled での turn 再実行", () => {
 
   it("保留メッセージがある場合は再実行しない", async () => {
     const harness = createHarness();
-    await harness.call("agent_end", { messages: [concurrencyError()] });
+    await settleTurn(harness, concurrencyError());
     harness.setHasPendingMessages(true);
     await harness.call("agent_settled", {});
 
@@ -797,16 +902,71 @@ describe("agent_settled での turn 再実行", () => {
 
   it("待機中に idle でなくなったら再実行しない", async () => {
     const harness = createHarness();
-    await harness.call("agent_end", { messages: [concurrencyError()] });
+    await settleTurn(harness, concurrencyError());
     harness.setIsIdle(false);
     await harness.call("agent_settled", {});
 
     assert.deepEqual(harness.sentMessages, []);
   });
 
+  it("待機中にモデルが変わったら再実行しない", async () => {
+    const harness = createHarness();
+    await settleTurn(harness, concurrencyError());
+    harness.setModel({ provider: "zai", id: "glm-5.1" });
+    await harness.call("agent_settled", {});
+
+    assert.deepEqual(harness.sentMessages, []);
+    assert.deepEqual(harness.notifications, ["zai concurrency limit; retrying in 5s (attempt 1)"]);
+  });
+
+  it("待機中にセッションが置き換わったら再実行しない", async () => {
+    const harness = createHarness();
+    await settleTurn(harness, concurrencyError());
+    __sleep.current = async (ms: number, signal: AbortSignal | undefined) => {
+      harness.waitedMs.push(ms);
+      await harness.call("session_shutdown", { type: "session_shutdown", reason: "new" });
+      return signal?.aborted !== true;
+    };
+    await harness.call("agent_settled", {});
+
+    assert.deepEqual(harness.waitedMs, [5000]);
+    assert.deepEqual(harness.sentMessages, []);
+  });
+
+  it("待機中に現在の枝が失敗した turn 以外へ進んだら再実行しない", async () => {
+    const harness = createHarness();
+    await settleTurn(harness, concurrencyError());
+    harness.entries.length = 0;
+    __sleep.current = async (ms: number) => {
+      harness.waitedMs.push(ms);
+      harness.session.appendMessage({ role: "user", content: "next", timestamp: 2 } as never);
+      return true;
+    };
+    await harness.call("agent_settled", {});
+
+    assert.deepEqual(harness.sentMessages, []);
+    assert.deepEqual(
+      harness.entries.map((entry) => entry.data.event),
+      ["concurrency_wait_start", "concurrency_wait_end", "resend_skipped"],
+    );
+  });
+
+  it("待機中に custom entry が追加されても、失敗した turn が枝の続行対象なら再実行する", async () => {
+    const harness = createHarness();
+    await settleTurn(harness, concurrencyError());
+    __sleep.current = async (ms: number) => {
+      harness.waitedMs.push(ms);
+      harness.session.appendCustomEntry("other-extension", { viewedAt: 2 });
+      return true;
+    };
+    await harness.call("agent_settled", {});
+
+    assert.equal(harness.sentMessages.length, 1);
+  });
+
   it("待機中はステータスと通知で再試行を伝える", async () => {
     const harness = createHarness();
-    await harness.call("agent_end", { messages: [concurrencyError()] });
+    await settleTurn(harness, concurrencyError());
     await harness.call("agent_settled", {});
 
     assert.deepEqual(harness.notifications, ["zai concurrency limit; retrying in 5s (attempt 1)"]);

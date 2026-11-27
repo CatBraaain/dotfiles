@@ -27,6 +27,7 @@ const AUTO_HANDOFF_LIMIT = 2;
 const HANDOFF_OPTION = "Yes, recontext";
 const STAY_OPTION = "No, stay (reason next)";
 const PREPARATION_WIDGET = "recontext-preparation";
+const RECONTEXT_LOADED_KEY = Symbol.for("dotfiles.recontext.loaded.v1");
 const SESSION_CHANGED_NOTICE =
   "recontext: session changed while waiting; keeping the current context";
 
@@ -38,6 +39,8 @@ export interface HandoffPayload {
 }
 
 export default function recontextExtension(pi: ExtensionAPI): void {
+  const shared = globalThis as typeof globalThis & { [RECONTEXT_LOADED_KEY]?: boolean };
+  shared[RECONTEXT_LOADED_KEY] = true;
   const pendingRequests = new Map<string, HandoffPayload>();
   let currentContext: ExtensionContext;
   let gates: ProviderGates | undefined;
@@ -48,6 +51,7 @@ export default function recontextExtension(pi: ExtensionAPI): void {
     gates = installProviderGates(pi, () => currentContext);
   });
   pi.on("session_shutdown", (_event, ctx) => {
+    delete shared[RECONTEXT_LOADED_KEY];
     const closingGates = gates;
     gates = undefined;
     if (closingGates) clearPreparationWidget(closingGates, ctx);

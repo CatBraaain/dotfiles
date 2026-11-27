@@ -66,6 +66,49 @@ export interface ProviderGates {
   isBusy(): boolean;
 }
 
+type DispatchOptions = { sessionId?: string; signal?: AbortSignal };
+type Dispatch = () => AssistantMessageEventStream;
+
+export interface ProviderDispatchLayer {
+  readonly name: string;
+  /** True when the layer must handle this request before it reaches the provider. */
+  appliesTo(providerId: string, options: { sessionId?: string }): boolean;
+  /** Wraps the dispatch of one request. `next` sends the request and returns its stream. */
+  wrap(model: Model<Api>, options: DispatchOptions, next: Dispatch): AssistantMessageEventStream;
+}
+
+const DISPATCH_LAYERS_KEY = Symbol.for("dotfiles.recontext.provider-dispatch-layers.v1");
+const sharedDispatchLayers = globalThis as typeof globalThis & {
+  [DISPATCH_LAYERS_KEY]?: ProviderDispatchLayer[];
+};
+
+export function registerProviderDispatchLayer(
+  layer: ProviderDispatchLayer,
+  options?: { replaceExisting?: boolean },
+): () => void {
+  const layers = options?.replaceExisting ? [] : (sharedDispatchLayers[DISPATCH_LAYERS_KEY] ?? []);
+  layers.push(layer);
+  sharedDispatchLayers[DISPATCH_LAYERS_KEY] = layers;
+  return () => {
+    const index = layers.indexOf(layer);
+    if (index !== -1) layers.splice(index, 1);
+  };
+}
+
+function dispatchThroughLayers(
+  model: Model<Api>,
+  options: DispatchOptions,
+  send: Dispatch,
+): AssistantMessageEventStream {
+  let dispatch = send;
+  for (const layer of sharedDispatchLayers[DISPATCH_LAYERS_KEY] ?? []) {
+    if (!layer.appliesTo(model.provider, options)) continue;
+    const next = dispatch;
+    dispatch = () => layer.wrap(model, options, next);
+  }
+  return dispatch();
+}
+
 interface SessionQueue {
   tail: Promise<void>;
   active: number;
@@ -277,17 +320,20 @@ export function installProviderGates(
           throw new Error("The request was cancelled before dispatch");
         assertPreparationHealthy();
         const prepared = await prepare(base, model, context, options, simple, lease);
-        assertPreparationHealthy();
-        if (closed || options.signal?.aborted)
-          throw new Error("The request was cancelled before normal dispatch");
-        delegated = true;
         const normalOptions = {
           ...options,
           signal: AbortSignal.any([lifetime.signal, ...(options.signal ? [options.signal] : [])]),
         };
-        const stream = simple
-          ? base.streamSimple(model, prepared, normalOptions as SimpleStreamOptions)
-          : base.stream(model, prepared, normalOptions as ApiStreamOptions<Api>);
+        function send(): AssistantMessageEventStream {
+          assertPreparationHealthy();
+          if (closed || normalOptions.signal.aborted)
+            throw new Error("The request was cancelled before normal dispatch");
+          delegated = true;
+          return simple
+            ? base.streamSimple(model, prepared, normalOptions as SimpleStreamOptions)
+            : base.stream(model, prepared, normalOptions as ApiStreamOptions<Api>);
+        }
+        const stream = dispatchThroughLayers(model, normalOptions, send);
         for await (const event of stream) output.push(event);
         output.end();
       } catch (error) {
@@ -381,9 +427,18 @@ export function installProviderGates(
     }
     interruptSummary = interrupt;
     try {
-      const summaryStream = simple
-        ? base.streamSimple(model, candidate.summaryContext, summaryOptions as SimpleStreamOptions)
-        : base.stream(model, candidate.summaryContext, summaryOptions as ApiStreamOptions<Api>);
+      const summaryStream = dispatchThroughLayers(model, summaryOptions, () => {
+        assertPreparationHealthy();
+        if (closed || signal.aborted)
+          throw new Error("The request was cancelled before summary dispatch");
+        return simple
+          ? base.streamSimple(
+              model,
+              candidate.summaryContext,
+              summaryOptions as SimpleStreamOptions,
+            )
+          : base.stream(model, candidate.summaryContext, summaryOptions as ApiStreamOptions<Api>);
+      });
       const result = summaryStream.result();
       let settled = false;
       lease.completion = result.then(
