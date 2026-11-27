@@ -20,7 +20,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Stream } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
-import { collectDifferences, type DiffResult } from "./diff.ts";
+import { collectDifferences } from "./diff.ts";
 import {
   applyDifferences,
   collectDeclarations,
@@ -77,15 +77,6 @@ async function putApplyScript(
 ): Promise<void> {
   await put(rootDir, path, `${body}\n`);
 }
-
-const emptyResult: DiffResult = {
-  unchanged: [],
-  changed: [],
-  typeMismatches: [],
-  added: [],
-  removedExact: [],
-  removedIgnored: [],
-};
 
 describe("apply classification matrix", () => {
   it("adds a file and creates missing parent directories", async () => {
@@ -227,6 +218,25 @@ describe("apply classification matrix", () => {
     assert.equal(existsSync(join(homeRoot, "dir/keep.txt")), true);
   });
 
+  it("continues removing exact surplus after a removal fails", async () => {
+    await put(distRoot, "dir.exact/keep.txt", "x\n");
+    await put(homeRoot, "dir/keep.txt", "x\n");
+    const blockedFile = await put(homeRoot, "dir/a.txt", "old\n");
+    const removableFile = await put(homeRoot, "dir/b.txt", "old\n");
+    const result = await collectDifferences(distRoot, homeRoot);
+    const remove = spyOn(fs, "rm").mockRejectedValueOnce(new Error("removal denied"));
+    try {
+      await assert.rejects(applyDifferences(distRoot, homeRoot, result), {
+        message: "apply failed: dir/a.txt: removal denied",
+      });
+    } finally {
+      remove.mockRestore();
+    }
+
+    assert.equal(existsSync(blockedFile), true);
+    assert.equal(existsSync(removableFile), false);
+  });
+
   it("keeps surplus outside exact scope", async () => {
     await put(distRoot, "dir/keep.txt", "x\n");
     await put(homeRoot, "dir/keep.txt", "x\n");
@@ -294,25 +304,86 @@ describe("apply classification matrix", () => {
     assert.equal(await readFile(join(homeRoot, "entry/inner.txt"), "utf8"), "x\n");
   });
 
-  it("stops on error and keeps already applied entries", async () => {
-    await put(distRoot, "a.txt", "a\n");
-    await put(distRoot, "c.txt", "c\n");
-    const broken: DiffResult = {
-      ...emptyResult,
-      added: [
-        { homePath: "a.txt", distPath: "a.txt" },
-        { homePath: "b.txt", distPath: "missing-in-dist.txt" },
-        { homePath: "c.txt", distPath: "c.txt" },
-      ],
-    };
+  it("continues applying children in a re-created directory after a child fails", async () => {
+    await put(distRoot, "entry/a.txt", "child\n");
+    await put(distRoot, "entry/b.txt", "child\n");
+    await put(homeRoot, "entry", "existing file\n");
+    const result = await collectDifferences(distRoot, homeRoot);
+    const renameTargets: string[] = [];
 
     await assert.rejects(
-      applyDifferences(distRoot, homeRoot, broken, "linux"),
-      /apply failed: b\.txt/,
+      applyDifferences(distRoot, homeRoot, result, process.platform, async (from, to) => {
+        renameTargets.push(to);
+        if (renameTargets.length === 1) throw new Error("rename denied");
+        await rename(from, to);
+      }),
+      /apply failed: entry\/[ab]\.txt: rename denied/,
     );
 
-    assert.equal(await readFile(join(homeRoot, "a.txt"), "utf8"), "a\n", "earlier entry applied");
-    assert.equal(existsSync(join(homeRoot, "c.txt")), false, "later entry not applied");
+    assert.equal(renameTargets.length, 2);
+    assert.equal(existsSync(renameTargets[0]!), false);
+    assert.equal(await readFile(renameTargets[1]!, "utf8"), "child\n");
+  });
+
+  it("continues after failed renames and reports each failure", async () => {
+    await put(distRoot, "a.txt", "a\n");
+    await put(distRoot, "b.exe", "new binary\n");
+    await put(distRoot, "c.exe", "new binary\n");
+    await put(distRoot, "d.txt", "d\n");
+    const blockedPaths = [
+      await put(homeRoot, "b.exe", "old binary\n"),
+      await put(homeRoot, "c.exe", "old binary\n"),
+    ];
+    const result = await collectDifferences(distRoot, homeRoot, "win32");
+
+    await assert.rejects(
+      applyDifferences(distRoot, homeRoot, result, "win32", async (from, to) => {
+        if (blockedPaths.includes(to)) throw new Error("EPERM: operation not permitted");
+        await rename(from, to);
+      }),
+      {
+        message:
+          "apply failed: b.exe: EPERM: operation not permitted\napply failed: c.exe: EPERM: operation not permitted",
+      },
+    );
+
+    assert.equal(await readFile(join(homeRoot, "a.txt"), "utf8"), "a\n");
+    assert.equal(await readFile(join(homeRoot, "d.txt"), "utf8"), "d\n");
+    for (const path of blockedPaths) assert.equal(await readFile(path, "utf8"), "old binary\n");
+  });
+
+  it("skips re-creating an entry whose type-mismatch removal failed", async () => {
+    await put(distRoot, "a/child.txt", "child\n");
+    const existingFile = await put(homeRoot, "a", "existing file\n");
+    await put(distRoot, "b.txt", "b\n");
+    const result = await collectDifferences(distRoot, homeRoot);
+    const remove = spyOn(fs, "rm").mockRejectedValueOnce(new Error("removal denied"));
+    try {
+      await assert.rejects(applyDifferences(distRoot, homeRoot, result), {
+        message: "apply failed: a: removal denied",
+      });
+    } finally {
+      remove.mockRestore();
+    }
+
+    assert.equal(await readFile(existingFile, "utf8"), "existing file\n");
+    assert.equal(await readFile(join(homeRoot, "b.txt"), "utf8"), "b\n");
+  });
+
+  it("does not create children when their required parent could not be applied", async () => {
+    await put(distRoot, "a/child.txt", "child\n");
+    await put(distRoot, "b.txt", "b\n");
+    const result = await collectDifferences(distRoot, homeRoot);
+    const blockedParent = await put(homeRoot, "a", "existing file\n");
+
+    await assert.rejects(applyDifferences(distRoot, homeRoot, result), (error: Error) => {
+      assert.match(error.message, /^apply failed: a: /);
+      assert.doesNotMatch(error.message, /apply failed: a\/child\.txt/);
+      return true;
+    });
+
+    assert.equal(await readFile(blockedParent, "utf8"), "existing file\n");
+    assert.equal(await readFile(join(homeRoot, "b.txt"), "utf8"), "b\n");
   });
 
   it("treats legacy-prefix names as plain entries during apply", async () => {
@@ -1120,6 +1191,29 @@ describe("CLI", () => {
     );
     assert.equal(await readFile(join(homeRoot, "added.txt"), "utf8"), "added\n");
     assert.equal(existsSync(join(homeRoot, "apply-out.txt")), true);
+  });
+
+  it("direct CLI skips all apply scripts and exits non-zero after a file failure", async () => {
+    await putSymlinkFile(distRoot, "a-invalid.symlink", "invalid\0target");
+    await put(distRoot, "b.txt", "b\n");
+    await putApplyScript(distRoot, "normal.apply.ts");
+    await putApplyScript(distRoot, "post.postapply.ts");
+
+    const cli = Bun.spawn(
+      [process.execPath, join(import.meta.dir, "apply.ts"), "--yes", distRoot, homeRoot],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(cli.stdout).text(),
+      new Response(cli.stderr).text(),
+      cli.exited,
+    ]);
+
+    assert.equal(exitCode, 1);
+    assert.match(stderr, /^apply failed: a-invalid:/);
+    assert.doesNotMatch(stdout, /Started|apply scripts:/);
+    assert.equal(existsSync(join(homeRoot, "apply-out.txt")), false);
+    assert.equal(await readFile(join(homeRoot, "b.txt"), "utf8"), "b\n");
   });
 
   it("direct CLI runs remaining scripts after a failure, reports it, and exits non-zero", async () => {

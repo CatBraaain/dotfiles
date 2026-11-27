@@ -56,6 +56,7 @@ type ApplyContext = {
   homeRoot: string;
   platform: string;
   applied: ApplyResult;
+  failures: string[];
   renameFile: RenameFile;
 };
 
@@ -64,10 +65,6 @@ const usage =
 
 // ---------------------------------------------------------------- public API
 
-// Applies a DiffResult to the home tree (spec §適用): surplus entries under
-// .exact scope are removed recursively, type mismatches are removed and
-// re-created, then additions and changes are applied in tree order. An error
-// aborts the remaining entries; already applied entries are not reverted.
 export async function applyDifferences(
   distRoot: string,
   homeRoot: string,
@@ -76,28 +73,31 @@ export async function applyDifferences(
   renameFile: RenameFile = rename,
 ): Promise<ApplyResult> {
   const applied: ApplyResult = { added: [], changed: [], removed: [] };
+  const failures: string[] = [];
+  const ctx: ApplyContext = { distRoot, homeRoot, platform, applied, failures, renameFile };
 
-  for (const entry of result.removedExact) {
-    await rm(join(homeRoot, entry.homePath), { recursive: true, force: true });
-    applied.removed.push(entry.homePath);
-  }
+  for (const { homePath } of result.removedExact) await removeEntry(ctx, homePath);
 
-  // Type mismatches: remove the home-side entry; the dist entry is re-created
-  // below and reported as an addition.
+  const failedPaths = new Set<string>();
+  const entriesToRecreate: DiffEntry[] = [];
   for (const entry of result.typeMismatches) {
-    await rm(join(homeRoot, entry.homePath), { recursive: true, force: true });
-    applied.removed.push(entry.homePath);
+    if (await removeEntry(ctx, entry.homePath)) entriesToRecreate.push(entry);
+    else failedPaths.add(entry.homePath);
   }
 
   const entries: Array<{ entry: DiffEntry; isChange: boolean; recurseDirectory: boolean }> = [
     ...result.added.map((entry) => ({ entry, isChange: false, recurseDirectory: false })),
-    ...result.typeMismatches.map((entry) => ({ entry, isChange: false, recurseDirectory: true })),
+    ...entriesToRecreate.map((entry) => ({ entry, isChange: false, recurseDirectory: true })),
     ...result.changed.map((entry) => ({ entry, isChange: true, recurseDirectory: false })),
   ].sort((left, right) => compareCodeUnits(left.entry.homePath, right.entry.homePath));
-  const ctx: ApplyContext = { distRoot, homeRoot, platform, applied, renameFile };
-  for (const { entry, isChange, recurseDirectory } of entries)
-    await applyEntry(ctx, entry, { isChange, recurseDirectory });
+  for (const { entry, isChange, recurseDirectory } of entries) {
+    if (hasFailedParent(entry.homePath, failedPaths)) continue;
+    if (!(await applyEntry(ctx, entry, { isChange, recurseDirectory }))) {
+      failedPaths.add(entry.homePath);
+    }
+  }
 
+  if (failures.length > 0) throw new Error(failures.join("\n"));
   applied.added.sort(compareCodeUnits);
   applied.changed.sort(compareCodeUnits);
   applied.removed.sort(compareCodeUnits);
@@ -473,15 +473,36 @@ function readOneLine(input: Stream | NodeJS.ReadableStream): Promise<string> {
 
 let tempCounter = 0;
 
+function hasFailedParent(homePath: string, failedPaths: ReadonlySet<string>): boolean {
+  if (failedPaths.size === 0) return false;
+  let parent = homePath;
+  while (parent.includes("/")) {
+    parent = parent.slice(0, parent.lastIndexOf("/"));
+    if (failedPaths.has(parent)) return true;
+  }
+  return false;
+}
+
+async function removeEntry(ctx: ApplyContext, homePath: string): Promise<boolean> {
+  try {
+    await rm(join(ctx.homeRoot, homePath), { recursive: true, force: true });
+    ctx.applied.removed.push(homePath);
+    return true;
+  } catch (error) {
+    ctx.failures.push(`apply failed: ${homePath}: ${messageOf(error)}`);
+    return false;
+  }
+}
+
 async function applyEntry(
   ctx: ApplyContext,
   entry: DiffEntry,
   behavior: { isChange: boolean; recurseDirectory: boolean },
-): Promise<void> {
-  if (entry.distPath === null) throw new Error(`entry has no dist path: ${entry.homePath}`);
-  const distAbs = join(ctx.distRoot, entry.distPath);
-  const homeAbs = join(ctx.homeRoot, entry.homePath);
+): Promise<boolean> {
   try {
+    if (entry.distPath === null) throw new Error("entry has no dist path");
+    const distAbs = join(ctx.distRoot, entry.distPath);
+    const homeAbs = join(ctx.homeRoot, entry.homePath);
     await mkdir(dirname(homeAbs), { recursive: true });
     const stat = await lstat(distAbs);
     const mapping = mapSegment(entry.distPath.split("/").pop() ?? "", stat.isDirectory());
@@ -511,9 +532,11 @@ async function applyEntry(
       await ctx.renameFile(tempPath, homeAbs);
     }
   } catch (error) {
-    throw new Error(`apply failed: ${entry.homePath}: ${messageOf(error)}`);
+    ctx.failures.push(`apply failed: ${entry.homePath}: ${messageOf(error)}`);
+    return false;
   }
   (behavior.isChange ? ctx.applied.changed : ctx.applied.added).push(entry.homePath);
+  return true;
 }
 
 async function createSymlink(target: string, path: string, platform: string): Promise<void> {
