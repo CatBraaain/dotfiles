@@ -1026,11 +1026,23 @@ describe("fixed conversation identity", () => {
             const [reloadDiagnostic, ...readiness] = notifications;
             assert.match(reloadDiagnostic!.text, /^pi-mux: reload readiness not published: /);
             assert.equal(reloadDiagnostic!.type, "warning");
-            assert.equal(
-              readiness.length,
-              phase === "publication" || phase === "unverifiable-publication" ? 1 : 0,
+            const failureReason = `pi-mux startup failed: ${failure}`;
+            assert.deepEqual(
+              readiness,
+              phase === "confirmation"
+                ? []
+                : [
+                    {
+                      text:
+                        phase === "publication"
+                          ? failureReason
+                          : phase === "committed-publication"
+                            ? `pi-mux: readiness confirmed after publication error: ${failureReason}`
+                            : `Cannot confirm startup publication: ${failureReason}; pi-mux startup failed: verification unavailable`,
+                      type: phase === "publication" ? "error" : "warning",
+                    },
+                  ],
             );
-            if (phase === "unverifiable-publication") assert.equal(readiness[0]?.type, "warning");
             assert.equal(restoring, phase !== "committed-publication");
           } finally {
             process.exitCode = previousExitCode ?? 0;
@@ -1038,6 +1050,55 @@ describe("fixed conversation identity", () => {
         });
       });
     }
+  }
+
+  for (const { event, diagnostic } of [
+    {
+      event: "session_shutdown",
+      diagnostic: "pi-mux: cannot verify the pane for deferred startup acceptance",
+    },
+    {
+      event: "resources_discover",
+      diagnostic:
+        "pi-mux: cannot verify deferred startup acceptance: pi-mux startup failed: denied",
+    },
+  ] as const) {
+    it(`warns in chat when ${event} cannot verify deferred startup acceptance`, async () => {
+      await withManagedEnvironment(async () => {
+        delete process.env.PI_TMUX_STARTUP_COMMAND;
+        const deferred = Symbol.for("pi-mux-bridge.deferred-acceptance");
+        if (event === "resources_discover")
+          Reflect.set(globalThis, deferred, {
+            key: JSON.stringify([
+              process.env.TMUX,
+              process.env.TMUX_PANE,
+              process.env.PI_TMUX_SESSION_ID,
+              UNIT_TOKEN,
+              "external",
+            ]),
+            identity: { pane: "%3", pid: process.pid, serverPid: 123 },
+            id: "fixed-id",
+            file: "/planned/session.jsonl",
+            cwd: "/original cwd",
+          });
+        const handlers = captureHandlers(async () => ({
+          stdout: "",
+          stderr: "denied",
+          code: 1,
+          killed: false,
+        }));
+        const stderr = spyOn(process.stderr, "write").mockReturnValue(true);
+        const { ctx, notifications } = context();
+        try {
+          await handlers.get(event)!({ reason: "reload" }, ctx);
+          assert.deepEqual(notifications, [{ text: diagnostic, type: "warning" }]);
+          assert.deepEqual(stderr.mock.calls, []);
+        } finally {
+          stderr.mockRestore();
+          Reflect.deleteProperty(globalThis, deferred);
+        }
+      });
+    });
   }
 
   it("confirms a retained ready session only on shutdown", async () => {

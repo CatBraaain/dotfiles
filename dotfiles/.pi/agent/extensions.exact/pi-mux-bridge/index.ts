@@ -370,7 +370,7 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
       };
       Reflect.set(globalThis, DEFERRED_ACCEPTANCE, acceptance);
     } catch {
-      process.stderr.write("pi-mux: cannot verify the pane for deferred startup acceptance\n");
+      ctx.ui.notify("pi-mux: cannot verify the pane for deferred startup acceptance", "warning");
     }
   }
 
@@ -508,7 +508,7 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       if (verifyingAcceptance) {
-        process.stderr.write(`pi-mux: cannot verify deferred startup acceptance: ${reason}\n`);
+        ctx.ui.notify(`pi-mux: cannot verify deferred startup acceptance: ${reason}`, "warning");
         return;
       }
       if (publishingReady) {
@@ -516,8 +516,9 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
           await confirmReady(ctx);
           if (ready) {
             startReloadPublisher();
-            process.stderr.write(
-              `pi-mux: readiness confirmed after publication error: ${reason}\n`,
+            ctx.ui.notify(
+              `pi-mux: readiness confirmed after publication error: ${reason}`,
+              "warning",
             );
             return;
           }
@@ -528,13 +529,11 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
               ? verificationError.message
               : String(verificationError);
           const warning = `Cannot confirm startup publication: ${reason}; ${verificationReason}`;
-          process.stderr.write(`pi-mux: ${warning}\n`);
           ctx.ui.notify(warning, "warning");
           return;
         }
       }
       if (reloadProof) finishReloadProof(reloadProof);
-      process.stderr.write(`pi-mux: ${reason}\n`);
       ctx.ui.notify(reason, "error");
       process.exitCode = 1;
       ctx.shutdown();
