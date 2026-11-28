@@ -60,6 +60,7 @@ package.preload["kagiroi/kagiroi_translator"] = function()
                 update_userdict = function() end }
         end,
         fini = function() end,
+        first_full_cover_kanji = function() return nil end,
         func = function(input, seg, env)
             for _, offered in ipairs(offered_for(input, env)) do
                 local candidate = Candidate("kagiroi", seg.start, seg._end, offered.text, "")

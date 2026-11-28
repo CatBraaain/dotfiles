@@ -8,20 +8,18 @@ local kagiroi = require("kagiroi/kagiroi")
 local Top = {}
 local viterbi = require("kagiroi/kagiroi_viterbi")
 
--- build rime candidates
+local function lex_entry(lex)
+    local entry = DictEntry()
+    entry.preedit = ""
+    entry.text = lex.candidate .. "|" .. lex.left_id .. " " .. lex.right_id
+    entry.custom_code = kagiroi.append_trailing_space(lex.surface)
+    return entry
+end
+
 local function lex2cand(seg, lex, env, comment)
-    local dest_hiragana_str = lex.surface
-    local preedit = ""
-    local start = seg.start
-    local _end = seg.start + #dest_hiragana_str
-    local new_entry = DictEntry()
-    new_entry.preedit = preedit
-    -- save the lex data in entry text
-    new_entry.text = lex.candidate .. "|" .. lex.left_id .. " " .. lex.right_id
-    -- just use hiragana str as custom code
-    new_entry.custom_code = kagiroi.append_trailing_space(dest_hiragana_str)
-    local new_cand = Phrase(env.mem, "kagiroi_lex", start, _end, new_entry):toCandidate()
-    return ShadowCandidate(new_cand, "kagiroi", lex.candidate, comment or "")
+    local start, finish = seg.start, seg.start + #lex.surface
+    local candidate = Phrase(env.mem, "kagiroi_lex", start, finish, lex_entry(lex)):toCandidate()
+    return ShadowCandidate(candidate, "kagiroi", lex.candidate, comment or "")
 end
 
 function Top.init(env)
@@ -115,7 +113,7 @@ function Top.fini(env)
     collectgarbage()
 end
 
-function Top.func(input, seg, env)
+function Top.func(input, seg, env, options)
     if env.tag ~= "" and not seg:has_tag(env.tag) then
         return
     end
@@ -124,14 +122,19 @@ function Top.func(input, seg, env)
         Top.gikun(input, seg, env)
     end
     local projected = env.mapping_projection:apply(input, true)
-    Top.henkan(input, projected, seg, env)
+    Top.henkan(input, projected, seg, env, options)
 end
 
-function Top.henkan(input, projected, seg, env)
+local function trim_reading(projected, env)
     local trimmed = kagiroi.trim_non_kana_trailing(projected)
     if env.gikun_enable then
         trimmed = string.gsub(trimmed, env.gikun_delimiter .. ".*$", "")
     end
+    return trimmed
+end
+
+function Top.henkan(input, projected, seg, env, options)
+    local trimmed = trim_reading(projected, env)
     if trimmed == "" then
         return
     end
@@ -140,14 +143,20 @@ function Top.henkan(input, projected, seg, env)
     if katakana or hw_katakana then
         yield(Top.katakana(input, trimmed, seg, hw_katakana, env))
     end
-    -- find the best n sentences matching the complete input
+    local cover_bytes = options and options.full_cover and seg._end - seg.start
+    local function offer_lex(lex)
+        if not cover_bytes or #lex.surface == cover_bytes then
+            yield(lex2cand(seg, lex, env))
+        end
+    end
 
+    -- find the best n sentences matching the complete input
     env.viterbi:analyze(trimmed)
     local iter = env.viterbi:best_n()
     local sentence_size = env.sentence_size
     local sentence = iter()
     while sentence ~= nil and sentence_size > 0 do
-        yield(lex2cand(seg, sentence, env))
+        offer_lex(sentence)
         sentence = iter()
         sentence_size = sentence_size - 1
     end
@@ -162,11 +171,11 @@ function Top.henkan(input, projected, seg, env)
     for phrase in prefix_iter do
         while kanji do
             if phrase.cost > KANJI_CANDIDATE_COST_THRESHOLD_1 then
-                yield(lex2cand(seg, kanji, env))
+                offer_lex(kanji)
                 kanji = kanji_iter()
             elseif phrase.cost > KANJI_CANDIDATE_COST_THRESHOLD_0 then
                 if kanji.surface == trimmed and phrase.surface ~= trimmed then
-                    yield(lex2cand(seg, kanji, env))
+                    offer_lex(kanji)
                     kanji = kanji_iter()
                 else
                     break
@@ -175,10 +184,10 @@ function Top.henkan(input, projected, seg, env)
                 break
             end
         end
-        yield(lex2cand(seg, phrase, env))
+        offer_lex(phrase)
     end
     while kanji do
-        yield(lex2cand(seg, kanji, env))
+        offer_lex(kanji)
         kanji = kanji_iter()
     end
 end
@@ -237,6 +246,15 @@ function Top.kanji(input, seg, env)
                 return lex
             end
         end
+    end
+end
+
+function Top.first_full_cover_kanji(input, seg, env)
+    local reading = trim_reading(env.mapping_projection:apply(input, true), env)
+    local cover_bytes = seg._end - seg.start
+    if reading == "" or #reading ~= cover_bytes then return end
+    for lex in Top.kanji(reading, seg, env) do
+        if #lex.surface == cover_bytes then return lex, lex_entry(lex) end
     end
 end
 

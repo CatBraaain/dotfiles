@@ -19,6 +19,7 @@ lua5.4 tests/rime_ascii_toggle.test.lua lua/kagiroi/rime_ascii_toggle.lua lua/ka
 lua5.4 tests/kagiroi_n_kana_speller.test.lua lua/kagiroi/kagiroi_n_kana_speller.lua "$generated/lua/kagiroi/zenkaku_rules.lua" "$generated/kagiroi_dotfiles_zenkaku.dict.yaml"
 lua5.4 tests/kagiroi_suffix.test.lua lua/kagiroi/kagiroi_n_kana_speller.lua "$generated/lua/kagiroi/zenkaku_rules.lua"
 lua5.4 tests/char_variants.test.lua lua/kagiroi/char_variants.lua
+lua5.4 tests/kagiroi_viterbi.test.lua
 lua5.4 tests/bunsetsu.test.lua lua/kagiroi/bunsetsu.lua
 lua5.4 tests/default_config.test.lua default.custom.yaml
 lua5.4 tests/weasel_config.test.lua weasel.custom.yaml

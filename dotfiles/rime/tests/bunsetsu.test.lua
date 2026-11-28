@@ -9,6 +9,7 @@ local viterbi_module = require("kagiroi/kagiroi_viterbi")
 
 local rime_mocks = require("rime_mocks")
 rime_mocks.install_globals()
+local real_stock = require("kagiroi/kagiroi_translator")
 
 local function new_engine(dictionary, matrix, readings, expand_emoji, boundary, userdict, config)
     local synth_env = synth.new_env(dictionary, userdict, matrix)
@@ -35,8 +36,11 @@ local function new_engine(dictionary, matrix, readings, expand_emoji, boundary, 
                 env.viterbi = viterbi
             end,
             fini = function() end,
-            func = function(input, seg, env)
-                if type(readings[input]) == "function" then return readings[input](seg, env) end
+            first_full_cover_kanji = function(input, seg, env)
+                if env.kanji_xlator then return real_stock.first_full_cover_kanji(input, seg, env) end
+            end,
+            func = function(input, seg, env, options)
+                if type(readings[input]) == "function" then return readings[input](seg, env, options) end
                 for _, offered in ipairs(readings[input] or {}) do
                     local candidate = Candidate("kagiroi", seg.start, seg._end, offered.text, offered.comment or "")
                     candidate.phrase = offered.phrase
@@ -2299,9 +2303,11 @@ do
     }
     local histories = {}
     local translated = {}
+    local full_cover_requests = 0
     local function offer_alternate(reading, text, id)
-        return function(seg)
+        return function(seg, _, options)
             translated[#translated + 1] = reading
+            if options and options.full_cover then full_cover_requests = full_cover_requests + 1 end
             local candidate = Candidate("kagiroi", seg.start, seg._end, text, "")
             candidate.phrase = { text = text .. "|" .. id .. " " .. id, custom_code = reading .. " " }
             yield(candidate)
@@ -2348,6 +2354,7 @@ do
     bunsetsu.render(context)
     check(table.concat(translated, "/") == "あ/い" and right.candidates[1].text == "伊",
         "the second clause generates alternates only when its list opens")
+    check(full_cover_requests == 2, "both clause list collections request only full-cover stock candidates")
 end
 
 print("== 55. first discovery uses the neutral limit only for a multi-clause list")
@@ -2379,6 +2386,249 @@ do
                 "the unscored neighbor makes the active context neutral without opening its list")
         end
     end
+end
+
+local function configure_kanji_stock(env, kanji, lookups)
+    env.mapping_projection = { apply = function(_, input) return input end }
+    env.sentence_size = 2
+    env.kanji_xlator = function()
+        return { query = function(_, reading)
+            if lookups then lookups[#lookups + 1] = reading end
+            return { iter = function()
+                return coroutine.wrap(function()
+                    for _, candidate in ipairs(kanji[reading] or {}) do yield(candidate) end
+                end)
+            end }
+        end }
+    end
+end
+
+print("== 56. resize probes basic candidates only for changed fallback clauses")
+do
+    local dictionary = {
+        { surface = "あい", candidate = "愛", left_id = 1, right_id = 1, cost = 10 },
+        { surface = "あ", candidate = "亜", left_id = 1, right_id = 1, cost = 20 },
+        { surface = "う", candidate = "宇", left_id = 1, right_id = 1, cost = 10 },
+    }
+    local translated = {}
+    local function offer(reading, text, id)
+        return function(seg)
+            translated[#translated + 1] = reading
+            local candidate = Candidate("kagiroi", seg.start, seg._end, text, "")
+            candidate.phrase = { text = text .. "|" .. id .. " " .. id, custom_code = reading .. " " }
+            yield(candidate)
+        end
+    end
+    local readings = { ["あ"] = offer("あ", "亜", 1), ["い"] = offer("い", "伊", 1920),
+        ["う"] = offer("う", "宇", 1) }
+    local histories = {}
+    local bunsetsu, context = new_engine(dictionary, pos_matrix({ 1, 1920 }), readings, false,
+        function() return true end, histories)
+    local kanji_lookups = {}
+    configure_kanji_stock(context.translator_env, { ["い"] = { { text = "伊", preedit = "い" } } }, kanji_lookups)
+    context:set_option("_kagiroi_hide_candidates", true)
+    local state = bunsetsu.start(context, "うあい")
+    local fixed = state.clauses[1]
+    check(bunsetsu.display(context) == "宇愛" and #translated == 0 and #kanji_lookups == 0,
+        "first Space does not probe alternatives")
+    bunsetsu.move(context, 1)
+    bunsetsu.resize(context, -1)
+    check(bunsetsu.display(context) == "宇亜伊", "a changed clause prefers its basic candidate to raw kana")
+    check(#translated == 0 and table.concat(kanji_lookups, "/") == "い" and state.clauses[1] == fixed
+        and #state.clauses[3].candidates == 1 and not context:has_menu(),
+        "resize queries only single-kanji candidates for the changed fallback clause and leaves the list closed")
+    bunsetsu.move(context, 1)
+    context:set_option("_kagiroi_hide_candidates", false)
+    bunsetsu.render(context)
+    local first = state.clauses[3].candidates[1]
+    check(first.text == "伊" and first.entry and first.entry.text == "伊|1920 1920",
+        "opening pins the basic candidate with its dictionary identity")
+    context:set_option("_kagiroi_hide_candidates", true)
+    bunsetsu.render(context)
+    record_learning(bunsetsu, context, histories)
+    check(history_count(histories, "伊|1851 1851\tp2:c") == 1,
+        "confirming with the list closed learns the basic candidate without inventing a route")
+end
+
+print("== 57. a filter refresh inserts new candidates between surviving neighbors")
+do
+    local readings = { ["あ"] = { { text = "先" }, { text = "朱" }, { text = "後" } } }
+    local bunsetsu, context
+    bunsetsu, context = new_engine({}, pos_matrix({}), readings, function(candidate)
+        if context:get_option("emoji") then
+            if candidate.text == "先" then yield(ShadowCandidate(candidate, "simplified", "✨", "")) end
+            if candidate.text == "朱" then yield(ShadowCandidate(candidate, "simplified", "🔴", "")) end
+        end
+    end, nil, {}, collection_config())
+    local state = bunsetsu.start(context, "あ")
+    local clause = state.clauses[1]
+    bunsetsu.select(context, 3)
+    local selected = clause.candidates[clause.selected]
+    check(clause_texts(clause) == "あ/先/朱/後" and selected.text == "後", "the initial list pins the raw reading")
+    context:set_option("emoji", true)
+    check(clause_texts(clause) == "あ/先/✨/朱/🔴/後", "new candidates follow their filter positions")
+    check(clause.candidates[clause.selected] == selected and clause.selected == 6 and bunsetsu.display(context) == "後",
+        "inserting candidates retains both the selected object and the displayed text")
+    bunsetsu.select(context, -1)
+    check(bunsetsu.display(context) == "🔴", "an inserted emoji is selectable")
+    context:set_option("emoji", false)
+    check(clause_texts(clause) == "あ/先/朱/後" and bunsetsu.display(context) == "朱",
+        "removing a selected emoji preserves the old order and selects its surviving source")
+    context:set_option("_kagiroi_hide_candidates", true)
+    bunsetsu.render(context)
+    context:set_option("_kagiroi_hide_candidates", false)
+    bunsetsu.render(context)
+    check(clause_texts(clause) == "朱/先/後", "reopening pins a candidate whose original filter position was later")
+    context:set_option("emoji", true)
+    check(clause_texts(clause) == "朱/先/✨/🔴/後" and bunsetsu.display(context) == "朱",
+        "with conflicting anchors, the pinned head stays first and new candidates keep their relative order")
+end
+
+print("== 58. the clause list never constructs partial stock candidates")
+do
+    package.loaded["kagiroi/kagiroi_translator"] = nil
+    package.preload["kagiroi/kagiroi_translator"] = nil
+    local stock = require("kagiroi/kagiroi_translator")
+    local reading = "あい"
+    local function lex(surface, text, cost)
+        return { surface = surface, candidate = text, cost = cost, left_id = 1, right_id = 1 }
+    end
+    local function iter(values)
+        local index = 0
+        return function()
+            index = index + 1
+            return values[index]
+        end
+    end
+    local built, phrase = {}, Phrase
+    local function collect(options)
+        built = {}
+        local engine = { context = { get_option = function() return false end } }
+        local env = {
+            engine = engine, tag = "kagiroi", sentence_size = 1,
+            mem = { finish_session = function() end },
+            mapping_projection = { apply = function(_, input) return input end },
+            viterbi = {
+                analyze = function() end,
+                best_n = function() return iter({ lex(reading, "愛", 5) }) end,
+                best_n_prefix = function()
+                    return iter({ lex("あ", "亜", 10001), lex(reading, "藍", 10002),
+                        lex("あ", "阿", 245547), lex(reading, "哀", 245548) })
+                end,
+            },
+            kanji_xlator = function()
+                return { query = function()
+                    return { iter = function()
+                        return iter({ { text = "間", preedit = reading }, { text = "亜字", preedit = "あ" },
+                            { text = "間二", preedit = reading } })
+                    end }
+                end }
+            end,
+        }
+        local yielded = {}
+        for candidate in coroutine.wrap(function() stock.func(reading, Segment(5, 5 + #reading), env, options) end) do
+            yielded[#yielded + 1] = candidate.text
+        end
+        return table.concat(yielded, "/"), table.concat(built, "/")
+    end
+    Phrase = function(mem, tag, start, finish, entry)
+        built[#built + 1] = entry.text:match("^[^|]+")
+        return phrase(mem, tag, start, finish, entry)
+    end
+    local all = collect()
+    local full, constructed = collect({ full_cover = true })
+    Phrase = phrase
+    check(all == "愛/間/亜/藍/亜字/間二/阿/哀", "ordinary stock conversion still offers partial candidates")
+    check(full == "愛/間/藍/間二/哀", "full-cover stock output preserves the order imposed by partial paths")
+    check(constructed == "愛/間/藍/間二/哀", "discarded partial paths and kanji are not materialized as Rime candidates")
+end
+
+print("== 59. resize distinguishes single-kanji sources from stock candidates with matching IDs or text")
+do
+    local function stock_for(reading)
+        return function(seg, env, options) return real_stock.func(reading, seg, env, options) end
+    end
+    for _, case in ipairs({
+        { name = "dummy", ordinary_id = 1, display = "あい" },
+        { name = "same ID", ordinary_id = 1920, kanji = "合", display = "合" },
+        { name = "same text", ordinary_id = 1, kanji = "愛", display = "愛" },
+    }) do
+        local dictionary = {
+            { surface = "あいう", candidate = "愛宇", left_id = 1, right_id = 1, cost = 10 },
+            { surface = "あい", candidate = "愛", left_id = case.ordinary_id, right_id = case.ordinary_id, cost = 50000 },
+            { surface = "あ", candidate = "あ", left_id = 1, right_id = 1, cost = 100 },
+            { surface = "う", candidate = "宇", left_id = 1, right_id = 1, cost = 100 },
+        }
+        local kanji = case.kanji and {
+            { text = "阿", preedit = "あ" }, { text = case.kanji, preedit = "あい" },
+        }
+        local histories = {}
+        local bunsetsu, context = new_engine(dictionary, pos_matrix({ 1, 1920 }),
+            { ["あい"] = stock_for("あい"), ["う"] = stock_for("う") }, false,
+            function() return true end, histories)
+        configure_kanji_stock(context.translator_env, { ["あい"] = kanji })
+        context:set_option("_kagiroi_hide_candidates", true)
+        local state = bunsetsu.start(context, "あいう")
+        bunsetsu.resize(context, -1)
+        local left = state.clauses[1]
+        local first = left.candidates[1]
+        local expected_entry = case.kanji and case.kanji .. "|1920 1920"
+        check(bunsetsu.display(context) == case.display .. "宇" and (first.entry and first.entry.text) == expected_entry,
+            case.name .. ": only a full-cover single-kanji entry can replace the raw fallback")
+        context:set_option("_kagiroi_hide_candidates", false)
+        bunsetsu.render(context)
+        local matches = 0
+        for _, candidate in ipairs(left.candidates) do
+            if candidate.text == case.display then matches = matches + 1 end
+        end
+        check(left.candidates[1] == first and matches == 1 and not clause_texts(left):find("阿", 1, true),
+            case.name .. ": opening the list pins the selection, deduplicates text and excludes partial kanji")
+        context:set_option("_kagiroi_hide_candidates", true)
+        bunsetsu.render(context)
+        record_learning(bunsetsu, context, histories)
+        local phrase_count = history_count(histories, case.display .. "|1851 1851\tp2:c")
+        local sentence_count = history_count(histories, case.display .. "宇|1851 1851\tp2:s")
+        local expected_count = case.kanji and 1 or 0
+        check(phrase_count == expected_count and sentence_count == expected_count
+            and history_count(histories, "あいう|1851 1851\tb1 2,1") == 1,
+            case.name .. ": only genuine kanji is learned, while the resized boundary is always saved")
+    end
+end
+
+print("== 60. resize preserves the connection of a raw fallback without a single-kanji candidate")
+do
+    local mock_segment = Segment
+    Segment = function(first, last)
+        local segment = mock_segment(first, last)
+        function segment:has_tag(tag)
+            if not self.tags then return true end
+            for _, configured_tag in ipairs(self.tags) do
+                if configured_tag == tag then return true end
+            end
+            return false
+        end
+        return segment
+    end
+    local dictionary = {
+        { surface = "1", candidate = "1", left_id = 2042, right_id = 2042, cost = 2 },
+        { surface = "あ", candidate = "亜", left_id = 1, right_id = 1, cost = 10 },
+        { surface = "あ", candidate = "阿", left_id = 2, right_id = 2, cost = 20 },
+        { surface = "あ", candidate = "安", left_id = 3, right_id = 3, cost = 30 },
+    }
+    local matrix = pos_matrix({ 1, 2, 3, 2042 }, { ["2042 2"] = 4000 })
+    local bunsetsu, context = pos_engine(dictionary, matrix, {}, function() return true end)
+    context:set_option("_kagiroi_hide_candidates", true)
+    local state = bunsetsu.start(context, "a1あ")
+    check(#state.clauses == 3 and bunsetsu.display(context) == "a1亜", "initial conversion separates a, 1 and あ")
+    bunsetsu.resize(context, 1)
+    check(state.clauses[1].reading == "a1" and bunsetsu.display(context) == "a1亜",
+        "extending the boundary keeps the unchanged raw form")
+    bunsetsu.move(context, 1)
+    context:set_option("_kagiroi_hide_candidates", false)
+    bunsetsu.render(context)
+    check(clause_texts(state.clauses[2]) == "亜/安/阿",
+        "the next clause still ranks its candidates by their connection to 1")
+    Segment = mock_segment
 end
 
 print(string.format("bunsetsu: %d checks, %d failures", checks, failures))

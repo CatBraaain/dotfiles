@@ -416,7 +416,7 @@ Windows の Weasel では入力状態の通知とトレイアイコンを表示�
 | `conditionals` の受理面 | 空配列、文字条件と `$convert` の併記で buildが成功する |
 | `keys` の入力エラーと完全性 | 欠落キー・不明キー・空の値で buildが異常終了し、完全な `keys` は全キーを `zenkaku_text.lua` へ出力する |
 
-`tests/rime/run.sh` の headless harness は、behavior snapshot の比較に加えて処理時間を計測し、`tests/rime/snapshots/_timings.txt` に記録する。snapshot が一致しても、次の表のどれかに当てはまる実行は検証の失敗とする。
+`tests/rime/run.sh` の headless harness は、behavior snapshot の比較に加えて処理時間を計測する。通常検証では `tests/rime/snapshots/_timings.txt` に、全現行シナリオの `名前 所要ミリ秒 最大打鍵マイクロ秒 p95打鍵マイクロ秒` と、`_deploy 所要ミリ秒` がそれぞれ1行必要になる。ファイルや行の欠落、重複、旧形式、不正値など、基準がこの形式に合わない場合は検証に失敗する。基準が揃い、snapshot が一致しても、次のいずれかに当てはまる実行は検証の失敗とする。
 
 | 計測 | 失敗の条件 |
 | --- | --- |

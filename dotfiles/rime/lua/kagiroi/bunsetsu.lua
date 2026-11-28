@@ -1685,26 +1685,31 @@ local function closed_clause(reading, choice)
     return { reading = reading, candidates = { choice }, selected = 1 }
 end
 
-local function populate_candidates(clause, env, context, route_patterns, starting)
-    local reading = clause.reading
+local function clause_lookup_segment(reading, env)
     local seg = Segment(0, #reading)
     -- The kagiroi_kanji script_translator only queries segments carrying the kagiroi tag (librime script_translator.cc)
     seg.tags = Set({ env.tag, "kagiroi" })
+    return seg
+end
+
+local function populate_candidates(clause, env, context, route_patterns, starting)
+    local reading = clause.reading
+    local seg = clause_lookup_segment(reading, env)
     local candidates, seen = {}, {}
     env.viterbi:analyze(reading)
     local has_dictionary_path = env.viterbi:best_n()() ~= nil
     local katakana = env.hira2kata_opencc():convert(reading)
-    local function collect(translator)
-        local iter = coroutine.wrap(function() translator(reading, seg, env) end)
+    local function collect(translator, options)
+        local iter = coroutine.wrap(function() translator(reading, seg, env, options) end)
         for candidate in iter do
-            if candidate._end == #reading and not seen[candidate.text] then
+            local text = candidate.text
+            if candidate._end == #reading and not seen[text] then
                 local phrase = candidate:get_genuine():to_phrase()
-                local dummy = not has_dictionary_path and phrase
-                    and (candidate.text == reading or candidate.text == katakana)
+                local dummy = not has_dictionary_path and phrase and (text == reading or text == katakana)
                 if not dummy then
-                    seen[candidate.text] = true
+                    seen[text] = true
                     candidates[#candidates + 1] = {
-                        text = candidate.text,
+                        text = text,
                         comment = candidate.comment,
                         entry = phrase and DictEntry(phrase.entry),
                     }
@@ -1712,7 +1717,7 @@ local function populate_candidates(clause, env, context, route_patterns, startin
             end
         end
     end
-    collect(stock.func)
+    collect(stock.func, { full_cover = true })
     collect(variants.func)
     local selected = clause.candidates[clause.selected]
     if selected.entry and not seen[selected.text] then
@@ -1992,23 +1997,58 @@ local function open_list(context, state, env)
     state.list_clause = clause
 end
 
+local function merge_filter_order(previous, filtered)
+    local available, survivors, positions = {}, {}, {}
+    for _, choice in ipairs(filtered) do available[choice.text] = true end
+    for index, choice in ipairs(previous) do
+        if available[choice.text] or (index == 1 and not choice.filter_source_text) then
+            survivors[#survivors + 1] = choice
+            positions[choice.text] = #survivors
+        end
+    end
+
+    local next_anchors, next_anchor = {}, nil
+    for index = #filtered, 1, -1 do
+        next_anchor = positions[filtered[index].text] or next_anchor
+        next_anchors[index] = next_anchor
+    end
+
+    local additions, previous_anchor = {}, nil
+    local pinned = survivors[1] ~= nil and survivors[1] == previous[1]
+    local gap = pinned and 1 or 0
+    for index, choice in ipairs(filtered) do
+        local position = positions[choice.text]
+        if position then
+            previous_anchor = position
+        else
+            local following = next_anchors[index]
+            local in_anchor_order = following and (not previous_anchor or previous_anchor < following)
+            local after = in_anchor_order and following - 1 or previous_anchor or #survivors
+            gap = math.max(gap, after)
+            local choices = additions[gap] or {}
+            choices[#choices + 1] = choice
+            additions[gap] = choices
+        end
+    end
+
+    local merged = additions[0] or {}
+    for index, choice in ipairs(survivors) do
+        merged[#merged + 1] = choice
+        local added = additions[index]
+        if added then
+            for _, new_choice in ipairs(added) do merged[#merged + 1] = new_choice end
+        end
+    end
+    return merged
+end
+
 function Top.refresh_filters(context)
     local state = Top.state(context)
     local clause = state.list_clause
     local previous = clause.candidates
     local selected = previous[clause.selected]
     collect_candidates(context, state, session(context), state.active)
-    local choices, candidates = {}, {}
-    for _, choice in ipairs(clause.candidates) do choices[choice.text] = true end
-    for index, choice in ipairs(previous) do
-        if choices[choice.text] or (index == 1 and not choice.filter_source_text) then
-            candidates[#candidates + 1] = choice
-            choices[choice.text] = nil
-        end
-    end
-    for _, choice in ipairs(clause.candidates) do
-        if choices[choice.text] then candidates[#candidates + 1] = choice end
-    end
+    local candidates = merge_filter_order(previous, clause.candidates)
     local selected_index, source_index
     for index, choice in ipairs(candidates) do
         if choice == selected then selected_index = index end
@@ -2152,6 +2192,19 @@ local function add_changed_routes(starting, reading, offset, env)
     end
 end
 
+local function select_single_kanji_fallback(clause, env)
+    local reading = clause.reading
+    local seg = clause_lookup_segment(reading, env)
+    local kanji, entry = stock.first_full_cover_kanji(reading, seg, env)
+    if not kanji then return end
+    clause.candidates[1] = {
+        text = kanji.candidate,
+        entry = entry,
+        left_id = kanji.left_id,
+        right_id = kanji.right_id,
+    }
+end
+
 local function select_resized_clauses(context, state, env, first, last)
     if not viterbi_supports_context(env) then return end
     if first == 1 and last == 1 and #state.clauses == 1 then
@@ -2175,8 +2228,7 @@ local function select_resized_clauses(context, state, env, first, last)
         ends[index] = offset
     end
     attach_histories(starting, env)
-    local path = best_path(starting, length, env, { at_start = true, at_end = true })
-    if not path then return end
+    local path = best_path(starting, length, env, { at_start = true, at_end = true }) or {}
     local position = 1
     for index, ending in ipairs(ends) do
         local words = {}
@@ -2188,6 +2240,11 @@ local function select_resized_clauses(context, state, env, first, last)
             local clause = state.clauses[index]
             clause.candidates[1] = path_choice(clause.reading, words)
         end
+    end
+    for index = first, last do
+        local clause = state.clauses[index]
+        local choice = clause.candidates[1]
+        if not choice.entry and choice.text == clause.reading then select_single_kanji_fallback(clause, env) end
     end
 end
 

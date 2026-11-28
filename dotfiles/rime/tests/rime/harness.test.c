@@ -2,6 +2,128 @@
 #include "harness.c"
 #undef main
 #include <assert.h>
+#include <unistd.h>
+
+static void test_targeted_timing_update(const char* path) {
+    const struct ScenarioTiming timings[] = {
+        {.name = "first", .ms = 9, .max_event_us = 200, .p95_event_us = 20},
+        {.name = "second"},
+    };
+    g_snapshot_update_target = "first";
+    g_deploy_ms = 6;
+    char long_row[16600];
+    int length = snprintf(long_row, sizeof(long_row), "second%*s4 300 100\r\n", 16500, "");
+    assert(length > 16384 && (size_t)length < sizeof(long_row));
+    FILE* file = fopen(path, "wb");
+    assert(file);
+    assert(fprintf(file, "first 1 2 1\n%s_deploy 5", long_row) > 0);
+    assert(fclose(file) == 0);
+
+    struct BaselineTiming baseline[3];
+    assert(read_timing_baseline(path, timings, 2, baseline));
+    struct TimingLines original = {0};
+    assert(read_timing_lines(path, &original) == kTimingReadOk);
+    update_timing_baseline(path, &original, timings, 2);
+    free_string_array(original.rows, original.count);
+
+    struct TimingLines updated = {0};
+    assert(read_timing_lines(path, &updated) == kTimingReadOk);
+    assert(updated.count == 3);
+    assert(strcmp(updated.rows[0], "first 9 200 20\n") == 0);
+    assert(strcmp(updated.rows[1], long_row) == 0);
+    assert(strcmp(updated.rows[2], "_deploy 5") == 0);
+    free_string_array(updated.rows, updated.count);
+    assert(read_timing_baseline(path, timings, 2, baseline));
+
+    file = fopen(path, "wb");
+    assert(file);
+    assert(fputs("second 4", file) >= 0);
+    assert(fclose(file) == 0);
+    assert(read_timing_lines(path, &original) == kTimingReadOk);
+    update_timing_baseline(path, &original, timings, 2);
+    free_string_array(original.rows, original.count);
+    assert(read_timing_lines(path, &updated) == kTimingReadOk);
+    assert(updated.count == 3);
+    assert(strcmp(updated.rows[0], "second 4\n") == 0);
+    assert(strcmp(updated.rows[1], "first 9 200 20\n") == 0);
+    assert(strcmp(updated.rows[2], "_deploy 6\n") == 0);
+    free_string_array(updated.rows, updated.count);
+
+    assert(remove(path) == 0);
+    struct TimingLines missing = {0};
+    assert(read_timing_lines(path, &missing) == kTimingReadMissing);
+    update_timing_baseline(path, &missing, timings, 2);
+    assert(read_timing_lines(path, &updated) == kTimingReadOk);
+    assert(updated.count == 2);
+    assert(strcmp(updated.rows[0], "first 9 200 20\n") == 0);
+    assert(strcmp(updated.rows[1], "_deploy 6\n") == 0);
+    free_string_array(updated.rows, updated.count);
+    assert(g_failures == 0);
+    g_snapshot_update_target = "";
+    g_deploy_ms = 0;
+}
+
+static void test_timing_baseline_file(void) {
+    const struct ScenarioTiming timings[] = {{.name = "first"}, {.name = "second"}};
+    struct BaselineTiming baseline[3];
+    const char* temp_dir = getenv("TMPDIR");
+    char* path = snapshot_path(temp_dir && *temp_dir ? temp_dir : "/tmp",
+                               "rime-timing-baseline", ".XXXXXX");
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    FILE* fixture = fdopen(fd, "w");
+    assert(fixture);
+    assert(fputs("second 4 300 100\r\n_deploy 5\nfirst 1 2 1", fixture) >= 0);
+    assert(fclose(fixture) == 0);
+    assert(read_timing_baseline(path, timings, 2, baseline));
+    assert(baseline[0].wall_ms == 1);
+    assert(baseline[1].max_event_us == 300);
+    assert(baseline[2].wall_ms == 5);
+
+    FILE* diagnostics = tmpfile();
+    assert(diagnostics);
+    int original_stderr = dup(STDERR_FILENO);
+    assert(original_stderr >= 0);
+    assert(dup2(fileno(diagnostics), STDERR_FILENO) == STDERR_FILENO);
+
+    static const char* invalid[] = {
+        "first 1 2 1\n_deploy 5\n",
+        "first 1 2 1\nsecond 4 300 100\n",
+        "first 1 2 1\nfirst 1 2 1\nsecond 4 300 100\n_deploy 5\n",
+        "first 1 2 1\nsecond 4 300 100\n_deploy 5\n_deploy 5\n",
+        "first 1 2 1\nsecond 4 300 100\n_deploy 5\nstale 1 2 1\n",
+        "first 1\nsecond 4 300 100\n_deploy 5\n",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        fixture = fopen(path, "w");
+        assert(fixture);
+        assert(fputs(invalid[i], fixture) >= 0);
+        assert(fclose(fixture) == 0);
+        if (read_timing_baseline(path, timings, 2, baseline)) {
+            printf("Unexpectedly accepted timing baseline:\n%s", invalid[i]);
+            assert(0);
+        }
+    }
+    static const char binary_fixture[] = "first 1 2 1\nsecond 4 300 100\0junk\n_deploy 5\n";
+    fixture = fopen(path, "wb");
+    assert(fixture);
+    size_t binary_length = sizeof(binary_fixture) - 1;
+    assert(fwrite(binary_fixture, 1, binary_length, fixture) == binary_length);
+    assert(fclose(fixture) == 0);
+    assert(!read_timing_baseline(path, timings, 2, baseline));
+    struct TimingLines original = {0};
+    assert(read_timing_lines(path, &original) == kTimingReadError);
+    assert(remove(path) == 0);
+    assert(!read_timing_baseline(path, timings, 2, baseline));
+    test_targeted_timing_update(path);
+    assert(remove(path) == 0);
+    free(path);
+
+    assert(fflush(stderr) == 0);
+    assert(dup2(original_stderr, STDERR_FILENO) == STDERR_FILENO);
+    assert(close(original_stderr) == 0);
+    assert(fclose(diagnostics) == 0);
+}
 
 int main(void) {
     char display[256];
@@ -115,17 +237,24 @@ int main(void) {
     assert(parse_timing_row("scenario 123 4500 700", &timing_row));
     assert(strcmp(timing_row.name, "scenario") == 0);
     assert(timing_row.wall_ms == 123);
-    assert(timing_row.has_events);
     assert(timing_row.max_event_us == 4500 && timing_row.p95_event_us == 700);
-    assert(parse_timing_row("scenario 123", &timing_row));
-    assert(!timing_row.has_events);
+    assert(parse_timing_row("no_events 0 0 0", &timing_row));
     assert(parse_timing_row("_deploy 42000", &timing_row));
     assert(strcmp(timing_row.name, "_deploy") == 0 && timing_row.wall_ms == 42000);
+    assert(!parse_timing_row("scenario 123", &timing_row));
+    assert(!parse_timing_row("_deploy 1 2 1", &timing_row));
     assert(!parse_timing_row("scenario", &timing_row));
     assert(!parse_timing_row("", &timing_row));
     assert(!parse_timing_row("scenario 100 200", &timing_row));
-    assert(!parse_timing_row("scenario 100 200 300 junk", &timing_row));
+    assert(!parse_timing_row("scenario 100 200 100 junk", &timing_row));
+    assert(!parse_timing_row("scenario -1 2 1", &timing_row));
+    assert(!parse_timing_row("scenario 1 -2 1", &timing_row));
+    assert(!parse_timing_row("scenario 1 2 -1", &timing_row));
+    assert(!parse_timing_row("scenario 1 2 3", &timing_row));
+    assert(!parse_timing_row("_deploy NaN", &timing_row));
+    assert(!parse_timing_row("_deploy 9999999999999999999999999999", &timing_row));
+    test_timing_baseline_file();
 
-    puts("snapshot format tests passed");
+    puts("snapshot and timing format tests passed");
     return 0;
 }

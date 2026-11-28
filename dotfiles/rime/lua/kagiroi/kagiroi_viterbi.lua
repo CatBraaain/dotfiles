@@ -104,18 +104,19 @@ end
 -- @return float
 function Module:_get_matrix_cost(right_id, left_id)
     local cache = self.matrix_cache
-    local cache_set = cache:get(right_id)
-    if cache_set then
-        local cached_cost = cache_set[left_id]
-        if cached_cost then
-            return cached_cost
-        end
-    else
-        cache_set = {}
+    local row = cache:get(right_id)
+    if row then
+        local cached_cost = row[left_id]
+        if cached_cost then return cached_cost end
     end
     local cost = self.query_matrix(right_id, left_id)
-    cache_set[left_id] = cost
-    cache:set(right_id, cache_set)
+    local pair_count = row and row.pair_count or 0
+    if pair_count < self.matrix_cache_pair_limit then
+        row = row or {}
+        row[left_id] = cost
+        row.pair_count = pair_count + 1
+        cache:set(right_id, row, row.pair_count)
+    end
     return cost
 end
 
@@ -702,7 +703,7 @@ function Module:clear()
         self.lookup_cache = lru.new(self.lookup_cache_size)
     end
     if self.matrix_cache_size > 0 then
-        self.matrix_cache = lru.new(self.matrix_cache_size)
+        self.matrix_cache = lru.new(self.matrix_cache_size, self.matrix_cache_pair_limit)
     end
 end
 
@@ -720,6 +721,7 @@ function Module.new(env)
         eos = nil,
         matrix_cache = nil,
         matrix_cache_size = 50000,
+        matrix_cache_pair_limit = 65536,
         surface = "",
         surface_len = 0,
         query_userdict = function(input)

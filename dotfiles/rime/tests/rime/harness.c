@@ -5366,15 +5366,25 @@ static void event_stats(const long* values, size_t count, long* max_us, long* p9
     free(sorted);
 }
 
+static const char kDeployTimingName[] = "_deploy";
+
 struct BaselineTiming {
     char name[128];
     long wall_ms;
     long max_event_us;
     long p95_event_us;
-    int has_events;
 };
 
-/* Parses `name wall_ms [max_event_us p95_event_us]`; returns 0 on a bad row. */
+static const char* parse_timing_value(const char* cursor, long* time) {
+    cursor += strspn(cursor, " ");
+    if (!isdigit((unsigned char)*cursor)) return NULL;
+    char* end;
+    errno = 0;
+    *time = strtol(cursor, &end, 10);
+    if (errno == ERANGE || (*end != '\0' && *end != ' ')) return NULL;
+    return end;
+}
+
 static int parse_timing_row(const char* line, struct BaselineTiming* row) {
     memset(row, 0, sizeof(*row));
     const char* space = strchr(line, ' ');
@@ -5382,21 +5392,175 @@ static int parse_timing_row(const char* line, struct BaselineTiming* row) {
     size_t name_length = (size_t)(space - line);
     if (name_length == 0 || name_length >= sizeof(row->name)) return 0;
     memcpy(row->name, line, name_length);
-    row->name[name_length] = '\0';
-    char* end = NULL;
-    row->wall_ms = strtol(space + 1, &end, 10);
-    if (end == space + 1 || (*end != '\0' && *end != ' ')) return 0;
-    const char* cursor = end;
-    if (*cursor == '\0') return 1;
-    while (*cursor == ' ') ++cursor;
-    row->max_event_us = strtol(cursor, &end, 10);
-    if (end == cursor || *end != ' ') return 0;
-    cursor = end;
-    while (*cursor == ' ') ++cursor;
-    row->p95_event_us = strtol(cursor, &end, 10);
-    if (end == cursor || *end != '\0') return 0;
-    row->has_events = 1;
-    return 1;
+
+    const char* cursor = parse_timing_value(space, &row->wall_ms);
+    if (!cursor) return 0;
+    if (strcmp(row->name, kDeployTimingName) == 0) return *cursor == '\0';
+    if (*cursor != ' ') return 0;
+    cursor = parse_timing_value(cursor, &row->max_event_us);
+    if (!cursor || *cursor != ' ') return 0;
+    cursor = parse_timing_value(cursor, &row->p95_event_us);
+    return cursor && *cursor == '\0' && row->p95_event_us <= row->max_event_us;
+}
+
+struct TimingLines {
+    char** rows;
+    size_t count;
+};
+
+enum TimingReadStatus {
+    kTimingReadOk,
+    kTimingReadMissing,
+    kTimingReadError,
+};
+
+static void free_string_array(char** lines, size_t count) {
+    for (size_t i = 0; i < count; ++i) free(lines[i]);
+    free(lines);
+}
+
+static enum TimingReadStatus read_timing_lines(const char* path, struct TimingLines* timings) {
+    FILE* file = fopen(path, "rb");
+    if (!file) {
+        if (errno == ENOENT) return kTimingReadMissing;
+        fprintf(stderr, "FAIL: cannot read timing baseline %s: %s\n", path, strerror(errno));
+        return kTimingReadError;
+    }
+
+    struct TimingLines lines = {0};
+    size_t rows_capacity = 0;
+    char* line = NULL;
+    size_t line_capacity = 0;
+    ssize_t length;
+    enum TimingReadStatus status = kTimingReadOk;
+    while ((length = getline(&line, &line_capacity, file)) >= 0) {
+        if (memchr(line, '\0', length)) {
+            fprintf(stderr, "FAIL: %s:%zu: invalid timing row (embedded NUL)\n",
+                    path, lines.count + 1);
+            status = kTimingReadError;
+            break;
+        }
+        if (lines.count == rows_capacity) {
+            rows_capacity = rows_capacity ? rows_capacity * 2 : 128;
+            char** rows = realloc(lines.rows, rows_capacity * sizeof(*rows));
+            if (!rows) {
+                fprintf(stderr, "FAIL: out of memory reading timing baseline %s\n", path);
+                status = kTimingReadError;
+                break;
+            }
+            lines.rows = rows;
+        }
+        lines.rows[lines.count++] = line;
+        line = NULL;
+        line_capacity = 0;
+    }
+    int read_failed = ferror(file) || !feof(file);
+    if (fclose(file) != 0) read_failed = 1;
+    if (status == kTimingReadOk && read_failed) {
+        fprintf(stderr, "FAIL: cannot read timing baseline %s\n", path);
+        status = kTimingReadError;
+    }
+    free(line);
+    if (status == kTimingReadError) {
+        free_string_array(lines.rows, lines.count);
+        return status;
+    }
+    *timings = lines;
+    return kTimingReadOk;
+}
+
+static int validate_timing_baseline(const char* path, const struct TimingLines* lines,
+                                    const struct ScenarioTiming* timings, size_t test_count,
+                                    struct BaselineTiming* baseline) {
+    memset(baseline, 0, (test_count + 1) * sizeof(*baseline));
+    for (size_t i = 0; i < lines->count; ++i) {
+        char* line = lines->rows[i];
+        size_t length = strlen(line);
+        while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r'))
+            line[--length] = '\0';
+        struct BaselineTiming row;
+        if (!parse_timing_row(line, &row)) {
+            fprintf(stderr, "FAIL: %s:%zu: invalid timing row\n", path, i + 1);
+            return 0;
+        }
+
+        size_t slot = test_count;
+        if (strcmp(row.name, kDeployTimingName) != 0) {
+            for (slot = 0; slot < test_count; ++slot) {
+                if (strcmp(row.name, timings[slot].name) == 0) break;
+            }
+            if (slot == test_count) {
+                fprintf(stderr, "FAIL: %s:%zu: unknown timing row for %s\n",
+                        path, i + 1, row.name);
+                return 0;
+            }
+        }
+        if (baseline[slot].name[0]) {
+            fprintf(stderr, "FAIL: %s:%zu: duplicate timing row for %s\n",
+                    path, i + 1, row.name);
+            return 0;
+        }
+        baseline[slot] = row;
+    }
+
+    int is_valid = 1;
+    for (size_t i = 0; i <= test_count; ++i) {
+        if (baseline[i].name[0]) continue;
+        const char* name = i < test_count ? timings[i].name : kDeployTimingName;
+        fprintf(stderr, "FAIL: %s: missing timing row for %s\n", path, name);
+        is_valid = 0;
+    }
+    return is_valid;
+}
+
+static int read_timing_baseline(const char* path, const struct ScenarioTiming* timings,
+                                size_t test_count, struct BaselineTiming* baseline) {
+    struct TimingLines lines = {0};
+    enum TimingReadStatus status = read_timing_lines(path, &lines);
+    if (status == kTimingReadMissing)
+        fprintf(stderr, "FAIL: cannot read timing baseline %s: %s\n", path, strerror(ENOENT));
+    if (status != kTimingReadOk) return 0;
+
+    int is_valid = validate_timing_baseline(path, &lines, timings, test_count, baseline);
+    free_string_array(lines.rows, lines.count);
+    return is_valid;
+}
+
+static void compare_timing_baseline(const struct ScenarioTiming* timings, size_t test_count,
+                                    const struct BaselineTiming* baseline) {
+    long deploy_baseline_ms = baseline[test_count].wall_ms;
+    if (deploy_baseline_ms >= kDeployNoiseFloorMs &&
+        g_deploy_ms > deploy_baseline_ms * kDeployRegressionFactor) {
+        ++g_failures;
+        fprintf(stderr, "PERF: deployment took %ldms (baseline %ldms, threshold %.0fms)\n",
+                g_deploy_ms, deploy_baseline_ms, deploy_baseline_ms * kDeployRegressionFactor);
+    }
+    for (size_t i = 0; i < test_count; ++i) {
+        const struct ScenarioTiming* timing = &timings[i];
+        const struct BaselineTiming* row = &baseline[i];
+        if (row->wall_ms >= kPerfNoiseFloorMs &&
+            timing->ms > row->wall_ms * kPerfRegressionFactor) {
+            ++g_failures;
+            fprintf(stderr, "PERF: %s took %ldms (baseline %ldms, threshold %.0fms)\n",
+                    timing->name, timing->ms, row->wall_ms,
+                    row->wall_ms * kPerfRegressionFactor);
+        }
+        if (timing->events >= kEventP95MinEvents &&
+            row->p95_event_us >= kEventP95FloorUs &&
+            timing->p95_event_us > row->p95_event_us * kEventP95Factor) {
+            ++g_failures;
+            fprintf(stderr, "PERF: %s p95 keystroke took %ldus (baseline %ldus, threshold %.0fus)\n",
+                    timing->name, timing->p95_event_us, row->p95_event_us,
+                    row->p95_event_us * kEventP95Factor);
+        }
+        if (row->max_event_us >= kEventMaxFloorUs &&
+            timing->max_event_us > row->max_event_us * kEventMaxFactor) {
+            ++g_failures;
+            fprintf(stderr, "PERF: %s max keystroke took %ldus (baseline %ldus, threshold %.0fus)\n",
+                    timing->name, timing->max_event_us, row->max_event_us,
+                    row->max_event_us * kEventMaxFactor);
+        }
+    }
 }
 
 static long now_ms(void) {
@@ -5508,11 +5672,6 @@ static int read_lines(const char* path, char*** out, size_t* count) {
     return 0;
 }
 
-static void free_string_array(char** lines, size_t count) {
-    for (size_t i = 0; i < count; ++i) free(lines[i]);
-    free(lines);
-}
-
 static int snapshot_file_exists(const char* path) {
     FILE* file = fopen(path, "r");
     if (!file) return 0;
@@ -5529,6 +5688,68 @@ static int update_target_matches(const char* name) {
         if (strcmp(token, name) == 0) return 1;
     }
     return 0;
+}
+
+static void write_scenario_timing(FILE* file, const struct ScenarioTiming* timing) {
+    fprintf(file, "%s %ld %ld %ld\n", timing->name, timing->ms,
+            timing->max_event_us, timing->p95_event_us);
+}
+
+static void update_timing_baseline(const char* path, const struct TimingLines* original,
+                                   const struct ScenarioTiming* timings, size_t test_count) {
+    FILE* file = fopen(path, "wb");
+    if (!file) {
+        fprintf(stderr, "FAIL: cannot write %s\n", path);
+        ++g_failures;
+        return;
+    }
+    int selected[test_count];
+    int written[test_count];
+    for (size_t i = 0; i < test_count; ++i) {
+        selected[i] = update_target_matches(timings[i].name);
+        written[i] = 0;
+    }
+
+    int has_deploy = 0;
+    int needs_separator = 0;
+    for (size_t i = 0; i < original->count; ++i) {
+        const char* row = original->rows[i];
+        size_t length = strlen(row);
+        size_t name_length = strcspn(row, " ");
+        if (name_length == length) {
+            while (name_length > 0 && (row[name_length - 1] == '\n' || row[name_length - 1] == '\r'))
+                --name_length;
+        }
+        size_t slot = 0;
+        for (; slot < test_count; ++slot) {
+            if (selected[slot] && strlen(timings[slot].name) == name_length &&
+                memcmp(row, timings[slot].name, name_length) == 0) break;
+        }
+        if (slot == test_count) {
+            fputs(row, file);
+            needs_separator = row[length - 1] != '\n';
+            if (strncmp(row, "_deploy ", 8) == 0) has_deploy = 1;
+        } else if (!written[slot]) {
+            write_scenario_timing(file, &timings[slot]);
+            written[slot] = 1;
+        }
+    }
+    for (size_t i = 0; i < test_count; ++i) {
+        if (!selected[i] || written[i]) continue;
+        if (needs_separator) fputc('\n', file);
+        needs_separator = 0;
+        write_scenario_timing(file, &timings[i]);
+    }
+    if (!has_deploy) {
+        if (needs_separator) fputc('\n', file);
+        fprintf(file, "%s %ld\n", kDeployTimingName, g_deploy_ms);
+    }
+    int write_failed = ferror(file);
+    if (fclose(file) != 0) write_failed = 1;
+    if (write_failed) {
+        fprintf(stderr, "FAIL: cannot write %s\n", path);
+        ++g_failures;
+    }
 }
 
 static void report_snapshot_diff(const char* name, char** expected, size_t ecount,
@@ -5586,36 +5807,6 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "FAIL: harness requires a private workspace created by run.sh\n");
         return 2;
     }
-
-    rime = rime_get_api();
-    if (!rime) {
-        fprintf(stderr, "FAIL: librime is not available\n");
-        return 1;
-    }
-    g_user_data_dir = user_data_dir;
-
-    RIME_STRUCT(RimeTraits, traits);
-    const char* shared_data_dir = getenv("RIME_SHARED_DATA");
-    traits.shared_data_dir = shared_data_dir && *shared_data_dir
-                                ? shared_data_dir
-                                : "/usr/share/rime-data";
-    traits.user_data_dir = user_data_dir;
-    traits.distribution_name = "dotfiles-rime-test";
-    traits.distribution_code_name = "just test-rime";
-    traits.distribution_version = "1.0";
-    traits.app_name = "rime.kagiroi-behavior-test";
-    traits.min_log_level = getenv("RIME_TEST_LOG_LEVEL") ? atoi(getenv("RIME_TEST_LOG_LEVEL")) : 3;
-    traits.log_dir = "";
-
-    rime->setup(&traits);
-    rime->set_notification_handler(&on_message, NULL);
-    rime->initialize(NULL);
-    long deploy_started = now_ms();
-    if (!rime->start_maintenance(True)) {
-        fprintf(stderr, "FAIL: maintenance did not run\n");
-    }
-    rime->join_maintenance_thread();
-    g_deploy_ms = now_ms() - deploy_started;
 
     static const struct {
         const char* name;
@@ -5708,6 +5899,55 @@ int main(int argc, char* argv[]) {
     };
     const size_t test_count = sizeof(tests) / sizeof(tests[0]);
     struct ScenarioTiming timings[test_count];
+    for (size_t i = 0; i < test_count; ++i) timings[i].name = tests[i].name;
+    struct BaselineTiming baseline[test_count + 1];
+    const int full_record = g_snapshot_update &&
+        (g_snapshot_update_target[0] == '\0' || strcmp(g_snapshot_update_target, "all") == 0);
+    struct TimingLines original_timing_lines = {0};
+    char* timings_path = snapshot_path(g_snapshot_dir, "_timings", ".txt");
+    if (g_snapshot_update && !full_record &&
+        read_timing_lines(timings_path, &original_timing_lines) == kTimingReadError) {
+        free(timings_path);
+        return 1;
+    }
+    if (!g_snapshot_update && !read_timing_baseline(timings_path, timings, test_count, baseline)) {
+        fprintf(stderr, "Note: run with --update to record all timing baselines\n");
+        free(timings_path);
+        return 1;
+    }
+
+    rime = rime_get_api();
+    if (!rime) {
+        fprintf(stderr, "FAIL: librime is not available\n");
+        free_string_array(original_timing_lines.rows, original_timing_lines.count);
+        free(timings_path);
+        return 1;
+    }
+    g_user_data_dir = user_data_dir;
+
+    RIME_STRUCT(RimeTraits, traits);
+    const char* shared_data_dir = getenv("RIME_SHARED_DATA");
+    traits.shared_data_dir = shared_data_dir && *shared_data_dir
+                                ? shared_data_dir
+                                : "/usr/share/rime-data";
+    traits.user_data_dir = user_data_dir;
+    traits.distribution_name = "dotfiles-rime-test";
+    traits.distribution_code_name = "just test-rime";
+    traits.distribution_version = "1.0";
+    traits.app_name = "rime.kagiroi-behavior-test";
+    traits.min_log_level = getenv("RIME_TEST_LOG_LEVEL") ? atoi(getenv("RIME_TEST_LOG_LEVEL")) : 3;
+    traits.log_dir = "";
+
+    rime->setup(&traits);
+    rime->set_notification_handler(&on_message, NULL);
+    rime->initialize(NULL);
+    long deploy_started = now_ms();
+    if (!rime->start_maintenance(True)) {
+        fprintf(stderr, "FAIL: maintenance did not run\n");
+    }
+    rime->join_maintenance_thread();
+    g_deploy_ms = now_ms() - deploy_started;
+
     int target_found = strcmp(g_snapshot_update_target, "") == 0 ||
                        strcmp(g_snapshot_update_target, "all") == 0;
     int snapshot_files = 0;
@@ -5720,7 +5960,6 @@ int main(int argc, char* argv[]) {
         g_event_count = 0;
         long t0 = now_ms();
         tests[i].fn();
-        timings[i].name = tests[i].name;
         timings[i].ms = now_ms() - t0;
         timings[i].events = g_event_count;
         event_stats(g_event_us, g_event_count, &timings[i].max_event_us,
@@ -5762,13 +6001,12 @@ int main(int argc, char* argv[]) {
     }
     if (g_snapshot_update && !target_found) {
         fprintf(stderr, "FAIL: --update=%s matches no scenario\n", g_snapshot_update_target);
+        free_string_array(original_timing_lines.rows, original_timing_lines.count);
+        free(timings_path);
         return 2;
     }
 
-    char* timings_path = snapshot_path(g_snapshot_dir, "_timings", ".txt");
     if (g_snapshot_update) {
-        int full_record = g_snapshot_update_target[0] == '\0' ||
-                          strcmp(g_snapshot_update_target, "all") == 0;
         if (full_record) {
             char** rows = malloc((test_count + 1) * sizeof(char*));
             if (rows) {
@@ -5786,140 +6024,12 @@ int main(int argc, char* argv[]) {
                 free_string_array(rows, test_count + 1);
             }
         } else {
-            /* A targeted update rewrites only the named scenario rows, so an
-               incidental run cannot ratchet the untouched baselines. */
-            const char** targets = malloc(test_count * sizeof(char*));
-            size_t* target_slots = malloc(test_count * sizeof(size_t));
-            int* target_written = malloc(test_count * sizeof(int));
-            if (!targets || !target_slots || !target_written) {
-                fprintf(stderr, "FAIL: out of memory\n");
-                exit(2);
-            }
-            size_t targets_size = 0;
-            for (size_t i = 0; i < test_count; ++i) {
-                int known = 0;
-                for (size_t j = 0; j < targets_size && !known; ++j) {
-                    known = strcmp(targets[j], timings[i].name) == 0;
-                }
-                if (known || !update_target_matches(timings[i].name)) continue;
-                targets[targets_size] = timings[i].name;
-                target_slots[targets_size] = i;
-                target_written[targets_size] = 0;
-                ++targets_size;
-            }
-            char** rows = NULL;
-            size_t count = 0;
-            int baseline_missing = read_lines(timings_path, &rows, &count) != 0;
-            if (baseline_missing) {
-                rows = NULL;
-                count = 0;
-            }
-            char** merged = malloc((count + targets_size + 1) * sizeof(char*));
-            if (!merged) {
-                fprintf(stderr, "FAIL: out of memory\n");
-                exit(2);
-            }
-            size_t merged_count = 0;
-            for (size_t i = 0; i < count; ++i) {
-                struct BaselineTiming row;
-                int replaced = 0;
-                if (parse_timing_row(rows[i], &row)) {
-                    for (size_t t = 0; t < targets_size && !replaced; ++t) {
-                        if (strcmp(row.name, targets[t]) != 0) continue;
-                        if (!target_written[t]) {
-                            struct ScenarioTiming* timing = &timings[target_slots[t]];
-                            char buffer[256];
-                            snprintf(buffer, sizeof(buffer), "%s %ld %ld %ld",
-                                     timing->name, timing->ms, timing->max_event_us,
-                                     timing->p95_event_us);
-                            merged[merged_count++] = strdup(buffer);
-                            target_written[t] = 1;
-                        }
-                        replaced = 1;
-                    }
-                }
-                if (!replaced) merged[merged_count++] = strdup(rows[i]);
-            }
-            for (size_t t = 0; t < targets_size; ++t) {
-                if (target_written[t]) continue;
-                struct ScenarioTiming* timing = &timings[target_slots[t]];
-                char buffer[256];
-                snprintf(buffer, sizeof(buffer), "%s %ld %ld %ld", timing->name,
-                         timing->ms, timing->max_event_us, timing->p95_event_us);
-                merged[merged_count++] = strdup(buffer);
-            }
-            int deploy_present = 0;
-            for (size_t i = 0; i < merged_count && !deploy_present; ++i) {
-                deploy_present = strncmp(merged[i], "_deploy ", 8) == 0;
-            }
-            if (!deploy_present) {
-                char deploy_row[64];
-                snprintf(deploy_row, sizeof(deploy_row), "_deploy %ld", g_deploy_ms);
-                merged[merged_count++] = strdup(deploy_row);
-            }
-            write_lines(timings_path, merged, merged_count);
-            free_string_array(merged, merged_count);
-            if (rows) free_string_array(rows, count);
-            free(targets);
-            free(target_slots);
-            free(target_written);
+            update_timing_baseline(timings_path, &original_timing_lines, timings, test_count);
         }
     } else {
-        char** rows = NULL;
-        size_t count = 0;
-        if (read_lines(timings_path, &rows, &count) != 0) {
-            fprintf(stderr, "note: no timing baseline (_timings.txt); run with --update=all to record it\n");
-        } else {
-            for (size_t j = 0; j < count; ++j) {
-                struct BaselineTiming row;
-                if (!parse_timing_row(rows[j], &row)) continue;
-                if (strcmp(row.name, "_deploy") == 0) {
-                    if (row.wall_ms >= kDeployNoiseFloorMs &&
-                        g_deploy_ms > (long)(row.wall_ms * kDeployRegressionFactor)) {
-                        ++g_failures;
-                        fprintf(stderr,
-                                "PERF: deployment took %ldms (baseline %ldms, threshold %.0fms)\n",
-                                g_deploy_ms, row.wall_ms,
-                                row.wall_ms * kDeployRegressionFactor);
-                    }
-                    continue;
-                }
-                for (size_t i = 0; i < test_count; ++i) {
-                    if (strcmp(timings[i].name, row.name) != 0) continue;
-                    if (row.wall_ms >= kPerfNoiseFloorMs &&
-                        timings[i].ms > (long)(row.wall_ms * kPerfRegressionFactor)) {
-                        ++g_failures;
-                        fprintf(stderr, "PERF: %s took %ldms (baseline %ldms, threshold %.0fms)\n",
-                                timings[i].name, timings[i].ms, row.wall_ms,
-                                row.wall_ms * kPerfRegressionFactor);
-                    }
-                    if (row.has_events) {
-                        if (timings[i].events >= kEventP95MinEvents &&
-                            row.p95_event_us >= kEventP95FloorUs &&
-                            timings[i].p95_event_us >
-                                (long)(row.p95_event_us * kEventP95Factor)) {
-                            ++g_failures;
-                            fprintf(stderr,
-                                    "PERF: %s p95 keystroke took %ldus (baseline %ldus, threshold %.0fus)\n",
-                                    timings[i].name, timings[i].p95_event_us,
-                                    row.p95_event_us, row.p95_event_us * kEventP95Factor);
-                        }
-                        if (row.max_event_us >= kEventMaxFloorUs &&
-                            timings[i].max_event_us >
-                                (long)(row.max_event_us * kEventMaxFactor)) {
-                            ++g_failures;
-                            fprintf(stderr,
-                                    "PERF: %s max keystroke took %ldus (baseline %ldus, threshold %.0fus)\n",
-                                    timings[i].name, timings[i].max_event_us,
-                                    row.max_event_us, row.max_event_us * kEventMaxFactor);
-                        }
-                    }
-                    break;
-                }
-            }
-            free_string_array(rows, count);
-        }
+        compare_timing_baseline(timings, test_count, baseline);
     }
+    free_string_array(original_timing_lines.rows, original_timing_lines.count);
     free(timings_path);
     free_lines();
 
