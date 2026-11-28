@@ -386,14 +386,14 @@ describe("provider usage lifecycle", () => {
       }
     });
 
-    it(`refreshes immediately and every five minutes after ${reason}`, async () => {
+    it(`refreshes immediately and every minute after ${reason}`, async () => {
       const harness = createLifecycleHarness();
       try {
         const runtime = harness.createRuntime();
         runtime.start(reason);
         assert.equal(runtime.requests.length, 1);
         assert.equal(harness.timers.size, 1);
-        assert.deepEqual(harness.timerDelays, [5 * 60 * 1000]);
+        assert.deepEqual(harness.timerDelays, [60_000]);
         runtime.requests[0]!.resolve([entryWith({})]);
         await drainRefresh();
         assert.equal(runtime.widgets.length, 1);

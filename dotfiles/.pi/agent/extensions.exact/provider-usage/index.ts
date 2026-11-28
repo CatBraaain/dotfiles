@@ -11,7 +11,7 @@ const execFileAsync = promisify(execFile);
 
 const USAGE_WIDGET_KEY = "provider-usage";
 const USAGE_WIDGET_PLACEMENT = "belowEditor" as const;
-const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+const REFRESH_INTERVAL_MS = 60_000;
 const USAGE_CLI_TIMEOUT_MS = 10 * 1000;
 
 export const usageEntrySchema = Type.Object({
