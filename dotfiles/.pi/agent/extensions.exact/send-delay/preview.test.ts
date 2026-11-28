@@ -6,7 +6,7 @@ import { previewPromptSubmission } from "./preview.ts";
 
 const ESC = "\x1b";
 const ESC_RELEASE = "\x1b[27;1:3u";
-const DELAY_MS = 3000;
+const DELAY_MS = 2000;
 
 type TerminalListener = Parameters<ExtensionUIContext["onTerminalInput"]>[0];
 type WidgetFactory = NonNullable<Parameters<ExtensionUIContext["setWidget"]>[1]>;
@@ -103,7 +103,7 @@ describe("send-delay", () => {
     await pending;
   });
 
-  it("does not allow normal submission until three seconds have elapsed", async () => {
+  it("does not allow normal submission until two seconds have elapsed", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
     jest.advanceTimersByTime(DELAY_MS - 1);

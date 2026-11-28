@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-tui";
 
 const WIDGET_KEY = "send-delay";
-const SEND_DELAY_MS = 3000;
+const SEND_DELAY_MS = 2000;
 const FRAME_INTERVAL_MS = 33;
 const PREVIEW_HEIGHT_FRACTION = 1 / 3;
 
