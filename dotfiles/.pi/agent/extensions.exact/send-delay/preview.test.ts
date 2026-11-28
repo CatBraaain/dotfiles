@@ -16,8 +16,17 @@ function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
   let listener: TerminalListener | undefined;
   let placement: string | undefined;
   let redrawCount = 0;
+  let editorText = "";
   const foregroundCalls: [string, string][] = [];
+  const notifications: string[] = [];
   const ui = {
+    getEditorText: () => editorText,
+    notify(message: string) {
+      notifications.push(message);
+    },
+    setEditorText(text: string) {
+      editorText = text;
+    },
     onTerminalInput(handler: TerminalListener) {
       listener = handler;
       return () => {
@@ -50,6 +59,7 @@ function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
     },
     ctx,
     foregroundCalls,
+    notifications,
     render(width: number) {
       return widget?.render(width).map((line) => line.trimEnd());
     },
@@ -77,17 +87,17 @@ describe("send-delay", () => {
     const pending = harness.start("日本語\nalpha beta gamma");
     assert.equal(harness.placement(), "aboveEditor");
     assert.deepEqual(harness.render(10), [
-      "──────────",
+      "██████████",
       "日本語",
       "alpha beta",
       "gamma",
-      "──────────",
+      "██████████",
     ]);
     assert.deepEqual(harness.render(16), [
-      "────────────────",
+      "████████████████",
       "日本語",
       "alpha beta gamma",
-      "────────────────",
+      "████████████████",
     ]);
     harness.press(ESC);
     await pending;
@@ -98,7 +108,7 @@ describe("send-delay", () => {
     const text = Array.from({ length: 10 }, (_, index) => `Line ${index + 1}`).join("\n");
     const pending = harness.start(text);
     assert.deepEqual(harness.render(10), [
-      "──────────",
+      "██████████",
       "Line 1",
       "Line 2",
       "Line 3",
@@ -106,18 +116,18 @@ describe("send-delay", () => {
       "Line 8",
       "Line 9",
       "Line 10",
-      "──────────",
+      "██████████",
     ]);
     harness.press(ESC);
     await pending;
   });
 
-  it("animates identical half-block bars above and below the submitted text", async () => {
+  it("animates identical full-height bars above and below the submitted text", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
     jest.advanceTimersByTime(DELAY_MS / 2);
     assert.ok(harness.redrawCount() > 0);
-    assert.deepEqual(harness.render(10), ["▄▄▄▄▄─────", "prompt", "▄▄▄▄▄─────"]);
+    assert.deepEqual(harness.render(10), ["██████████", "prompt", "██████████"]);
     harness.press(ESC);
     await pending;
   });
@@ -130,35 +140,64 @@ describe("send-delay", () => {
     harness.press(ESC);
     await pending;
     assert.deepEqual(harness.foregroundCalls, [
-      ["accent", "▄▄▄▄▄"],
-      ["muted", "─────"],
+      ["accent", "█████"],
+      ["muted", "█████"],
       ["text", "the prompt"],
     ]);
   });
 
-  it("does not allow normal submission until 2.5 seconds have elapsed", async () => {
+  it("sends after 2.5 seconds without changing the next draft", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
+    harness.ctx.ui.setEditorText("next draft");
     jest.advanceTimersByTime(DELAY_MS - 1);
     await Promise.resolve();
     assert.ok(harness.render(10));
     jest.advanceTimersByTime(1);
     assert.equal(await pending, "send");
+    assert.equal(harness.ctx.ui.getEditorText(), "next draft");
     assert.equal(harness.render(10), undefined);
     assert.equal(harness.press(ESC), undefined);
   });
 
-  it("consumes Escape to discard the prompt and stops rendering", async () => {
+  it("consumes Escape, restores the full prompt, and stops rendering", async () => {
     const harness = createHarness();
-    const pending = harness.start("mistake");
+    const text = Array.from({ length: 10 }, (_, index) => `Line ${index + 1} 日本語`).join("\n");
+    const pending = harness.start(text);
     jest.advanceTimersByTime(DELAY_MS - 1);
     assert.deepEqual(harness.press(ESC), { consume: true });
     assert.equal(await pending, "discard");
+    assert.equal(harness.ctx.ui.getEditorText(), text);
     assert.equal(harness.render(10), undefined);
     assert.equal(harness.press(ESC), undefined);
     const redrawCount = harness.redrawCount();
     jest.advanceTimersByTime(DELAY_MS);
     assert.equal(harness.redrawCount(), redrawCount);
+  });
+
+  it("restores the prompt once before the current draft with a newline", async () => {
+    const harness = createHarness();
+    const pending = harness.start("first prompt");
+    harness.ctx.ui.setEditorText("next draft\nnext line");
+    assert.deepEqual(harness.press(ESC), { consume: true });
+    assert.equal(harness.ctx.ui.getEditorText(), "first prompt\nnext draft\nnext line");
+    harness.press(ESC);
+    assert.equal(await pending, "discard");
+    assert.equal(harness.ctx.ui.getEditorText(), "first prompt\nnext draft\nnext line");
+  });
+
+  it("still cancels if the editor cannot restore the prompt", async () => {
+    const harness = createHarness();
+    const pending = harness.start("prompt");
+    harness.ctx.ui.setEditorText = () => {
+      throw new Error("Editor unavailable");
+    };
+
+    assert.deepEqual(harness.press(ESC), { consume: true });
+    assert.equal(await pending, "discard");
+    assert.deepEqual(harness.notifications, [
+      "Prompt canceled, but the editor could not restore it.",
+    ]);
   });
 
   it("does not consume other keys or the Escape release event", async () => {
@@ -185,16 +224,26 @@ describe("send-delay", () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
     harness.removeWidget();
+    assert.equal(harness.press(ESC), undefined);
     assert.equal(await pending, "discard");
+    assert.equal(harness.ctx.ui.getEditorText(), "");
     assert.equal(harness.press(ESC), undefined);
   });
 
   it("does not render terminal control sequences in a pasted prompt", async () => {
     const harness = createHarness();
     const pending = harness.start("\x1b[31mred\x1b[0m\r\nbe\x07ll");
-    assert.deepEqual(harness.render(10), ["──────────", "red", "be�ll", "──────────"]);
+    assert.deepEqual(harness.render(10), ["██████████", "red", "be�ll", "██████████"]);
     harness.press(ESC);
     await pending;
+  });
+
+  it("neutralizes control characters without turning restored text into a command", async () => {
+    const harness = createHarness();
+    const pending = harness.start("\x1b[31m!literal\x1b[0m");
+    harness.press(ESC);
+    assert.equal(await pending, "discard");
+    assert.equal(harness.ctx.ui.getEditorText(), "�[31m!literal�[0m");
   });
 
   it("does not delay already active sessions or non-interactive inputs", () => {

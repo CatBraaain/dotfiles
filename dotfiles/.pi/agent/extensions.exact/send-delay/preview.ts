@@ -41,21 +41,26 @@ async function waitForSubmission(
   const { promise, resolve } = Promise.withResolvers<SubmissionDecision>();
   const deadline = setTimeout(resolve, SEND_DELAY_MS, "send");
   let isWidgetMounted = false;
+  let isCanceled = false;
   let unsubscribe: (() => void) | undefined;
 
   try {
     unsubscribe = ui.onTerminalInput((data) => {
       const isWaiting = performance.now() - startedAtMs < SEND_DELAY_MS;
-      if (!isWaiting || isKeyRelease(data)) return;
+      if (!isWaiting || !isWidgetMounted || isKeyRelease(data)) return;
       if (matchesKey(data, "enter")) return { consume: true };
       if (!matchesKey(data, "escape")) return;
-      resolve("discard");
+      if (!isCanceled) {
+        isCanceled = true;
+        resolve("discard");
+        restorePrompt(ui, text);
+      }
       return { consume: true };
     });
     ui.setWidget(
       WIDGET_KEY,
       (tui, theme) => {
-        const body = new Text(previewText(text), 0, 0);
+        const body = new Text(terminalSafeText(stripTerminalSequences(text)), 0, 0);
         const frameTimer = setInterval(() => tui.requestRender(), FRAME_INTERVAL_MS);
         isWidgetMounted = true;
         return {
@@ -65,8 +70,8 @@ async function waitForSubmission(
             const fraction = Math.min(elapsedMs / SEND_DELAY_MS, 1);
             const filledColumns = Math.floor(width * fraction);
             const bar =
-              theme.fg("accent", "▄".repeat(filledColumns)) +
-              theme.fg("muted", "─".repeat(width - filledColumns));
+              theme.fg("accent", "█".repeat(filledColumns)) +
+              theme.fg("muted", "█".repeat(width - filledColumns));
             const bodyRows = Math.max(
               1,
               Math.floor(tui.terminal.rows * PREVIEW_HEIGHT_FRACTION) - 1,
@@ -94,13 +99,21 @@ async function waitForSubmission(
   }
 }
 
-function previewText(text: string): string {
-  return stripTerminalSequences(text)
-    .replace(/\r\n/g, "\n")
-    .replace(/\p{Cc}/gu, (character) => {
-      if (character === "\n" || character === "\t") return character;
-      return "\uFFFD";
-    });
+function restorePrompt(ui: ExtensionUIContext, text: string): void {
+  try {
+    const restoredText = terminalSafeText(text);
+    const nextDraft = ui.getEditorText();
+    ui.setEditorText(nextDraft === "" ? restoredText : `${restoredText}\n${nextDraft}`);
+  } catch {
+    ui.notify("Prompt canceled, but the editor could not restore it.", "error");
+  }
+}
+
+function terminalSafeText(text: string): string {
+  return text.replace(/\r\n/g, "\n").replace(/\p{Cc}/gu, (character) => {
+    if (character === "\n" || character === "\t") return character;
+    return "\uFFFD";
+  });
 }
 
 function fitBody(lines: string[], width: number, maxRows: number): string[] {
