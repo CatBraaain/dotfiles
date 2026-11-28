@@ -71,17 +71,19 @@ class のハードフィルタを通った生存候補のうち、`usage --json`
 score = (weight ?? 1) × 有効ルールの multiply₁ × multiply₂ × …
 ```
 
-ルールの適用対象は3段階で決まる。候補の `settings` がある場合はそれを使い、その provider の `settings.<provider>` 設定は使わない（継承・マージではない置換）。候補の `settings` がなく provider設定がある場合は provider設定を使う。どちらもない場合はルールなし（×1）である。
+採点には、候補の `settings` があればその配列だけを使い、なければ候補の provider の `settings.<provider>.scoreRules` を使う。どちらもなければルールなし（×1）とする。
 
 ```yaml
 settings:
   zai:
-    - multiply: zai.urgency
-    - cron: "* 6-9 * * 1-5"
-      multiply: 0
+    scoreRules:
+      - multiply: zai.urgency
+      - cron: "* 6-9 * * 1-5"
+        multiply: 0
   deepseek:
-    - cron: "* 1-3 * * 1-5"
-      multiply: 0
+    scoreRules:
+      - cron: "* 1-3 * * 1-5"
+        multiply: 0
 
 defaultMode: standard
 modes:
@@ -192,7 +194,7 @@ modes:
 
 ## provider ごとの同時実行枠
 
-同じホストで `agents.yaml` と agents拡張を共有する pi の会話リクエストは、通常・子セッションをまたいで [`providerConcurrencyLimits`](agent-management.spec.md#設定) の枠を共有する。同じ provider のモデルは同じ枠を使う。上限を指定していない provider はこの枠を使わない。
+同じホストで `agents.yaml` と agents拡張を共有する pi の会話リクエストは、通常・子セッションをまたいで [`settings.<provider>.concurrencyLimit`](agent-management.spec.md#設定) の枠を共有する。同じ provider のモデルは同じ枠を使う。上限を指定していない provider はこの枠を使わない。
 
 | 場面 | 動作 |
 | --- | --- |

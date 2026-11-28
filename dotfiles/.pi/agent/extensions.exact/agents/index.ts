@@ -148,18 +148,47 @@ function parseSettingsRules(raw: unknown, context: string): readonly SettingsRul
   return rules;
 }
 
-function parseConcurrencyLimits(raw: unknown): ProviderConcurrencyLimits | string | undefined {
-  if (raw === undefined) return undefined;
-  if (!isRecord(raw)) return "providerConcurrencyLimits must be a map of provider IDs to limits";
-  const limits: Record<string, number> = {};
-  for (const [provider, limit] of Object.entries(raw)) {
-    if (provider.trim() === "") return "providerConcurrencyLimits has a blank provider ID";
-    if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) {
-      return `providerConcurrencyLimits.${provider} must be a positive safe integer`;
+function parseProviderSettings(
+  raw: unknown,
+): Pick<AgentConfig, "settings" | "providerConcurrencyLimits"> | string {
+  if (raw === undefined) return {};
+  if (!isRecord(raw)) return "settings must be an object keyed by provider ID";
+
+  const ruleEntries: Array<[string, readonly SettingsRule[]]> = [];
+  const limitEntries: Array<[string, number]> = [];
+  for (const [provider, entry] of Object.entries(raw)) {
+    if (provider.trim() === "") return "settings has a blank provider ID";
+    const path = `settings.${provider}`;
+    if (!isRecord(entry)) return `${path} must be an object`;
+    for (const key of Object.keys(entry)) {
+      if (key !== "scoreRules" && key !== "concurrencyLimit")
+        return `${path} has an unknown key: ${key}`;
     }
-    limits[provider] = limit;
+
+    const { scoreRules, concurrencyLimit } = entry;
+    if (concurrencyLimit !== undefined) {
+      if (
+        typeof concurrencyLimit !== "number" ||
+        !Number.isSafeInteger(concurrencyLimit) ||
+        concurrencyLimit < 1
+      ) {
+        return `${path}.concurrencyLimit must be a positive safe integer`;
+      }
+      limitEntries.push([provider, concurrencyLimit]);
+    }
+    if (scoreRules !== undefined) {
+      const parsed = parseSettingsRules(scoreRules, `${path}.scoreRules`);
+      if (typeof parsed === "string") return parsed;
+      ruleEntries.push([provider, parsed]);
+    }
   }
-  return limits;
+
+  return {
+    ...(ruleEntries.length === 0 ? {} : { settings: Object.fromEntries(ruleEntries) }),
+    ...(limitEntries.length === 0
+      ? {}
+      : { providerConcurrencyLimits: Object.fromEntries(limitEntries) }),
+  };
 }
 
 function parseCandidates(raw: unknown, className: string): ModelCandidate[] | string {
@@ -216,17 +245,13 @@ export function parseAgentConfig(source: string): ConfigLoadResult {
       return { error: `default mode ${document.defaultMode} is not defined` };
     }
 
-    const settings: Record<string, readonly SettingsRule[]> = {};
-    if (document.settings !== undefined) {
-      if (!isRecord(document.settings)) {
-        return { error: "settings must be an object of provider -> rules" };
-      }
-      for (const [providerName, rawRules] of Object.entries(document.settings)) {
-        const rules = parseSettingsRules(rawRules, `settings.${providerName}`);
-        if (typeof rules === "string") return { error: rules };
-        settings[providerName] = rules;
-      }
+    if (Object.hasOwn(document, "providerConcurrencyLimits")) {
+      return {
+        error: "set provider concurrency limits under settings.<provider>.concurrencyLimit",
+      };
     }
+    const providerSettings = parseProviderSettings(document.settings);
+    if (typeof providerSettings === "string") return { error: providerSettings };
 
     const modeEntries: Array<[string, Record<string, readonly ModelCandidate[]>]> = [];
     for (const [modeName, rawClasses] of Object.entries(document.modes)) {
@@ -310,13 +335,10 @@ export function parseAgentConfig(source: string): ConfigLoadResult {
       }
     }
 
-    const providerConcurrencyLimits = parseConcurrencyLimits(document.providerConcurrencyLimits);
-    if (typeof providerConcurrencyLimits === "string") return { error: providerConcurrencyLimits };
     return {
       config: {
         default: document.default,
-        ...(Object.keys(settings).length === 0 ? {} : { settings }),
-        ...(providerConcurrencyLimits === undefined ? {} : { providerConcurrencyLimits }),
+        ...providerSettings,
         defaultMode: document.defaultMode,
         modes,
         agents,

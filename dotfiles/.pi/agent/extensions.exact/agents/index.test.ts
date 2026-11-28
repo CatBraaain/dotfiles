@@ -1424,7 +1424,7 @@ agents:
     assert.match(result.error ?? "", /both allows and negates tool read/);
   });
 
-  describe("providerConcurrencyLimits", () => {
+  describe("settings provider entries", () => {
     const document = {
       default: "manager",
       defaultMode: "standard",
@@ -1435,46 +1435,94 @@ agents:
       },
     };
 
-    it("provider ID と正の安全な整数のマップを読み込み、省略時は undefined にする", () => {
-      const limited = parseAgentConfig(
-        stringifyYaml({ ...document, providerConcurrencyLimits: { zai: 2, "openai-codex": 1 } }),
+    it("reads scoreRules and concurrencyLimit per provider independently, and omits undefined parts", () => {
+      const limitOnly = parseAgentConfig(
+        stringifyYaml({
+          ...document,
+          settings: { zai: { concurrencyLimit: 2 }, "openai-codex": { concurrencyLimit: 1 } },
+        }),
       );
-      assert.equal(limited.error, undefined);
-      assert.deepEqual(limited.config?.providerConcurrencyLimits, { zai: 2, "openai-codex": 1 });
+      assert.equal(limitOnly.error, undefined);
+      assert.deepEqual(limitOnly.config?.providerConcurrencyLimits, { zai: 2, "openai-codex": 1 });
+      assert.equal(limitOnly.config?.settings, undefined);
+
+      const rulesOnly = parseAgentConfig(
+        stringifyYaml({ ...document, settings: { deepseek: { scoreRules: [{ multiply: 0 }] } } }),
+      );
+      assert.equal(rulesOnly.error, undefined);
+      assert.deepEqual(rulesOnly.config?.settings, { deepseek: [{ multiply: 0 }] });
+      assert.equal(rulesOnly.config?.providerConcurrencyLimits, undefined);
+
+      const both = parseAgentConfig(
+        stringifyYaml({
+          ...document,
+          settings: { zai: { concurrencyLimit: 2, scoreRules: [{ multiply: "zai.urgency" }] } },
+        }),
+      );
+      assert.equal(both.error, undefined);
+      assert.deepEqual(both.config?.providerConcurrencyLimits, { zai: 2 });
+      assert.deepEqual(both.config?.settings, { zai: [{ multiply: { provider: "zai" } }] });
+
       const omitted = parseAgentConfig(stringifyYaml(document));
       assert.equal(omitted.error, undefined);
       assert.equal(omitted.config?.providerConcurrencyLimits, undefined);
+      assert.equal(omitted.config?.settings, undefined);
     });
 
     it.each([
-      { name: "マップでない", value: [2], error: /providerConcurrencyLimits must be a map/ },
-      { name: "空の provider ID", value: { "": 1 }, error: /blank provider ID/ },
-      { name: "空白のみの provider ID", value: { "  ": 1 }, error: /blank provider ID/ },
       {
-        name: "0",
-        value: { zai: 0 },
-        error: /providerConcurrencyLimits\.zai must be a positive safe integer/,
+        name: "non-object provider entry",
+        value: { zai: [2] },
+        error: /settings\.zai must be an object/,
       },
       {
-        name: "負の値",
-        value: { zai: -1 },
-        error: /providerConcurrencyLimits\.zai must be a positive safe integer/,
+        name: "blank provider ID",
+        value: { "": { concurrencyLimit: 1 } },
+        error: /blank provider ID/,
       },
       {
-        name: "小数",
-        value: { zai: 1.5 },
-        error: /providerConcurrencyLimits\.zai must be a positive safe integer/,
+        name: "whitespace-only provider ID",
+        value: { "  ": { concurrencyLimit: 1 } },
+        error: /blank provider ID/,
       },
       {
-        name: "文字列",
-        value: { zai: "2" },
-        error: /providerConcurrencyLimits\.zai must be a positive safe integer/,
+        name: "unknown key",
+        value: { zai: { concurrencyLimit: 2, limit: 3 } },
+        error: /settings\.zai has an unknown key: limit/,
       },
-    ])("$name の設定を拒否する", ({ value, error }) => {
-      const result = parseAgentConfig(
-        stringifyYaml({ ...document, providerConcurrencyLimits: value }),
-      );
+      {
+        name: "zero limit",
+        value: { zai: { concurrencyLimit: 0 } },
+        error: /settings\.zai\.concurrencyLimit must be a positive safe integer/,
+      },
+      {
+        name: "negative limit",
+        value: { zai: { concurrencyLimit: -1 } },
+        error: /settings\.zai\.concurrencyLimit must be a positive safe integer/,
+      },
+      {
+        name: "fractional limit",
+        value: { zai: { concurrencyLimit: 1.5 } },
+        error: /settings\.zai\.concurrencyLimit must be a positive safe integer/,
+      },
+      {
+        name: "non-numeric limit",
+        value: { zai: { concurrencyLimit: "2" } },
+        error: /settings\.zai\.concurrencyLimit must be a positive safe integer/,
+      },
+    ])("rejects $name", ({ value, error }) => {
+      const result = parseAgentConfig(stringifyYaml({ ...document, settings: value }));
       assert.match(result.error ?? "", error);
+    });
+
+    it("rejects the legacy top-level providerConcurrencyLimits section", () => {
+      const result = parseAgentConfig(
+        stringifyYaml({ ...document, providerConcurrencyLimits: { zai: 2, "openai-codex": 1 } }),
+      );
+      assert.match(
+        result.error ?? "",
+        /set provider concurrency limits under settings\.<provider>\.concurrencyLimit/,
+      );
     });
   });
 });
@@ -2203,20 +2251,34 @@ describe("provider ごとの同時実行枠", () => {
     delete shared[loadedKey];
   });
 
-  const limitsConfig: AgentConfig = {
-    ...config,
-    providerConcurrencyLimits: { zai: 1, commandcode: 1 },
-    modes: {
-      standard: {
-        ...config.modes.standard!,
-        middle: [
-          { provider: "zai", model: "glm-5.2" },
-          { provider: "commandcode", model: "gpt-5.6-luna" },
-          { provider: "zai", model: "glm-5.1" },
-        ],
-      },
-    },
-  };
+  const limitsConfig = (() => {
+    const result = parseAgentConfig(
+      stringifyYaml({
+        default: "manager",
+        defaultMode: "standard",
+        settings: {
+          zai: { concurrencyLimit: 1, scoreRules: [{ multiply: "zai.urgency" }] },
+          commandcode: { concurrencyLimit: 1 },
+        },
+        modes: {
+          standard: {
+            middle: [
+              { model: "zai/glm-5.2" },
+              { model: "commandcode/gpt-5.6-luna" },
+              { model: "zai/glm-5.1", settings: [{ multiply: 1 }] },
+            ],
+            low: [{ model: "commandcode/gpt-5.6-luna" }],
+            vision: [{ model: "zai/glm-5.3-flash" }],
+          },
+        },
+        agents: config.agents,
+      }),
+    );
+    assert.equal(result.error, undefined);
+    assert.deepEqual(result.config?.providerConcurrencyLimits, { zai: 1, commandcode: 1 });
+    assert.deepEqual(result.config?.modes.standard?.middle?.at(-1)?.settings, [{ multiply: 1 }]);
+    return result.config!;
+  })();
 
   function slotStore(free: Record<string, boolean>): {
     store: ProviderSlotStore;
@@ -6927,7 +6989,8 @@ agents:
     const result = parseAgentConfig(`default: manager
 settings:
   zai:
-    - multiply: zai.urgency
+    scoreRules:
+      - multiply: zai.urgency
 defaultMode: standard
 modes:
   standard:
@@ -6965,11 +7028,13 @@ agents:
     const result = parseAgentConfig(`default: manager
 settings:
   zai:
-    - multiply: zai.urgency
-    - cron: "* 6-9 * * 1-5"
-      multiply: 0
+    scoreRules:
+      - multiply: zai.urgency
+      - cron: "* 6-9 * * 1-5"
+        multiply: 0
   openai-codex:
-    - multiply: openai-codex.urgency
+    scoreRules:
+      - multiply: openai-codex.urgency
 defaultMode: standard
 modes:
   standard:
@@ -6993,8 +7058,9 @@ agents:
     const result = parseAgentConfig(`default: manager
 settings:
   deepseek:
-    - cron: "* 1-3 * * 1-5"
-      multiply: 0
+    scoreRules:
+      - cron: "* 1-3 * * 1-5"
+        multiply: 0
 defaultMode: standard
 modes:
   standard:
@@ -7012,7 +7078,8 @@ agents:
     const result = parseAgentConfig(`default: manager
 settings:
   zai:
-    - multiply: 0
+    scoreRules:
+      - multiply: 0
 defaultMode: standard
 modes:
   standard:
@@ -7033,8 +7100,8 @@ agents:
 
   it("rejects unknown keys in a settings rule", () => {
     for (const source of [
-      `settings:\n  zai:\n    - multiply: 1\n      condition: peak`,
-      `settings:\n  zai:\n    - multiply: 1\n      unknownKey: 1`,
+      `settings:\n  zai:\n    scoreRules:\n      - multiply: 1\n        condition: peak`,
+      `settings:\n  zai:\n    scoreRules:\n      - multiply: 1\n        unknownKey: 1`,
     ]) {
       const result = parseAgentConfig(
         `default: manager\n${source}\ndefaultMode: standard\nmodes:\n  standard:\n      middle: [{model: zai/glm-5.2}]\n      vision: [{model: zai/glm-5.3-flash}]\nagents:\n  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}\n  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`,
@@ -7048,7 +7115,8 @@ agents:
       const result = parseAgentConfig(`default: manager
 settings:
   zai:
-    - multiply: ${JSON.stringify(multiply)}
+    scoreRules:
+      - multiply: ${JSON.stringify(multiply)}
 defaultMode: standard
 modes:
   standard:
@@ -7065,7 +7133,8 @@ agents:
     const result = parseAgentConfig(`default: manager
 settings:
   a.b:
-    - multiply: a.b.urgency
+    scoreRules:
+      - multiply: a.b.urgency
 defaultMode: standard
 modes:
   standard:
@@ -7080,9 +7149,13 @@ agents:
     });
   });
 
-  it("rejects a non-array settings section and candidate settings", () => {
+  it("rejects a non-object settings section, non-object provider entries, non-array rules, and candidate settings", () => {
     const cases: Array<{ settings?: unknown; candidateSettings?: unknown; expected: RegExp }> = [
-      { settings: { zai: 123 }, expected: /settings\.zai must be an array/ },
+      { settings: { zai: 123 }, expected: /settings\.zai must be an object/ },
+      {
+        settings: { zai: { scoreRules: 123 } },
+        expected: /settings\.zai\.scoreRules must be an array of rules/,
+      },
       { settings: 123, expected: /settings must be an object/ },
       {
         candidateSettings: 123,
@@ -7116,8 +7189,9 @@ agents:
       const result = parseAgentConfig(`default: manager
 settings:
   zai:
-    - cron: ${JSON.stringify(cron)}
-      multiply: 0
+    scoreRules:
+      - cron: ${JSON.stringify(cron)}
+        multiply: 0
 defaultMode: standard
 modes:
   standard:
@@ -7134,8 +7208,9 @@ agents:
     const result = parseAgentConfig(`default: manager
 settings:
   zai:
-    - cron: 123
-      multiply: 0
+    scoreRules:
+      - cron: 123
+        multiply: 0
 defaultMode: standard
 modes:
   standard:
@@ -8752,6 +8827,7 @@ describe("shipped agents.yaml through the shared usage entry", () => {
       { multiply: { provider: "commandcode" } },
       { multiply: 0.1 },
     ]);
+    assert.deepEqual(parsed.config.providerConcurrencyLimits, { zai: 5 });
 
     const nowMs = Date.parse("2026-06-17T12:00:00Z");
     const usageJson = usageFixture(

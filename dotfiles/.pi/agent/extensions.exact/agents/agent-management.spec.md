@@ -1,6 +1,6 @@
 # agent管理Spec
 
-agent定義・設定検証・選択・状態表示と、実行できない場合の報告を定める。読者は利用者と実装・テストの担当者。
+agent定義・設定検証・選択・状態表示と、実行できない場合の報告を定める。読者は利用者と実装・テストの担当者。設定の形式と観測できる振る舞いを定め、実現方法は本文で指定した箇所以外は実装に委ねる。
 
 ## 概要
 
@@ -16,17 +16,17 @@ agent定義・設定検証・選択・状態表示と、実行できない場合
 default: main
 defaultMode: standard
 
-providerConcurrencyLimits:
-  zai: 2
-
 settings:
   zai:
-    - multiply: zai.urgency
-    - cron: "* 6-9 * * 1-5"
-      multiply: 0
+    concurrencyLimit: 2
+    scoreRules:
+      - multiply: zai.urgency
+      - cron: "* 6-9 * * 1-5"
+        multiply: 0
   deepseek:
-    - cron: "* 1-3 * * 1-5"
-      multiply: 0
+    scoreRules:
+      - cron: "* 1-3 * * 1-5"
+        multiply: 0
 
 modes:
   standard:
@@ -35,7 +35,7 @@ modes:
       # usage スコアリングでの静的な重み。省略時は 1
       - model: <provider>/<model>
         weight: 1
-      # この候補だけで使うルール配列（[モデル選択](model-routing.spec.md)）。provider設定を置き換える
+      # この候補だけで使う採点ルール。provider の scoreRules を置き換える
       - model: <provider>/<model>
         settings:
           - multiply: <provider>.urgency
@@ -91,9 +91,10 @@ agents:
 | `modes.<mode>.<class>` | modeごとの完全なclassテーブル。値はモデル候補の配列で、配列の先頭から fallback順序として評価する。mode名・class名はいずれも設定で定める文字列 |
 | 候補の `model` | 候補のモデル。`<provider>/<model>` 形式の文字列で、最初の `/` で provider と model に分割する（`commandcode/z-ai/glm-5.3-flash` なら provider が `commandcode`、model が `z-ai/glm-5.3-flash`）。model 部分には `<LATEST>` トークンを含められる（[モデル選択](model-routing.spec.md)） |
 | 候補の `weight` | usage スコアリング（[モデル選択](model-routing.spec.md)）での静的な重み。正の有限数。省略時は `1` |
-| 候補の `settings` | この候補だけで使うルール配列（[モデル選択](model-routing.spec.md)）。指定した場合はその provider の設定を丸ごと置き換える。省略時は provider設定を使う |
-| `settings` | providerごとのルール配列（[モデル選択](model-routing.spec.md)）。省略可。候補から参照されない provider の定義も許可する |
-| `providerConcurrencyLimits` | [同じホストの pi が共有する同時実行枠](model-routing.spec.md#provider-ごとの同時実行枠)。省略可。キーはモデルの provider ID、値は正の安全な整数。省略した provider は枠の対象外 |
+| 候補の `settings` | この候補だけで使う [採点ルール](model-routing.spec.md#settings-ルールprovider設定cron名前空間multiply)の配列。provider の `scoreRules` だけを置き換える |
+| `settings` | provider ID をキーとする設定オブジェクト。省略可。候補から参照されない provider の定義も許可する |
+| `settings.<provider>.scoreRules` | provider の [採点ルール](model-routing.spec.md#settings-ルールprovider設定cron名前空間multiply)の配列。省略可 |
+| `settings.<provider>.concurrencyLimit` | [同じホストの pi が共有する同時実行枠](model-routing.spec.md#provider-ごとの同時実行枠)の上限。正の安全な整数。省略した provider は枠の対象外 |
 | `class` | agent の既定class。必須 |
 | `tools` | pi標準ツールと拡張機能の allowlist。指定したツールを実行し、未指定のツールを拒否してセッションを継続する。`["*"]` はすべてのツール、`[]` はツールなしを許可する。`"!<tool-name>"` は `"*"` を含んでもそのツールを除外する。`["*", "!<tool-name>"]` は有効である。 |
 | `subagents` | subagentツールでの起動を許可する子agent の一覧。定義済みの agent が一覧に含まれる場合は起動し、含まれない場合や一覧が空の場合は起動せずセッションを継続する |
@@ -127,8 +128,9 @@ agents:
 - class の値が配列でない
 - 候補が `model` / `weight` / `settings` 以外のキーを持つ
 - 候補の `model` がない・文字列でない・最初の `/` で空にならない provider と model に分割できない、`weight` が正の有限数でない、`settings` が配列でない
-- `providerConcurrencyLimits` がマップでない、キーが空または空白のみ、値が正の安全な整数でない
-- `settings` がオブジェクトでない、provider のルールが配列でない、ルールがオブジェクトでない
+- `settings` または `settings.<provider>` がオブジェクトでない、provider ID が空または空白のみ、または `settings.<provider>` が `scoreRules` / `concurrencyLimit` 以外のキーを持つ
+- `settings.<provider>.concurrencyLimit` が正の安全な整数でない、または同時実行枠をトップレベルの `providerConcurrencyLimits` に指定している
+- `settings.<provider>.scoreRules` が配列でない、またはルールがオブジェクトでない
 - ルールが `cron` / `multiply` 以外のキーを持つ、`multiply` が非負の有限数でも `<provider>.urgency` 形式でもない
 - ルールの `cron` が文字列でない、5フィールドの標準構文として不正（フィールド数が違う・値がフィールド範囲外・範囲の下限が上限より大きい・名前やマクロを含む）
 - `tools`・`subagents`・`systemPrompt` が配列でない、要素が文字列でない
