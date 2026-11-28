@@ -1414,6 +1414,10 @@
     "when": "editorHasDefinitionProvider && editorTextFocus && !isInEmbeddedEditor"
   },
   {
+    "key": "f12",
+    "command": "workbench.action.toggleDevTools"
+  },
+  {
     "key": "f8",
     "command": "-PowerShell.RunSelection",
     "when": "editorTextFocus && editorLangId == 'powershell'"
