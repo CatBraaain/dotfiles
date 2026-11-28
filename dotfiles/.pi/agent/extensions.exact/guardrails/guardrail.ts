@@ -21,6 +21,7 @@ import {
   expandRuntimeVariables,
   globToRegExp,
   hasGlob,
+  normalizeLiteralPathPattern,
   repositoryName,
   resolveGitMainWorktreePath,
   resolvePattern,
@@ -29,6 +30,7 @@ import {
   type CompiledCommandRuleEntry,
   type GlobCache,
   type GuardrailConfig,
+  type PathConfigOptions,
   type MatchSpan,
   parseGuardrailConfig,
   pathCovers,
@@ -49,6 +51,9 @@ import {
   writePaths,
   writePathsByFinalAction,
 } from "./sandbox.ts";
+import { normalizeToolPath } from "./normalize-path.ts";
+import { cachedWindowsPaths } from "./windows-environment.ts";
+import { detectPathPlatform, type PathPlatform } from "./path-variables.ts";
 
 export type PathApproval = {
   operation: "read" | "write";
@@ -140,7 +145,6 @@ function compileMutationPatterns(
       while (hasGlob(prefix)) prefix = dirname(prefix);
       const literalPrefix = restoreRepositoryName(prefix, name);
       const canonical = mutationPatternAlias(literalPrefix);
-      const normalized = normalize(pattern);
       if (!hasGlob(pattern)) {
         if (mutationPathExists(literalPrefix))
           recordMatch(literalPrefix, canonical ?? literalPrefix);
@@ -148,9 +152,10 @@ function compileMutationPatterns(
         return (candidate: string) => literals.includes(candidate);
       }
 
+      const normalized = normalizeLiteralPathPattern(pattern, normalize);
       const glob = globToRegExp(normalized, normalizedName);
       const regexes = [new RegExp(glob.source, "s")];
-      const suffix = normalize(pattern.slice(prefix.length));
+      const suffix = normalizeLiteralPathPattern(pattern.slice(prefix.length), normalize);
       if (canonical && prefix !== dirname(prefix)) {
         const suffixRegex = globToRegExp(suffix, normalizedName);
         const literal = normalize(canonical).replace(/[.*+?^{}()|[\]\\]/g, "\\$&");
@@ -345,13 +350,19 @@ export class Guardrail {
   readonly startupWritePaths: { allow: string[]; ask: string[]; deny: string[] };
   /** Glob expansions are computed once per resolved pattern (§3 startup semantics). */
   private readonly globCache: GlobCache;
+  private readonly pathPlatform: PathPlatform;
 
   constructor(
     private readonly cwd: string,
     configPath = defaultGuardrailConfigPath(),
+    { platform = detectPathPlatform(), windowsCache = cachedWindowsPaths }: PathConfigOptions = {},
   ) {
+    this.pathPlatform = platform;
     try {
-      this.config = parseGuardrailConfig(readFileSync(configPath, "utf8"));
+      this.config = parseGuardrailConfig(readFileSync(configPath, "utf8"), {
+        platform,
+        windowsCache,
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`guardrails.yaml (${configPath}): ${message}`);
@@ -363,6 +374,10 @@ export class Guardrail {
     this.globCache = warmGlobCache(this.config, this.cwd, mainWorktree);
     prepareWriteDirectories(this.config, this.cwd, this.globCache, mainWorktree);
     this.startupWritePaths = this.summarizeStartupWritePaths(mainWorktree);
+  }
+
+  resolveToolPath(path: string, cwd = this.cwd): string {
+    return resolve(cwd, normalizeToolPath(path, this.config.windowsPaths, this.pathPlatform));
   }
 
   private summarizeStartupWritePaths(mainWorktree: string) {

@@ -9,6 +9,15 @@ import { type Static, Type } from "typebox";
 import { Compile } from "typebox/compile";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { isDrivePath, WindowsPathLookup, type PathCoverage } from "./windows-path-identity.ts";
+import type { WindowsPath, WindowsPathCache } from "./windows-environment.ts";
+import {
+  detectPathPlatform,
+  expandPathVariables,
+  pathVariableReferences,
+  resolvePathVariable,
+  type PathPlatform,
+  type PathVariableReference,
+} from "./path-variables.ts";
 
 export type PathAction = "allow" | "deny" | "ask";
 
@@ -104,6 +113,7 @@ export type GuardrailConfig = {
   write?: PathRuleEntry[];
   credentials?: string[];
   commands?: CommandRuleEntry[];
+  windowsPaths?: ReadonlyMap<string, WindowsPath>;
 };
 
 const PathPatternSchema = Type.Union([Type.String(), Type.Array(Type.String())]);
@@ -145,7 +155,15 @@ function toCommandEntries(family: Static<typeof CommandFamilySchema>): CommandRu
   });
 }
 
-export function parseGuardrailConfig(source: string): GuardrailConfig {
+export type PathConfigOptions = {
+  platform?: PathPlatform;
+  windowsCache?: WindowsPathCache;
+};
+
+export function parseGuardrailConfig(
+  source: string,
+  { platform = detectPathPlatform(), windowsCache }: PathConfigOptions = {},
+): GuardrailConfig {
   const parsed = parseYaml(source) as unknown;
   if (!validateConfig.Check(parsed)) {
     const details = [...validateConfig.Errors(parsed)]
@@ -154,11 +172,52 @@ export function parseGuardrailConfig(source: string): GuardrailConfig {
     throw new Error(`guardrail config schema violation: ${details}`);
   }
   const config = parsed as Static<typeof GuardrailConfigSchema>;
+  const read = config.read?.map(toPathEntry);
+  const write = config.write?.map(toPathEntry);
+  const patterns = [...(read ?? []), ...(write ?? [])].flatMap((entry) => entry.patterns);
+  const applicable = new Map<string, PathVariableReference[]>();
+  const windowsNames = new Set<string>();
+  for (const pattern of new Set([...patterns, ...(config.credentials ?? [])])) {
+    const references = pathVariableReferences(pattern, platform).filter(
+      ({ text }) => text !== REPOSITORY_NAME && text !== GIT_MAIN_WORKTREE_PATH,
+    );
+    if (references.some(({ source }) => source === "unsupported")) continue;
+    applicable.set(pattern, references);
+    for (const { name, source } of references) {
+      if (source === "windows") windowsNames.add(name);
+    }
+  }
+  const windowsPaths = platform === "wsl" ? windowsCache?.([...windowsNames]) : undefined;
+
+  function expandPattern(pattern: string, action: PathAction | "credentials"): string[] {
+    const references = applicable.get(pattern);
+    if (!references) return [];
+    const expanded = expandPathVariables(pattern, references, (reference) => {
+      const value = resolvePathVariable(reference, windowsPaths);
+      if (typeof value === "string") return maskPathValue(value);
+      if (action !== "allow") {
+        throw new Error(
+          `Cannot expand ${action} path: environment variable ${reference.name} ${value.reason}`,
+        );
+      }
+    });
+    return expanded === undefined ? [] : [expanded];
+  }
+
+  function expandRules(rules: PathRuleEntry[] | undefined): PathRuleEntry[] | undefined {
+    return rules?.flatMap((rule) => {
+      if (rule.patterns.length === 0) return [rule];
+      const patterns = rule.patterns.flatMap((pattern) => expandPattern(pattern, rule.action));
+      return patterns.length === 0 ? [] : [{ action: rule.action, patterns }];
+    });
+  }
+
   return {
-    read: config.read?.map(toPathEntry),
-    write: config.write && expandWriteRules(config.write.map(toPathEntry)),
-    credentials: config.credentials,
+    read: expandRules(read),
+    write: expandRules(write),
+    credentials: config.credentials?.flatMap((pattern) => expandPattern(pattern, "credentials")),
     commands: config.commands?.flatMap(toCommandEntries),
+    windowsPaths,
   };
 }
 
@@ -242,55 +301,26 @@ export function resolveGitMainWorktreePath(cwd: string): string | undefined {
   }
 }
 
-const XDG_RUNTIME_DIR = "${XDG_RUNTIME_DIR}";
 const LITERAL_REPOSITORY_NAME = "\0repo;";
 const PATH_VARIABLE_REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
-
-function isComputedPathVariable(reference: string): boolean {
-  return reference === REPOSITORY_NAME || reference === GIT_MAIN_WORKTREE_PATH;
-}
-
-function expandWriteRules(rules: PathRuleEntry[]): PathRuleEntry[] {
-  return rules.map((rule) => {
-    if (rule.action !== "allow") return rule;
-    const patterns = rule.patterns
-      .map(expandWriteAllowEnvironment)
-      .filter((path) => path !== undefined);
-    return { ...rule, patterns };
-  });
-}
-
-function expandWriteAllowEnvironment(pattern: string): string | undefined {
-  let hasMissingEnvironmentVariable = false;
-  const expanded = pattern.replace(PATH_VARIABLE_REFERENCE, (reference, name: string) => {
-    if (isComputedPathVariable(reference)) return reference;
-    const pathValue = Object.hasOwn(process.env, name) ? process.env[name] : undefined;
-    if (!pathValue) {
-      hasMissingEnvironmentVariable = true;
-      return "";
-    }
-    return pathValue.replace(/[^/~.:]/g, maskPatternCharacter);
-  });
-  return hasMissingEnvironmentVariable ? undefined : expanded;
-}
 
 export function expandRuntimeVariables(
   pattern: string,
   mainWorktree: string | undefined,
   cwd: string,
 ): string[] {
-  const runtimeDir = process.env.XDG_RUNTIME_DIR;
-  if (!runtimeDir && pattern.includes(XDG_RUNTIME_DIR)) return [];
   if (pattern.includes(REPOSITORY_NAME) && repositoryName(cwd, mainWorktree) === "") return [];
-
   return [
     pattern.replace(PATH_VARIABLE_REFERENCE, (reference) => {
       if (reference === REPOSITORY_NAME) return LITERAL_REPOSITORY_NAME;
-      if (reference === GIT_MAIN_WORKTREE_PATH) return mainWorktree ?? resolve(cwd);
-      if (reference === XDG_RUNTIME_DIR && runtimeDir) return runtimeDir;
+      if (reference === GIT_MAIN_WORKTREE_PATH) return maskPathValue(mainWorktree ?? resolve(cwd));
       return reference;
     }),
   ];
+}
+
+function maskPathValue(value: string): string {
+  return value.replace(/[^/~.:]/g, maskPatternCharacter);
 }
 
 function maskPatternCharacter(character: string): string {
@@ -304,6 +334,15 @@ export function repositoryName(cwd: string, mainWorktree: string | undefined): s
 export function restoreRepositoryName(pattern: string, name: string): string {
   return pattern.replace(/\0(repo|[0-9a-f]+);/g, (_, token: string) =>
     token === "repo" ? name : String.fromCodePoint(Number.parseInt(token, 16)),
+  );
+}
+
+export function normalizeLiteralPathPattern(
+  pattern: string,
+  normalize: (path: string) => string,
+): string {
+  return normalize(pattern).replace(/(?:\0[0-9a-f]+;)+/g, (encoded) =>
+    maskPathValue(normalize(restoreRepositoryName(encoded, ""))),
   );
 }
 

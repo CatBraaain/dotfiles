@@ -10,7 +10,6 @@ import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-ag
 import { Type } from "typebox";
 import { pathCovers } from "./config.ts";
 import { Guardrail, writeApprovalNote } from "./guardrail.ts";
-import { withNormalizedPath } from "./normalize-path.ts";
 import { WorkerPool } from "./worker-pool.ts";
 
 export function createGuardrailsAPI(pi: ExtensionAPI, configPath?: string): GuardrailsAPI {
@@ -121,12 +120,8 @@ export function createGuardrailsAPI(pi: ExtensionAPI, configPath?: string): Guar
           },
         };
       }
-      const normalized = withNormalizedPath(params) as { path: string };
-      const outcome = await guardrail.requestWritePermission(
-        resolve(cwd, normalized.path),
-        params.reason.trim(),
-        context,
-      );
+      const path = guardrail.resolveToolPath(params.path!);
+      const outcome = await guardrail.requestWritePermission(path, params.reason.trim(), context);
       const text =
         outcome.status === "granted"
           ? writeApprovalNote({
@@ -135,7 +130,7 @@ export function createGuardrailsAPI(pi: ExtensionAPI, configPath?: string): Guar
               grantedPath: outcome.grantedPath,
             })
           : outcome.status === "already granted"
-            ? `Already granted: Guardrails permits writes to the requested path ${resolve(cwd, normalized.path)}. All tools using Guardrails write permissions share this permission. No new permission was added.`
+            ? `Already granted: Guardrails permits writes to the requested path ${path}. All tools using Guardrails write permissions share this permission. No new permission was added.`
             : `User denied write access to ${outcome.grantedPath}.` +
               (outcome.reason === undefined ? "" : `\nUser reason: ${outcome.reason}`);
       return {

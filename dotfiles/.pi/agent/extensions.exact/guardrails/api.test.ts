@@ -1239,10 +1239,8 @@ describe("§3.a パス文字列の解決", () => {
       const previousRuntimeDir = process.env.XDG_RUNTIME_DIR;
       process.env.XDG_RUNTIME_DIR = directory;
       try {
-        const section = expandPathSection(
-          [{ action: "allow", patterns: ["${XDG_RUNTIME_DIR}"] }],
-          "/cwd",
-        );
+        const config = parseGuardrailConfig('write: [{allow: "${XDG_RUNTIME_DIR}"}]');
+        const section = expandPathSection(config.write, "/cwd");
 
         assert.deepEqual(
           section.flatMap((entry) => entry.paths),
@@ -1263,15 +1261,10 @@ describe("§3.a パス文字列の解決", () => {
       else process.env.XDG_RUNTIME_DIR = runtimeDir;
       try {
         const cwd = process.cwd();
-        const section = expandPathSection(
-          [
-            {
-              action: "allow",
-              patterns: ["${XDG_RUNTIME_DIR}", "${XDG_RUNTIME_DIR}/app", "./cache"],
-            },
-          ],
-          cwd,
+        const config = parseGuardrailConfig(
+          'write: [{allow: ["${XDG_RUNTIME_DIR}", "${XDG_RUNTIME_DIR}/app", "./cache"]}]',
         );
+        const section = expandPathSection(config.write, cwd);
 
         assert.deepEqual(
           section.flatMap((entry) => entry.paths),
@@ -1518,7 +1511,7 @@ describe("write.allow environment variables", () => {
   );
 
   it(
-    "does not expand additional environment variable names in restrictive rules",
+    "expands local environment variables in restrictive rules",
     withTempDirectory(async (directory) => {
       process.env[variableName] = "ordinary";
       const configPath = join(directory, "config.yaml");
@@ -1528,9 +1521,16 @@ describe("write.allow environment variables", () => {
       );
       const guardrail = new Guardrail(directory, configPath);
 
-      await guardrail.authorizePath("write", join(directory, "ordinary", "credential"), {
-        cwd: directory,
-      });
+      await assert.rejects(
+        guardrail.authorizePath("write", join(directory, "ordinary", "file"), { cwd: directory }),
+        /Access denied:/,
+      );
+      await assert.rejects(
+        guardrail.authorizePath("write", join(directory, "ordinary", "credential"), {
+          cwd: directory,
+        }),
+        /Access denied for credential path:/,
+      );
     }),
   );
 });

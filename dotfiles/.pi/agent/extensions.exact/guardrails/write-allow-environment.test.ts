@@ -1,36 +1,69 @@
-import { it, spyOn } from "bun:test";
+import { it } from "bun:test";
 import assert from "node:assert/strict";
-import * as childProcess from "node:child_process";
+import { readFileSync } from "node:fs";
 import { parseGuardrailConfig, resolvePathAction } from "./config.ts";
 import { writePaths } from "./sandbox.ts";
+import { createWindowsPathCache } from "./windows-environment.ts";
 
 it.skipIf(process.platform !== "linux")(
-  "uses the existing write action when a variable is absent in WSL",
+  "uses the migrated defaults without losing the /mnt approval rule",
   () => {
-    const variable = "GUARDRAILS_TEST_WINDOWS_PROFILE";
-    const windowsProfile = "/mnt/c/Users/GuardrailsTest";
-    const previousValue = process.env[variable];
-    const previousDistro = process.env.WSL_DISTRO_NAME;
-    delete process.env[variable];
-    process.env.WSL_DISTRO_NAME = "GuardrailsTest";
-    const execFile = spyOn(childProcess, "execFileSync")
-      .mockReturnValueOnce("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe\n")
-      .mockReturnValueOnce(JSON.stringify({ [variable]: windowsProfile }));
-
+    const source = readFileSync(
+      new URL("../../../../.agents/config.exact/guardrails.yaml", import.meta.url),
+      "utf8",
+    );
+    const runtime = "/run/user/12345";
+    const profile = "/mnt/c/Users/GuardrailsTest";
+    const localProfile = "/mnt/d/LocalProfile";
+    const workSuffix = "/AppData/Local/Temp/pi-work";
+    const previousRuntime = process.env.XDG_RUNTIME_DIR;
+    const previousProfile = process.env.USERPROFILE;
     try {
-      const config = parseGuardrailConfig(
-        JSON.stringify({ write: [{ ask: "/mnt" }, { allow: `\${${variable}}/pi-work` }] }),
-      );
-      const callsWhileParsing = execFile.mock.calls.length;
-      const section = writePaths(config, "/tmp", new Map());
-      assert.equal(resolvePathAction(section, `${windowsProfile}/pi-work/file`), "ask");
-      assert.equal(callsWhileParsing, 0);
+      process.env.XDG_RUNTIME_DIR = runtime;
+      process.env.USERPROFILE = localProfile;
+      const wsl = parseGuardrailConfig(source, {
+        platform: "wsl",
+        windowsCache: createWindowsPathCache((names) => {
+          assert.deepEqual(names, ["USERPROFILE"]);
+          return new Map([["USERPROFILE", { status: "resolved", path: profile }]]);
+        }),
+      });
+      const section = writePaths(wsl, "/tmp", new Map());
+      assert.equal(resolvePathAction(section, `${runtime}/socket`), "allow");
+      assert.equal(resolvePathAction(section, `${profile}${workSuffix}/file`), "allow");
+      assert.equal(resolvePathAction(section, `${localProfile}${workSuffix}/file`), "ask");
+      assert.equal(resolvePathAction(section, `${profile}/unrelated`), "ask");
+
+      const invalidWindowsPath = parseGuardrailConfig(source, {
+        platform: "wsl",
+        windowsCache: createWindowsPathCache(
+          () =>
+            new Map([
+              ["USERPROFILE", { status: "invalid", reason: "not a Windows absolute path" }],
+            ]),
+        ),
+      });
+      const invalidSection = writePaths(invalidWindowsPath, "/tmp", new Map());
+      assert.equal(resolvePathAction(invalidSection, `${profile}${workSuffix}/file`), "ask");
+      assert.equal(resolvePathAction(invalidSection, `${localProfile}${workSuffix}/file`), "ask");
+
+      for (const platform of ["linux", "darwin"] as const) {
+        const native = parseGuardrailConfig(source, {
+          platform,
+          windowsCache: () => assert.fail("Native lookup probed Windows"),
+        });
+        const nativeSection = writePaths(native, "/tmp", new Map());
+        assert.equal(
+          resolvePathAction(nativeSection, `${runtime}/socket`),
+          platform === "linux" ? "allow" : "deny",
+        );
+        assert.equal(resolvePathAction(nativeSection, `${localProfile}${workSuffix}/file`), "ask");
+      }
     } finally {
-      execFile.mockRestore();
-      if (previousValue === undefined) delete process.env[variable];
-      else process.env[variable] = previousValue;
-      if (previousDistro === undefined) delete process.env.WSL_DISTRO_NAME;
-      else process.env.WSL_DISTRO_NAME = previousDistro;
+      if (previousRuntime === undefined) delete process.env.XDG_RUNTIME_DIR;
+      else process.env.XDG_RUNTIME_DIR = previousRuntime;
+      if (previousProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = previousProfile;
     }
   },
 );

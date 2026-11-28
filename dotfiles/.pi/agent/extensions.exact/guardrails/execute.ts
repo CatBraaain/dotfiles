@@ -1,4 +1,3 @@
-import { resolve } from "node:path";
 import type {
   AgentToolResult,
   ExtensionContext,
@@ -6,7 +5,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Guardrail, writeApprovalNote, type PathApproval, type ToolContext } from "./guardrail.ts";
 import type { WorkerPool } from "./worker-pool.ts";
-import { withNormalizedPath } from "./normalize-path.ts";
 import type { ExecutorDescriptor, ToolName, ToolSession } from "./config.ts";
 
 export async function executeGuardedTool(
@@ -18,12 +16,13 @@ export async function executeGuardedTool(
   request.signal?.throwIfAborted();
   const { toolName, signal, context, onUpdate } = request;
   if (!SUPPORTED_TOOLS.has(toolName)) throw new Error(`Unsupported guarded tool: ${toolName}`);
-  const normalized = withNormalizedPath(request.params);
-  const params = (
+  const params =
     toolName === "bash"
-      ? normalized
-      : { ...normalized, path: resolve(cwd, (normalized.path as string | undefined) ?? ".") }
-  ) as Record<string, unknown>;
+      ? request.params
+      : {
+          ...request.params,
+          path: guardrail.resolveToolPath((request.params.path as string | undefined) ?? ".", cwd),
+        };
   let approval: PathApproval | undefined;
   let commandApproved = false;
   if (toolName === "bash") {

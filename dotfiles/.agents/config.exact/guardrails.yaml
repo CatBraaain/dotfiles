@@ -16,7 +16,7 @@ write:
       - ~/.config
       - ~/.Surge XT
       - /tmp
-      - ${XDG_RUNTIME_DIR}
+      - ${LINUX:XDG_RUNTIME_DIR}
       - ~/.npm
       - ~/.electron-gyp
       - ~/.bun/install/cache
@@ -43,7 +43,7 @@ write:
       - ~/.pi/agent/config
       - /mnt
   - allow:
-      - ${USERPROFILE}/AppData/Local/Temp/pi-work
+      - ${WINDOWS:USERPROFILE}/AppData/Local/Temp/pi-work
 
 # Auth files that bash tools need for authentication but pi fs tools
 # (read/write/edit/glob/grep/find/ls) must never touch. Bound read-only into the
