@@ -26,7 +26,6 @@ export { spinnerTimers as __spinnerTimers } from "../shared/spinner-timers.ts";
 import { parse as parseYaml } from "yaml";
 import {
   DEFAULT_COOLDOWN_MS,
-  isCoolingDown,
   isManualSelect,
   modelKey,
   modelSupportsImages,
@@ -70,6 +69,31 @@ export { subagentSessionDir } from "./session-path.ts";
 export type Agent = string;
 
 type AssistantErrorClassification = "quota_exhausted" | "concurrency_limit" | "unknown";
+
+const RECENT_SESSION_MODEL_WINDOW_MS = 60 * 60 * 1000;
+
+function recentSessionModelKey(session: ExtensionContext["sessionManager"]): string | undefined {
+  const header = session.getHeader();
+  if (!header) return;
+  const response = session
+    .getBranch()
+    .findLast(
+      (entry) =>
+        entry.type === "message" &&
+        entry.message.role === "assistant" &&
+        (entry.message.stopReason === "stop" || entry.message.stopReason === "toolUse"),
+    );
+  if (response?.type !== "message" || response.message.role !== "assistant") return;
+  const recordedAt = Date.parse(response.timestamp);
+  const age = Date.now() - recordedAt;
+  if (
+    recordedAt > Date.parse(header.timestamp) &&
+    age >= 0 &&
+    age <= RECENT_SESSION_MODEL_WINDOW_MS
+  ) {
+    return modelKey({ provider: response.message.provider, id: response.message.model });
+  }
+}
 
 export interface AgentDefinition {
   class: string;
@@ -444,7 +468,6 @@ export const __abortTimer: {
 interface SavedRoutingState {
   agent: Agent;
   manual: boolean;
-  modelResolved: boolean;
   selectionSource: SelectionSource;
   mode: string;
   class: string | undefined;
@@ -1332,9 +1355,9 @@ export default function agentsExtension(
 
   // ── model routing state ─────────────────────────────────────────────
   let manual = false; // user picked a model manually -> suspend auto-routing
-  let modelResolved = false; // this extension settled on a model for the session
+  let pendingAgentMessageRouting: Promise<string | null> | undefined;
   let selectionSource: SelectionSource = "auto";
-  let switching = false; // our own setModel is in flight (NOT "manual")
+  let pendingModelSwitch: { targetKey: string; manualOverride?: Model<Api> } | undefined;
   let cooldowns = new Map<string, number>(); // modelKey -> expiry epoch ms
   // /class で切り替えた class。undefined は currentAgent の既定 class を使う（SPEC「class によるモデル選択」）。
   let currentClass: string | undefined;
@@ -1378,12 +1401,25 @@ export default function agentsExtension(
     );
   }
 
-  async function switchTo(model: Model<Api>): Promise<boolean> {
-    switching = true;
+  async function switchTo(model: Model<Api>, ctx: ExtensionContext): Promise<boolean | null> {
+    const change: NonNullable<typeof pendingModelSwitch> = { targetKey: modelKey(model) };
+    pendingModelSwitch = change;
     try {
-      return await pi.setModel(model);
+      try {
+        const applied = await pi.setModel(model);
+        return change.manualOverride ? null : applied;
+      } finally {
+        while (change.manualOverride && ctx.model && modelKey(ctx.model) === change.targetKey) {
+          const selected = change.manualOverride;
+          change.manualOverride = undefined;
+          const selectedKey = modelKey(selected);
+          if (selectedKey === change.targetKey) break;
+          change.targetKey = selectedKey;
+          await pi.setModel(selected);
+        }
+      }
     } finally {
-      switching = false;
+      if (pendingModelSwitch === change) pendingModelSwitch = undefined;
     }
   }
 
@@ -1424,18 +1460,34 @@ export default function agentsExtension(
     return scoreResolvedCandidates(resolveClassCandidates(className, ctx, mode), ctx, signal);
   }
 
+  interface ModelApplyOptions {
+    signal?: AbortSignal;
+    notifySwitch?: boolean;
+    isCurrent?: () => boolean;
+    tryNextOnError?: boolean;
+  }
+
   async function applyModels(
     models: readonly Model<Api>[],
     ctx: ExtensionContext,
-    options: { signal?: AbortSignal; notifySwitch?: boolean; isCurrent?: () => boolean },
+    options: ModelApplyOptions,
   ): Promise<string | null> {
-    const { signal, notifySwitch = true, isCurrent } = options;
+    const { signal, notifySwitch = true, isCurrent, tryNextOnError } = options;
     for (const model of models) {
       if (signal?.aborted || isCurrent?.() === false) return null;
       if (ctx.model && ctx.model.provider === model.provider && ctx.model.id === model.id) {
         return modelKey(model);
       }
-      if (await switchTo(model)) {
+      let applied: boolean | null;
+      try {
+        applied = await switchTo(model, ctx);
+      } catch (error) {
+        if (!tryNextOnError) throw error;
+        if (ctx.hasUI) ctx.ui.notify(`Could not apply model ${modelKey(model)}.`, "warning");
+        continue;
+      }
+      if (applied === null) return null;
+      if (applied) {
         if (notifySwitch && ctx.hasUI)
           ctx.ui.notify(`agent model → ${model.provider}/${model.id}`, "info");
         return modelKey(model);
@@ -1447,45 +1499,35 @@ export default function agentsExtension(
   async function applyClassModel(
     agent: Agent,
     ctx: ExtensionContext,
-    options: {
-      signal?: AbortSignal;
-      notifySwitch?: boolean;
+    options: ModelApplyOptions & {
       mode?: string;
       className?: string;
-      isCurrent?: () => boolean;
       freeSlotFirst?: boolean;
+      preferredModelKey?: string;
     } = {},
   ): Promise<string | null> {
-    const { signal, notifySwitch = true, mode, isCurrent, freeSlotFirst = false } = options;
-    const className = options.className ?? effectiveClass(agent);
+    const {
+      mode,
+      className: requestedClass,
+      freeSlotFirst = false,
+      preferredModelKey,
+      ...applyOptions
+    } = options;
+    const className = requestedClass ?? effectiveClass(agent);
     if (!className) return null;
-    const scored = await resolveClassModels(className, ctx, signal, mode);
-    const models = freeSlotFirst
-      ? await providersWithFreeSlotFirst(scored, config.providerConcurrencyLimits)
-      : scored;
-    return applyModels(models, ctx, { signal, notifySwitch, isCurrent });
-  }
-
-  async function retainModelOrSwitch(
-    ctx: ExtensionContext,
-    signal?: AbortSignal,
-  ): Promise<string | null> {
-    const className = effectiveClass(currentAgent);
-    const current = ctx.model;
-    if (!className || !current) {
-      return applyClassModel(currentAgent, ctx, { signal, freeSlotFirst: true });
+    const scored = await resolveClassModels(className, ctx, applyOptions.signal, mode);
+    const preferred = scored.find((model) => modelKey(model) === preferredModelKey);
+    if (preferred) {
+      const applied = await applyModels([preferred], ctx, applyOptions);
+      if (applied) return applied;
     }
-    const currentKey = modelKey(current);
-    const candidates = resolveClassCandidates(className, ctx);
-    const isConfigured = candidates.some(
-      (candidate) => modelKey({ provider: candidate.provider, id: candidate.model }) === currentKey,
-    );
-    const isCooling = isCoolingDown(currentKey, cooldowns, Date.now());
-    if (!isConfigured && !isCooling) return currentKey;
-    const models = await scoreResolvedCandidates(candidates, ctx, signal);
-    if (signal?.aborted) return null;
-    if (!isCooling && models.some((model) => modelKey(model) === currentKey)) return currentKey;
-    return applyModels(models, ctx, { signal });
+    const remaining = preferred
+      ? scored.filter((model) => modelKey(model) !== preferredModelKey)
+      : scored;
+    const models = freeSlotFirst
+      ? await providersWithFreeSlotFirst(remaining, config.providerConcurrencyLimits)
+      : remaining;
+    return applyModels(models, ctx, applyOptions);
   }
 
   function notifyNoModel(agent: Agent, ctx: ExtensionContext, level: "warning" | "error"): void {
@@ -1555,7 +1597,6 @@ export default function agentsExtension(
           : initialAgent(config, pi.getFlag("agent") as string | undefined);
         currentMode = Object.hasOwn(config.modes, saved.mode) ? saved.mode : config.defaultMode;
         manual = saved.manual;
-        modelResolved = saved.modelResolved;
         selectionSource = saved.selectionSource ?? (saved.manual ? "manual" : "auto");
         // 保存済み class が reload 後の設定に存在しない場合は既定 class へ戻す（agent の default 戻しと同じ扱い）。
         currentClass =
@@ -1569,7 +1610,6 @@ export default function agentsExtension(
     }
 
     manual = false;
-    modelResolved = false;
     routingUsageDisabled = false;
     selectionSource = "auto";
     currentMode = resolveInitialMode(ctx);
@@ -1593,7 +1633,6 @@ export default function agentsExtension(
     saveRoutingState({
       agent: currentAgent,
       manual,
-      modelResolved,
       selectionSource,
       mode: currentMode,
       class: currentClass,
@@ -1603,20 +1642,37 @@ export default function agentsExtension(
 
   // ── pre-prompt model selection ──────────────────────────────────────
 
+  function applyPromptModel(
+    ctx: ExtensionContext,
+    canSelect: () => boolean = () => true,
+  ): Promise<string | null> {
+    const isCurrent = () => !manual && canSelect();
+    return enqueueRoutingChange(async () => {
+      if (!isCurrent()) return null;
+      return applyClassModel(currentAgent, ctx, {
+        signal: ctx.signal,
+        isCurrent,
+        freeSlotFirst: true,
+        preferredModelKey: recentSessionModelKey(ctx.sessionManager),
+        tryNextOnError: true,
+      });
+    });
+  }
+
   pi.on("input", async (event, ctx) => {
     const submission = previewPromptSubmission(event, ctx);
     if (submission && (await submission) === "discard") return { action: "handled" };
-    if (!manual) {
-      const applied = modelResolved
-        ? await retainModelOrSwitch(ctx, ctx.signal)
-        : await applyClassModel(currentAgent, ctx, { signal: ctx.signal, freeSlotFirst: true });
-      modelResolved = applied !== null;
-      if (!applied) {
+    if (!manual && event.streamingBehavior === undefined && ctx.isIdle()) {
+      const applied = await applyPromptModel(ctx, () => ctx.isIdle());
+      if (!applied && !manual && ctx.isIdle()) {
         notifyNoModel(currentAgent, ctx, "error");
         return { action: "handled" };
       }
     }
-    if (event.images && event.images.length > 0) return routeImageInput(event, ctx);
+    if (event.images?.length) {
+      if (pendingAgentMessageRouting) await pendingAgentMessageRouting;
+      return routeImageInput(event, ctx);
+    }
   });
 
   // SPEC「画像入力を使う agent」: チャット貼り付けと CLI @file の画像の振り分け。
@@ -1701,7 +1757,20 @@ export default function agentsExtension(
     }
   }
 
-  pi.on("before_agent_start", ({ systemPromptOptions }) => {
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (!manual && event.messageType === "custom" && event.message.customType === "agent-message") {
+      pendingAgentMessageRouting = applyPromptModel(ctx).catch(() => {
+        if (ctx.hasUI)
+          ctx.ui.notify("Could not select a model for the incoming agent message.", "warning");
+        return null;
+      });
+      try {
+        await pendingAgentMessageRouting;
+      } finally {
+        pendingAgentMessageRouting = undefined;
+      }
+    }
+    const { systemPromptOptions } = event;
     providerSlots.ensure();
     const instructions = buildAgentInstructions(currentAgent, config);
     if (!instructions) {
@@ -1718,7 +1787,12 @@ export default function agentsExtension(
   // 手動選択はモデルを問わず受け入れる。class はデフォルトフォールバックの候補
   // 順序であり、モデル制限ではない。
   pi.on("model_select", async (event) => {
-    if (!isManualSelect(event.source, switching)) return;
+    const isOwnSwitch =
+      event.source === "set" &&
+      pendingModelSwitch !== undefined &&
+      (!event.model || pendingModelSwitch.targetKey === modelKey(event.model));
+    if (!isManualSelect(event.source, isOwnSwitch)) return;
+    if (pendingModelSwitch) pendingModelSwitch.manualOverride = event.model;
     manual = true;
     selectionSource = "manual";
     tuiHandle?.requestRender();
@@ -1770,7 +1844,6 @@ export default function agentsExtension(
       outcome: switchedTo ? "switched" : "unavailable",
     });
     if (switchedTo) {
-      modelResolved = true;
       if (ctx.hasUI)
         ctx.ui.notify(
           `rate limited on ${rateLimitedModelKey}; switched to ${switchedTo}`,
@@ -1878,11 +1951,7 @@ export default function agentsExtension(
   // warning で通知してモデルを維持する。
   async function applyCurrentClass(ctx: ExtensionContext): Promise<void> {
     const applied = await applyClassModel(currentAgent, ctx);
-    if (!applied) {
-      notifyNoModel(currentAgent, ctx, "warning");
-      return;
-    }
-    modelResolved = true;
+    if (!applied) notifyNoModel(currentAgent, ctx, "warning");
   }
 
   async function handleClassChange(
@@ -1904,11 +1973,8 @@ export default function agentsExtension(
     if (className !== undefined && !Object.hasOwn(config.modes[currentMode]!, className))
       return "ignored";
     if (preserveManualSelection && effectiveClass(currentAgent) === className) return "unchanged";
-    if (handoff) {
-      if (!className || !(await applyHandoffModel(currentMode, className, handoff))) {
-        return "unavailable";
-      }
-      modelResolved = true;
+    if (handoff && (!className || !(await applyHandoffModel(currentMode, className, handoff)))) {
+      return "unavailable";
     }
     currentClass = className;
     manual = false;
@@ -1943,7 +2009,6 @@ export default function agentsExtension(
       const className = handoff.class ?? effectiveClass(currentAgent);
       if (!className || !Object.hasOwn(config.modes[mode]!, className)) return false;
       if (!(await applyHandoffModel(mode, className, handoff))) return false;
-      modelResolved = true;
       currentClass = handoff.class ?? currentClass;
     }
     currentMode = mode;

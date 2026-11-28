@@ -211,7 +211,7 @@ interface CaptureOptions {
   findModel?: (provider: string, id: string) => { provider: string; id: string } | undefined;
   models?: Array<{ provider: string; id: string }>;
   setModelSucceeds?: boolean | boolean[];
-  beforeSetModel?: () => Promise<void>;
+  beforeSetModel?: (model: { provider: string; id: string }) => Promise<void>;
   beforeAppendEntry?: (customType: string, data: Record<string, unknown>) => void;
   executeUsage?: typeof runUsage;
   hasConfiguredAuth?: (model: { provider: string; id: string }) => boolean;
@@ -327,14 +327,22 @@ function captureAgentsExtension(
         setActiveTools(tools: string[]) {
           activeTools.push(tools);
         },
-        async setModel(model: unknown) {
+        async setModel(model: { provider: string; id: string }) {
           const attemptIndex = selectedModels.length;
           selectedModels.push(model);
-          await options.beforeSetModel?.();
-          context.model = model as { provider: string; id: string };
-          return Array.isArray(options.setModelSucceeds)
+          await options.beforeSetModel?.(model);
+          const applied = Array.isArray(options.setModelSucceeds)
             ? (options.setModelSucceeds[attemptIndex] ?? true)
             : (options.setModelSucceeds ?? true);
+          if (!applied) return false;
+          const previousModel = context.model;
+          context.model = model;
+          if (previousModel?.provider !== model.provider || previousModel.id !== model.id) {
+            for (const handler of handlers.get("model_select") ?? []) {
+              await handler({ type: "model_select", source: "set", model, previousModel }, context);
+            }
+          }
+          return true;
         },
         sendUserMessage(content: string, messageOptions?: unknown) {
           sentMessages.push(
@@ -386,6 +394,7 @@ function captureAgentsExtension(
       getBranch: () => options.branch ?? titleManager.getBranch(),
       getSessionId: () => titleManager.getSessionId(),
       getEntries: () => titleManager.getEntries(),
+      getHeader: () => titleManager.getHeader(),
       getLeafId: () => titleManager.getLeafId(),
     },
     isIdle: () => true,
@@ -476,6 +485,13 @@ function captureAgentsExtension(
     async sessionStart(reason?: string) {
       for (const handler of handlers.get("session_start") ?? []) await handler({ reason }, context);
     },
+    setRoutingHistory(startedAtMs: number, branch: ReturnType<SessionManager["getBranch"]>) {
+      options.branch = branch;
+      context.sessionManager.getHeader = () => ({
+        ...titleManager.getHeader()!,
+        timestamp: new Date(startedAtMs).toISOString(),
+      });
+    },
     async sessionTree(branch: ReturnType<SessionManager["getBranch"]>) {
       const oldLeafId = options.branch?.at(-1)?.id ?? null;
       options.branch = branch;
@@ -526,9 +542,23 @@ function captureAgentsExtension(
       source = "interactive",
       images?: Array<{ type: "image"; data: string; mimeType: string }>,
     ) {
-      let result: unknown;
+      const result = await this.preflightInput(text, source, images);
+      if (result?.action !== "handled") {
+        const message = { role: "user", content: text };
+        await this.messageStart(message);
+        await this.messageEnd(message);
+      }
+      return result;
+    },
+    async preflightInput(
+      text: string,
+      source: string,
+      images?: Array<{ type: "image"; data: string; mimeType: string }>,
+      streamingBehavior?: "steer" | "followUp",
+    ) {
+      let result: { action: string } | undefined;
       for (const handler of handlers.get("input") ?? []) {
-        const handled = await handler({ text, source, ...(images ? { images } : {}) }, context);
+        const handled = await handler({ text, source, images, streamingBehavior }, context);
         if (handled) result = handled;
       }
       return result;
@@ -572,11 +602,15 @@ function captureAgentsExtension(
       }
       return undefined;
     },
-    async beforeAgentStart(forceSystemPrompt?: string) {
+    async beforeAgentStart(forceSystemPrompt?: string, customType?: string) {
       const systemPromptOptions = { sections: {} as Record<string, string>, forceSystemPrompt };
+      const trigger =
+        customType === undefined
+          ? { messageType: "user", prompt: "hello" }
+          : { messageType: "custom", message: { role: "custom", customType } };
       let result: { systemPrompt: string } | undefined;
       for (const handler of handlers.get("before_agent_start") ?? [])
-        result = await handler({ systemPromptOptions }, context);
+        result = await handler({ ...trigger, systemPromptOptions }, context);
       return { sections: systemPromptOptions.sections, forced: result?.systemPrompt };
     },
     async executeSubagent(
@@ -1771,7 +1805,7 @@ describe("拡張の接続", () => {
       assert.deepEqual((await executeAgentTool()).structuredContent, { status: "created" });
       await executeAgentTool();
       assert.equal(approvalCount, 1);
-      await extension.input("next request");
+      await extension.preflightInput("next request", "interactive");
       await executeAgentTool();
       assert.equal(approvalCount, 2);
       await extension.messageStart({ role: "user", content: "next request" });
@@ -2035,8 +2069,42 @@ describe("拡張の接続", () => {
   });
 });
 
+function routingResponse(
+  model: { provider: string; id: string },
+  recordedAtMs: number,
+  options: {
+    parentId?: string;
+    stopReason?: "stop" | "toolUse" | "error";
+    responseTimestampMs?: number;
+  } = {},
+) {
+  return {
+    type: "message",
+    id: String(recordedAtMs),
+    parentId: options.parentId ?? null,
+    timestamp: new Date(recordedAtMs).toISOString(),
+    message: {
+      role: "assistant",
+      api: "openai-completions",
+      provider: model.provider,
+      model: model.id,
+      content: [],
+      stopReason: options.stopReason ?? "stop",
+      timestamp: options.responseTimestampMs ?? recordedAtMs,
+      usage: {
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 2,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+    },
+  } satisfies ReturnType<SessionManager["getBranch"]>[number];
+}
+
 describe("class によるモデルルーティング", () => {
-  it("起動時の目安から最初のプロンプトで class 候補を選び直し、2回目以降は同じモデルを使い続ける", async () => {
+  it("選んだモデルが応答に成功した場合は上位候補が復帰しても次のターンで維持する", async () => {
     let firstCandidateAvailable = true;
     const firstCandidate = { provider: "zai", id: "glm-5.2" };
     const nextCandidate = { provider: "commandcode", id: "gpt-5.6-luna" };
@@ -2055,6 +2123,8 @@ describe("class によるモデルルーティング", () => {
       assert.deepEqual(await extension.input("hello"), { action: "continue" });
       assert.deepEqual(extension.selectedModels, [firstCandidate, nextCandidate]);
       firstCandidateAvailable = true;
+      const recordedAtMs = Date.now();
+      extension.setRoutingHistory(recordedAtMs - 1, [routingResponse(nextCandidate, recordedAtMs)]);
 
       assert.deepEqual(await extension.input("again"), { action: "continue" });
       assert.deepEqual(extension.selectedModels, [firstCandidate, nextCandidate]);
@@ -2150,15 +2220,19 @@ describe("class によるモデルルーティング", () => {
     }
   });
 
-  it("applies the same selection rules to extension follow-up input", async () => {
+  it("applies the same history priority to extension follow-up input", async () => {
     const extension = captureAgentsExtension();
+    const historyModel = { provider: "commandcode", id: "gpt-5.6-luna" };
     try {
       await extension.sessionStart();
       await extension.input("first", "extension");
-      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
-      extension.context.model = { provider: "external", id: "other" };
+      const startupModel = { provider: "zai", id: "glm-5.2" };
+      assert.deepEqual(extension.selectedModels, [startupModel]);
+
+      const recordedAtMs = Date.now();
+      extension.setRoutingHistory(recordedAtMs - 1, [routingResponse(historyModel, recordedAtMs)]);
       await extension.input("second", "extension");
-      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
+      assert.deepEqual(extension.selectedModels, [startupModel, historyModel]);
     } finally {
       extension.restore();
     }
@@ -2348,12 +2422,17 @@ describe("provider ごとの同時実行枠", () => {
       assert.deepEqual(extension.context.model, manualModel);
       assert.deepEqual(extension.selectedModels, [startupModel]);
       assert.deepEqual(checked, ["zai", "commandcode"]);
+
+      await extension.runClassCommand("middle");
+      await extension.input("automatic follow-up");
+      assert.deepEqual(extension.context.model, startupModel);
+      assert.deepEqual(checked, ["zai", "commandcode", "zai", "commandcode"]);
     } finally {
       extension.restore();
     }
   });
 
-  it("明示的な class 変更では空き優先を使わない", async () => {
+  it("checks slot availability for the first prompt even after an explicit class change", async () => {
     const { store, checked } = slotStore({ zai: false, commandcode: true });
     const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
     const startupModel = { provider: "commandcode", id: "gpt-5.6-luna" };
@@ -2367,6 +2446,393 @@ describe("provider ごとの同時実行枠", () => {
         { provider: "zai", id: "glm-5.2" },
       ]);
       assert.deepEqual(checked, ["zai", "commandcode"]);
+
+      await extension.input("first prompt");
+      assert.deepEqual(extension.context.model, startupModel);
+      assert.deepEqual(checked, ["zai", "commandcode", "zai", "commandcode"]);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  const historyModel = { provider: "commandcode", id: "gpt-5.6-luna" };
+  const normalModel = { provider: "zai", id: "glm-5.2" };
+
+  function withRecentHistory(
+    options: CaptureOptions = {},
+    { ageMinutes = 59, headerOffsetMs = -1 }: { ageMinutes?: number; headerOffsetMs?: number } = {},
+  ) {
+    const recordedAt = Date.now() - ageMinutes * 60_000;
+    const extension = captureAgentsExtension(
+      { config: limitsConfig },
+      { slotStore: slotStore({ zai: true, commandcode: false }).store, ...options },
+    );
+    const reply = routingResponse(historyModel, recordedAt, {
+      stopReason: "toolUse",
+      responseTimestampMs: recordedAt - 60 * 60_000,
+    });
+    extension.setRoutingHistory(recordedAt + headerOffsetMs, [
+      reply,
+      routingResponse(normalModel, recordedAt + 1, { parentId: reply.id, stopReason: "error" }),
+    ]);
+    return extension;
+  }
+
+  it.each([
+    { ageMinutes: 59, headerOffsetMs: -1, reason: "startup", expected: historyModel },
+    { ageMinutes: 61, headerOffsetMs: -1, reason: "startup", expected: normalModel },
+    { ageMinutes: 59, headerOffsetMs: 1, reason: "fork", expected: normalModel },
+  ])(
+    "selects from eligible history after $reason (age: $ageMinutes minutes, header offset: $headerOffsetMs ms)",
+    async ({ ageMinutes, headerOffsetMs, reason, expected }) => {
+      const extension = withRecentHistory({}, { ageMinutes, headerOffsetMs });
+      try {
+        await extension.sessionStart(reason);
+        assert.deepEqual(extension.context.model, normalModel);
+        await extension.input("first prompt");
+        assert.deepEqual(extension.context.model, expected);
+      } finally {
+        extension.restore();
+      }
+    },
+  );
+
+  it("ignores a forked response at the header timestamp but prefers a later success in the fork", async () => {
+    const extension = withRecentHistory({}, { headerOffsetMs: 0 });
+    try {
+      await extension.sessionStart("fork");
+      await extension.input("first in fork");
+      assert.deepEqual(extension.selectedModels, [normalModel]);
+
+      const branch = extension.context.sessionManager.getBranch();
+      branch.push(routingResponse(historyModel, Date.now(), { parentId: branch.at(-1)!.id }));
+      await extension.input("next in fork");
+      assert.deepEqual(extension.selectedModels, [normalModel, historyModel]);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("uses normal candidate order rather than an older success when the latest model is unavailable", async () => {
+    const unavailableModel = { provider: "zai", id: "glm-5.1" };
+    const extension = withRecentHistory({
+      findModel: (provider, id) => (id === unavailableModel.id ? undefined : { provider, id }),
+    });
+    try {
+      await extension.sessionStart("startup");
+      await extension.input("first prompt");
+      assert.deepEqual(extension.context.model, historyModel);
+
+      const branch = extension.context.sessionManager.getBranch();
+      branch.push(routingResponse(unavailableModel, Date.now(), { parentId: branch.at(-1)!.id }));
+      await extension.input("next prompt");
+      assert.deepEqual(extension.selectedModels, [normalModel, historyModel, normalModel]);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("applies a normal candidate after the recent model switch rejects", async () => {
+    const { store, checked } = slotStore({ zai: true, commandcode: false });
+    const extension = withRecentHistory({
+      slotStore: store,
+      async beforeSetModel(model) {
+        if (model.id === historyModel.id) throw new Error("Cannot apply the recent model");
+      },
+    });
+    try {
+      await extension.sessionStart("startup");
+      checked.length = 0;
+      extension.context.model = { provider: "external", id: "other" };
+
+      assert.deepEqual(await extension.input("first prompt"), { action: "continue" });
+      assert.deepEqual(extension.selectedModels, [normalModel, historyModel, normalModel]);
+      assert.deepEqual(checked, [normalModel.provider]);
+      assert.deepEqual(extension.context.model, normalModel);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("uses the latest success in the same session for each agent message", async () => {
+    const free = { zai: true, commandcode: false };
+    const extension = withRecentHistory({ slotStore: slotStore(free).store });
+    try {
+      await extension.sessionStart("startup");
+      extension.context.isIdle = () => false;
+      const sessionId = extension.context.sessionManager.getSessionId();
+      await extension.beforeAgentStart(undefined, "agent-message");
+      assert.deepEqual(extension.context.model, historyModel);
+      await extension.messageEnd({ role: "custom", customType: "agent-message" });
+
+      const branch = extension.context.sessionManager.getBranch();
+      branch.push(routingResponse(normalModel, Date.now(), { parentId: branch.at(-1)!.id }));
+      free.zai = false;
+      free.commandcode = true;
+      await extension.beforeAgentStart(undefined, "agent-message");
+      assert.equal(extension.context.sessionManager.getSessionId(), sessionId);
+      assert.deepEqual(extension.selectedModels, [normalModel, historyModel, normalModel]);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("does not reselect the model for a concurrency retry", async () => {
+    const { store, checked } = slotStore({ zai: true, commandcode: false });
+    const extension = withRecentHistory({ slotStore: store });
+    try {
+      await extension.sessionStart("startup");
+      assert.deepEqual(extension.context.model, normalModel);
+      checked.length = 0;
+
+      await extension.beforeAgentStart(undefined, "provider-error-retry");
+      assert.deepEqual(checked, []);
+      assert.deepEqual(extension.selectedModels, [normalModel]);
+      assert.deepEqual(extension.context.model, normalModel);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  function pauseAgentMessageRouting(options: CaptureOptions = {}) {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let shouldPause = false;
+    const extension = withRecentHistory({
+      ...options,
+      async executeUsage() {
+        if (shouldPause) {
+          shouldPause = false;
+          started.resolve();
+          await release.promise;
+        }
+        return { exitCode: 1, stdout: "" };
+      },
+    });
+    return {
+      extension,
+      started,
+      release,
+      pause: () => {
+        shouldPause = true;
+      },
+    };
+  }
+
+  it("keeps a manual model selected during usage lookup for an agent message", async () => {
+    const { extension, started, release, pause } = pauseAgentMessageRouting();
+    try {
+      await extension.sessionStart("startup");
+      pause();
+      const routing = extension.beforeAgentStart(undefined, "agent-message");
+      await started.promise;
+      const manualModel = { provider: "external", id: "manual" };
+      extension.context.model = manualModel;
+      await extension.modelSelect("set");
+      release.resolve();
+      await routing;
+      assert.deepEqual(extension.context.model, manualModel);
+    } finally {
+      release.resolve();
+      extension.restore();
+    }
+  });
+
+  it.each([
+    { source: "set", model: { provider: "external", id: "manual" } },
+    { source: "cycle", model: historyModel },
+  ])("keeps a manual $source during an automatic switch", async ({ source, model }) => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const extension = withRecentHistory({
+      async beforeSetModel(candidate) {
+        if (candidate.id !== historyModel.id) return;
+        started.resolve();
+        await release.promise;
+      },
+    });
+    let routing: ReturnType<typeof extension.beforeAgentStart> | undefined;
+    try {
+      await extension.sessionStart("startup");
+      extension.context.isIdle = () => false;
+      routing = extension.beforeAgentStart(undefined, "agent-message");
+      await Promise.race([started.promise, routing]);
+      assert.deepEqual(extension.selectedModels, [normalModel, historyModel]);
+
+      extension.context.model = model;
+      await extension.modelSelect(source, model);
+      release.resolve();
+      await routing;
+      const expected =
+        source === "cycle" ? [normalModel, historyModel] : [normalModel, historyModel, model];
+      assert.deepEqual(extension.selectedModels, expected);
+      assert.deepEqual(extension.context.model, model);
+
+      extension.context.isIdle = () => true;
+      extension.context.sessionManager.getBranch = () => [];
+      await extension.input("new turn without recent history");
+      assert.deepEqual(extension.context.model, model);
+    } finally {
+      release.resolve();
+      try {
+        await routing;
+      } finally {
+        extension.restore();
+      }
+    }
+  });
+
+  it("serializes class changes after incoming agent message routing", async () => {
+    const { extension, started, release, pause } = pauseAgentMessageRouting();
+    try {
+      await extension.sessionStart("startup");
+      pause();
+      const routing = extension.beforeAgentStart(undefined, "agent-message");
+      await started.promise;
+      const classChange = extension.runClassCommand("vision");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release.resolve();
+      await Promise.all([routing, classChange]);
+      assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.3-flash" });
+    } finally {
+      release.resolve();
+      extension.restore();
+    }
+  });
+
+  it("tries the next normal candidate when a switch rejects for an agent message", async () => {
+    let rejectNormalModel = false;
+    const extension = withRecentHistory(
+      {
+        slotStore: slotStore({ zai: true, commandcode: true }).store,
+        async beforeSetModel(model) {
+          if (rejectNormalModel && model.id === normalModel.id)
+            throw new Error("Cannot update model");
+        },
+      },
+      { ageMinutes: 61 },
+    );
+    try {
+      await extension.sessionStart("startup");
+      const expected = await extension.beforeAgentStart("base");
+      extension.context.model = { provider: "external", id: "other" };
+      rejectNormalModel = true;
+
+      assert.deepEqual(await extension.beforeAgentStart("base", "agent-message"), expected);
+      assert.deepEqual(extension.selectedModels, [normalModel, normalModel, historyModel]);
+      assert.deepEqual(extension.context.model, historyModel);
+      assert.ok(
+        extension.notifications.includes(
+          `Could not apply model ${normalModel.provider}/${normalModel.id}.`,
+        ),
+      );
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("checks queued images against the model selected for the first agent message", async () => {
+    const { extension, started, release, pause } = pauseAgentMessageRouting({
+      findModel: (provider, id) => ({
+        provider,
+        id,
+        input: provider === historyModel.provider ? ["text", "image"] : ["text"],
+      }),
+    });
+    try {
+      extension.respondToChild(succeedChild);
+      await extension.sessionStart("startup");
+      pause();
+      const routing = extension.beforeAgentStart(undefined, "agent-message");
+      await started.promise;
+      const queuedInput = extension.preflightInput(
+        "queued image",
+        "interactive",
+        [{ type: "image", data: "AA==", mimeType: "image/png" }],
+        "steer",
+      );
+      release.resolve();
+      await routing;
+      assert.deepEqual(await queuedInput, { action: "continue" });
+    } finally {
+      release.resolve();
+      extension.restore();
+    }
+  });
+
+  it.each(["new", "resume", "fork"])(
+    "selects again on the first prompt after %s",
+    async (reason) => {
+      const free = { zai: true, commandcode: false };
+      const { store } = slotStore(free);
+      const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+      try {
+        await extension.sessionStart("startup");
+        await extension.input("prompt before the session switch");
+        await extension.sessionShutdown();
+        await extension.sessionStart(reason);
+        assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.2" });
+        free.zai = false;
+        free.commandcode = true;
+
+        await extension.input("first prompt after the session switch");
+        assert.deepEqual(extension.context.model, { provider: "commandcode", id: "gpt-5.6-luna" });
+      } finally {
+        extension.restore();
+      }
+    },
+  );
+
+  it.each([
+    { source: "interactive", isIdle: true, streamingBehavior: "steer" },
+    { source: "interactive", isIdle: false, streamingBehavior: "steer" },
+    { source: "extension", isIdle: false, streamingBehavior: "followUp" },
+    { source: "rpc", isIdle: false, streamingBehavior: undefined },
+  ] as const)(
+    "does not reselect for $source input (idle: $isIdle, streaming: $streamingBehavior)",
+    async ({ source, isIdle, streamingBehavior }) => {
+      const free = { zai: false, commandcode: true };
+      const { store, checked } = slotStore(free);
+      const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+      try {
+        await extension.sessionStart();
+        await extension.preflightInput("first prompt", "interactive");
+        checked.length = 0;
+        free.zai = true;
+        free.commandcode = false;
+        extension.context.isIdle = () => isIdle;
+
+        await extension.preflightInput("queued prompt", source, undefined, streamingBehavior);
+        assert.deepEqual(checked, []);
+        assert.deepEqual(extension.selectedModels, [historyModel]);
+        assert.deepEqual(extension.context.model, historyModel);
+      } finally {
+        extension.restore();
+      }
+    },
+  );
+
+  it("reselects a model for a new turn after unavailable candidates return", async () => {
+    const { store, checked } = slotStore({ zai: false, commandcode: true });
+    let candidatesAvailable = true;
+    const extension = captureAgentsExtension(
+      { config: limitsConfig },
+      {
+        slotStore: store,
+        findModel: (provider, id) => (candidatesAvailable ? { provider, id } : undefined),
+      },
+    );
+    try {
+      await extension.sessionStart();
+      await extension.input("first prompt");
+      checked.length = 0;
+
+      candidatesAvailable = false;
+      assert.deepEqual(await extension.input("not sent"), { action: "handled" });
+      candidatesAvailable = true;
+      assert.deepEqual(await extension.input("follow-up"), { action: "continue" });
+      assert.deepEqual(checked, ["zai", "commandcode"]);
+      assert.deepEqual(extension.context.model, { provider: "commandcode", id: "gpt-5.6-luna" });
     } finally {
       extension.restore();
     }
@@ -3074,12 +3540,16 @@ describe("mode lifecycle", () => {
     }
   });
 
-  it("uses defaultMode when the saved mode disappears on reload", async () => {
+  it("uses defaultMode when the saved mode and its recent model disappear on reload", async () => {
     const before = captureAgentsExtension({ config: modeConfig });
     let after: ReturnType<typeof captureAgentsExtension> | undefined;
     try {
       await before.sessionStart("startup");
       await before.runModeCommand("max");
+      await before.input("before reload");
+      const previousModel = before.context.model!;
+      assert.deepEqual(previousModel, { provider: "openai-codex", id: "astra" });
+      const recordedAtMs = Date.now();
       await before.sessionShutdown();
       after = captureAgentsExtension(
         {
@@ -3091,11 +3561,12 @@ describe("mode lifecycle", () => {
         },
         { flags: { max: true }, inheritedMode: "standard" },
       );
-      after.context.model = before.context.model;
+      after.context.model = previousModel;
+      after.setRoutingHistory(recordedAtMs - 1, [routingResponse(previousModel, recordedAtMs)]);
       await after.sessionStart("reload");
       assert.deepEqual(after.selectedModels, []);
-      await after.input("route with the current model");
-      assert.deepEqual(after.context.model, { provider: "openai-codex", id: "astra" });
+      await after.input("prompt after reload");
+      assert.deepEqual(after.context.model, { provider: "batch", id: "middle" });
       await after.runClassCommand("high");
       assert.deepEqual(after.context.model, { provider: "batch", id: "high" });
     } finally {
@@ -7475,7 +7946,8 @@ describe("usage scoring and ordering", () => {
       },
     );
     const startupModel = { provider: "a", id: "m" };
-    const expectedAttempts = [startupModel, { provider: "u", id: "m" }, { provider: "b", id: "m" }];
+    const fallbackModel = { provider: "b", id: "m" };
+    const expectedAttempts = [startupModel, { provider: "u", id: "m" }, fallbackModel];
     try {
       await extension.sessionStart();
       assert.equal(calls, 1);
@@ -7484,11 +7956,13 @@ describe("usage scoring and ordering", () => {
       await extension.input("next");
       assert.equal(calls, 2);
       assert.deepEqual(extension.selectedModels, expectedAttempts);
+      const recordedAtMs = Date.now();
+      extension.setRoutingHistory(recordedAtMs - 1, [routingResponse(fallbackModel, recordedAtMs)]);
 
       await extension.input("next");
       assert.equal(calls, 3);
       assert.deepEqual(extension.selectedModels, expectedAttempts);
-      assert.deepEqual(extension.context.model, { provider: "b", id: "m" });
+      assert.deepEqual(extension.context.model, fallbackModel);
     } finally {
       extension.restore();
     }
@@ -7931,6 +8405,10 @@ describe("usage scoring and ordering", () => {
         await extension.input("next");
         assert.equal(calls, 2);
         assert.deepEqual(extension.selectedModels, [startupModel, fallbackModel]);
+        const recordedAtMs = Date.now();
+        extension.setRoutingHistory(recordedAtMs - 1, [
+          routingResponse(fallbackModel, recordedAtMs),
+        ]);
 
         await extension.input("next");
         assert.equal(calls, 3);
@@ -7965,9 +8443,13 @@ describe("セッション中のモデル維持", () => {
     ]);
   }
 
-  it.each([0, 59, 61, 120])(
-    "keeps the selected model after %s idle minutes even when the ranking changes",
-    async (idleMinutes) => {
+  it.each([
+    { idleMinutes: 59, expectedProvider: "a" },
+    { idleMinutes: 60, expectedProvider: "a" },
+    { idleMinutes: 61, expectedProvider: "b" },
+  ])(
+    "selects $expectedProvider on the next turn after $idleMinutes idle minutes",
+    async ({ idleMinutes, expectedProvider }) => {
       let now = start;
       let preferB = false;
       const clock = spyOn(Date, "now").mockImplementation(() => now);
@@ -7979,15 +8461,20 @@ describe("セッション中のモデル維持", () => {
           },
         },
       );
+      const firstModel = { provider: "a", id: "m" };
       try {
         await extension.sessionStart();
+        const sessionId = extension.context.sessionManager.getSessionId();
         await extension.input("first");
-        assert.equal(extension.context.model?.provider, "a");
+        assert.deepEqual(extension.context.model, firstModel);
+        extension.setRoutingHistory(start - minute, [routingResponse(firstModel, start)]);
+
         preferB = true;
         now += idleMinutes * minute;
+        assert.deepEqual(extension.context.model, firstModel);
         await extension.input("next");
-        assert.equal(extension.context.model?.provider, "a");
-        assert.deepEqual(extension.selectedModels, [{ provider: "a", id: "m" }]);
+        assert.equal(extension.context.sessionManager.getSessionId(), sessionId);
+        assert.deepEqual(extension.context.model, { provider: expectedProvider, id: "m" });
       } finally {
         clock.mockRestore();
         extension.restore();
@@ -8020,7 +8507,9 @@ describe("セッション中のモデル維持", () => {
     try {
       await extension.sessionStart();
       await extension.input("first");
-      assert.equal(extension.context.model?.provider, "a");
+      const historyModel = { provider: "a", id: "m" };
+      assert.deepEqual(extension.context.model, historyModel);
+      extension.setRoutingHistory(start - minute, [routingResponse(historyModel, start)]);
       now += minute;
       await extension.input("peak");
       assert.equal(extension.context.model?.provider, "b");
@@ -8053,7 +8542,10 @@ describe("セッション中のモデル維持", () => {
     try {
       await extension.sessionStart();
       await extension.input("first");
-      assert.equal(extension.context.model?.provider, "a");
+      const historyModel = { provider: "a", id: "m" };
+      assert.deepEqual(extension.context.model, historyModel);
+      const recordedAtMs = Date.now();
+      extension.setRoutingHistory(recordedAtMs - 1, [routingResponse(historyModel, recordedAtMs)]);
       shortA = 0;
       await extension.input("next");
       assert.equal(extension.context.model?.provider, "b");
@@ -8081,7 +8573,10 @@ describe("セッション中のモデル維持", () => {
     try {
       await extension.sessionStart();
       await extension.input("first");
-      assert.equal(extension.context.model?.provider, "a");
+      const historyModel = { provider: "a", id: "m" };
+      assert.deepEqual(extension.context.model, historyModel);
+      const recordedAtMs = Date.now();
+      extension.setRoutingHistory(recordedAtMs - 1, [routingResponse(historyModel, recordedAtMs)]);
       await extension.messageEnd({
         role: "assistant",
         stopReason: "error",
@@ -8138,20 +8633,6 @@ describe("セッション中のモデル維持", () => {
     }
   });
 
-  it("keeps the current model when no configured candidate matches it", async () => {
-    const extension = captureAgentsExtension({ config: policy });
-    try {
-      await extension.sessionStart();
-      await extension.input("first");
-      extension.context.model = { provider: "external", id: "other" };
-      await extension.input("next");
-      assert.deepEqual(extension.context.model, { provider: "external", id: "other" });
-      assert.deepEqual(extension.selectedModels, [{ provider: "a", id: "m" }]);
-    } finally {
-      extension.restore();
-    }
-  });
-
   it("keeps the current model when its usage is unknown", async () => {
     const extension = captureAgentsExtension(
       { config: policy },
@@ -8195,70 +8676,61 @@ describe("セッション中のモデル維持", () => {
     }
   });
 
-  it.each(["new", "resume", "fork"])(
-    "forgets the decision on %s and selects again on the first prompt",
-    async (reason) => {
-      const extension = captureAgentsExtension();
-      try {
-        await extension.sessionStart("startup");
-        await extension.input("hello");
-        await extension.sessionStart(reason);
-        extension.context.model = { provider: "external", id: "other" };
-        await extension.input("hello");
-        assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.2" });
-      } finally {
-        extension.restore();
-      }
-    },
-  );
-
-  it("keeps the decision across a tree move within the session", async () => {
-    let preferB = false;
-    const manager = SessionManager.inMemory("/parent");
-    manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+  it("uses the current branch's success after moving within the session", async () => {
     const extension = captureAgentsExtension(
       { config: policy },
       {
-        branch: manager.getBranch(),
         async executeUsage() {
-          return { exitCode: 0, stdout: rankedUsage(preferB) };
+          return { exitCode: 0, stdout: rankedUsage(false) };
         },
       },
     );
+    const oldBranchModel = { provider: "a", id: "m" };
+    const newBranchModel = { provider: "b", id: "m" };
     try {
+      const recordedAtMs = Date.now();
+      extension.setRoutingHistory(recordedAtMs - minute, [
+        routingResponse(oldBranchModel, recordedAtMs),
+      ]);
       await extension.sessionStart();
       await extension.input("first");
-      assert.equal(extension.context.model?.provider, "a");
-      manager.appendMessage({ role: "user", content: "second", timestamp: Date.now() });
-      preferB = true;
-      await extension.sessionTree(manager.getBranch());
+      assert.deepEqual(extension.context.model, oldBranchModel);
+
+      await extension.sessionTree([routingResponse(newBranchModel, recordedAtMs - 1)]);
       await extension.input("after navigation");
-      assert.equal(extension.context.model?.provider, "a");
+      assert.deepEqual(extension.selectedModels, [oldBranchModel, newBranchModel]);
     } finally {
       extension.restore();
     }
   });
 
-  it("keeps the decision across /reload", async () => {
+  it("switches to the recent successful model only when the next turn starts after /reload", async () => {
     let preferB = false;
     const executeUsage: typeof runUsage = async () => ({
       exitCode: 0,
       stdout: rankedUsage(preferB),
     });
     const before = captureAgentsExtension({ config: policy }, { executeUsage });
+    const historyModel = { provider: "a", id: "m" };
+    const normalModel = { provider: "b", id: "m" };
     let after: ReturnType<typeof captureAgentsExtension> | undefined;
     try {
       await before.sessionStart("startup");
       await before.input("first");
-      assert.equal(before.context.model?.provider, "a");
+      assert.deepEqual(before.context.model, historyModel);
+      const recordedAtMs = Date.now();
       await before.sessionShutdown();
       preferB = true;
       after = captureAgentsExtension({ config: policy }, { executeUsage });
-      after.context.model = before.context.model;
+      after.context.model = normalModel;
+      after.setRoutingHistory(recordedAtMs - 1, [routingResponse(historyModel, recordedAtMs)]);
+
       await after.sessionStart("reload");
-      await after.input("next");
-      assert.equal(after.context.model?.provider, "a");
+      assert.deepEqual(after.context.model, normalModel);
       assert.deepEqual(after.selectedModels, []);
+      await after.input("next");
+      assert.deepEqual(after.selectedModels, [historyModel]);
+      assert.deepEqual(after.context.model, historyModel);
     } finally {
       after?.restore();
       before.restore();
