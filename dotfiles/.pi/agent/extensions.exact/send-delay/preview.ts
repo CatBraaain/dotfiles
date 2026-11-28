@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-tui";
 
 const WIDGET_KEY = "send-delay";
-const SEND_DELAY_MS = 2000;
+const SEND_DELAY_MS = 2500;
 const FRAME_INTERVAL_MS = 33;
 const PREVIEW_HEIGHT_FRACTION = 1 / 3;
 
@@ -62,13 +62,17 @@ async function waitForSubmission(
           render(width) {
             if (width < 1) return [];
             const elapsedMs = performance.now() - startedAtMs;
-            const bar = renderProgress(width, elapsedMs);
+            const fraction = Math.min(elapsedMs / SEND_DELAY_MS, 1);
+            const filledColumns = Math.floor(width * fraction);
+            const bar =
+              theme.fg("accent", "▄".repeat(filledColumns)) +
+              theme.fg("muted", "─".repeat(width - filledColumns));
             const bodyRows = Math.max(
               1,
               Math.floor(tui.terminal.rows * PREVIEW_HEIGHT_FRACTION) - 1,
             );
             const bodyLines = fitBody(body.render(width), width, bodyRows);
-            return [theme.fg("accent", bar), ...bodyLines.map((line) => theme.fg("text", line))];
+            return [bar, ...bodyLines.map((line) => theme.fg("text", line)), bar];
           },
           invalidate() {
             body.invalidate();
@@ -111,10 +115,4 @@ function fitBody(lines: string[], width: number, maxRows: number): string[] {
     visibleLines = [...lines.slice(0, firstRows), "…", ...tail];
   }
   return visibleLines.map((line) => truncateToWidth(line, width, ""));
-}
-
-function renderProgress(width: number, elapsedMs: number): string {
-  const fraction = Math.min(elapsedMs / SEND_DELAY_MS, 1);
-  const filledColumns = Math.floor(width * fraction);
-  return "━".repeat(filledColumns) + "─".repeat(width - filledColumns);
 }

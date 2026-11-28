@@ -6,7 +6,7 @@ import { previewPromptSubmission } from "./preview.ts";
 
 const ESC = "\x1b";
 const ESC_RELEASE = "\x1b[27;1:3u";
-const DELAY_MS = 2000;
+const DELAY_MS = 2500;
 
 type TerminalListener = Parameters<ExtensionUIContext["onTerminalInput"]>[0];
 type WidgetFactory = NonNullable<Parameters<ExtensionUIContext["setWidget"]>[1]>;
@@ -76,8 +76,19 @@ describe("send-delay", () => {
     const harness = createHarness();
     const pending = harness.start("日本語\nalpha beta gamma");
     assert.equal(harness.placement(), "aboveEditor");
-    assert.deepEqual(harness.render(10), ["──────────", "日本語", "alpha beta", "gamma"]);
-    assert.deepEqual(harness.render(16), ["────────────────", "日本語", "alpha beta gamma"]);
+    assert.deepEqual(harness.render(10), [
+      "──────────",
+      "日本語",
+      "alpha beta",
+      "gamma",
+      "──────────",
+    ]);
+    assert.deepEqual(harness.render(16), [
+      "────────────────",
+      "日本語",
+      "alpha beta gamma",
+      "────────────────",
+    ]);
     harness.press(ESC);
     await pending;
   });
@@ -95,22 +106,23 @@ describe("send-delay", () => {
       "Line 8",
       "Line 9",
       "Line 10",
+      "──────────",
     ]);
     harness.press(ESC);
     await pending;
   });
 
-  it("animates the bar while leaving the submitted text visible", async () => {
+  it("animates identical half-block bars above and below the submitted text", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
     jest.advanceTimersByTime(DELAY_MS / 2);
     assert.ok(harness.redrawCount() > 0);
-    assert.deepEqual(harness.render(10), ["━━━━━─────", "prompt"]);
+    assert.deepEqual(harness.render(10), ["▄▄▄▄▄─────", "prompt", "▄▄▄▄▄─────"]);
     harness.press(ESC);
     await pending;
   });
 
-  it("uses the theme accent for the progress bar and the normal text color for the prompt", async () => {
+  it("uses separate theme colors for elapsed progress, the remaining track, and the prompt", async () => {
     const harness = createHarness();
     const pending = harness.start("the prompt");
     jest.advanceTimersByTime(DELAY_MS / 2);
@@ -118,12 +130,13 @@ describe("send-delay", () => {
     harness.press(ESC);
     await pending;
     assert.deepEqual(harness.foregroundCalls, [
-      ["accent", "━━━━━─────"],
+      ["accent", "▄▄▄▄▄"],
+      ["muted", "─────"],
       ["text", "the prompt"],
     ]);
   });
 
-  it("does not allow normal submission until two seconds have elapsed", async () => {
+  it("does not allow normal submission until 2.5 seconds have elapsed", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
     jest.advanceTimersByTime(DELAY_MS - 1);
@@ -179,7 +192,7 @@ describe("send-delay", () => {
   it("does not render terminal control sequences in a pasted prompt", async () => {
     const harness = createHarness();
     const pending = harness.start("\x1b[31mred\x1b[0m\r\nbe\x07ll");
-    assert.deepEqual(harness.render(10), ["──────────", "red", "be�ll"]);
+    assert.deepEqual(harness.render(10), ["──────────", "red", "be�ll", "──────────"]);
     harness.press(ESC);
     await pending;
   });
