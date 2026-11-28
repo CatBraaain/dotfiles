@@ -18,6 +18,7 @@ import {
   PANE_FORMAT,
   parseLivePaneRows,
   readTemporarySession,
+  RELOAD_COMPLETION_OPTION,
   temporarySessionQuery,
 } from "./pane-inventory";
 import { parseSessionState } from "./pane-state";
@@ -29,6 +30,7 @@ import {
   type ReloadProgress,
   type ReloadPublication,
   publishWaitingTargets,
+  recordReloadCompletion,
   reportReloadFailure,
 } from "./reload-publication";
 import { ReloadWaiting, type ReloadWaitingIdentity, replacingTarget } from "./reload-waiting";
@@ -49,6 +51,7 @@ import {
   STARTUP_TIMEOUT_MS,
 } from "./session-model";
 import {
+  guardedTmuxLine,
   serverLifetime,
   type ServerLifetime,
   tmux,
@@ -634,6 +637,36 @@ async function confirmReloadPublications(
       matchesReloadPublication(pane, Number(pid), launchToken, preserveWarm, metadata, launch) &&
       matchesReloadPane(pane, Number(pid), launch, metadata)
     ) {
+      const reloadedAt = Date.now();
+      const guard = allFormats([
+        formatEquals("pid", String(original.pid)),
+        formatEquals("@pi-mux-generation", original.generation),
+        formatEquals("pane_id", pane.pane),
+        formatEquals("pane_pid", pid),
+        formatEquals("pane_dead", "0"),
+        formatEquals(
+          "@pi-mux-launch",
+          JSON.stringify({ id, pid: Number(pid), token: launchToken }),
+        ),
+      ]);
+      const completion = `${launchToken}:${reloadedAt}`;
+      const command = guardedTmuxLine(pane.pane, guard, [
+        ["set-option", "-p", "-t", pane.pane, RELOAD_COMPLETION_OPTION, completion],
+      ]);
+      await recordReloadCompletion(
+        id,
+        () => tmux(config, ["source-file", "-"], false, `${command}\n`),
+        async () => {
+          const { stdout } = await tmux(config, [
+            "display-message",
+            "-p",
+            "-t",
+            pane.pane,
+            `${guard}\t#{${RELOAD_COMPLETION_OPTION}}`,
+          ]);
+          return stdout.startsWith("1\t") && removeTmuxNewline(stdout) !== `1\t${completion}`;
+        },
+      );
       announceReloaded(progress, id);
     } else if (Date.now() >= deadlineMs) {
       reportReloadFailure(progress, id, "pi startup timed out during reload");

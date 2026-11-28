@@ -15,6 +15,7 @@ export type Pane = Session & {
   reloadReadiness?: "pending" | "drained";
   warm: boolean;
   metadata: string;
+  reloadedAt?: number;
 };
 
 export type StopTarget = Pick<Pane, "pane" | "pid" | "panePid">;

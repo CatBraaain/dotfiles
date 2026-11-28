@@ -22,6 +22,7 @@ import {
   type ReactNode,
 } from "react";
 import { createRoot } from "react-dom/client";
+import { isEpochMs } from "../guards";
 import { initDocumentScrollbar } from "./document-scrollbar";
 
 /** Per-workspace display mode: active sessions only, or all sessions. */
@@ -46,6 +47,7 @@ export interface ClientSession {
   publishDelayed?: boolean;
   reloadPending?: boolean;
   reloading?: boolean;
+  reloadedAt?: number;
 }
 
 export interface ClientSessionGroup {
@@ -248,6 +250,7 @@ function sessionDescriptor(
   displayedSessionId: string | undefined,
   isDeactivating = false,
   isActivating = false,
+  isReloaded = false,
 ): ElementDescriptor {
   const rowClass = [
     "session-row",
@@ -265,6 +268,7 @@ function sessionDescriptor(
     session.publishDelayed ? PUBLISH_DELAYED_HINT : undefined,
     session.reloadPending ? "Reload pending" : undefined,
     session.reloading ? RELOADING_HINT : undefined,
+    isReloaded ? "Reloaded" : undefined,
     showsUnread && session.state === "waiting-user" ? "Unread" : undefined,
   ]
     .filter((line) => line !== undefined)
@@ -294,10 +298,11 @@ function sessionDescriptor(
                 : { "data-state": session.state }),
               ...(session.publishDelayed ? { "data-delayed": "true" } : {}),
               ...(session.reloading ? { "data-reloading": "true" } : {}),
+              ...(isReloaded ? { "data-reloaded": "true" } : {}),
               "aria-hidden": "true",
             },
             children: [
-              ...sessionStatusIcons(session),
+              ...(isReloaded ? [reloadCheckIcon()] : sessionStatusIcons(session)),
               ...(session.publishDelayed ? [publishDelayDot()] : []),
               ...(session.reloadPending ? [reloadMark()] : []),
             ],
@@ -335,6 +340,10 @@ function sessionStatusIcons(session: ClientSession): ElementDescriptor[] {
     return [unreadBellIcon()];
   }
   return [];
+}
+
+function reloadCheckIcon(): ElementDescriptor {
+  return strokeIcon([{ tag: "path", attrs: { d: "m5 12 4 4L19 6" } }]);
 }
 
 function unreadBellIcon(): ElementDescriptor {
@@ -605,10 +614,11 @@ function SessionStatus({
   descriptor: ElementDescriptor;
   actions: DescriptorActions;
 }): ReactElement {
-  const canFade =
+  const hasUnreadPhase =
     descriptor.attrs?.["data-state"] === "waiting-user" &&
     descriptor.attrs?.["data-inactive"] === "false";
-  const isUnread = canFade && descriptor.attrs?.["data-unread"] === "true";
+  const canFade = hasUnreadPhase && descriptor.attrs?.["data-reloaded"] !== "true";
+  const isUnread = hasUnreadPhase && descriptor.attrs?.["data-unread"] === "true";
   const [visibility, setVisibility] = useState({ unread: isUnread, fading: false });
   if (visibility.unread !== isUnread || (visibility.fading && !canFade)) {
     setVisibility({
@@ -899,25 +909,66 @@ function createClientStore(): {
   };
 }
 
-const SessionRow = memo(function SessionRow(
-  props: ClientSession & {
-    isDisplayed: boolean;
-    isDeactivating: boolean;
-    isActivating: boolean;
-    currentDay: string;
-    actions: DescriptorActions;
-  },
-): ReactElement {
+const RELOAD_CHECK_DISPLAY_MS = 3_000;
+
+function useReloadCheck(session: ClientSession, seenReloads: Set<string>): boolean {
+  const { sessionId, reloadedAt, reloadPending, reloading } = session;
+  const reloadKey = isEpochMs(reloadedAt) ? `${sessionId}:${reloadedAt}` : undefined;
+  const hasReloadInProgress = reloadPending === true || reloading === true;
+
+  function observeReload() {
+    return {
+      reloadKey,
+      hasReloadInProgress,
+      showCheck: reloadKey !== undefined && !hasReloadInProgress && !seenReloads.has(reloadKey),
+    };
+  }
+
+  const [reload, setReload] = useState(observeReload);
+  if (reload.reloadKey !== reloadKey || reload.hasReloadInProgress !== hasReloadInProgress) {
+    setReload(observeReload());
+  }
+
+  useLayoutEffect(() => {
+    if (reloadKey !== undefined) seenReloads.add(reloadKey);
+    if (!reload.showCheck) return;
+    const timer = setTimeout(
+      () =>
+        setReload((current) => (current === reload ? { ...current, showCheck: false } : current)),
+      RELOAD_CHECK_DISPLAY_MS,
+    );
+    return () => clearTimeout(timer);
+  }, [reload, reloadKey, seenReloads]);
+
+  return reload.showCheck;
+}
+
+type SessionRowProps = ClientSession & {
+  isDisplayed: boolean;
+  isDeactivating: boolean;
+  isActivating: boolean;
+  currentDay: string;
+  seenReloads: Set<string>;
+  actions: DescriptorActions;
+};
+
+const SessionRow = memo(function SessionRow(props: SessionRowProps): ReactElement {
+  const isReloaded = useReloadCheck(props, props.seenReloads);
+  return <SessionRowContent {...props} isReloaded={isReloaded} />;
+});
+
+function SessionRowContent(props: SessionRowProps & { isReloaded: boolean }): ReactElement {
   return descriptorToElement(
     sessionDescriptor(
       props,
       props.isDisplayed ? props.sessionId : undefined,
       props.isDeactivating,
       props.isActivating,
+      props.isReloaded,
     ),
     props.actions,
   );
-});
+}
 
 interface SessionsAppProps {
   bridge: ClientBridge;
@@ -1083,6 +1134,7 @@ function SessionsApp({
   connectionStatusElement,
 }: SessionsAppProps): ReactElement {
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const seenReloads = useRef(new Set<string>()).current;
   const [modes, setModes] = useState<ReadonlyMap<string, ViewMode>>(() => new Map());
   const [collapsedCwds, setCollapsedCwds] = useState<ReadonlySet<string>>(() => new Set<string>());
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -1246,6 +1298,7 @@ function SessionsApp({
               isDeactivating={pendingDeactivationIds.has(session.sessionId)}
               isActivating={pendingActivationIds.has(session.sessionId)}
               currentDay={currentDay}
+              seenReloads={seenReloads}
               actions={actions}
             />
           )),

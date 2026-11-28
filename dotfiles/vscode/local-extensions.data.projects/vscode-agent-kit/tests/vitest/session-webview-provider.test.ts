@@ -5692,6 +5692,55 @@ describe("session status indicators", () => {
       expect(row(webview)).not.toHaveProperty("reloading");
     },
   );
+  it("posts only reloads from the current visible period and clears earlier checks on reopen", async () => {
+    const openedAtMs = 1_800_000_000_000;
+    const now = vi.spyOn(Date, "now").mockReturnValue(openedAtMs);
+    const { mocks, provider, webview } = await deactivateFixture();
+    const readList = mocks.list.getMockImplementation()!;
+    let activeReloadAt = openedAtMs - 1;
+    mocks.list.mockImplementation(async () =>
+      (await readList()).map((workspace) => ({
+        ...workspace,
+        sessions: workspace.sessions.map((session) =>
+          session.id === activeSessionId ? { ...session, reloadedAt: activeReloadAt } : session,
+        ),
+        empty: [
+          ...workspace.empty,
+          { id: inactiveSessionId, file: join(root, "empty.jsonl"), reloadedAt: openedAtMs + 1 },
+        ],
+      })),
+    );
+
+    await tick(provider);
+    expect(row(webview)).not.toHaveProperty("reloadedAt");
+    expect(row(webview, inactiveSessionId)).not.toHaveProperty("reloadedAt");
+
+    activeReloadAt = openedAtMs;
+    await tick(provider);
+    expect(row(webview)).not.toHaveProperty("reloadedAt");
+
+    activeReloadAt = openedAtMs + 1;
+    now.mockReturnValue(activeReloadAt + 5_000);
+    await tick(provider);
+    expect(row(webview)).toHaveProperty("reloadedAt", activeReloadAt);
+
+    const previousVisibleReloadAt = activeReloadAt;
+    webview.setVisible(false);
+    activeReloadAt += 5_100;
+    now.mockReturnValue(activeReloadAt + 100);
+    webview.postMessage.mockClear();
+    webview.setVisible(true);
+    const showState = loadingMessages(webview)[0].state as WebviewState;
+    expect(showState.groups.flatMap(({ sessions }) => sessions)).not.toContainEqual(
+      expect.objectContaining({ reloadedAt: previousVisibleReloadAt }),
+    );
+    await finishRefresh(provider);
+    expect(row(webview)).not.toHaveProperty("reloadedAt");
+
+    await webview.receive({ type: "ready", requestId: "resumed-view" });
+    expect(row(webview)).not.toHaveProperty("reloadedAt");
+  });
+
   it("re-evaluates a stale attempt without any list change", async () => {
     const fixture = await deactivateFixture();
     const attemptAt = Date.now() - 500;

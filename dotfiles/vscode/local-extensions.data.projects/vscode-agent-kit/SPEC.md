@@ -69,11 +69,11 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 
 ## データソース
 
-拡張機能は `pi-mux list --active --json` の応答（以下 list）を、workspace 登録、稼働中の Pi（`sessions`・`empty`）、一時状態、実行フェーズ、リロード状態、未読判定に使う稼働情報の正とする。応答は `[{cwd,sessions:[{id,file,state,title,publishPending?:{attemptAt:number}|null,lastRun?:{atMs:number,aborted:boolean},temporary?:true,reloadStatus?:"waiting-reload"|"reloading"}],empty:[{id,file,temporary?:true,reloadStatus?:"waiting-reload"|"reloading"}]}]` の JSON 配列であり、`cwd` と `file` は絶対パス、`state` と `title` は文字列または null である。
+拡張機能は `pi-mux list --active --json` の応答（以下 list）を、workspace 登録、稼働中の Pi（`sessions`・`empty`）、一時状態、実行フェーズ、リロード状態、未読判定に使う稼働情報の正とする。応答は `[{cwd,sessions:[{id,file,state,title,publishPending?:{attemptAt:number}|null,lastRun?:{atMs:number,aborted:boolean},temporary?:true,reloadStatus?:"waiting-reload"|"reloading",reloadedAt?:number}],empty:[{id,file,temporary?:true,reloadStatus?:"waiting-reload"|"reloading"}]}]` の JSON 配列であり、`cwd` と `file` は絶対パス、`state` と `title` は文字列または null である。
 
 `publishPending` は実行フェーズ公開の未完了を示す pi-mux の中継値であり、`{attemptAt}`（最後の公開試行の Unix epoch ミリ秒）または null を取る。省略と null は遅延なしとして扱い、`attemptAt` が正の整数でないオブジェクトやその他の値は不正応答として扱う。値の利用は「実行フェーズの表示」に従う。`lastRun` は最後の確定終了の時刻（正の安全な整数、Unix epoch ミリ秒）と中断の有無（真偽値）を表す。省略・型不正は確定終了記録なしとして扱う。`temporary` は一時 Pi にだけ `true` で存在し、省略は通常 Pi を表す。`false` やその他の値は不正応答として扱う。
 
-[pi-mux の稼働一覧](../../../.local/cli.exact/pi-mux/SPEC.md#稼働一覧)の `reloadStatus` は `waiting-reload` と `reloading` の2値を有効とし、省略やその他の値はリロード状態なしとして扱う。1つの要素が示すリロード状態はどちらか一方だけである。
+[pi-mux の稼働一覧](../../../.local/cli.exact/pi-mux/SPEC.md#稼働一覧)の `reloadStatus` は `waiting-reload` と `reloading` の2値を有効とし、省略やその他の値はリロード状態なしとして扱う。`sessions` の `reloadedAt` は同じ稼働一覧が返すリロード成功時刻。省略や型不正は成功時刻なしとして扱う。
 
 | 値 | 意味 |
 | --- | --- |
@@ -264,18 +264,22 @@ Webview 全体を document の標準スクロールで移動する。スクロ�
 
 公開遅延標識の判定は、Inactive・フェーズ情報なしの行でもフェーズの表示から独立に行う。フェーズの表示と公開遅延標識は同時に成立する。公開遅延ドットの見た目は `DESIGN.md` に従う。
 
-リロード状態の表示は、セッション ID が一致する list の `sessions` 要素の `reloadStatus` に従う。端末と VS Code のどちらからリロードした場合も、同じ応答で判定する。
+リロードの表示は、セッション ID が一致する最新の正常な list の `sessions` 要素で判定する。端末と VS Code のどちらからリロードした場合も、同じ応答を使う。
 
-| 条件 | 左端の状態アイコン | ヒントの追加行 |
+| 条件（上から最初に一致するもの） | 左端の状態アイコン | ヒントの追加行 |
 | --- | --- | --- |
-| 正常応答で `reloadStatus` が `waiting-reload` | スロット右上に静止したリロードマーク | `Reload pending` |
-| 正常応答で `reloadStatus` が `reloading` | スロットに spinner | `Reloading` |
-| 正常応答で該当のセッションに有効な `reloadStatus` がない | 追加なし | なし |
-| 一覧の取得に失敗 | 最後の正常な一覧のリロード状態の表示を保持 | 最後の正常な一覧のリロード状態のヒントを保持 |
+| `reloadStatus` が `waiting-reload` | スロット右上に静止したリロードマーク | `Reload pending` |
+| `reloadStatus` が `reloading` | スロット中央に spinner | `Reloading` |
+| リロード成功の表示期間内 | スロット中央のアイコンをチェックマークに置き換える | `Reloaded` |
+| いずれにも当てはまらない | リロードに関する追加なし | なし |
 
-リロード状態のアイコンとヒントは、Inactive やフェーズ情報なしの行にも表示する。リロードマークは実行フェーズのアイコンや公開遅延ドットと同時に表示できる。`reloading` 中は実行フェーズのアイコンとヒントを表示せず、未読にしない。spinner は `prefers-reduced-motion: reduce` で静止表示する。見た目は `DESIGN.md` に従う。
+一覧の表示中に成功したリロードは、該当行にその `reloadedAt` を初めて反映した時点から3秒間チェックマークを表示する。ただし、その時点に `Reload pending` または `Reloading` を表示する場合はそちらを優先し、その成功のチェックマークは後からも表示しない。同じ成功時刻を再取得しても表示をやり直さない。一覧を表示する前の成功はチェックマークの対象にしない。
 
-行のヒントは行ボタンのアクセシブルな説明を兼ねる。ヒントの行順は、表示名、セッション ID、フェーズ、`State update delayed`、リロード状態（`Reload pending` または `Reloading`）、`Unread` とし、該当する行だけを表示する。
+一覧の取得に失敗した場合は、最後の正常な応答に基づく表示を維持する。チェックマークは次の一覧応答がなくても3秒で消える。新たに進行中の表示へ切り替わった場合は、その時点で前のチェックマークを終了する。
+
+リロードのアイコンとヒントは、Inactive やフェーズ情報なしの行にも表示する。公開遅延ドットはリロードの表示と同時に表示できる。スロット右上のリロードマークは実行フェーズのアイコンと同時に表示できる。`reloading` 中は実行フェーズのアイコンとヒントを表示せず、未読にしない。チェックマークの表示中は、実行フェーズのヒントと未読の判定を変えない。spinner は `prefers-reduced-motion: reduce` で静止表示する。見た目は `DESIGN.md` に従う。
+
+行のヒントは行ボタンのアクセシブルな説明を兼ねる。ヒントの行順は、表示名、セッション ID、フェーズ、`State update delayed`、リロード（`Reload pending`・`Reloading`・`Reloaded` のいずれか）、`Unread` とし、該当する行だけを表示する。
 
 拡張機能の起動時に list の取得を開始し、終了まで定期取得を続ける。次の定期取得は、直前の取得が成功または失敗してから、一覧が表示中なら約250ミリ秒後、未表示または非表示なら約1秒後に開始する。次の定期取得を待っている間に一覧が非表示になった場合も、非表示中の間隔に切り替える。
 

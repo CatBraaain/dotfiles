@@ -337,8 +337,11 @@ it.skipIf(!tmux || !node)(
         (await activeSessions()).find(({ id }) => id === target)?.reloadStatus,
         "reloading",
       );
+      assert.ok((await activeSessions()).every(({ reloadedAt }) => reloadedAt === undefined));
+      const publicationCheckStarted = Date.now();
       writeFileSync(join(root, target + ".publish"), "");
       const result = await reload;
+      const publicationCheckFinished = Date.now();
       assert.equal(result.code, 0, JSON.stringify(result));
       assert.equal(result.stdout, `reloaded ${target}`);
       assert.equal(
@@ -348,7 +351,16 @@ it.skipIf(!tmux || !node)(
       const published = JSON.parse(Buffer.from(await readMetadata(), "base64").toString("utf8"));
       assert.equal(published.startup, "ready");
       assert.equal(published.reloadReadiness, undefined);
-      assert.ok((await activeSessions()).every(({ reloadStatus }) => reloadStatus === undefined));
+      const settled = await activeSessions();
+      assert.ok(settled.every(({ reloadStatus }) => reloadStatus === undefined));
+      const reloadedAt = settled.find(({ id }) => id === target)?.reloadedAt;
+      assert.ok(reloadedAt && Number.isSafeInteger(reloadedAt));
+      assert.ok(reloadedAt >= publicationCheckStarted && reloadedAt <= publicationCheckFinished);
+      assert.equal(settled.find(({ id }) => id === sibling)?.reloadedAt, undefined);
+      assert.equal(
+        (await activeSessions()).find(({ id }) => id === target)?.reloadedAt,
+        reloadedAt,
+      );
       const observedPending = await ok([
         tmux,
         "-S",

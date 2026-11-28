@@ -18,7 +18,12 @@ import {
 } from "../configuration";
 import { InitialRequestFiles } from "../initial-request-files";
 import { type ReleaseLock, tryAcquireLock, windowsClaimLock, withLock } from "../locks";
-import { findFirstInput, launchRecordToken, matchesLaunch } from "../pane-inventory";
+import {
+  findFirstInput,
+  launchRecordToken,
+  matchesLaunch,
+  RELOAD_COMPLETION_OPTION,
+} from "../pane-inventory";
 import { clearStateOptions } from "../pane-state";
 import { platform } from "../platform";
 import { reloadProcessEnvironment } from "../reload-environment";
@@ -29,6 +34,7 @@ import {
   type ReloadProgress,
   type ReloadPublication,
   publishWaitingTargets,
+  recordReloadCompletion,
   reportReloadFailure,
 } from "../reload-publication";
 import { ReloadWaiting, replacingTarget } from "../reload-waiting";
@@ -68,6 +74,7 @@ import {
 import {
   captureWindowsProcesses,
   configureWindowsPeer,
+  mutateWindowsPeerPane,
   readWindowsPeerPaneFields,
   runWindowsPeerPaneCommands,
   waitForWindowsExit,
@@ -1310,11 +1317,44 @@ async function hasWindowsReloadPublication(
     !isAbsolute(published.file)
   )
     return false;
+  const reloadedAt = Date.now();
   await withLock(config, async () => {
     await management.assertLive({ instance: route.instance, witnesses: [peer.identity] });
     await rights.complete(right, status.receipt);
     if (management.startupState(audit.basis)?.restoring.includes(pane.id.toLowerCase()))
       await management.clearRestoring(audit.basis, pane.id, windowsClaimLock(management));
   });
+  const expected = [
+    ["session_id", pane.session],
+    ["pane_pid", String(Number(pid))],
+    [WINDOWS_RIGHT_OPTION, right],
+  ] as const;
+  const owner = [
+    "@pi-mux-launch",
+    JSON.stringify({ id: pane.id, pid: Number(pid), token: launchToken }),
+  ] as const;
+  const completion = `${launchToken}:${reloadedAt}`;
+  await recordReloadCompletion(
+    pane.id,
+    () =>
+      mutateWindowsPeerPane(management.scope, audit, peer, route.pane, {
+        expected,
+        owner,
+        mutations: [{ option: RELOAD_COMPLETION_OPTION, value: completion }],
+        processes: [status.receipt.child],
+      }),
+    async () => {
+      const identity = [...expected, owner, ["pane_dead", "0"]] as const;
+      const fields = await readWindowsPeerPaneFields(management.scope, audit, peer, route.pane, [
+        ...identity.map(([field]) => field),
+        RELOAD_COMPLETION_OPTION,
+      ]);
+      return (
+        identity.every(([, value], index) => fields[index] === value) &&
+        fields.at(-1) !== completion &&
+        observeWindowsIdentity(status.receipt.child, inspectWindowsProcess) === "present"
+      );
+    },
+  );
   return true;
 }

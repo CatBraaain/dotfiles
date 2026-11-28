@@ -466,7 +466,7 @@ JSONは `[{cwd,sessions:[{id,file,active,saved,state,title,publishPending,lastRu
 
 登録済みcwdと専用tmuxの稼働piを統合する。表は `WORKSPACE`・`SESSION ID`・`STATE`・`TITLE` の順で、稼働piごとに1行を表示する。workspaceはJSONと同じ順で、各workspaceでは `sessions`、`empty` の順に表示する。`empty` の行は状態を `unsaved` とし、稼働piがないworkspaceは表に行を作らない。
 
-JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?,reloadStatus?}],empty:[{id,file,temporary?,reloadStatus?}]}]` 形式の配列と末尾改行を返す。workspaceの `cwd` は絶対パスで、`sessions` と `empty` は該当する会話がなければ空配列になる。復元候補を稼働piとして代用しない。PID・tmux targetは内部検証に使う。
+JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?,reloadStatus?,reloadedAt?}],empty:[{id,file,temporary?,reloadStatus?}]}]` 形式の配列と末尾改行を返す。workspaceの `cwd` は絶対パスで、`sessions` と `empty` は該当する会話がなければ空配列になる。復元候補を稼働piとして代用しない。PID・tmux targetは内部検証に使う。
 
 稼働piは、metadataの `file` が存在すれば `sessions` に、未作成なら `empty` に掲載する。`empty` の要素は `state`・`title`・`publishPending`・`lastRun` を持たない。どちらの配列でも一時再開中だけ `temporary: true` を追加する。
 
@@ -477,6 +477,8 @@ JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?
 `reloading` の `file` は、metadataの `file`（未作成の保存予定先を含む絶対パス）をレコードから使う。`sessions` と `empty` の区分は、その `file` が `list` の実行時点に実在するかで判定する。置き換え後に会話ファイルが作られた場合も同じで、実在すれば `sessions` に、実在しなければ `empty` に掲載する。`sessions` に掲載する要素の `state` は `null`、`title` は会話ファイルから解決した値（解決できなければ `null`）、`publishPending` は `null` とし、`lastRun` は省略する。
 
 対象paneのmetadataが公開済みでも、`reloading` の間はその会話を1要素として掲載し、通常の稼働piとして重ねて掲載しない。`reloading` の終了後は、稼働piの掲載条件を満たす場合だけ通常の規則で掲載する。
+
+`list --active --json` の `sessions` は、現在のpiが `reload` による置き換えで起動し、その公開が確認されていれば `reloadedAt` を返す。値は公開を確認した時刻（Unix epoch ミリ秒の正の安全な整数）。同じ起動実体の一覧再取得や別の `reload` による置き換え済みの確認では値を変えない。`reloading` の要素や、現在のpiに対する成功時刻を確認できない要素では省略する。
 
 | 項目 | 型 | 値 |
 | --- | --- | --- |

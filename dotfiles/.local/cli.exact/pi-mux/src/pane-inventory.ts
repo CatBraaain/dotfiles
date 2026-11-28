@@ -21,6 +21,15 @@ import { assertWindowsPiWorkingDirectory } from "./windows/windows-pi-command";
 export const PANE_FORMAT =
   "#{pane_id}\t#{session_id}\t#{session_name}\t#{@pi-tmux-session}\t#{pane_pid}\t#{pane_dead}\t#{window_active}\t#{pane_active}";
 
+export const RELOAD_COMPLETION_OPTION = "@pi-mux-reloaded";
+const ACTIVE_JSON_PANE_FORMAT = `${PANE_FORMAT}\t#{@pi-mux-launch}\t#{${RELOAD_COMPLETION_OPTION}}`;
+
+type PaneInventoryPurpose =
+  | "startup"
+  | "list"
+  | "active-json-list"
+  | { displayedIn: ReadonlySet<string> };
+
 export function temporarySessionQuery(session: string): string[] {
   return ["show-environment", "-t", session, "PI_TMUX_TEMPORARY"];
 }
@@ -333,12 +342,14 @@ export async function initializingPanes(
 
 export async function livePanes(
   config: TmuxConfig,
-  purpose: "startup" | "list" | { displayedIn: ReadonlySet<string> } = "startup",
+  purpose: PaneInventoryPurpose = "startup",
   auditedSessions?: ManagedSession[],
 ): Promise<Pane[]> {
   const format = auditedSessions
     ? `${PANE_FORMAT}\t#{==:#{TICKET_DISPATCH_ROLE},pi}\t#{!=:#{PI_TMUX_SESSION_ID},}\t#{@pi-mux-launch}`
-    : PANE_FORMAT;
+    : purpose === "active-json-list"
+      ? ACTIVE_JSON_PANE_FORMAT
+      : PANE_FORMAT;
   const result = await tmux(config, ["list-panes", "-a", "-F", format], true);
   const rows = result.stdout.replace(/\n$/, "");
   if (auditedSessions) {
@@ -361,7 +372,7 @@ export async function livePanes(
 
 export function parseLivePaneRows(
   rows: string,
-  purpose: "startup" | "list" | { displayedIn: ReadonlySet<string> },
+  purpose: PaneInventoryPurpose,
   auditedSessions?: ManagedSession[],
 ): Pane[] {
   if (!rows) return [];
@@ -413,6 +424,10 @@ export function parseLivePaneRows(
       }
     }
     const reloadReadiness = metadata.reloadReadiness;
+    const reloadedAt =
+      purpose === "active-json-list" && !auditedSessions
+        ? parseReloadCompletion(audit, metadata.id, Number(pid), metadata.token)
+        : undefined;
     return [
       {
         pane,
@@ -431,9 +446,30 @@ export function parseLivePaneRows(
             : undefined,
         warm: metadata.warm === true,
         metadata: encoded,
+        ...(reloadedAt === undefined ? {} : { reloadedAt }),
       },
     ];
   });
+}
+
+function parseReloadCompletion(
+  fields: string[],
+  id: string,
+  panePid: number,
+  metadataToken: unknown,
+): number | undefined {
+  const [launch, completion] = fields;
+  if (fields.length !== 2 || !launch || !completion) return;
+  const [token, time, ...extra] = completion.split(":");
+  if (
+    token !== metadataToken ||
+    !matchesLaunch(launch, id, panePid, token) ||
+    !/^[1-9]\d*$/.test(time ?? "") ||
+    extra.length !== 0
+  )
+    return;
+  const reloadedAt = Number(time);
+  if (Number.isSafeInteger(reloadedAt)) return reloadedAt;
 }
 
 export function launchMatchesManagedSession(

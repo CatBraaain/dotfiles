@@ -24,6 +24,7 @@ export interface WebviewSession {
   publishDelayed?: boolean;
   reloadPending?: boolean;
   reloading?: boolean;
+  reloadedAt?: number;
 }
 
 export interface WebviewSessionGroup {

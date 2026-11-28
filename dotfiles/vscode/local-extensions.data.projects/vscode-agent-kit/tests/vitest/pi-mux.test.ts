@@ -186,6 +186,22 @@ describe("PiMux", () => {
     const [workspace] = await mux.list();
     expect(workspace.sessions).toEqual(sessions);
   });
+  it.each([1_700_000_000_000, undefined, null, "1700000000000", 0, -1, 1.5, 2 ** 53])(
+    "keeps only a valid reload completion time: %s",
+    async (reloadedAt) => {
+      const sessions = [{ ...liveSession, reloadedAt }];
+      const mux = new PiMux(
+        vi.fn().mockResolvedValue(JSON.stringify([{ cwd: "/project", sessions, empty: [] }])),
+      );
+
+      const [workspace] = await mux.list();
+
+      if (reloadedAt === 1_700_000_000_000)
+        expect(workspace.sessions[0]).toHaveProperty("reloadedAt", reloadedAt);
+      else expect(workspace.sessions[0]).not.toHaveProperty("reloadedAt");
+    },
+  );
+
   it("accepts a reload status on an unsaved session", async () => {
     const empty = [{ id: "unsaved", file: "/saved/unsaved.jsonl", reloadStatus: "reloading" }];
     const mux = new PiMux(

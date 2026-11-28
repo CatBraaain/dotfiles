@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { TmuxConfig } from "./configuration";
 import { HistorySummaryCache } from "./history-summary";
 import { mergeSessionLists, renderTable } from "./list-output";
-import { PANE_FORMAT } from "./pane-inventory";
+import { PANE_FORMAT, RELOAD_COMPLETION_OPTION } from "./pane-inventory";
 import { platform } from "./platform";
 import type { HistoryEntry } from "./saved-sessions";
 import { listWorkspaces, type ListedWorkspace } from "./session-list";
@@ -18,6 +18,22 @@ describe("Windows active list", () => {
     await withWindowsListFixture(async ({ config, sessions, launchCount }) => {
       const workspaces = await listWorkspaces(config, new HistorySummaryCache());
       assert.deepEqual(workspaces, [{ cwd: config.stateDirectory, sessions, empty: [] }]);
+      assert.ok(launchCount() <= 21, `psmux launches: ${launchCount()}`);
+    });
+  });
+
+  it("includes only completion times bound to the published Windows launch without more queries", async () => {
+    await withWindowsListFixture(async ({ config, sessions, launchCount }) => {
+      const workspaces = await listWorkspaces(config, new HistorySummaryCache(), "include-reload");
+      assert.deepEqual(workspaces, [
+        {
+          cwd: config.stateDirectory,
+          sessions: sessions.map((session, index) =>
+            index === 0 ? { ...session, reloadedAt: 1700000000000 } : session,
+          ),
+          empty: [],
+        },
+      ]);
       assert.ok(launchCount() <= 21, `psmux launches: ${launchCount()}`);
     });
   });
@@ -50,6 +66,7 @@ async function withWindowsListFixture(
   queryFailure?: "error" | "truncated",
 ) {
   const root = mkdtempSync(join(tmpdir(), "pi-mux-windows-list-"));
+  const psmuxRoot = process.platform === "win32" ? root : `C:${root}`;
   const config: TmuxConfig = {
     tmux: "psmux-fixture",
     agentDir: root,
@@ -57,12 +74,27 @@ async function withWindowsListFixture(
     directory: root,
     extension: join(root, "index.ts"),
     tmuxConfig: join(root, "pi.conf"),
-    env: {},
-    socket: join(root, "server.sock"),
+    env: { PSMUX_DATA_DIR: psmuxRoot },
+    socket: join(psmuxRoot, "server.sock"),
   };
   const metadataOption = "@pi_session_state";
   const pendingOption = "@pi_session_state_pending";
   const completionMarker = "pi-mux-pane-options-complete";
+  const launchToken = "00000000-0000-0000-0000-000000000001";
+  const previousToken = "00000000-0000-0000-0000-000000000002";
+  const completion = `${launchToken}:1700000000000`;
+  const completions = [
+    completion,
+    `${previousToken}:1700000000000`,
+    `${launchToken}:0`,
+    `${launchToken}:-1`,
+    `${launchToken}:1.5`,
+    `${launchToken}:9007199254740992`,
+    completion,
+    completion,
+    completion,
+    "",
+  ];
   const panes = Array.from({ length: 10 }, (_, index) => {
     const id = `session-${index}`;
     const file = join(root, `${id}.jsonl`);
@@ -88,9 +120,18 @@ async function withWindowsListFixture(
     const pane = `%${index + 1}`;
     const name = `pi-${index}`;
     const sessionTarget = `$${index + 1}`;
-    const metadata = Buffer.from(JSON.stringify({ id, file, cwd: root, pid: index + 100 }));
-    const row = [pane, sessionTarget, name, metadata.toString("base64"), index + 100, 0, 1, 1];
-    return { session, sessionTarget, target: `=${name}:.${pane}`, row: row.join("\t"), values };
+    const pid = index + 100;
+    const metadata = Buffer.from(
+      JSON.stringify({ id, file, cwd: root, pid, token: index === 6 ? undefined : launchToken }),
+    );
+    const row = [pane, sessionTarget, name, metadata.toString("base64"), pid, 0, 1, 1].join("\t");
+    const launch = JSON.stringify({
+      id: index === 7 ? "other-conversation" : id,
+      pid: index === 8 ? pid + 1 : pid,
+      token: launchToken,
+    });
+    const activeJsonRow = [row, launch, completions[index]].join("\t");
+    return { session, sessionTarget, target: `=${name}:.${pane}`, row, activeJsonRow, values };
   });
   writeFileSync(
     join(root, "pi-mux-restore.json"),
@@ -102,8 +143,13 @@ async function withWindowsListFixture(
     assert.ok(Array.isArray(argv));
     const [command, flags, targetFlag, target, option, ...rest] = argv.slice(5);
     if (command === "list-panes") {
-      assert.deepEqual(argv.slice(5), ["list-panes", "-a", "-F", PANE_FORMAT]);
-      return windowsListReply(panes.map(({ row }) => row + "\r\n").join(""));
+      const activeJsonFormat = `${PANE_FORMAT}\t#{@pi-mux-launch}\t#{${RELOAD_COMPLETION_OPTION}}`;
+      assert.ok(target === PANE_FORMAT || target === activeJsonFormat);
+      assert.deepEqual(argv.slice(5), ["list-panes", "-a", "-F", target]);
+      const rows = panes.map(({ row, activeJsonRow }) =>
+        target === PANE_FORMAT ? row : activeJsonRow,
+      );
+      return windowsListReply(rows.join("\r\n") + "\r\n");
     }
     if (command === "show-environment") {
       const pane = panes.find(({ sessionTarget }) => sessionTarget === targetFlag);

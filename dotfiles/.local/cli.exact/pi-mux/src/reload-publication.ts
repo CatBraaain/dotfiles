@@ -6,7 +6,7 @@ import {
   type ReloadWaitingIdentity,
   waitingTarget,
 } from "./reload-waiting";
-import type { Pane } from "./session-model";
+import { errorMessage, type Pane } from "./session-model";
 
 export type ReloadPublication = {
   pane: Pane;
@@ -93,6 +93,25 @@ export function announceReloaded(
   progress.reloaded.add(id);
   progress.waiting.settle(id);
   console.log(`reloaded ${id}`);
+}
+
+export async function recordReloadCompletion(
+  id: string,
+  write: () => Promise<unknown>,
+  confirmedLaunchStillMissingCompletion: () => Promise<boolean>,
+): Promise<void> {
+  try {
+    await write();
+  } catch {
+    try {
+      await write();
+    } catch (error) {
+      if (await confirmedLaunchStillMissingCompletion().catch(() => false))
+        console.error(
+          `pi-mux: reload ${id}: could not record reloadedAt for the confirmed launch: ${errorMessage(error)}`,
+        );
+    }
+  }
 }
 
 export function matchesReloadPublication(

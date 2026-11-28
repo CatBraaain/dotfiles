@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { INITIAL_REQUEST_DIRECTORY } from "./initial-request-files";
 import { parseOperation, type StateSource } from "./main";
-import { PANE_FORMAT } from "./pane-inventory";
+import { PANE_FORMAT, RELOAD_COMPLETION_OPTION } from "./pane-inventory";
 import { REPLACING_PANES_FORMAT, type ListedWorkspace } from "./session-list";
 import type { Pane } from "./session-model";
 
@@ -5643,12 +5643,18 @@ describe("reload", () => {
         { cwd: fixture.cwd, sessions: [replacing], empty: [] },
       ]);
 
+      const publicationCheckStarted = Date.now();
       confirmation.allow();
       writeFileSync(state, "");
       const result = await finishReload(child);
+      const publicationCheckFinished = Date.now();
       assert.equal(result.status, 0, result.stderr);
       assert.equal(result.stdout.trim(), `reloaded ${id}`);
-      assert.deepEqual(activeList(fixture), [
+      const reloadedAt = activeList(fixture)[0]?.sessions[0]?.reloadedAt;
+      assert.ok(reloadedAt && Number.isSafeInteger(reloadedAt));
+      assert.ok(reloadedAt >= publicationCheckStarted && reloadedAt <= publicationCheckFinished);
+      const after = activeList(fixture);
+      assert.deepEqual(after, [
         {
           cwd: fixture.cwd,
           sessions: [
@@ -5658,11 +5664,21 @@ describe("reload", () => {
               state: "waiting-user",
               title: "Saved title",
               publishPending: { attemptAt: 1234 },
+              reloadedAt,
             },
           ],
           empty: [],
         },
       ]);
+      for (const args of [
+        ["list", "--active"],
+        ["list", "--json"],
+      ]) {
+        const listing = fixture.run(args);
+        assert.equal(listing.status, 0, listing.stderr);
+        assert.match(listing.stdout, new RegExp(id));
+        assert.doesNotMatch(listing.stdout, new RegExp(`reloadedAt|${reloadedAt}`));
+      }
     } finally {
       child?.kill();
       await child?.exited;
@@ -5724,10 +5740,15 @@ esac`);
         new Response(list.stderr).text(),
       ]);
       assert.equal(status, 0, stderr);
-      assert.deepEqual(JSON.parse(stdout), [
+      const listed = JSON.parse(stdout) as ListedWorkspace[];
+      const reloadedAt = listed[0]?.sessions[0]?.reloadedAt;
+      assert.ok(reloadedAt && Number.isSafeInteger(reloadedAt));
+      assert.deepEqual(listed, [
         {
           cwd: fixture.cwd,
-          sessions: [{ id, file, state: "waiting-user", title: null, publishPending: null }],
+          sessions: [
+            { id, file, state: "waiting-user", title: null, publishPending: null, reloadedAt },
+          ],
           empty: [],
         },
       ]);
@@ -5778,6 +5799,12 @@ esac`);
       writeFileSync(state, "");
       const result = await finishReload(child);
       assert.equal(result.status, 0, result.stderr);
+      const settled = activeList(fixture)[0]!;
+      assert.deepEqual(settled.sessions, []);
+      assert.deepEqual(
+        [...settled.empty].sort(byId).map(({ file: _file, ...row }) => row),
+        [{ id: emptyId }, { id: temporaryId, temporary: true }].sort(byId),
+      );
     } finally {
       child?.kill();
       await child?.exited;
@@ -5873,6 +5900,89 @@ esac`);
       first?.kill();
       second?.kill();
       await Promise.all([first?.exited, second?.exited]);
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  for (const failure of ["transient", "persistent"]) {
+    it(`retries a ${failure} completion write failure without changing reload success`, async () => {
+      const fixture = new SessionFixture();
+      try {
+        prepareManagedPi(fixture);
+        const id = addManagedSession(fixture, "target", "waiting-user");
+        const writes = join(fixture.directory, "completion-attempts");
+        fixture.beforeCliTmux(`if [ "$5:$6" = source-file:- ]; then
+  input=$(cat)
+  case "$input" in
+    *${RELOAD_COMPLETION_OPTION}*)
+      first=0
+      [ -e ${JSON.stringify(writes)} ] || first=1
+      printf '%s\\n' "$input" >> ${JSON.stringify(writes)}
+      if [ "$first" = 1 ] || [ ${failure} = persistent ]; then
+        sleep 0.02
+        echo 'fixture completion write failed' >&2
+        exit 42
+      fi ;;
+  esac
+  printf '%s\\n' "$input" | ${JSON.stringify(realTmux)} "$@"
+  exit $?
+fi`);
+        const result = await finishReload(startReload(fixture, [id]));
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), `reloaded ${id}`);
+        const attempts = readFileSync(writes, "utf8").trimEnd().split("\n");
+        assert.equal(attempts.length, 2);
+        assert.equal(attempts[0], attempts[1], "retry must keep the first confirmation time");
+        const row = activeList(fixture)[0]?.sessions.find((row) => row.id === id);
+        assert.ok(row);
+        if (failure === "transient") {
+          assert.equal(result.stderr, "");
+          const reloadedAt = row.reloadedAt;
+          assert.ok(reloadedAt && Number.isSafeInteger(reloadedAt));
+          assert.match(attempts[0]!, new RegExp(`:${reloadedAt}`));
+        } else {
+          assert.match(result.stderr, /could not record reloadedAt for the confirmed launch/);
+          assert.match(result.stderr, /fixture completion write failed/);
+          assert.equal(row.reloadedAt, undefined);
+        }
+      } finally {
+        await fixture.cleanup();
+      }
+    }, 20000);
+  }
+
+  it("does not retry or record a success on a pane whose launch changed after confirmation", async () => {
+    const fixture = new SessionFixture();
+    try {
+      prepareManagedPi(fixture);
+      const id = addManagedSession(fixture, "target", "waiting-user");
+      const pane = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_id}"]);
+      const newerToken = randomUUID();
+      const marker = join(fixture.directory, "changed-launch");
+      fixture.beforeCliTmux(`if [ "$5:$6" = source-file:- ]; then
+  input=$(cat)
+  case "$input" in
+    *${RELOAD_COMPLETION_OPTION}*)
+      ${JSON.stringify(realTmux)} -S "$2" set-option -pF -t ${JSON.stringify(pane)} @pi-mux-launch '{"id":"${id}","pid":#{pane_pid},"token":"${newerToken}"}' || exit $?
+      printf . >> ${JSON.stringify(marker)} ;;
+  esac
+  printf '%s\\n' "$input" | ${JSON.stringify(realTmux)} "$@"
+  exit $?
+fi`);
+      const result = await finishReload(startReload(fixture, [id]));
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), `reloaded ${id}`);
+      assert.equal(result.stderr, "");
+      assert.equal(readFileSync(marker, "utf8"), ".");
+      assert.equal(
+        fixture.tmux(["show-options", "-pqv", "-t", pane, RELOAD_COMPLETION_OPTION]),
+        "",
+      );
+      assert.equal(
+        activeList(fixture)[0]?.sessions.find((row) => row.id === id)?.reloadedAt,
+        undefined,
+      );
+    } finally {
       await fixture.cleanup();
     }
   }, 20000);
@@ -6479,6 +6589,11 @@ spyOn(fs, "readFileSync").mockImplementation((...args) => {
         result.stdout.trim().split("\n").sort(),
         [`reloaded ${firstId}`, `reloaded ${secondId}`].sort(),
       );
+      const completed = activeList(fixture).flatMap(({ sessions }) => sessions);
+      assert.equal(completed.length, 2);
+      assert.ok(
+        completed.every(({ reloadedAt }) => reloadedAt && Number.isSafeInteger(reloadedAt)),
+      );
     } finally {
       child?.kill();
       await child?.exited;
@@ -6670,11 +6785,19 @@ exec `,
         fixture.tmux(["show-options", "-pqv", "-t", pane, "@pi_session_state_pending"]),
         pending,
       );
+      const firstCompletion = activeList(fixture)[0]?.sessions.find(
+        (row) => row.id === id,
+      )?.reloadedAt;
+      assert.ok(firstCompletion && Number.isSafeInteger(firstCompletion));
       writeFileSync(state, "");
       const secondResult = await finishReload(second);
       assert.equal(secondResult.status, 0, secondResult.stderr);
       assert.equal(secondResult.stdout.trim(), `reloaded ${id}`);
       assert.notEqual(panePid(), replacementPid);
+      const nextCompletion = activeList(fixture)[0]?.sessions.find(
+        (row) => row.id === id,
+      )?.reloadedAt;
+      assert.ok(nextCompletion && nextCompletion > firstCompletion);
     } finally {
       first?.kill();
       second?.kill();
@@ -6711,6 +6834,15 @@ esac
 exec `,
         ),
       );
+      const completionWrites = join(fixture.directory, "completion-writes");
+      fixture.beforeCliTmux(`if [ "$5:$6" = source-file:- ]; then
+  input=$(cat)
+  case "$input" in
+    *${RELOAD_COMPLETION_OPTION}*) printf '%s\\n' "$input" >> ${JSON.stringify(completionWrites)} ;;
+  esac
+  printf '%s\\n' "$input" | ${JSON.stringify(realTmux)} "$@"
+  exit $?
+fi`);
       fixture.env.PI_MUX_FIXTURE_RELOAD_SCAN = "1";
       first = startReload(fixture, [id]);
       delete fixture.env.PI_MUX_FIXTURE_RELOAD_SCAN;
@@ -6736,6 +6868,11 @@ exec `,
       const launches = join(fixture.directory, "launches.jsonl");
       await waitUntil(() => existsSync(launches));
       assert.equal(readFileSync(launches, "utf8").trim().split("\n").length, 1);
+      const completion = activeList(fixture)[0]?.sessions.find((row) => row.id === id)?.reloadedAt;
+      assert.ok(completion && Number.isSafeInteger(completion));
+      const writes = readFileSync(completionWrites, "utf8").trimEnd().split("\n");
+      assert.equal(writes.length, 1);
+      assert.match(writes[0]!, new RegExp(`:${completion}`));
     } finally {
       first?.kill();
       second?.kill();
@@ -8151,12 +8288,17 @@ spyOn(fs, "readFileSync").mockImplementation((...args) => {
       const sourceInput = join(fixture.directory, "reload-input");
       const launchRecord = join(fixture.directory, "reload-file");
       fixture.beforeCliTmux(`if [ "$5" = source-file ] && [ "$6" = - ]; then
-  cat > ${JSON.stringify(sourceInput)}
-  for file in ${JSON.stringify(launchDirectory)}/*.json; do
-    [ -f "$file" ] && [ "$(stat -c %a "$file")" = 600 ] || exit 90
-    cat "$file" > ${JSON.stringify(launchRecord)}
-  done
-  exec ${JSON.stringify(realTmux)} "$@" < ${JSON.stringify(sourceInput)}
+  input=$(cat)
+  case "$input" in
+    *respawn-pane*)
+      printf '%s\\n' "$input" > ${JSON.stringify(sourceInput)}
+      for file in ${JSON.stringify(launchDirectory)}/*.json; do
+        [ -f "$file" ] && [ "$(stat -c %a "$file")" = 600 ] || exit 90
+        cat "$file" > ${JSON.stringify(launchRecord)}
+      done ;;
+  esac
+  printf '%s\\n' "$input" | ${JSON.stringify(realTmux)} "$@"
+  exit $?
 fi`);
 
       const result = await finishReload(startReload(fixture, [id]));

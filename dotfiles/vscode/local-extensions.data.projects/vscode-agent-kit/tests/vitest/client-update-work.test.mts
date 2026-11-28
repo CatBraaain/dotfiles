@@ -15,7 +15,8 @@ type ChangedField =
   | "state"
   | "hasUnread"
   | "reloadPending"
-  | "reloading";
+  | "reloading"
+  | "reloadedAt";
 type RowLocation = "onscreen" | "offscreen" | "excluded" | "collapsed";
 type ListMessage = Extract<ExtensionMessage, { type: "sessions" | "sessionsError" }>;
 interface UpdateCase {
@@ -32,6 +33,7 @@ const changedFields: ChangedField[] = [
   "hasUnread",
   "reloadPending",
   "reloading",
+  "reloadedAt",
 ];
 const updateCases: UpdateCase[] = [
   ...[1, 10].flatMap((workspaceCount) =>
@@ -42,7 +44,7 @@ const updateCases: UpdateCase[] = [
     ]),
   ),
   ...[1, 10].flatMap((workspaceCount) =>
-    (["displayName", "updatedAtMs", "reloadPending", "reloading"] as const).map(
+    (["displayName", "updatedAtMs", "reloadPending", "reloading", "reloadedAt"] as const).map(
       (field): UpdateCase => ({
         field,
         workspaceCount,
@@ -94,6 +96,9 @@ function changeField(session: WebviewSession, field: ChangedField): void {
       return;
     case "reloading":
       session.reloading = true;
+      return;
+    case "reloadedAt":
+      session.reloadedAt = Date.now();
   }
 }
 
@@ -114,6 +119,7 @@ describe("single-row display work", () => {
       'import { flushSync as flushRowUpdate } from "react-dom";\n' +
       source
         .replace(anchor, "  globalThis.__rowBuilds.push(session.sessionId);\n" + anchor)
+        .replace('"../guards"', JSON.stringify(resolve("src/guards")))
         .replace(
           '"./document-scrollbar"',
           JSON.stringify(resolve("src/webview/document-scrollbar")),
@@ -272,12 +278,14 @@ describe("single-row display work", () => {
       changeField(changed, field);
       const builtSessionIds = await receive(updated);
       expect(builtSessionIds).toEqual(isDisplayed ? [sessionId] : []);
-      if (field === "reloadPending" || field === "reloading") {
-        const indicator =
-          field === "reloadPending"
-            ? ".session-reload-mark"
-            : ".session-status[data-reloading='true'] > svg";
-        const hint = field === "reloadPending" ? "Reload pending" : "Reloading";
+      const reloadIndicator = {
+        reloadPending: { selector: ".session-reload-mark", hint: "Reload pending" },
+        reloading: { selector: ".session-status[data-reloading='true'] > svg", hint: "Reloading" },
+        reloadedAt: { selector: ".session-status[data-reloaded='true'] > svg", hint: "Reloaded" },
+      } as const;
+      if (field in reloadIndicator) {
+        const { selector: indicator, hint } =
+          reloadIndicator[field as keyof typeof reloadIndicator];
         if (isDisplayed) {
           expect(await target.locator(indicator).count()).toBe(1);
           expect(await target.getAttribute("title")).toContain(hint);

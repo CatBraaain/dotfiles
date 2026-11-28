@@ -34,6 +34,7 @@ export interface PiMuxSession {
   publishPending?: PiMuxPublishPending | null;
   lastRun?: PiMuxLastRun;
   reloadStatus?: PiMuxReloadStatus;
+  reloadedAt?: number;
   temporary?: true;
 }
 
@@ -146,10 +147,11 @@ export class PiMux {
     }
     return workspaces.map((workspace) => ({
       ...workspace,
-      sessions: workspace.sessions.map(({ lastRun, reloadStatus, ...session }) => ({
+      sessions: workspace.sessions.map(({ lastRun, reloadStatus, reloadedAt, ...session }) => ({
         ...session,
         ...(isPiMuxLastRun(lastRun) ? { lastRun } : {}),
         ...(isPiMuxReloadStatus(reloadStatus) ? { reloadStatus } : {}),
+        ...(isEpochMs(reloadedAt) ? { reloadedAt } : {}),
       })),
     }));
   }
@@ -267,9 +269,10 @@ function parseJsonOutput(output: string, command: string): unknown {
   }
 }
 
-type PiMuxSessionPayload = Omit<PiMuxSession, "lastRun" | "reloadStatus"> & {
+type PiMuxSessionPayload = Omit<PiMuxSession, "lastRun" | "reloadStatus" | "reloadedAt"> & {
   lastRun?: unknown;
   reloadStatus?: unknown;
+  reloadedAt?: unknown;
 };
 type PiMuxWorkspacePayload = Omit<PiMuxWorkspace, "sessions"> & { sessions: PiMuxSessionPayload[] };
 

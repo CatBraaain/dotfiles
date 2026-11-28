@@ -123,3 +123,37 @@ test(
     });
   },
 );
+
+test(
+  "Shows a terminal reload once in the visible session list",
+  { annotation: { type: "spec", description: "実行フェーズの表示" } },
+  async ({ host }, testInfo) => {
+    await host.activateSession("A");
+    const { id } = host.sessions.A;
+    const frame = await host.sessionFrame();
+    const row = frame.locator(`[data-session="${id}"]`).describe("Reloaded conversation");
+    const check = row.locator(".session-status[data-reloaded]").describe("Reload completion check");
+    await test.step("Reload via the public CLI and read the matching row", async () => {
+      await expect(row).toBeVisible();
+      await expect(check).toHaveCount(0);
+      expect(host.piMux(["reload", id])).toContain(`reloaded ${id}`);
+      await expect(check).toBeVisible();
+      await expect(row).toHaveAccessibleDescription(/\bReloaded\b/);
+      const screenshotPath = testInfo.outputPath("reload-completion.png");
+      await row.screenshot({ path: screenshotPath });
+      await testInfo.attach("Reload completion check", {
+        path: screenshotPath,
+        contentType: "image/png",
+      });
+    });
+    await test.step("Observe the check disappear while the active list keeps the success time", async () => {
+      await expect(check).toHaveCount(0, { timeout: 4_000 });
+      const running = host
+        .listWorkspaces()
+        .flatMap(({ sessions }) => sessions)
+        .find((session) => session.id === id);
+      expect(running?.reloadedAt).toBeGreaterThan(0);
+      await expect(row).not.toHaveAttribute("title", /(?:^|\n)Reloaded(?:\n|$)/);
+    });
+  },
+);

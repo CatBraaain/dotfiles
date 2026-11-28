@@ -58,6 +58,7 @@ export interface SessionWebviewDeps {
 /** Owns the WebviewView and translates its fixed message protocol into extension actions. */
 export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
   private view: vscode.WebviewView | undefined;
+  private listVisibleSinceMs = Number.POSITIVE_INFINITY;
   private registeredCwds = new Set<string>();
   private addedCwds = new Set<string>();
   private workspaceUpdates: Promise<void> = Promise.resolve();
@@ -112,6 +113,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
   resolveWebviewView(webviewView: vscode.WebviewView): void {
     this.postedStateJson = undefined;
     this.view = webviewView;
+    this.listVisibleSinceMs = webviewView.visible ? Date.now() : Number.POSITIVE_INFINITY;
     const extensionUri = vscode.Uri.file(this.deps.extensionUri);
     const clientRoot = vscode.Uri.joinPath(extensionUri, "dist-webview");
     webviewView.webview.options = {
@@ -129,6 +131,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     webviewView.webview.onDidReceiveMessage((message: unknown) => this.handleMessage(message));
     webviewView.onDidChangeVisibility(() => {
       if (this.view !== webviewView) return;
+      this.listVisibleSinceMs = webviewView.visible ? Date.now() : Number.POSITIVE_INFINITY;
       if (webviewView.visible) {
         void this.requestRefresh("show");
         return;
@@ -188,6 +191,12 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     if (this.disposed) return;
     if (trigger === "show") {
       this.showRefreshRequestedFor = this.view;
+      const previousState = this.state;
+      if (previousState !== undefined) {
+        const visibleState = withVisibleReloads(previousState, this.listVisibleSinceMs);
+        if (visibleState !== previousState)
+          this.post({ type: "loading", manual: false, state: visibleState });
+      }
     } else {
       this.refreshVersion += 1;
       this.refreshRequested = true;
@@ -597,6 +606,9 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       ...indicators,
       reloadPendingIds: reloadStatusIds(live, "waiting-reload"),
       reloadingIds: reloadStatusIds(live, "reloading"),
+      reloadedAtById: new Map(
+        live.flatMap(({ id, reloadedAt }) => (reloadedAt === undefined ? [] : [[id, reloadedAt]])),
+      ),
     });
   }
 
@@ -1118,7 +1130,11 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       if (!isListMessage)
         void vscode.window.showErrorMessage("Failed to update the Sessions view.");
     }
-    void view.webview.postMessage(message).then(
+    const visibleMessage =
+      isListMessage && message.state !== undefined
+        ? { ...message, state: withVisibleReloads(message.state, this.listVisibleSinceMs) }
+        : message;
+    void view.webview.postMessage(visibleMessage).then(
       (delivered) => {
         if (!delivered) {
           if (this.view === view) this.postedStateJson = undefined;
@@ -1151,6 +1167,25 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     void vscode.window.showErrorMessage(message);
     this.post({ type: "error", message });
   }
+}
+
+function withVisibleReloads(state: WebviewState, visibleSinceMs: number): WebviewState {
+  function isAtOrBeforeViewStart(row: { reloadedAt?: number }): boolean {
+    return row.reloadedAt !== undefined && row.reloadedAt <= visibleSinceMs;
+  }
+  if (!state.groups.some(({ sessions }) => sessions.some(isAtOrBeforeViewStart))) return state;
+  return {
+    ...state,
+    groups: state.groups.map((group) => ({
+      ...group,
+      sessions: group.sessions.map((row) => {
+        if (!isAtOrBeforeViewStart(row)) return row;
+        const visibleRow = { ...row };
+        delete visibleRow.reloadedAt;
+        return visibleRow;
+      }),
+    })),
+  };
 }
 
 function sessionOpenKey(sessionId: string): string {

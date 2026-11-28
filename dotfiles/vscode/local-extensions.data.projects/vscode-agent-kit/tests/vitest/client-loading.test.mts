@@ -53,7 +53,7 @@ describe("session list loading in the mounted client", () => {
 
   beforeEach(async ({ task }) => {
     page = await browser.newPage();
-    if (task.name.includes("connection") || task.name.includes("two-second")) {
+    if (["connection", "two-second", "three-second"].some((part) => task.name.includes(part))) {
       await page.clock.install({ time: 0 });
       await page.clock.pauseAt(1000);
     }
@@ -244,6 +244,133 @@ describe("session list loading in the mounted client", () => {
 
     await page.emulateMedia({ reducedMotion: "reduce" });
     expect(await spinner.evaluate((svg) => getComputedStyle(svg).animationName)).toBe("none");
+  });
+
+  async function receiveCurrentSession(
+    attributes: Partial<WebviewState["groups"][number]["sessions"][number]>,
+  ) {
+    const [current, inactive] = state.groups[0].sessions;
+    await receive({
+      type: "sessions",
+      state: {
+        ...state,
+        groups: [{ ...state.groups[0], sessions: [{ ...current, ...attributes }, inactive] }],
+      },
+    });
+  }
+
+  it.each([false, true])(
+    "uses the three-second display timer without a later list response (failure: %s)",
+    async (listFails) => {
+      const running = { state: "running", publishDelayed: true } as const;
+      await receiveCurrentSession(running);
+      await expectLoaded();
+      const row = page.locator(`[data-session="${sessionId}"]`);
+      const check = row.locator(".session-status[data-reloaded] > svg");
+      await page.clock.runFor(4_000);
+
+      const completed = { ...running, reloadedAt: 1_100 };
+      await receiveCurrentSession(completed);
+      await expect.poll(() => check.count()).toBe(1);
+      await page.clock.runFor(2_000);
+      await receiveCurrentSession({ ...completed, displayName: "Refreshed title" });
+      await expect.poll(() => row.getAttribute("title")).toContain("Refreshed title");
+      if (listFails) {
+        await receive({ type: "sessionsError" });
+        await expectLoaded();
+      }
+      await page.clock.runFor(999);
+      expect(await check.count()).toBe(1);
+      await page.clock.runFor(1);
+      await expect.poll(() => check.count()).toBe(0);
+
+      await receiveCurrentSession({ ...completed, displayName: "Another refresh" });
+      await expect.poll(() => row.getAttribute("title")).toContain("Another refresh");
+      expect(await row.getAttribute("title")).not.toContain("Reloaded");
+    },
+  );
+
+  it.each([
+    { status: { reloadPending: true }, hint: "Reload pending" },
+    { status: { reloading: true }, hint: "Reloading" },
+  ])("prioritizes $hint and does not replay a suppressed check", async ({ status, hint }) => {
+    const row = page.locator(`[data-session="${sessionId}"]`);
+    const title = () => row.getAttribute("title");
+    await receiveCurrentSession({ reloadedAt: 100, ...status });
+    await expect.poll(title).toContain(hint);
+    expect(await title()).not.toContain("Reloaded");
+
+    await receiveCurrentSession({
+      reloadedAt: 100,
+      displayName: "First reload remains suppressed",
+    });
+    await expect.poll(title).toContain("First reload remains suppressed");
+    expect(await title()).not.toContain("Reloaded");
+
+    await receiveCurrentSession({ reloadedAt: 200 });
+    await expect.poll(title).toContain("Reloaded");
+    await receiveCurrentSession({ reloadedAt: 200, ...status });
+    await expect.poll(title).toContain(hint);
+    expect(await title()).not.toContain("Reloaded");
+
+    await receiveCurrentSession({ reloadedAt: 200, displayName: "Second reload stays ended" });
+    await expect.poll(title).toContain("Second reload stays ended");
+    expect(await title()).not.toContain("Reloaded");
+  });
+
+  it("uses the existing status slot without changing row layout, phase, unread or delay", async () => {
+    await page.setViewportSize({ width: 320, height: 600 });
+    await page.addStyleTag({
+      content:
+        ":root { --vscode-descriptionForeground: rgb(1, 2, 3); --vscode-testing-iconPassed: rgb(4, 5, 6); }",
+    });
+    const waiting = { state: "waiting-user", hasUnread: true, publishDelayed: true } as const;
+    await receiveCurrentSession(waiting);
+    await expectLoaded();
+    const row = page.locator(`[data-row-session="${sessionId}"]`);
+    const button = row.locator(".session-button");
+    const slot = row.locator(".session-status");
+    const icon = slot.locator(":scope > svg");
+    const layoutSelectors = [
+      ".session-button",
+      ".session-status",
+      ".session-status > svg",
+      ".session-name",
+      ".session-delay-dot",
+      ".session-timestamp",
+      ".deactivate",
+    ];
+    const dimensions = () =>
+      Promise.all(layoutSelectors.map((selector) => row.locator(selector).boundingBox()));
+    const before = await dimensions();
+
+    await receiveCurrentSession({ ...waiting, reloadedAt: 100 });
+    await expect.poll(() => slot.getAttribute("data-reloaded")).toBe("true");
+    expect(await button.getAttribute("title")).toBe(
+      `Atlas current\n${sessionId}\nWaiting for user\nState update delayed\nReloaded\nUnread`,
+    );
+    expect(await slot.getAttribute("data-unread")).toBe("true");
+    expect(await dimensions()).toEqual(before);
+    expect(
+      await icon.evaluate((svg) => {
+        const style = getComputedStyle(svg);
+        return [
+          style.color,
+          style.animationName,
+          svg.getAttribute("stroke-width"),
+          svg.getAttribute("stroke-linecap"),
+          svg.getAttribute("stroke-linejoin"),
+        ];
+      }),
+    ).toEqual(["rgb(4, 5, 6)", "none", "2", "round", "round"]);
+    await receiveCurrentSession({
+      ...waiting,
+      state: "running",
+      hasUnread: false,
+      reloadedAt: 100,
+    });
+    await expect.poll(() => button.getAttribute("title")).toContain("Running");
+    expect(await icon.evaluate((svg) => getComputedStyle(svg).animationName)).toBe("none");
   });
 
   it("offers Reload Pi Session only while the row is not reloading", async () => {

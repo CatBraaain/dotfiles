@@ -39,6 +39,7 @@ export type ListedSession = ReloadStatus & {
   title: string | null;
   publishPending: PublishPending | null;
   lastRun?: LastRun;
+  reloadedAt?: number;
   temporary?: true;
 };
 
@@ -67,12 +68,13 @@ async function listWorkspacesOnce(
   summaries: HistorySummaryCache,
   reload: "include-reload" | "omit-reload",
 ): Promise<ListedWorkspace[]> {
-  const panes = await livePanes(config, "list");
+  const purpose = reload === "include-reload" ? "active-json-list" : "list";
+  const panes = await livePanes(config, purpose);
   const current = readSnapshot(config);
   if (panes.some(({ cwd }) => !current?.cwds.includes(cwd))) {
     prepareDirectory(config.stateDirectory);
     return await withLock(config, async () =>
-      collectWorkspaceList(config, await livePanes(config, "list"), summaries, reload, "register"),
+      collectWorkspaceList(config, await livePanes(config, purpose), summaries, reload, "register"),
     );
   }
   return await collectWorkspaceList(config, panes, summaries, reload);
@@ -106,7 +108,7 @@ async function collectWorkspaceList(
     return reloadWaiting?.waiting.has(waitingKey(pane)) ? { reloadStatus: "waiting-reload" } : {};
   }
   const sessions = saved.map((pane, index) => {
-    const { id, cwd, file, session } = pane;
+    const { id, cwd, file, session, reloadedAt } = pane;
     const queryIndex = index * savedQueryCount;
     const temporaryIndex = queryIndex + savedQueryCount - 1;
     const [metadata, pending] = results.slice(queryIndex, temporaryIndex).map((result) => {
@@ -135,6 +137,7 @@ async function collectWorkspaceList(
         ...parseSessionMetadata(stateValue, id, file, summaries),
         publishPending: parsePublishPending(pendingValue, id),
         ...statusFor(pane),
+        ...(reloadedAt === undefined ? {} : { reloadedAt }),
         ...(temporary ? { temporary: true as const } : {}),
       } satisfies ListedSession,
     };

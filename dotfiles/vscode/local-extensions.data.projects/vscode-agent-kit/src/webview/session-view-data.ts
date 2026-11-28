@@ -15,6 +15,7 @@ export interface SessionViewInput {
   delayedIds?: ReadonlySet<string>;
   reloadPendingIds?: ReadonlySet<string>;
   reloadingIds?: ReadonlySet<string>;
+  reloadedAtById?: ReadonlyMap<string, number>;
 }
 
 /** Convert scanned sessions into display-only data: only groups of registered
@@ -30,17 +31,21 @@ export function sessionViewGroups(
     .map((group) => ({
       cwd: group.cwd,
       label: group.label,
-      sessions: group.sessions.map((session) => ({
-        sessionId: session.sessionId,
-        displayName: session.displayName,
-        updatedAtMs: session.updatedAtMs,
-        isInactive: view.inactiveIds.has(session.sessionId),
-        ...(view.liveIds?.has(session.sessionId) ? { isLive: true } : {}),
-        state: view.phases.get(session.sessionId),
-        hasUnread: view.unreadIds?.has(session.sessionId) ?? false,
-        publishDelayed: view.delayedIds?.has(session.sessionId) ?? false,
-        ...(view.reloadPendingIds?.has(session.sessionId) ? { reloadPending: true } : {}),
-        ...(view.reloadingIds?.has(session.sessionId) ? { reloading: true } : {}),
-      })),
+      sessions: group.sessions.map((session) => {
+        const reloadedAt = view.reloadedAtById?.get(session.sessionId);
+        return {
+          sessionId: session.sessionId,
+          displayName: session.displayName,
+          updatedAtMs: session.updatedAtMs,
+          isInactive: view.inactiveIds.has(session.sessionId),
+          ...(view.liveIds?.has(session.sessionId) ? { isLive: true } : {}),
+          state: view.phases.get(session.sessionId),
+          hasUnread: view.unreadIds?.has(session.sessionId) ?? false,
+          publishDelayed: view.delayedIds?.has(session.sessionId) ?? false,
+          ...(view.reloadPendingIds?.has(session.sessionId) ? { reloadPending: true } : {}),
+          ...(view.reloadingIds?.has(session.sessionId) ? { reloading: true } : {}),
+          ...(reloadedAt === undefined ? {} : { reloadedAt }),
+        };
+      }),
     }));
 }
