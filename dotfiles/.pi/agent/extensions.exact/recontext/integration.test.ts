@@ -450,7 +450,7 @@ describe("real AgentSession automatic compaction", () => {
         ["summary", "normal"],
       );
       assert.equal(stateCount(h), 1);
-      assert.match(h.notices.at(-1)!, /both summary and normal/);
+      assert.match(h.notices.at(-1)!, /context limit\. The request was not sent\./);
       assert.deepEqual(h.errors, []);
     } finally {
       h.dispose();

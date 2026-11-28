@@ -373,7 +373,11 @@ export function installProviderGates(
     const candidates = compactionCandidates(manager, projection, model, context, options, simple);
     const candidate = candidates[0];
     if (!candidate)
-      throw new Error("No complete exchange boundary fits both summary and normal request budgets");
+      throw new Error(
+        "Could not compact automatically within the current model’s context limit. The request was not sent. " +
+          "Use /model to select a model with a larger context window and run /compact. " +
+          "If compaction succeeds, use /model to switch back and retry.",
+      );
     const timeoutMs =
       Number.isFinite(options.timeoutMs) && options.timeoutMs! > 0
         ? options.timeoutMs!

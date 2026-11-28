@@ -300,7 +300,7 @@ describe("final provider preflight", () => {
     });
   }
 
-  it("terminates with zero sends when every finite candidate is infeasible", async () => {
+  it("stops without sending and explains manual recovery when no compaction candidate fits", async () => {
     const h = await gateFixture();
     try {
       h.manager.appendMessage({
@@ -312,7 +312,13 @@ describe("final provider preflight", () => {
       assert.equal((await send(h)).stopReason, "aborted");
       assert.deepEqual(h.state.requests, []);
       assert.deepEqual(h.manager.getEntries(), raw);
-      assert.match(h.notices[0]!, /both summary and normal/);
+      const [warning] = h.notices;
+      assert.ok(warning);
+      assert.match(warning, /context limit\. The request was not sent\./);
+      assert.match(
+        warning,
+        /Use \/model to select a model with a larger context window and run \/compact\. If compaction succeeds, use \/model to switch back and retry\./,
+      );
     } finally {
       h.gates.close();
     }
