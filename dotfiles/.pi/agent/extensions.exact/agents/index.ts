@@ -1558,6 +1558,11 @@ export default function agentsExtension(
         : (takeSavedRoutingState()?.cooldowns ?? new Map());
     currentAgent = initialAgent(config, pi.getFlag("agent") as string | undefined);
     applyAgentTools(ctx, currentAgent);
+    const applied = await applyClassModel(currentAgent, ctx, {
+      signal: ctx.signal,
+      freeSlotFirst: true,
+    });
+    if (!applied) notifyNoModel(currentAgent, ctx, "warning");
   });
 
   pi.on("session_shutdown", async () => {

@@ -650,6 +650,7 @@ describe("best-effort rate-limit observations", () => {
           result = await extension.providerResponse(429, { "retry-after": "60" });
           break;
         case "missing_model":
+          extension.context.model = undefined;
           result = await extension.providerResponse(429);
           break;
         case "zai_concurrency":
@@ -730,6 +731,7 @@ describe("rate-limit session observations", () => {
     try {
       await extension.sessionStart("startup");
       extension.context.hasUI = false;
+      const startupAttempts = extension.selectedModels.length;
       extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
       await extension.providerResponse(429, {
         "retry-after": "120",
@@ -748,7 +750,8 @@ describe("rate-limit session observations", () => {
         ],
       );
       assert.equal(JSON.stringify(entries).includes("secret-token"), false);
-      assert.deepEqual(extension.selectedModels, []);
+      assert.equal(extension.selectedModels.length, startupAttempts);
+      assert.deepEqual(extension.context.model, { provider: "commandcode", id: "gpt-5.6-luna" });
       assert.equal(extension.sentMessages.length, 0);
     } finally {
       extension.restore();
@@ -853,6 +856,7 @@ describe("rate-limit session observations", () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart("startup");
+      const startupAttempts = extension.selectedModels.length;
       extension.context.model = { provider: "zai", id: "glm-5.2" };
       await extension.providerResponse(429);
       const replacement = await extension.messageEnd({
@@ -872,7 +876,8 @@ describe("rate-limit session observations", () => {
           },
         ],
       );
-      assert.deepEqual(extension.selectedModels, []);
+      assert.equal(extension.selectedModels.length, startupAttempts);
+      assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.2" });
     } finally {
       extension.restore();
     }
@@ -907,6 +912,7 @@ describe("rate-limit session observations", () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart("startup");
+      extension.context.model = undefined;
       await extension.providerResponse(429, { "retry-after": "120" });
       assert.deepEqual(
         rateLimitEntries(extension).map((entry) => entry.data),
@@ -1734,22 +1740,77 @@ describe("拡張の接続", () => {
     }
   });
 
-  it("起動時はモデルを選ばず agent 表示と allowlist を更新し、最初のプロンプトで class 候補を適用する", async () => {
-    const extension = captureAgentsExtension();
+  it("起動時に agent 表示と allowlist を更新し、class 候補を目安として適用して最初のプロンプトで選び直す", async () => {
+    let usageCalls = 0;
+    const extension = captureAgentsExtension(
+      { config },
+      {
+        async executeUsage() {
+          usageCalls++;
+          return { exitCode: 0, stdout: "[]" };
+        },
+      },
+    );
+    const expectedModel = { provider: "zai", id: "glm-5.2" };
+    const expectedNotification = { message: "agent model → zai/glm-5.2", level: "info" };
     try {
       await extension.sessionStart();
-      assert.deepEqual(extension.selectedModels, []);
-      assert.deepEqual(extension.notifications, []);
+      assert.equal(usageCalls, 1);
+      assert.deepEqual(extension.selectedModels, [expectedModel]);
+      assert.deepEqual(extension.context.model, expectedModel);
+      assert.deepEqual(extension.notificationEvents, [expectedNotification]);
       assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
       assert.deepEqual(extension.activeTools.at(-1), ["read", "bash", "subagent"]);
+
       assert.deepEqual(await extension.input("hello"), { action: "continue" });
-      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
-      assert.deepEqual(extension.notifications, ["agent model → zai/glm-5.2"]);
-      assert.deepEqual(extension.notificationEvents, [
-        { message: "agent model → zai/glm-5.2", level: "info" },
-      ]);
+      assert.equal(usageCalls, 2);
+      assert.deepEqual(extension.selectedModels, [expectedModel]);
+      assert.deepEqual(extension.notificationEvents, [expectedNotification]);
     } finally {
       extension.restore();
+    }
+  });
+
+  it("起動時に全候補が不成立でもモデルを維持し、UI の warning のみで通知する", async () => {
+    const stderr: string[] = [];
+    const originalWrite = process.stderr.write;
+    const originalExitCode = process.exitCode;
+    process.stderr.write = ((chunk: Uint8Array | string) => {
+      stderr.push(Buffer.from(chunk).toString());
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      for (const hasUI of [true, false]) {
+        const extension = captureAgentsExtension({ config }, { findModel: () => undefined });
+        const currentModel = { provider: "external", id: "kept" };
+        try {
+          extension.context.hasUI = hasUI;
+          extension.context.model = currentModel;
+
+          await extension.sessionStart("startup");
+
+          assert.deepEqual(extension.context.model, currentModel);
+          assert.deepEqual(extension.selectedModels, []);
+          assert.deepEqual(
+            extension.notificationEvents,
+            hasUI
+              ? [
+                  {
+                    message: "no available model for agent manager: class middle",
+                    level: "warning",
+                  },
+                ]
+              : [],
+          );
+          assert.deepEqual(stderr, []);
+          assert.equal(process.exitCode, originalExitCode);
+        } finally {
+          extension.restore();
+        }
+      }
+    } finally {
+      process.stderr.write = originalWrite;
+      process.exitCode = originalExitCode ?? 0;
     }
   });
 
@@ -1826,15 +1887,18 @@ describe("拡張の接続", () => {
     }
   });
 
-  it("先頭候補の適用失敗後に次候補の適用を試みる", async () => {
-    const extension = captureAgentsExtension({ config }, { setModelSucceeds: [false, true] });
+  it("最初のプロンプトで先頭候補の適用失敗後に次候補を適用する", async () => {
+    const extension = captureAgentsExtension({ config }, { setModelSucceeds: [true, false, true] });
+    const firstCandidate = { provider: "zai", id: "glm-5.2" };
+    const nextCandidate = { provider: "commandcode", id: "gpt-5.6-luna" };
     try {
       await extension.sessionStart();
-      await extension.input("hello");
-      assert.deepEqual(extension.selectedModels, [
-        { provider: "zai", id: "glm-5.2" },
-        { provider: "commandcode", id: "gpt-5.6-luna" },
-      ]);
+      assert.deepEqual(extension.selectedModels, [firstCandidate]);
+      extension.context.model = { provider: "external", id: "other" };
+
+      assert.deepEqual(await extension.input("hello"), { action: "continue" });
+      assert.deepEqual(extension.selectedModels, [firstCandidate, firstCandidate, nextCandidate]);
+      assert.deepEqual(extension.context.model, nextCandidate);
       assert.equal(extension.notifications.at(-1), "agent model → commandcode/gpt-5.6-luna");
     } finally {
       extension.restore();
@@ -1843,13 +1907,16 @@ describe("拡張の接続", () => {
 
   it("最初のプロンプトで全候補に失敗したら error を通知してプロンプトを実行しない", async () => {
     const extension = captureAgentsExtension({ config }, { setModelSucceeds: false });
+    const candidates = [
+      { provider: "zai", id: "glm-5.2" },
+      { provider: "commandcode", id: "gpt-5.6-luna" },
+    ];
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, candidates);
+
       assert.deepEqual(await extension.input("hello"), { action: "handled" });
-      assert.deepEqual(extension.selectedModels, [
-        { provider: "zai", id: "glm-5.2" },
-        { provider: "commandcode", id: "gpt-5.6-luna" },
-      ]);
+      assert.deepEqual(extension.selectedModels, [...candidates, ...candidates]);
       assert.deepEqual(extension.notificationEvents.at(-1), {
         message: "no available model for agent manager: class middle",
         level: "error",
@@ -1921,15 +1988,29 @@ describe("拡張の接続", () => {
 });
 
 describe("class によるモデルルーティング", () => {
-  it("最初のプロンプトで class 候補を選び、2回目以降は同じモデルを使い続ける", async () => {
-    const extension = captureAgentsExtension();
+  it("起動時の目安から最初のプロンプトで class 候補を選び直し、2回目以降は同じモデルを使い続ける", async () => {
+    let firstCandidateAvailable = true;
+    const firstCandidate = { provider: "zai", id: "glm-5.2" };
+    const nextCandidate = { provider: "commandcode", id: "gpt-5.6-luna" };
+    const extension = captureAgentsExtension(
+      { config },
+      {
+        findModel: (provider, id) =>
+          id === firstCandidate.id && !firstCandidateAvailable ? undefined : { provider, id },
+      },
+    );
     try {
       await extension.sessionStart();
-      assert.deepEqual(extension.selectedModels, []);
+      assert.deepEqual(extension.selectedModels, [firstCandidate]);
+      firstCandidateAvailable = false;
+
       assert.deepEqual(await extension.input("hello"), { action: "continue" });
-      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
-      await extension.input("again");
-      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
+      assert.deepEqual(extension.selectedModels, [firstCandidate, nextCandidate]);
+      firstCandidateAvailable = true;
+
+      assert.deepEqual(await extension.input("again"), { action: "continue" });
+      assert.deepEqual(extension.selectedModels, [firstCandidate, nextCandidate]);
+      assert.deepEqual(extension.context.model, nextCandidate);
     } finally {
       extension.restore();
     }
@@ -2096,7 +2177,7 @@ describe("class によるモデルルーティング", () => {
     }
   });
 
-  it("vision の自動選択は vision class の画像非対応候補を除外しない", async () => {
+  it("vision への切り替えでは vision class の画像非対応候補を除外しない", async () => {
     const extension = captureAgentsExtension(
       { config },
       { findModel: (provider, id) => ({ provider, id, input: ["text"] }) },
@@ -2105,6 +2186,7 @@ describe("class によるモデルルーティング", () => {
       await extension.sessionStart();
       await extension.runCommand("vision");
       assert.deepEqual(extension.selectedModels, [
+        { provider: "zai", id: "glm-5.2", input: ["text"] },
         { provider: "zai", id: "glm-5.3-flash", input: ["text"] },
       ]);
       assert.ok(!extension.notifications.some((message) => message.includes("no available model")));
@@ -2162,9 +2244,12 @@ describe("provider ごとの同時実行枠", () => {
     const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
     try {
       await extension.sessionStart();
-      await extension.input("hello");
       assert.deepEqual(extension.selectedModels, [{ provider: "commandcode", id: "gpt-5.6-luna" }]);
       assert.deepEqual(checked, ["zai", "commandcode"]);
+
+      await extension.input("hello");
+      assert.deepEqual(extension.selectedModels, [{ provider: "commandcode", id: "gpt-5.6-luna" }]);
+      assert.deepEqual(checked, ["zai", "commandcode", "zai", "commandcode"]);
     } finally {
       extension.restore();
     }
@@ -2175,59 +2260,78 @@ describe("provider ごとの同時実行枠", () => {
     const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
     try {
       await extension.sessionStart();
-      await extension.input("hello");
       assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
       assert.deepEqual(checked, ["zai", "commandcode"]);
+
+      await extension.input("hello");
+      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
+      assert.deepEqual(checked, ["zai", "commandcode", "zai", "commandcode"]);
     } finally {
       extension.restore();
     }
   });
 
   it("手動選択では空き優先を使わずモデルを変えない", async () => {
-    const { store, checked } = slotStore({ zai: false });
+    const { store, checked } = slotStore({ zai: false, commandcode: true });
     const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    const startupModel = { provider: "commandcode", id: "gpt-5.6-luna" };
+    const manualModel = { provider: "zai", id: "glm-5.2" };
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, [startupModel]);
       await extension.modelSelect("set");
-      extension.context.model = { provider: "zai", id: "glm-5.2" };
+      extension.context.model = manualModel;
+
       assert.deepEqual(await extension.input("hello"), { action: "continue" });
-      assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.2" });
-      assert.deepEqual(extension.selectedModels, []);
-      assert.deepEqual(checked, []);
+      assert.deepEqual(extension.context.model, manualModel);
+      assert.deepEqual(extension.selectedModels, [startupModel]);
+      assert.deepEqual(checked, ["zai", "commandcode"]);
     } finally {
       extension.restore();
     }
   });
 
   it("明示的な class 変更では空き優先を使わない", async () => {
-    const { store, checked } = slotStore({ zai: false });
+    const { store, checked } = slotStore({ zai: false, commandcode: true });
     const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    const startupModel = { provider: "commandcode", id: "gpt-5.6-luna" };
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, [startupModel]);
+
       await extension.runClassCommand("middle");
-      assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
-      assert.deepEqual(checked, []);
+      assert.deepEqual(extension.selectedModels, [
+        startupModel,
+        { provider: "zai", id: "glm-5.2" },
+      ]);
+      assert.deepEqual(checked, ["zai", "commandcode"]);
     } finally {
       extension.restore();
     }
   });
 
   it("利用枠切れによる切り替えでは空き優先を使わない", async () => {
-    const { store, checked } = slotStore({ zai: false });
+    const { store, checked } = slotStore({ zai: false, commandcode: true });
     const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    const startupModel = { provider: "commandcode", id: "gpt-5.6-luna" };
     try {
       await extension.sessionStart();
       await extension.input("hello");
-      assert.deepEqual(checked, ["zai", "commandcode"]);
+      assert.deepEqual(extension.selectedModels, [startupModel]);
+      assert.deepEqual(checked, ["zai", "commandcode", "zai", "commandcode"]);
+
       await extension.messageEnd({
         role: "assistant",
         stopReason: "error",
-        provider: "commandcode",
-        model: "gpt-5.6-luna",
+        provider: startupModel.provider,
+        model: startupModel.id,
         errorMessage: "insufficient_quota",
       });
-      assert.deepEqual(extension.selectedModels.at(-1), { provider: "zai", id: "glm-5.2" });
-      assert.deepEqual(checked, ["zai", "commandcode"]);
+      assert.deepEqual(extension.selectedModels, [
+        startupModel,
+        { provider: "zai", id: "glm-5.2" },
+      ]);
+      assert.deepEqual(checked, ["zai", "commandcode", "zai", "commandcode"]);
     } finally {
       extension.restore();
     }
@@ -2351,7 +2455,9 @@ describe("provider ごとの同時実行枠", () => {
 
       assert.notDeepEqual(await extension.input("hello"), { action: "handled" });
 
-      assert.deepEqual(extension.notificationEvents, []);
+      assert.deepEqual(extension.notificationEvents, [
+        { message: "agent model → zai/glm-5.2", level: "info" },
+      ]);
       assert.equal(
         extension.context.modelRegistry.getRegisteredNativeProvider("unlimited"),
         foreign,
@@ -2846,7 +2952,7 @@ describe("mode lifecycle", () => {
       [{ flags: { max: true } }, { provider: "openai-codex", id: "astra" }],
       [{ inheritedMode: "batch" }, { provider: "batch", id: "middle" }],
     ] as const) {
-      it(`resets mode to the initial selection on ${reason}: ${expected.provider}`, async () => {
+      it(`applies the initial mode on ${reason} and reselects before the first prompt: ${expected.provider}`, async () => {
         const before = captureAgentsExtension({ config: modeConfig }, options);
         let after: ReturnType<typeof captureAgentsExtension> | undefined;
         try {
@@ -2856,10 +2962,13 @@ describe("mode lifecycle", () => {
           await before.sessionShutdown();
           after = captureAgentsExtension({ config: modeConfig }, options);
           await after.sessionStart(reason);
-          assert.deepEqual(after.selectedModels, []);
+          assert.deepEqual(after.selectedModels, [expected]);
+          assert.deepEqual(after.context.model, expected);
           assert.deepEqual(after.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
+
           after.context.model = { provider: "external", id: "other" };
           await after.input("automatic routing is active");
+          assert.deepEqual(after.selectedModels, [expected, expected]);
           assert.deepEqual(after.context.model, expected);
         } finally {
           after?.restore();
@@ -3094,12 +3203,13 @@ describe("mode routing boundaries", () => {
       );
       try {
         await extension.sessionStart("startup");
+        assert.equal(queries, 1);
         await extension.input("start");
         assert.deepEqual(extension.context.model, {
           provider: "openai-codex",
           id: "gpt-6.2-astra",
         });
-        assert.equal(queries, 1);
+        assert.equal(queries, 2);
         if (manual) await extension.modelSelect("set");
         const replacement = await extension.messageEnd({
           role: "assistant",
@@ -3109,7 +3219,7 @@ describe("mode routing boundaries", () => {
           errorMessage: "insufficient_quota",
         });
         assert.equal(extension.context.model?.provider, expectedProvider);
-        assert.equal(queries, 2);
+        assert.equal(queries, 3);
         if (expectedProvider === "openai-codex") {
           assert.equal(replacement, undefined);
           assert.ok(
@@ -3141,9 +3251,11 @@ describe("mode routing boundaries", () => {
     );
     try {
       await extension.sessionStart("startup");
+      assert.equal(queries, 1);
       await extension.runClassCommand("low");
-      await extension.input("next");
       assert.equal(queries, 2);
+      await extension.input("next");
+      assert.equal(queries, 3);
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "sol" });
     } finally {
       extension.restore();
@@ -4437,19 +4549,23 @@ describe("セッションライフサイクル", () => {
   });
 
   it.each(["new", "resume", "fork"])(
-    "%s 後の最初のプロンプトで全候補が不成立なら error を通知してプロンプトを実行しない",
+    "%s で全候補が不成立なら warning、最初のプロンプトでも不成立なら error で実行しない",
     async (reason) => {
       const extension = captureAgentsExtension({ config }, { findModel: () => undefined });
+      const currentModel = { provider: "external", id: "kept" };
+      const message = "no available model for agent manager: class middle";
       try {
-        extension.context.model = { provider: "external", id: "kept" };
+        extension.context.model = currentModel;
         await extension.sessionStart(reason);
-        assert.deepEqual(extension.notifications, []);
+        assert.deepEqual(extension.context.model, currentModel);
+        assert.deepEqual(extension.notificationEvents, [{ message, level: "warning" }]);
+
         assert.deepEqual(await extension.input("hello"), { action: "handled" });
-        assert.deepEqual(extension.context.model, { provider: "external", id: "kept" });
-        assert.deepEqual(extension.notificationEvents.at(-1), {
-          message: "no available model for agent manager: class middle",
-          level: "error",
-        });
+        assert.deepEqual(extension.context.model, currentModel);
+        assert.deepEqual(extension.notificationEvents, [
+          { message, level: "warning" },
+          { message, level: "error" },
+        ]);
       } finally {
         extension.restore();
       }
@@ -6703,12 +6819,14 @@ describe("recontext によるクラス指定", () => {
     );
     try {
       await extension.sessionStart();
-      assert.deepEqual(extension.selectedModels, []);
+      const startupModel = { provider: "zai", id: "glm-5.2" };
+      assert.deepEqual(extension.selectedModels, [startupModel]);
+
       await extension.requestClassChange("high");
-      assert.deepEqual(extension.selectedModels.at(-1), {
-        provider: "commandcode",
-        id: "gpt-5.6-luna",
-      });
+      assert.deepEqual(extension.selectedModels, [
+        startupModel,
+        { provider: "commandcode", id: "gpt-5.6-luna" },
+      ]);
     } finally {
       extension.restore();
     }
@@ -6754,8 +6872,10 @@ describe("recontext によるクラス指定", () => {
     const extension = captureAgentsExtension({ config: configWithMain });
     try {
       await extension.sessionStart();
+      const startupAttempts = extension.selectedModels.length;
       await extension.requestClassChange("high");
-      assert.deepEqual(extension.selectedModels, []);
+      assert.equal(extension.selectedModels.length, startupAttempts);
+      assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.2" });
     } finally {
       extension.restore();
     }
@@ -6768,9 +6888,11 @@ describe("recontext によるクラス指定", () => {
     );
     try {
       await extension.sessionStart();
+      const startupAttempts = extension.selectedModels.length;
       await extension.requestClassChange("high");
       await extension.requestClassChange("ultra");
-      assert.deepEqual(extension.selectedModels, []);
+      assert.equal(extension.selectedModels.length, startupAttempts);
+      assert.deepEqual(extension.context.model, { provider: "commandcode", id: "gpt-5.6-luna" });
     } finally {
       extension.restore();
     }
@@ -7266,38 +7388,38 @@ describe("usage scoring and ordering", () => {
     const extension = captureAgentsExtension(
       { config: routedConfig },
       {
-        setModelSucceeds: [false, true, true],
+        setModelSucceeds: [true, false, true],
         async executeUsage() {
           calls++;
           return {
             exitCode: 0,
             stdout:
-              calls === 1 ? routeOutput([0.1, 0.4, 0.3, 0.2]) : routeOutput([0.9, 0.2, 0.1, 0.3]),
+              calls === 2 ? routeOutput([0.1, 0.4, 0.3, 0.2]) : routeOutput([0.9, 0.2, 0.1, 0.3]),
           };
         },
       },
     );
+    const startupModel = { provider: "a", id: "m" };
+    const expectedAttempts = [startupModel, { provider: "u", id: "m" }, { provider: "b", id: "m" }];
     try {
       await extension.sessionStart();
-      await extension.input("next");
       assert.equal(calls, 1);
-      assert.deepEqual(extension.selectedModels, [
-        { provider: "u", id: "m" },
-        { provider: "b", id: "m" },
-      ]);
+      assert.deepEqual(extension.selectedModels, [startupModel]);
+
       await extension.input("next");
       assert.equal(calls, 2);
-      assert.deepEqual(extension.selectedModels, [
-        { provider: "u", id: "m" },
-        { provider: "b", id: "m" },
-      ]);
+      assert.deepEqual(extension.selectedModels, expectedAttempts);
+
+      await extension.input("next");
+      assert.equal(calls, 3);
+      assert.deepEqual(extension.selectedModels, expectedAttempts);
       assert.deepEqual(extension.context.model, { provider: "b", id: "m" });
     } finally {
       extension.restore();
     }
   });
 
-  it("does not rerun the CLI when all model applications fail", async () => {
+  it("queries the CLI only once per resolution even when all model applications fail", async () => {
     let calls = 0;
     const extension = captureAgentsExtension(
       { config: routedConfig },
@@ -7309,14 +7431,15 @@ describe("usage scoring and ordering", () => {
         },
       },
     );
+    const expectedOrder = ["u", "b", "d", "a"].map((provider) => ({ provider, id: "m" }));
     try {
       await extension.sessionStart();
-      await extension.input("start");
       assert.equal(calls, 1);
-      assert.deepEqual(
-        extension.selectedModels,
-        ["u", "b", "d", "a"].map((provider) => ({ provider, id: "m" })),
-      );
+      assert.deepEqual(extension.selectedModels, expectedOrder);
+
+      assert.deepEqual(await extension.input("start"), { action: "handled" });
+      assert.equal(calls, 2);
+      assert.deepEqual(extension.selectedModels, [...expectedOrder, ...expectedOrder]);
     } finally {
       extension.restore();
     }
@@ -7332,13 +7455,13 @@ describe("usage scoring and ordering", () => {
         },
       },
     );
+    const expectedOrder = ["a", "u", "b", "d"].map((provider) => ({ provider, id: "m" }));
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, expectedOrder);
+
       await extension.input("start");
-      assert.deepEqual(
-        extension.selectedModels,
-        ["a", "u", "b", "d"].map((provider) => ({ provider, id: "m" })),
-      );
+      assert.deepEqual(extension.selectedModels, [...expectedOrder, ...expectedOrder]);
     } finally {
       extension.restore();
     }
@@ -7354,13 +7477,13 @@ describe("usage scoring and ordering", () => {
         },
       },
     );
+    const expectedOrder = ["a", "u", "b", "d"].map((provider) => ({ provider, id: "m" }));
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, expectedOrder);
+
       await extension.input("start");
-      assert.deepEqual(
-        extension.selectedModels,
-        ["a", "u", "b", "d"].map((provider) => ({ provider, id: "m" })),
-      );
+      assert.deepEqual(extension.selectedModels, [...expectedOrder, ...expectedOrder]);
     } finally {
       extension.restore();
     }
@@ -7407,16 +7530,15 @@ describe("usage scoring and ordering", () => {
         },
       },
     );
+    const flash = { provider: "zai", id: "flash" };
+    const expectedOrder = [flash, { provider: "codex", id: "luna" }, flash];
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, expectedOrder);
+      extension.context.model = undefined;
+
       await extension.input("start");
-      assert.deepEqual(
-        extension.selectedModels.map((model) => {
-          const { provider, id } = model as { provider: string; id: string };
-          return `${provider}/${id}`;
-        }),
-        ["zai/flash", "codex/luna", "zai/flash"],
-      );
+      assert.deepEqual(extension.selectedModels, [...expectedOrder, ...expectedOrder]);
     } finally {
       extension.restore();
     }
@@ -7474,13 +7596,17 @@ describe("usage scoring and ordering", () => {
         },
       },
     );
+    const expectedOrder = [
+      { provider: "cmd", id: "flash" },
+      { provider: "zai", id: "glm-5.2" },
+      { provider: "codex", id: "luna" },
+    ];
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, expectedOrder);
+
       await extension.input("start");
-      assert.deepEqual(
-        extension.selectedModels.map((model) => (model as { provider: string; id: string }).id),
-        ["flash", "glm-5.2", "luna"],
-      );
+      assert.deepEqual(extension.selectedModels, [...expectedOrder, ...expectedOrder]);
     } finally {
       extension.restore();
     }
@@ -7521,13 +7647,14 @@ describe("usage scoring and ordering", () => {
         },
       },
     );
+    const candidate = { provider: "zai", id: "a" };
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, [candidate]);
+      extension.context.model = undefined;
+
       await extension.input("start");
-      assert.deepEqual(
-        extension.selectedModels.map((model) => (model as { provider: string; id: string }).id),
-        ["a"],
-      );
+      assert.deepEqual(extension.selectedModels, [candidate, candidate]);
     } finally {
       extension.restore();
     }
@@ -7568,13 +7695,16 @@ describe("usage scoring and ordering", () => {
         },
       },
     );
+    const expectedOrder = [
+      { provider: "zai", id: "b" },
+      { provider: "zai", id: "a" },
+    ];
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, expectedOrder);
+
       await extension.input("start");
-      assert.deepEqual(
-        extension.selectedModels.map((model) => (model as { provider: string; id: string }).id),
-        ["b", "a"],
-      );
+      assert.deepEqual(extension.selectedModels, [...expectedOrder, ...expectedOrder]);
     } finally {
       extension.restore();
     }
@@ -7616,16 +7746,17 @@ describe("usage scoring and ordering", () => {
         },
       },
     );
+    const expectedOrder = [
+      { provider: "codex", id: "luna" },
+      { provider: "zai", id: "flash" },
+      { provider: "cmd", id: "flash" },
+    ];
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, expectedOrder);
+
       await extension.input("start");
-      assert.deepEqual(
-        extension.selectedModels.map((model) => {
-          const { provider, id } = model as { provider: string; id: string };
-          return `${provider}/${id}`;
-        }),
-        ["codex/luna", "zai/flash", "cmd/flash"],
-      );
+      assert.deepEqual(extension.selectedModels, [...expectedOrder, ...expectedOrder]);
     } finally {
       extension.restore();
     }
@@ -7680,21 +7811,26 @@ describe("usage scoring and ordering", () => {
       await extension.sessionStart("startup");
       await extension.input("same session");
       assert.equal(calls, 1);
+      assert.deepEqual(extension.selectedModels, [{ provider: "a", id: "m" }]);
+
       await extension.sessionStart("new");
-      assert.equal(calls, 1);
-      await extension.input("new session");
       assert.equal(calls, 2);
-      assert.deepEqual(extension.selectedModels, [
+      const expectedSelections = [
         { provider: "a", id: "m" },
         { provider: "d", id: "m" },
-      ]);
+      ];
+      assert.deepEqual(extension.selectedModels, expectedSelections);
+
+      await extension.input("new session");
+      assert.equal(calls, 3);
+      assert.deepEqual(extension.selectedModels, expectedSelections);
     } finally {
       extension.restore();
     }
   });
 
   it.each(["nonzero exit", "timeout"])(
-    "queries usage again on the next input after a transient %s and re-selects while no model could be applied",
+    "queries usage again on the next input after a transient %s and keeps the applied fallback",
     async (failure) => {
       let calls = 0;
       const extension = captureAgentsExtension(
@@ -7702,7 +7838,7 @@ describe("usage scoring and ordering", () => {
         {
           async executeUsage() {
             calls++;
-            if (calls === 1) {
+            if (calls === 2) {
               if (failure === "timeout") throw new Error("timed out");
               return { exitCode: 2, stdout: "" };
             }
@@ -7710,13 +7846,21 @@ describe("usage scoring and ordering", () => {
           },
         },
       );
+      const startupModel = { provider: "d", id: "m" };
+      const fallbackModel = { provider: "a", id: "m" };
       try {
         await extension.sessionStart();
-        await extension.input("next");
-        assert.deepEqual(extension.selectedModels, [{ provider: "a", id: "m" }]);
+        assert.equal(calls, 1);
+        assert.deepEqual(extension.selectedModels, [startupModel]);
+
         await extension.input("next");
         assert.equal(calls, 2);
-        assert.deepEqual(extension.selectedModels, [{ provider: "a", id: "m" }]);
+        assert.deepEqual(extension.selectedModels, [startupModel, fallbackModel]);
+
+        await extension.input("next");
+        assert.equal(calls, 3);
+        assert.deepEqual(extension.selectedModels, [startupModel, fallbackModel]);
+        assert.deepEqual(extension.context.model, fallbackModel);
       } finally {
         extension.restore();
       }
@@ -8091,11 +8235,14 @@ describe("zero-score input gates", () => {
       );
       try {
         await extension.sessionStart();
+        assert.equal(calls, 1);
+        const usageDisabled = failure === "missing" || failure === "invalid";
         extension.context.model = { provider: "a", id: "numeric" };
         assert.deepEqual(await extension.input("next"), { action: "handled" });
+        assert.equal(calls, usageDisabled ? 1 : 2);
         assert.deepEqual(await extension.input("again"), { action: "handled" });
         assert.deepEqual(extension.selectedModels, []);
-        assert.equal(calls, failure === "missing" || failure === "invalid" ? 1 : 2);
+        assert.equal(calls, usageDisabled ? 1 : 3);
       } finally {
         extension.restore();
       }
@@ -8127,6 +8274,7 @@ describe("zero-score input gates", () => {
       );
       try {
         await extension.sessionStart();
+        assert.equal(calls, 1);
         extension.context.model = {
           provider: "a",
           id: "m",
@@ -8139,7 +8287,7 @@ describe("zero-score input gates", () => {
         );
         assert.deepEqual(result, { action: "handled" });
         assert.deepEqual(extension.selectedModels, []);
-        assert.equal(calls, 1);
+        assert.equal(calls, 2);
       } finally {
         extension.restore();
       }
@@ -8282,14 +8430,17 @@ describe("provider urgency routing boundaries", () => {
         },
       },
     );
+    const expectedOrder = [
+      { provider: "a", id: "null" },
+      { provider: "a", id: "missing" },
+      { provider: "a", id: "plain" },
+    ];
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, expectedOrder);
+
       await extension.input("start");
-      assert.deepEqual(extension.selectedModels, [
-        { provider: "a", id: "null" },
-        { provider: "a", id: "missing" },
-        { provider: "a", id: "plain" },
-      ]);
+      assert.deepEqual(extension.selectedModels, [...expectedOrder, ...expectedOrder]);
     } finally {
       extension.restore();
     }
@@ -8333,20 +8484,25 @@ describe("provider urgency routing boundaries", () => {
           },
         },
       );
+      const expectedOrder = [
+        { provider: "b", id: "m" },
+        { provider: "a", id: "m" },
+      ];
       try {
         await extension.sessionStart();
-        await extension.input("next");
-        assert.deepEqual(extension.selectedModels, [
-          { provider: "b", id: "m" },
-          { provider: "a", id: "m" },
-        ]);
+        assert.equal(calls, 1);
+        assert.deepEqual(extension.selectedModels, expectedOrder);
+
         await extension.input("next");
         assert.equal(calls, 2);
+        assert.deepEqual(extension.selectedModels, [...expectedOrder, ...expectedOrder]);
+
+        await extension.input("next");
+        assert.equal(calls, 3);
         assert.deepEqual(extension.selectedModels, [
-          { provider: "b", id: "m" },
-          { provider: "a", id: "m" },
-          { provider: "b", id: "m" },
-          { provider: "a", id: "m" },
+          ...expectedOrder,
+          ...expectedOrder,
+          ...expectedOrder,
         ]);
       } finally {
         extension.restore();
@@ -8400,13 +8556,18 @@ describe("provider urgency routing boundaries", () => {
         },
       },
     );
+    const expectedOrder = [
+      { provider: "zai", id: "outside" },
+      { provider: "zai", id: "canonical" },
+      { provider: "zai", id: "plain" },
+      { provider: "commandcode", id: "m" },
+    ];
     try {
       await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, expectedOrder);
+
       await extension.input("start");
-      assert.deepEqual(
-        extension.selectedModels.map((model) => (model as { id: string }).id),
-        ["outside", "canonical", "plain", "m"],
-      );
+      assert.deepEqual(extension.selectedModels, [...expectedOrder, ...expectedOrder]);
     } finally {
       extension.restore();
     }
@@ -8501,9 +8662,8 @@ describe("shipped agents.yaml through the shared usage entry", () => {
     const shipped = result.config;
     const flash = { provider: "zai", model: "glm-<LATEST>-flash" };
     const sol = { provider: "openai-codex", model: "gpt-<LATEST>-sol" };
-    const luna = { provider: "openai-codex", model: "gpt-6-luna" };
+    const luna = { provider: "openai-codex", model: "gpt-<LATEST>-luna" };
     const commandcode = { provider: "commandcode", model: "z-ai/glm-<LATEST>-flash" };
-    const latestLuna = { provider: "openai-codex", model: "gpt-<LATEST>-luna" };
     const flagship = { provider: "zai", model: "glm-<LATEST>" };
     const astra = { provider: "openai-codex", model: "gpt-<LATEST>-astra" };
     assert.equal(shipped.defaultMode, "standard");
@@ -8511,7 +8671,7 @@ describe("shipped agents.yaml through the shared usage entry", () => {
       high: [flagship, sol, commandcode, flash],
       middle: [flagship, sol, commandcode],
       low: [luna, flash, commandcode],
-      vision: [latestLuna, flash, commandcode],
+      vision: [luna, flash, commandcode],
     });
     assert.deepEqual(shipped.modes.max, {
       high: [astra, flagship],
@@ -8563,11 +8723,17 @@ describe("shipped agents.yaml through the shared usage entry", () => {
         },
       },
     );
+    const expectedModel = { provider: "openai-codex", id: model };
     try {
       await extension.sessionStart("startup");
-      await extension.input("start");
-      assert.deepEqual(extension.context.model, { provider: "openai-codex", id: model });
       assert.equal(queries, 1);
+      assert.deepEqual(extension.context.model, expectedModel);
+      assert.deepEqual(extension.selectedModels, [expectedModel]);
+
+      await extension.input("start");
+      assert.deepEqual(extension.context.model, expectedModel);
+      assert.deepEqual(extension.selectedModels, [expectedModel]);
+      assert.equal(queries, 2);
     } finally {
       extension.restore();
     }
@@ -8623,21 +8789,26 @@ describe("shipped agents.yaml through the shared usage entry", () => {
         return `${provider}/${id}`;
       });
     }
+    const expectedMiddleOrder = [
+      "openai-codex/gpt-6.1-sol",
+      "commandcode/z-ai/glm-5.3-flash",
+      "zai/glm-5.3",
+    ];
     const clock = spyOn(Date, "now").mockReturnValue(nowMs);
     try {
       await extension.sessionStart();
-      await extension.input("start");
       assert.equal(usageCalls, 1);
-      assert.deepEqual(appliedModelKeys(), [
-        "openai-codex/gpt-6.1-sol",
-        "commandcode/z-ai/glm-5.3-flash",
-        "zai/glm-5.3",
-      ]);
+      assert.deepEqual(appliedModelKeys(), expectedMiddleOrder);
+
+      await extension.input("start");
+      assert.equal(usageCalls, 2);
+      const beforeClassChange = appliedModelKeys();
+      assert.deepEqual(beforeClassChange, [...expectedMiddleOrder, ...expectedMiddleOrder]);
 
       extension.context.model = { provider: "external", id: "x" };
       await extension.runClassCommand("high");
-      assert.equal(usageCalls, 2);
-      const highApplied = appliedModelKeys().slice(3);
+      assert.equal(usageCalls, 3);
+      const highApplied = appliedModelKeys().slice(beforeClassChange.length);
       assert.equal(highApplied[0], "openai-codex/gpt-6.1-sol");
       assert.equal(highApplied[1], "commandcode/z-ai/glm-5.3-flash");
       assert.deepEqual(highApplied.slice(2).sort(), ["zai/glm-5.3", "zai/glm-5.3-flash"]);
