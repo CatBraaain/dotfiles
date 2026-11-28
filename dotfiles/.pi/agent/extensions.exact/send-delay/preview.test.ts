@@ -16,6 +16,7 @@ function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
   let listener: TerminalListener | undefined;
   let placement: string | undefined;
   let redrawCount = 0;
+  const foregroundCalls: [string, string][] = [];
   const ui = {
     onTerminalInput(handler: TerminalListener) {
       listener = handler;
@@ -32,7 +33,12 @@ function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
             redrawCount++;
           },
         } as Parameters<WidgetFactory>[0],
-        { fg: (_color: string, line: string) => line } as Parameters<WidgetFactory>[1],
+        {
+          fg(color: string, line: string) {
+            foregroundCalls.push([color, line]);
+            return line;
+          },
+        } as Parameters<WidgetFactory>[1],
       );
       placement = options?.placement;
     },
@@ -43,6 +49,7 @@ function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
       return previewPromptSubmission({ source, text }, ctx);
     },
     ctx,
+    foregroundCalls,
     render(width: number) {
       return widget?.render(width).map((line) => line.trimEnd());
     },
@@ -101,6 +108,19 @@ describe("send-delay", () => {
     assert.deepEqual(harness.render(10), ["━━━━━─────", "prompt"]);
     harness.press(ESC);
     await pending;
+  });
+
+  it("uses the theme accent for the progress bar and the normal text color for the prompt", async () => {
+    const harness = createHarness();
+    const pending = harness.start("the prompt");
+    jest.advanceTimersByTime(DELAY_MS / 2);
+    harness.render(10);
+    harness.press(ESC);
+    await pending;
+    assert.deepEqual(harness.foregroundCalls, [
+      ["accent", "━━━━━─────"],
+      ["text", "the prompt"],
+    ]);
   });
 
   it("does not allow normal submission until two seconds have elapsed", async () => {

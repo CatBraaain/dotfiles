@@ -68,7 +68,7 @@ async function waitForSubmission(
               Math.floor(tui.terminal.rows * PREVIEW_HEIGHT_FRACTION) - 1,
             );
             const bodyLines = fitBody(body.render(width), width, bodyRows);
-            return [bar, ...bodyLines].map((line) => theme.fg("dim", line));
+            return [theme.fg("accent", bar), ...bodyLines.map((line) => theme.fg("text", line))];
           },
           invalidate() {
             body.invalidate();
