@@ -23,7 +23,8 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { INITIAL_REQUEST_DIRECTORY } from "./initial-request-files";
 import { parseOperation, type StateSource } from "./main";
-import type { ListedWorkspace } from "./session-list";
+import { PANE_FORMAT } from "./pane-inventory";
+import { REPLACING_PANES_FORMAT, type ListedWorkspace } from "./session-list";
 import type { Pane } from "./session-model";
 
 const source = join(import.meta.dir, "main.ts");
@@ -5457,16 +5458,74 @@ function activeList(
   return JSON.parse(result.stdout);
 }
 
-function waitingReloadIds(fixture: SessionFixture, environment?: Record<string, string>): string[] {
+function reloadStatusRows(
+  fixture: SessionFixture,
+  reloadStatus: "waiting-reload" | "reloading",
+  environment?: Record<string, string>,
+) {
   return activeList(fixture, environment)
     .flatMap(({ sessions, empty }) => [...sessions, ...empty])
-    .filter(({ reloadStatus }) => reloadStatus === "waiting-reload")
+    .filter((row) => row.reloadStatus === reloadStatus);
+}
+
+function waitingReloadIds(fixture: SessionFixture, environment?: Record<string, string>): string[] {
+  return reloadStatusRows(fixture, "waiting-reload", environment)
     .map(({ id }) => id)
     .sort();
 }
 
+function reloadingIds(fixture: SessionFixture): string[] {
+  return reloadStatusRows(fixture, "reloading")
+    .map(({ id }) => id)
+    .sort();
+}
+
+function reloadRecordTargets(fixture: SessionFixture): Record<string, unknown>[] {
+  return readdirSync(reloadWaitingDirectory(fixture))
+    .filter((name) => name.endsWith(".json"))
+    .flatMap((name) => {
+      const record = JSON.parse(readFileSync(join(reloadWaitingDirectory(fixture), name), "utf8"));
+      return record.targets as Record<string, unknown>[];
+    });
+}
+
 function reloadWaitingDirectory(fixture: SessionFixture): string {
   return `${fixture.socket}.reload-wait`;
+}
+
+function gateReloadConfirmation(fixture: SessionFixture): {
+  blocked: () => boolean;
+  allow: () => void;
+} {
+  const allowConfirmation = join(fixture.directory, "allow-confirmation");
+  const confirmationBlocked = join(fixture.directory, "confirmation-blocked");
+  const wrapper = join(fixture.directory, "bin/tmux");
+  writeFileSync(
+    wrapper,
+    readFileSync(wrapper, "utf8").replace(
+      "exec ",
+      `case "$PI_MUX_FIXTURE_GATE_CONFIRMATION:$5:$*" in
+  1:list-panes:*"#{pid}"*"#{@pi-mux-launch}"*)
+    : > ${JSON.stringify(confirmationBlocked)}
+    while [ ! -f ${JSON.stringify(allowConfirmation)} ]; do sleep 0.01; done ;;
+esac
+exec `,
+    ),
+  );
+  return {
+    blocked: () => existsSync(confirmationBlocked),
+    allow: () => writeFileSync(allowConfirmation, ""),
+  };
+}
+
+function startReloadWithGatedConfirmation(
+  fixture: SessionFixture,
+  args: string[] = [],
+): Bun.Subprocess<"ignore", "pipe", "pipe"> {
+  fixture.env.PI_MUX_FIXTURE_GATE_CONFIRMATION = "1";
+  const child = startReload(fixture, args);
+  delete fixture.env.PI_MUX_FIXTURE_GATE_CONFIRMATION;
+  return child;
 }
 
 describe("reload", () => {
@@ -5520,6 +5579,604 @@ describe("reload", () => {
     } finally {
       child?.kill();
       await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("lists a replacing conversation as one reloading row until reload confirms the new metadata", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startReload> | undefined;
+    try {
+      const metadata = join(fixture.directory, "allow-metadata");
+      const state = join(fixture.directory, "allow-state");
+      const confirmation = gateReloadConfirmation(fixture);
+      prepareManagedPi(fixture, { metadata, state });
+      const id = randomUUID();
+      const file = conversationFile(fixture.agentDir, fixture.cwd, id, { title: "Saved title" });
+      fixture.piSession("target", { id, file, reloadReadiness: "drained" });
+      fixture.tmux(["set-option", "-g", "@pi-mux-generation", "before-restart"]);
+      restartState(fixture, "target", id, "waiting-user");
+      const pane = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_id}"]);
+      fixture.tmux([
+        "set-option",
+        "-p",
+        "-t",
+        pane,
+        "@pi_session_state_pending",
+        JSON.stringify({ version: 1, sessionId: id, attemptAt: 1234 }),
+      ]);
+      function publishedMetadata(): string {
+        return fixture.tmux(["show-options", "-pqv", "-t", pane, "@pi-tmux-session"]);
+      }
+      const replacing = {
+        id,
+        file,
+        state: null,
+        title: "Saved title",
+        publishPending: null,
+        reloadStatus: "reloading",
+      };
+      child = startReloadWithGatedConfirmation(fixture, [id]);
+      await waitUntil(() => confirmation.blocked());
+      assert.equal(publishedMetadata(), "");
+      assert.deepEqual(activeList(fixture), [
+        { cwd: fixture.cwd, sessions: [replacing], empty: [] },
+      ]);
+      const table = fixture.run(["list", "--active"]);
+      assert.equal(table.status, 0, table.stderr);
+      assert.deepEqual(
+        tableRows(table.stdout).filter(([, rowId]) => rowId === id),
+        [],
+      );
+      const unified = fixture.run(["list", "--json"]);
+      assert.equal(unified.status, 0, unified.stderr);
+      const unifiedRow = JSON.parse(unified.stdout)
+        .flatMap(({ sessions }: { sessions: Record<string, unknown>[] }) => sessions)
+        .find((row: Record<string, unknown>) => row.id === id);
+      assert.equal(unifiedRow.active, false);
+      assert.equal("reloadStatus" in unifiedRow, false);
+
+      writeFileSync(metadata, "");
+      await waitUntil(() => publishedMetadata() !== "");
+      assert.equal(child.exitCode, null);
+      assert.deepEqual(activeList(fixture), [
+        { cwd: fixture.cwd, sessions: [replacing], empty: [] },
+      ]);
+
+      confirmation.allow();
+      writeFileSync(state, "");
+      const result = await finishReload(child);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), `reloaded ${id}`);
+      assert.deepEqual(activeList(fixture), [
+        {
+          cwd: fixture.cwd,
+          sessions: [
+            {
+              id,
+              file,
+              state: "waiting-user",
+              title: "Saved title",
+              publishPending: { attemptAt: 1234 },
+            },
+          ],
+          empty: [],
+        },
+      ]);
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("lists the published conversation when reload settles after the pane scan", async () => {
+    const fixture = new SessionFixture();
+    const captured = join(fixture.directory, "captured-panes");
+    const releaseList = join(fixture.directory, "release-list");
+    let reload: ReturnType<typeof startReload> | undefined;
+    let list: ReturnType<typeof startLifecycleCommand> | undefined;
+    try {
+      const metadata = join(fixture.directory, "allow-metadata");
+      const state = join(fixture.directory, "allow-state");
+      prepareManagedPi(fixture, { metadata, state });
+      const id = randomUUID();
+      const file = conversationFile(fixture.agentDir, fixture.cwd, id);
+      fixture.piSession("target", { id, file, reloadReadiness: "drained" });
+      fixture.tmux(["set-option", "-g", "@pi-mux-generation", "before-restart"]);
+      restartState(fixture, "target", id, "waiting-user");
+      fixture.beforeCliTmux(`case "$PI_MUX_FIXTURE_HOLD_LIST:$5:$*" in
+  1:list-panes:*"#{@pi-tmux-session}"*"#{pane_active}"*)
+    if [ ! -f ${JSON.stringify(captured)} ]; then
+      ${JSON.stringify(realTmux)} "$@" > ${JSON.stringify(`${captured}.tmp`)} || exit $?
+      mv ${JSON.stringify(`${captured}.tmp`)} ${JSON.stringify(captured)} || exit $?
+      while [ ! -f ${JSON.stringify(releaseList)} ]; do sleep 0.01; done
+      cat ${JSON.stringify(captured)}
+      exit $?
+    fi ;;
+esac`);
+      const pane = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_id}"]);
+      reload = startReload(fixture, [id]);
+      await waitUntil(
+        () => fixture.tmux(["show-options", "-pqv", "-t", pane, "@pi-tmux-session"]) === "",
+      );
+      assert.deepEqual(reloadingIds(fixture), [id]);
+
+      fixture.env.PI_MUX_FIXTURE_HOLD_LIST = "1";
+      list = startLifecycleCommand(fixture, ["list", "--active", "--json"]);
+      delete fixture.env.PI_MUX_FIXTURE_HOLD_LIST;
+      await waitUntil(() => existsSync(captured));
+      const [capturedPane, , , capturedMetadata] = readFileSync(captured, "utf8").split("\t");
+      assert.equal(capturedPane, pane);
+      assert.equal(capturedMetadata, "");
+
+      writeFileSync(state, "");
+      writeFileSync(metadata, "");
+      const reloaded = await finishReload(reload);
+      assert.equal(reloaded.status, 0, reloaded.stderr);
+      assert.equal(reloaded.stdout.trim(), `reloaded ${id}`);
+      assert.deepEqual(reloadRecordTargets(fixture), []);
+      writeFileSync(releaseList, "");
+
+      const [status, stdout, stderr] = await Promise.all([
+        list.exited,
+        new Response(list.stdout).text(),
+        new Response(list.stderr).text(),
+      ]);
+      assert.equal(status, 0, stderr);
+      assert.deepEqual(JSON.parse(stdout), [
+        {
+          cwd: fixture.cwd,
+          sessions: [{ id, file, state: "waiting-user", title: null, publishPending: null }],
+          empty: [],
+        },
+      ]);
+    } finally {
+      list?.kill();
+      writeFileSync(releaseList, "");
+      reload?.kill();
+      await Promise.all([list?.exited, reload?.exited]);
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("lists unsaved replacing conversations in empty with the recorded temporary state", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startReload> | undefined;
+    try {
+      const metadata = join(fixture.directory, "allow-metadata");
+      const state = join(fixture.directory, "allow-state");
+      prepareManagedPi(fixture, { metadata, state });
+      const temporaryId = randomUUID();
+      const temporaryFile = join(fixture.directory, "unsaved-temporary.jsonl");
+      fixture.piSession("temporary", {
+        id: temporaryId,
+        file: temporaryFile,
+        temporary: true,
+        reloadReadiness: "drained",
+      });
+      const emptyId = randomUUID();
+      const emptyFile = join(fixture.directory, "unsaved.jsonl");
+      fixture.piSession("empty", { id: emptyId, file: emptyFile, reloadReadiness: "drained" });
+      fixture.tmux(["set-option", "-g", "@pi-mux-generation", "before-restart"]);
+      restartState(fixture, "temporary", temporaryId, "waiting-user");
+      restartState(fixture, "empty", emptyId, "waiting-user");
+      child = startReload(fixture);
+      await waitUntil(() => reloadingIds(fixture).length === 2);
+      const listed = activeList(fixture);
+      assert.equal(listed.length, 1);
+      assert.deepEqual(listed[0]!.sessions, []);
+      const byId = (left: { id: string }, right: { id: string }) => left.id.localeCompare(right.id);
+      assert.deepEqual(
+        [...listed[0]!.empty].sort(byId),
+        [
+          { id: emptyId, file: emptyFile, reloadStatus: "reloading" },
+          { id: temporaryId, file: temporaryFile, temporary: true, reloadStatus: "reloading" },
+        ].sort(byId),
+      );
+      writeFileSync(metadata, "");
+      writeFileSync(state, "");
+      const result = await finishReload(child);
+      assert.equal(result.status, 0, result.stderr);
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("omits a replacing conversation whose cwd is not a registered workspace", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startReload> | undefined;
+    try {
+      const metadata = join(fixture.directory, "allow-metadata");
+      const state = join(fixture.directory, "allow-state");
+      prepareManagedPi(fixture, { metadata, state });
+      const otherCwd = join(fixture.directory, "other-workspace");
+      mkdirSync(otherCwd);
+      const id = randomUUID();
+      const file = join(fixture.directory, "unsaved.jsonl");
+      fixture.piSessionIn("target", otherCwd, {
+        id,
+        file,
+        temporary: true,
+        reloadReadiness: "drained",
+      });
+      fixture.tmux(["set-option", "-g", "@pi-mux-generation", "before-restart"]);
+      restartState(fixture, "target", id, "waiting-user");
+      const oldPid = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_pid}"]);
+      child = startReload(fixture, [id]);
+      await waitUntil(
+        () => fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_pid}"]) !== oldPid,
+      );
+      assert.deepEqual(
+        reloadRecordTargets(fixture).map(({ state: targetState }) => targetState),
+        ["reloading"],
+      );
+      assert.deepEqual(activeList(fixture), [{ cwd: fixture.cwd, sessions: [], empty: [] }]);
+      assert.deepEqual(restoreDocument(fixture).workspaces, [{ cwd: fixture.cwd, sessions: [] }]);
+      writeFileSync(metadata, "");
+      writeFileSync(state, "");
+      const result = await finishReload(child);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), `reloaded ${id}`);
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("shows reloading instead of waiting-reload while another reload also waits for the conversation", async () => {
+    const fixture = new SessionFixture();
+    let first: ReturnType<typeof startReload> | undefined;
+    let second: ReturnType<typeof startReload> | undefined;
+    try {
+      const metadata = join(fixture.directory, "allow-metadata");
+      const state = join(fixture.directory, "allow-state");
+      prepareManagedPi(fixture, { metadata, state });
+      const id = addManagedSession(fixture, "target", "waiting-user");
+      const pane = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_id}"]);
+      function panePid(): string {
+        return fixture.tmux(["display-message", "-p", "-t", pane, "#{pane_pid}"]);
+      }
+      const oldPid = panePid();
+      first = startReload(fixture, [id]);
+      await waitUntil(() => panePid() !== oldPid);
+      const replacementPid = panePid();
+      second = startReload(fixture, [id]);
+      await waitUntil(
+        () =>
+          readdirSync(reloadWaitingDirectory(fixture)).filter((name) => name.endsWith(".json"))
+            .length === 2,
+      );
+      const rows = activeList(fixture)
+        .flatMap(({ sessions, empty }) => [...sessions, ...empty])
+        .filter(({ id: rowId }) => rowId === id);
+      assert.deepEqual(
+        rows.map(({ reloadStatus }) => reloadStatus),
+        ["reloading"],
+      );
+      assert.deepEqual(waitingReloadIds(fixture), []);
+
+      writeFileSync(metadata, "");
+      const firstResult = await finishReload(first);
+      assert.equal(firstResult.status, 0, firstResult.stderr);
+      assert.equal(firstResult.stdout.trim(), `reloaded ${id}`);
+      assert.equal(panePid(), replacementPid);
+      writeFileSync(state, "");
+      const secondResult = await finishReload(second);
+      assert.equal(secondResult.status, 0, secondResult.stderr);
+      assert.equal(secondResult.stdout.trim(), `reloaded ${id}`);
+      assert.deepEqual(reloadingIds(fixture), []);
+    } finally {
+      first?.kill();
+      second?.kill();
+      await Promise.all([first?.exited, second?.exited]);
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("drops a reloading row when the reload that wrote the record is gone", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startReload> | undefined;
+    try {
+      const metadata = join(fixture.directory, "allow-metadata");
+      const state = join(fixture.directory, "allow-state");
+      prepareManagedPi(fixture, { metadata, state });
+      const id = addManagedSession(fixture, "target", "waiting-user");
+      child = startReload(fixture, [id]);
+      await waitUntil(() => reloadingIds(fixture).length === 1);
+      child.kill("SIGKILL");
+      await child.exited;
+      assert.equal(readdirSync(reloadWaitingDirectory(fixture)).length, 1);
+      assert.deepEqual(activeList(fixture), [{ cwd: fixture.cwd, sessions: [], empty: [] }]);
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("omits a replacing conversation whose pane is gone while its record still says reloading", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startReload> | undefined;
+    try {
+      prepareManagedPi(fixture);
+      const id = addManagedSession(fixture, "target", "waiting-user");
+      const pane = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_id}"]);
+      const confirmation = gateReloadConfirmation(fixture);
+      child = startReloadWithGatedConfirmation(fixture, [id]);
+      await waitUntil(() => confirmation.blocked());
+      assert.deepEqual(reloadingIds(fixture), [id]);
+
+      fixture.tmux(["kill-pane", "-t", pane]);
+      assert.deepEqual(activeList(fixture), [{ cwd: fixture.cwd, sessions: [], empty: [] }]);
+      assert.deepEqual(
+        reloadRecordTargets(fixture).map(({ state }) => state),
+        ["reloading"],
+      );
+
+      confirmation.allow();
+      const result = await finishReload(child);
+      assert.equal(result.status, 2);
+      assert.match(result.stderr, /pi exited before reload was recorded/);
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("omits a replacing conversation whose pane is dead while its record still says reloading", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startReload> | undefined;
+    let confirmation: ReturnType<typeof gateReloadConfirmation> | undefined;
+    try {
+      prepareManagedPi(fixture);
+      const id = addManagedSession(fixture, "target", "waiting-user");
+      const pane = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_id}"]);
+      confirmation = gateReloadConfirmation(fixture);
+      child = startReloadWithGatedConfirmation(fixture, [id]);
+      await waitUntil(confirmation.blocked);
+      assert.deepEqual(reloadingIds(fixture), [id]);
+
+      fixture.tmux(["set-option", "-g", "remain-on-exit", "on"]);
+      const replacementPid = Number(
+        fixture.tmux(["display-message", "-p", "-t", pane, "#{pane_pid}"]),
+      );
+      terminateFixtureProcess(replacementPid);
+      await waitUntil(
+        () => fixture.tmux(["display-message", "-p", "-t", pane, "#{pane_dead}"]) === "1",
+      );
+      assert.deepEqual(activeList(fixture), [{ cwd: fixture.cwd, sessions: [], empty: [] }]);
+      assert.deepEqual(
+        reloadRecordTargets(fixture).map(({ state }) => state),
+        ["reloading"],
+      );
+
+      confirmation.allow();
+      const result = await finishReload(child);
+      assert.equal(result.status, 2);
+      assert.match(result.stderr, /pi exited before reload was recorded/);
+    } finally {
+      child?.kill();
+      confirmation?.allow();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("returns to waiting-reload when tmux refuses the replacement at the last guard", async () => {
+    const fixture = new SessionFixture();
+    const allowScan = join(fixture.directory, "allow-scan");
+    let child: ReturnType<typeof startReload> | undefined;
+    try {
+      prepareManagedPi(fixture);
+      const id = addManagedSession(fixture, "target", "waiting-user");
+      const pane = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_id}"]);
+      const oldPid = fixture.tmux(["display-message", "-p", "-t", pane, "#{pane_pid}"]);
+      const refused = join(fixture.directory, "respawn-refused");
+      const scanBlocked = join(fixture.directory, "scan-blocked");
+      const runningState = JSON.stringify(
+        JSON.stringify({ version: 1, sessionId: id, state: "running" }),
+      );
+      const wrapper = join(fixture.directory, "bin/tmux");
+      writeFileSync(
+        wrapper,
+        readFileSync(wrapper, "utf8").replace(
+          "exec ",
+          `case "$PI_MUX_FIXTURE_REFUSE_RESPAWN:$5:$6:$*" in
+  1:source-file:-:*)
+    if [ ! -f ${JSON.stringify(refused)} ]; then
+      : > ${JSON.stringify(refused)}
+      ${JSON.stringify(realTmux)} -S ${JSON.stringify(fixture.socket)} set-option -p -t ${JSON.stringify(pane)} @pi_session_state ${runningState} > /dev/null
+    fi ;;
+  1:list-panes:*"#{pane_active}"*"#{@pi-mux-launch}"*)
+    if [ -f ${JSON.stringify(refused)} ] && [ ! -f ${JSON.stringify(allowScan)} ]; then
+      : > ${JSON.stringify(scanBlocked)}
+      while [ ! -f ${JSON.stringify(allowScan)} ]; do sleep 0.01; done
+    fi ;;
+esac
+exec `,
+        ),
+      );
+      fixture.env.PI_MUX_FIXTURE_REFUSE_RESPAWN = "1";
+      child = startReload(fixture, [id]);
+      delete fixture.env.PI_MUX_FIXTURE_REFUSE_RESPAWN;
+      await waitUntil(() => existsSync(scanBlocked));
+      assert.equal(child.exitCode, null);
+      assert.equal(fixture.tmux(["display-message", "-p", "-t", pane, "#{pane_pid}"]), oldPid);
+      assert.deepEqual(
+        reloadRecordTargets(fixture).map(({ state }) => state),
+        ["waiting-reload"],
+      );
+      assert.deepEqual(waitingReloadIds(fixture), [id]);
+      assert.deepEqual(reloadingIds(fixture), []);
+
+      writeFileSync(allowScan, "");
+      restartState(fixture, "target", id, "waiting-user");
+      const result = await finishReload(child);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), `reloaded ${id}`);
+    } finally {
+      child?.kill();
+      writeFileSync(allowScan, "");
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("records reloading before replacing the pane process", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startReload> | undefined;
+    try {
+      prepareManagedPi(fixture);
+      const id = randomUUID();
+      const file = conversationFile(fixture.agentDir, fixture.cwd, id, { title: "Saved title" });
+      fixture.piSession("target", { id, file, reloadReadiness: "drained" });
+      fixture.tmux(["set-option", "-g", "@pi-mux-generation", "before-restart"]);
+      restartState(fixture, "target", id, "waiting-user");
+      const pane = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_id}"]);
+      const session = fixture.tmux(["display-message", "-p", "-t", "target", "#{session_id}"]);
+      const oldPid = fixture.tmux(["display-message", "-p", "-t", pane, "#{pane_pid}"]);
+      const respawnBlocked = join(fixture.directory, "respawn-blocked");
+      const allowRespawn = join(fixture.directory, "allow-respawn");
+      const wrapper = join(fixture.directory, "bin/tmux");
+      writeFileSync(
+        wrapper,
+        readFileSync(wrapper, "utf8").replace(
+          "exec ",
+          `case "$PI_MUX_FIXTURE_BLOCK_RESPAWN:$5:$6" in
+  1:source-file:-)
+    : > ${JSON.stringify(respawnBlocked)}
+    while [ ! -f ${JSON.stringify(allowRespawn)} ]; do sleep 0.01; done ;;
+esac
+exec `,
+        ),
+      );
+      fixture.env.PI_MUX_FIXTURE_BLOCK_RESPAWN = "1";
+      child = startReload(fixture, [id]);
+      delete fixture.env.PI_MUX_FIXTURE_BLOCK_RESPAWN;
+      await waitUntil(() => existsSync(respawnBlocked));
+      assert.deepEqual(reloadRecordTargets(fixture), [
+        { id, session, state: "reloading", pane, cwd: fixture.cwd, temporary: false, file },
+      ]);
+      assert.equal(fixture.tmux(["display-message", "-p", "-t", pane, "#{pane_pid}"]), oldPid);
+      assert.deepEqual(activeList(fixture), [
+        {
+          cwd: fixture.cwd,
+          sessions: [
+            {
+              id,
+              file,
+              state: null,
+              title: "Saved title",
+              publishPending: null,
+              reloadStatus: "reloading",
+            },
+          ],
+          empty: [],
+        },
+      ]);
+
+      writeFileSync(allowRespawn, "");
+      const result = await finishReload(child);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), `reloaded ${id}`);
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("drops a replacing row only when the launch record names another conversation for the current process", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startReload> | undefined;
+    try {
+      prepareManagedPi(fixture);
+      const id = addManagedSession(fixture, "target", "waiting-user");
+      const pane = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_id}"]);
+      const confirmation = gateReloadConfirmation(fixture);
+      child = startReloadWithGatedConfirmation(fixture, [id]);
+      await waitUntil(() => confirmation.blocked());
+      assert.deepEqual(reloadingIds(fixture), [id]);
+      const launch = fixture.tmux(["show-options", "-pqv", "-t", pane, "@pi-mux-launch"]);
+      const record = JSON.parse(launch);
+      const currentPid = Number(fixture.tmux(["display-message", "-p", "-t", pane, "#{pane_pid}"]));
+      assert.equal(record.pid, currentPid);
+      function writeLaunch(value: Record<string, unknown>): void {
+        fixture.tmux(["set-option", "-p", "-t", pane, "@pi-mux-launch", JSON.stringify(value)]);
+      }
+
+      writeLaunch({ ...record, pid: currentPid + 1 });
+      assert.deepEqual(reloadingIds(fixture), [id]);
+
+      writeLaunch({ ...record, id: randomUUID() });
+      assert.deepEqual(reloadingIds(fixture), []);
+      assert.deepEqual(
+        activeList(fixture)[0]?.sessions.map(({ id: rowId }) => rowId),
+        [id],
+      );
+      assert.deepEqual(reloadStatusRows(fixture, "waiting-reload"), []);
+
+      writeLaunch(record);
+      assert.deepEqual(reloadingIds(fixture), [id]);
+
+      confirmation.allow();
+      const result = await finishReload(child);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.trim(), `reloaded ${id}`);
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("does not query replacing panes when no reload record exists", async () => {
+    const fixture = new SessionFixture();
+    try {
+      const calls = join(fixture.directory, "tmux-calls");
+      const wrapper = join(fixture.directory, "bin/tmux");
+      writeFileSync(
+        wrapper,
+        readFileSync(wrapper, "utf8").replace(
+          "exec ",
+          `printf '%s\\n' "$*" >> ${JSON.stringify(calls)}\nexec `,
+        ),
+      );
+      addManagedSession(fixture, "target", "waiting-user");
+      const result = fixture.run(["list", "--active", "--json"]);
+      assert.equal(result.status, 0, result.stderr);
+      const invoked = readFileSync(calls, "utf8").split("\n");
+      assert.equal(invoked.filter((call) => call.includes(PANE_FORMAT)).length, 1);
+      assert.equal(invoked.filter((call) => call.includes(REPLACING_PANES_FORMAT)).length, 0);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("fails active JSON after three scans with changing reload waiting revisions", async () => {
+    const fixture = new SessionFixture();
+    try {
+      addManagedSession(fixture, "target", "waiting-user");
+      const directory = reloadWaitingDirectory(fixture);
+      mkdirSync(directory, { mode: 0o700 });
+      const scans = join(fixture.directory, "unstable-list-scans");
+      fixture.beforeCliTmux(`case "$5:$*" in
+  list-panes:*"#{@pi-tmux-session}"*"#{pane_active}"*)
+    mv ${JSON.stringify(directory)} ${JSON.stringify(directory)}."$$" || exit $?
+    mkdir -m 700 ${JSON.stringify(directory)} || exit $?
+    printf . >> ${JSON.stringify(scans)} ;;
+esac`);
+      const result = fixture.run(["list", "--active", "--json"]);
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /reload waiting records changed during all 3 attempts/);
+      assert.equal(readFileSync(scans, "utf8"), "...");
+    } finally {
       await fixture.cleanup();
     }
   }, 20000);
@@ -6127,7 +6784,8 @@ exec `,
           readFileSync(launches, "utf8").includes(firstId),
       );
       const replacementPid = firstPid();
-      assert.deepEqual(waitingReloadIds(fixture), [firstId]);
+      assert.deepEqual(waitingReloadIds(fixture), []);
+      assert.deepEqual(reloadingIds(fixture), [firstId]);
 
       fixture.env.PI_MUX_FIXTURE_GATE_CONFIRMATION = "2";
       writeFileSync(secondScans, "");

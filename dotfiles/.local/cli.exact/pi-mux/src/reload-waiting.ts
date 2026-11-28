@@ -8,11 +8,11 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { TmuxConfig } from "./configuration";
 import { canonicalSocketPath } from "./locks";
 import { platform } from "./platform";
-import { errorMessage, isRecord, SESSION_ID_PATTERN } from "./session-model";
+import { errorMessage, isRecord, type Pane, SESSION_ID_PATTERN } from "./session-model";
 import { serverLifetime, type ServerLifetime, windowsManagement } from "./mux";
 import {
   isWindowsManagementBasis,
@@ -23,7 +23,24 @@ import type { WindowsManagement } from "./windows/windows-management";
 import { inspectWindowsProcess, isWindowsProcessIdentity } from "./windows/windows-process";
 
 type ReloadBasis = ServerLifetime | WindowsManagementBasis;
-export type ReloadWaitingTarget = { id: string; session: string; name?: string };
+export type ReloadWaitingIdentity = { id: string; session: string; name?: string };
+
+export type ReplacingTarget = ReloadWaitingIdentity & {
+  state: "reloading";
+  pane: string;
+  cwd: string;
+  temporary: boolean;
+  file: string;
+};
+
+export type ReloadWaitingTarget =
+  | (ReloadWaitingIdentity & { state: "waiting-reload" })
+  | ReplacingTarget;
+
+export type ReloadWaitingSnapshot = {
+  waiting: ReadonlySet<string>;
+  reloading: readonly ReplacingTarget[];
+};
 
 type ReloadWaitingRecord = {
   basis: ReloadBasis;
@@ -50,9 +67,9 @@ export class ReloadWaiting {
 
   replace(waiting: readonly ReloadWaitingTarget[]): void {
     const unique = new Map(
-      waiting.map(({ id, session, name }) => [
-        waitingKey({ id, session, name }),
-        { id, session, name: platform.windows ? name : undefined },
+      waiting.map((target) => [
+        waitingKey(target),
+        { ...target, name: platform.windows ? target.name : undefined },
       ]),
     );
     const targets = [...unique.keys()].sort().map((key) => unique.get(key)!);
@@ -80,6 +97,19 @@ export class ReloadWaiting {
     this.replace(this.targets.filter((target) => target.id !== id));
   }
 
+  markReloading(target: ReplacingTarget): void {
+    this.rewrite(target);
+  }
+
+  markWaiting(target: ReloadWaitingIdentity): void {
+    this.rewrite(waitingTarget(target));
+  }
+
+  private rewrite(target: ReloadWaitingTarget): void {
+    const key = waitingKey(target);
+    this.replace([...this.targets.filter((entry) => waitingKey(entry) !== key), target]);
+  }
+
   private writeRecord(path: string, record: ReloadWaitingRecord): void {
     const temporary = `${path}.tmp`;
     try {
@@ -94,27 +124,55 @@ export class ReloadWaiting {
   }
 }
 
-export async function readReloadWaiting(config: TmuxConfig): Promise<ReadonlySet<string>> {
+export function waitingTarget({ id, session, name }: ReloadWaitingIdentity): ReloadWaitingTarget {
+  return { id, session, name, state: "waiting-reload" };
+}
+
+export function replacingTarget(
+  pane: Pick<Pane, "id" | "session" | "name" | "pane" | "cwd" | "file">,
+  temporary: boolean,
+): ReplacingTarget {
+  return {
+    id: pane.id,
+    session: pane.session,
+    name: pane.name,
+    state: "reloading",
+    pane: pane.pane,
+    cwd: pane.cwd,
+    temporary,
+    file: pane.file,
+  };
+}
+
+export function readReloadWaitingRevision(config: TmuxConfig): string | undefined {
+  const stat = lstatSync(waitingDirectory(config), { bigint: true, throwIfNoEntry: false });
+  if (!stat) return;
+  return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+export async function readReloadWaiting(config: TmuxConfig): Promise<ReloadWaitingSnapshot> {
   const waiting = new Set<string>();
+  const reloading = new Map<string, ReplacingTarget>();
   const management = platform.windows ? windowsManagement(config) : undefined;
   const directory = waitingDirectory(config, management);
-  const livePaths = waitingRecordPaths(directory).filter(
-    (path) => readLiveRecord(path) !== undefined,
-  );
-  if (!livePaths.length) return waiting;
+  const records = waitingRecordPaths(directory).flatMap((path) => readLiveRecord(path) ?? []);
+  if (!records.length) return { waiting, reloading: [] };
   const basis = management
     ? await management.currentBasis()
     : await serverLifetime({ ...config, noStart: true });
-  if (!basis) return waiting;
-  for (const path of livePaths) {
-    const record = readLiveRecord(path);
-    if (record && matchesBasis(record.basis, basis))
-      for (const target of record.targets) waiting.add(waitingKey(target));
+  if (!basis) return { waiting, reloading: [] };
+  for (const record of records) {
+    if (!matchesBasis(record.basis, basis)) continue;
+    for (const target of record.targets) {
+      if (target.state === "reloading") reloading.set(waitingKey(target), target);
+      else waiting.add(waitingKey(target));
+    }
   }
-  return waiting;
+  for (const key of reloading.keys()) waiting.delete(key);
+  return { waiting, reloading: [...reloading.values()] };
 }
 
-export function waitingKey({ id, session, name }: ReloadWaitingTarget): string {
+export function waitingKey({ id, session, name }: ReloadWaitingIdentity): string {
   return JSON.stringify([id, session, platform.windows ? name : undefined]);
 }
 
@@ -215,8 +273,22 @@ function readLiveRecord(path: string): ReloadWaitingRecord | undefined {
 }
 
 function isReloadWaitingTarget(target: unknown): target is ReloadWaitingTarget {
+  if (!isRecord(target) || !isWaitingIdentity(target)) return false;
+  if (target.state === "waiting-reload") return true;
   return (
-    isRecord(target) &&
+    target.state === "reloading" &&
+    typeof target.pane === "string" &&
+    /^%\d+$/.test(target.pane) &&
+    typeof target.cwd === "string" &&
+    isAbsolute(target.cwd) &&
+    typeof target.temporary === "boolean" &&
+    typeof target.file === "string" &&
+    isAbsolute(target.file)
+  );
+}
+
+function isWaitingIdentity(target: Record<string, unknown>): boolean {
+  return (
     typeof target.id === "string" &&
     SESSION_ID_PATTERN.test(target.id) &&
     typeof target.session === "string" &&

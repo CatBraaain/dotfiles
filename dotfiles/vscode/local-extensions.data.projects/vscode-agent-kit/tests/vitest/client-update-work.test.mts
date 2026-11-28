@@ -9,7 +9,13 @@ import type { ExtensionMessage, WebviewSession, WebviewState } from "../../src/w
 import { webviewAppMarkup } from "../../src/webview/webview-html";
 import { webviewStyles } from "../../src/webview/webview-styles";
 
-type ChangedField = "displayName" | "updatedAtMs" | "state" | "hasUnread" | "reloadPending";
+type ChangedField =
+  | "displayName"
+  | "updatedAtMs"
+  | "state"
+  | "hasUnread"
+  | "reloadPending"
+  | "reloading";
 type RowLocation = "onscreen" | "offscreen" | "excluded" | "collapsed";
 type ListMessage = Extract<ExtensionMessage, { type: "sessions" | "sessionsError" }>;
 interface UpdateCase {
@@ -25,6 +31,7 @@ const changedFields: ChangedField[] = [
   "state",
   "hasUnread",
   "reloadPending",
+  "reloading",
 ];
 const updateCases: UpdateCase[] = [
   ...[1, 10].flatMap((workspaceCount) =>
@@ -35,12 +42,14 @@ const updateCases: UpdateCase[] = [
     ]),
   ),
   ...[1, 10].flatMap((workspaceCount) =>
-    (["displayName", "updatedAtMs", "reloadPending"] as const).map((field): UpdateCase => ({
-      field,
-      workspaceCount,
-      mode: "active",
-      location: "excluded",
-    })),
+    (["displayName", "updatedAtMs", "reloadPending", "reloading"] as const).map(
+      (field): UpdateCase => ({
+        field,
+        workspaceCount,
+        mode: "active",
+        location: "excluded",
+      }),
+    ),
   ),
   ...changedFields.map((field): UpdateCase => ({
     field,
@@ -82,6 +91,9 @@ function changeField(session: WebviewSession, field: ChangedField): void {
       return;
     case "reloadPending":
       session.reloadPending = true;
+      return;
+    case "reloading":
+      session.reloading = true;
   }
 }
 
@@ -192,6 +204,32 @@ describe("single-row display work", () => {
     expect(await button.getAttribute("title")).toContain("Reload pending");
   });
 
+  it("exposes reloading in the row description and retains it on list error", async () => {
+    const initial = createState(1);
+    const group = initial.groups[0];
+    group.sessions = group.sessions.slice(0, 6);
+    const session = group.sessions[0];
+    session.reloading = true;
+    await receive(initial);
+    const button = page.getByRole("button", { name: session.displayName, exact: true });
+    const status = button.locator(".session-status");
+    const cdp = await page.context().newCDPSession(page);
+    const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+    const row = nodes.find(
+      (node) => node.role?.value === "button" && node.name?.value === session.displayName,
+    );
+
+    expect(row?.description?.value).toMatch(/^Session 0-0\s+session-0-0\s+Reloading$/);
+    expect(await status.getAttribute("data-reloading")).toBe("true");
+    expect(await status.getAttribute("data-state")).toBeNull();
+    expect(await status.locator("svg").count()).toBe(1);
+    expect(await button.locator(".session-reload-mark").count()).toBe(0);
+
+    expect(await receiveListMessage({ type: "sessionsError" })).toEqual([]);
+    expect(await status.getAttribute("data-reloading")).toBe("true");
+    expect(await button.getAttribute("title")).toContain("Reloading");
+  });
+
   it.each(updateCases)(
     "$field / $workspaceCount workspace / $mode / $location builds only the changed display content",
     async ({ field, workspaceCount, mode, location }) => {
@@ -234,15 +272,20 @@ describe("single-row display work", () => {
       changeField(changed, field);
       const builtSessionIds = await receive(updated);
       expect(builtSessionIds).toEqual(isDisplayed ? [sessionId] : []);
-      if (field === "reloadPending") {
+      if (field === "reloadPending" || field === "reloading") {
+        const indicator =
+          field === "reloadPending"
+            ? ".session-reload-mark"
+            : ".session-status[data-reloading='true'] > svg";
+        const hint = field === "reloadPending" ? "Reload pending" : "Reloading";
         if (isDisplayed) {
-          expect(await target.locator(".session-reload-mark").count()).toBe(1);
-          expect(await target.getAttribute("title")).toContain("Reload pending");
+          expect(await target.locator(indicator).count()).toBe(1);
+          expect(await target.getAttribute("title")).toContain(hint);
         }
         expect(await receive(initial)).toEqual(isDisplayed ? [sessionId] : []);
         if (isDisplayed) {
-          expect(await target.locator(".session-reload-mark").count()).toBe(0);
-          expect(await target.getAttribute("title")).not.toContain("Reload pending");
+          expect(await target.locator(indicator).count()).toBe(0);
+          expect(await target.getAttribute("title")).not.toContain(hint);
         }
         return;
       }

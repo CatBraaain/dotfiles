@@ -31,7 +31,7 @@ import {
   publishWaitingTargets,
   reportReloadFailure,
 } from "../reload-publication";
-import { ReloadWaiting } from "../reload-waiting";
+import { ReloadWaiting, replacingTarget } from "../reload-waiting";
 import { startAndRestore } from "../restoration";
 import { readSnapshot, uniqueCandidates, writeSnapshot } from "../restore-state";
 import { findSaved } from "../saved-sessions";
@@ -927,7 +927,7 @@ async function respawnWindowsReloadTarget(
   target: WindowsReloadTarget,
 ): Promise<Omit<WindowsReloadPublication, "release"> | undefined> {
   const { entry, pane, temporary } = target;
-  const { config, management, rights } = context;
+  const { config, management, rights, progress } = context;
   const { peer, paneId } = entry;
   const basis = { instance: audit.basis.instance, witnesses: [peer.identity] };
   const readPane = (fields: string[]) =>
@@ -1034,6 +1034,7 @@ async function respawnWindowsReloadTarget(
           command,
           environment: { ...desired, ...dispatchEnvironment },
         });
+        progress.waiting.markReloading(replacingTarget(pane, temporary));
         replacementAttempted = true;
         await run([
           ...commands,
@@ -1093,6 +1094,7 @@ async function respawnWindowsReloadTarget(
       pane,
       launchToken,
       preserveWarm,
+      temporary,
       route,
       right,
       deadlineMs: Date.now() + STARTUP_TIMEOUT_MS,

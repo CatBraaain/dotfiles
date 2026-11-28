@@ -10,7 +10,7 @@ Webview の色は VS Code のテーマ変数だけを使い、固定色の palet
 | --- | --- |
 | 背景・本文 | `sideBar-background`・`foreground` |
 | 補助文字（日時・行の操作・Inactive の表示名） | `descriptionForeground` |
-| 状態アイコン | spinner は `testing-iconPassed`、ベル・一時停止マーク・公開遅延ドットは `editorWarning-foreground`（いずれも代替 `descriptionForeground`）。リロードマークは本文色 |
+| 状態アイコン | `running` の spinner は `testing-iconPassed`、ベル・一時停止マーク・公開遅延ドットは `editorWarning-foreground`（いずれも代替 `descriptionForeground`）。`reloading` の spinner は補助文字色（`descriptionForeground`）。リロードマークは本文色 |
 | hover 面 | `list-hoverBackground` |
 | 選択面・選択文字（表示中セッションの行） | `list-inactiveSelectionBackground` / `Foreground`（行へのキーボードフォーカス中は `list-activeSelectionBackground` / `Foreground`） |
 | 境界（フォーム・フッターの区切り） | `widget-border` の 50% 混色 |
@@ -72,7 +72,7 @@ New workspace フッターの主操作はワークスペースの登録。情報
 | 状態アイコンのスロット | 全行で12px 四方の固定領域。アイコンを中央に置き、表示名との間隔は8px。空の場合も幅を保持する |
 | 公開遅延ドット | スロットの12px 四方の内側の右下へ重ねる6px の塗り円（角丸は直径の半分）。フェーズアイコンの有無によらず同じ位置に置き、スロット・表示名の開始位置と寸法は変えない。色は状態アイコントークンの `editorWarning-foreground`。点滅などの動きは加えない。表示条件は SPEC「実行フェーズの表示」に従う |
 | リロードマーク | 円弧と矢印で示す8px 四方の静止した線画アイコン。線端と線結合は既存の線画アイコンと同じ丸型とし、円弧と矢印の形状は実装に委ねる。状態アイコンのスロット右上に隣接させ、表示名までの既存の間隔内に収める。スロット内のフェーズアイコンと公開遅延ドットを覆わない。スロット・表示名の開始位置と行の寸法は保つ。独立した操作やフォーカス先にはしない |
-| spinner・ベル・一時停止マーク | 既存の行内操作と同じ12px SVG、`viewBox="0 0 24 24"`、塗りなし・`currentColor` の線幅2・丸い線端と線結合。spinner は開いた円弧（`M21 12a9 9 0 1 1-6.219-8.56`）。ベルは本体（`M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9`）と下端（`M10 21a2 2 0 0 0 4 0`）の輪郭線。一時停止マークは2本の縦線（`M9 4v16`・`M15 4v16`）。色は状態アイコントークンに従う |
+| spinner・ベル・一時停止マーク | 既存の行内操作と同じ12px SVG、`viewBox="0 0 24 24"`、塗りなし・`currentColor` の線幅2・丸い線端と線結合。spinner は開いた円弧（`M21 12a9 9 0 1 1-6.219-8.56`）。`reloading` では Active・Inactive どちらの行も状態アイコンのスロット中央にこの spinner を置き、[SPEC の `Reloading` ヒント](SPEC.md#実行フェーズの表示)を添える。ベルは本体（`M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9`）と下端（`M10 21a2 2 0 0 0 4 0`）の輪郭線。一時停止マークは2本の縦線（`M9 4v16`・`M15 4v16`）。色は状態アイコントークンに従う |
 | 表示名 | 13px・20px 行・省略表示 |
 | 日時 | 等幅（`editor-font-family` 代替 `ui-monospace`）、10px・tabular-nums、右端から36pxの位置に右寄せし、文字間隔を広げても全文を収める自然幅とする。行内では右側に `36px + 5ch + 8px` を予約する |
 | 行の操作（Activate・Deactivate） | 24px 四方の ghost 操作。12px の `currentColor` SVG、補助文字色、hover は本文色と hover 面。右端から4pxの位置に重ねる。Deactivate と Activate は同じ位置を切り替えて使い、Inactive の行では Activate（上向き矢印付きの箱の SVG）を出す。SPEC「Activate と Deactivate」の待機表示中は同じ位置・寸法・色で既存の spinner SVG に置き換え、操作領域と周囲の配置は保つ |

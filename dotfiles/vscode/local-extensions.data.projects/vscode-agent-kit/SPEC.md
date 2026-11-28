@@ -1,6 +1,6 @@
 # VS Code Pi Session Manager spec
 
-Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧し、選択して Editor Area の Terminal で Pi TUI を開く VS Code 拡張機能の仕様。この拡張機能は Pi TUI を置き換えず、チャット UI やメッセージ表示も持たない。複数セッションの一覧・切替、明示的な Deactivate による一覧の整理、pi-mux の workspace と本体リポジトリの worktree の `workspaceFolders` への同期を提供する。読者は利用者と拡張機能の開発者である。セッション一覧は VS Code 標準の TreeView ではなく、拡張機能が描画する Webview UI を使う。保存 E2E のテストケースを「テストケース」節に一覧し、各ケースの期待する結果から各定義節を参照する読み方をする。
+Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧し、選択して Editor Area の Terminal で Pi TUI を開く VS Code 拡張機能の仕様。この拡張機能は Pi TUI を置き換えず、チャット UI やメッセージ表示も持たない。複数セッションの一覧・切替、明示的な Deactivate による一覧の整理、pi-mux の workspace と本体リポジトリの worktree の `workspaceFolders` への同期を提供する。読者は利用者と拡張機能の開発者である。この文書は、利用者が観測できる振る舞いと、本文で指定した方式を定める。それ以外の方式は実装に委ねる。セッション一覧は VS Code 標準の TreeView ではなく、拡張機能が描画する Webview UI を使う。保存 E2E のテストケースを「テストケース」節に一覧し、各ケースの期待する結果から各定義節を参照する読み方をする。
 
 ## 用語
 
@@ -69,7 +69,18 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 
 ## データソース
 
-拡張機能は `pi-mux list --active --json` の応答（以下 list）を、workspace 登録、稼働中の Pi（`sessions`・`empty`）、一時状態、実行フェーズ、リロード待ち、未読判定に使う稼働情報の正とする。応答は `[{cwd,sessions:[{id,file,state,title,publishPending?:{attemptAt:number}|null,lastRun?:{atMs:number,aborted:boolean},temporary?:true,reloadStatus?:"waiting-reload"}],empty:[{id,file,temporary?:true,reloadStatus?:"waiting-reload"}]}]` の JSON 配列であり、cwd と file は絶対パス、state と title は文字列または null である。`publishPending` は実行フェーズ公開の未完了を示す pi-mux の中継値であり、`{attemptAt}`（最後の公開試行の Unix epoch ミリ秒）または null を取る。省略と null は遅延なしとして扱い、`attemptAt` が正の整数でないオブジェクトやその他の値は不正応答として扱う。値の利用は「実行フェーズの表示」に従う。`lastRun` は最後の確定終了の時刻（正の安全な整数、Unix epoch ミリ秒）と中断の有無（真偽値）を表す。省略・型不正は確定終了記録なしとして扱う。`temporary` は一時 Pi にだけ `true` で存在し、省略は通常 Pi を表す。`false` やその他の値は不正応答として扱う。`reloadStatus` は `waiting-reload` だけを有効とし、省略やその他の値は待機なしとして扱う。`sessions` には会話ファイルが存在する pane だけが載り、未作成分は `empty` に載る。空 workspace は `sessions: []`・`empty: []` として含まれる。独自のセッション所属集合や復元集合を保存しない。
+拡張機能は `pi-mux list --active --json` の応答（以下 list）を、workspace 登録、稼働中の Pi（`sessions`・`empty`）、一時状態、実行フェーズ、リロード状態、未読判定に使う稼働情報の正とする。応答は `[{cwd,sessions:[{id,file,state,title,publishPending?:{attemptAt:number}|null,lastRun?:{atMs:number,aborted:boolean},temporary?:true,reloadStatus?:"waiting-reload"|"reloading"}],empty:[{id,file,temporary?:true,reloadStatus?:"waiting-reload"|"reloading"}]}]` の JSON 配列であり、`cwd` と `file` は絶対パス、`state` と `title` は文字列または null である。
+
+`publishPending` は実行フェーズ公開の未完了を示す pi-mux の中継値であり、`{attemptAt}`（最後の公開試行の Unix epoch ミリ秒）または null を取る。省略と null は遅延なしとして扱い、`attemptAt` が正の整数でないオブジェクトやその他の値は不正応答として扱う。値の利用は「実行フェーズの表示」に従う。`lastRun` は最後の確定終了の時刻（正の安全な整数、Unix epoch ミリ秒）と中断の有無（真偽値）を表す。省略・型不正は確定終了記録なしとして扱う。`temporary` は一時 Pi にだけ `true` で存在し、省略は通常 Pi を表す。`false` やその他の値は不正応答として扱う。
+
+[pi-mux の稼働一覧](../../../.local/cli.exact/pi-mux/SPEC.md#稼働一覧)の `reloadStatus` は `waiting-reload` と `reloading` の2値を有効とし、省略やその他の値はリロード状態なしとして扱う。1つの要素が示すリロード状態はどちらか一方だけである。
+
+| 値 | 意味 |
+| --- | --- |
+| `waiting-reload` | 置き換えの順番や条件を待っている |
+| `reloading` | pi-mux が置き換え対象として記録した時点（復元記録の保存完了後、プロセス置き換えの前）から、新しい Pi のメタデータ公開を pi-mux が確認するまでの間。拡張機能は受信した `reloadStatus` をそのまま表示条件に使い、プロセスの置き換えを独自に判定しない |
+
+会話ファイルのある対象は `sessions` に、ない対象は `empty` に載る。`reloading` 中も、会話ファイルの実在でこの区分を決める。`sessions` に載る `reloading` の要素は `state` と `publishPending` が `null`、`title` は会話ファイルから解決した値（解決できなければ `null`）となる。空 workspace は `sessions: []`・`empty: []` として含まれる。独自のセッション所属集合や復元集合を保存しない。
 
 保存履歴（以下 history）は、[pi-mux の統合一覧](../../../.local/cli.exact/pi-mux/SPEC.md#統合一覧)を `pi-mux list --json` で取得し、`history` を持つセッションから得る。各履歴には、セッションの外側の `id`・`file`・`btime`・`mtime`・`size` と、`history` 内の `cwd`・`title`・`source` を使う。`btime` は有限の `number` と `null` のみを受け入れ、それ以外は不正応答として扱う。所属を判断する保存時の cwd は、統合一覧の workspace の `cwd` ではなく `history.cwd` とする。統合一覧の稼働情報は list の代わりに使わない。
 
@@ -77,10 +88,10 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 | --- | --- |
 | エージェントディレクトリ | `PI_CODING_AGENT_DIR`（未設定・空文字なら `~/.pi/agent`） |
 | セッションディレクトリ | `PI_CODING_AGENT_SESSION_DIR`（未設定・空文字なら、呼び出し時の cwd の `.pi/settings.json` と `<エージェントディレクトリ>/settings.json` の `sessionDir` 設定を順に参照し、いずれも無ければ `<エージェントディレクトリ>/sessions`） |
-| Active 一覧 | list の `sessions` にある通常 Pi（`temporary` が省略されたセッション） |
-| Inactive 一覧 | list の `sessions` にある一時 Pi と、同じ ID の稼働行がない `normal` の保存済み会話 |
+| Active 一覧 | list の `sessions` にある通常 Pi（`temporary` が省略されたセッション）。`reloading` 中も Active に含める |
+| Inactive 一覧 | list の `sessions` にある一時 Pi（`reloading` 中も含む）と、同じ ID の稼働行がない `normal` の保存済み会話 |
 | All 一覧 | Active 一覧と Inactive 一覧の和集合。同じ ID は1行にまとめる |
-| 稼働 Pi の保持 | `sessions` の行を state/title が null でも残す。`empty`（会話ファイル未作成分）は一覧に表示せず、生存判定と保存履歴の更新に使う |
+| 稼働 Pi の保持 | `sessions` の行は `state` や `title` が `null` でも残す。`empty` は `reloading` 中も一覧の稼働行にはせず、生存判定と保存履歴の更新に使う |
 | セッション ID・cwd・file | 稼働行は list の id・workspace.cwd・file を使う。保存履歴だけの行は history の id・ヘッダーの cwd・file を使う |
 | 開始日時・更新日時 | 下記「開始日時・更新日時」の規則に従う |
 
@@ -253,19 +264,22 @@ Webview 全体を document の標準スクロールで移動する。スクロ�
 
 公開遅延標識の判定は、Inactive・フェーズ情報なしの行でもフェーズの表示から独立に行う。フェーズの表示と公開遅延標識は同時に成立する。公開遅延ドットの見た目は `DESIGN.md` に従う。
 
-リロード待ちの表示は、[`pi-mux list --active --json`](../../../.local/cli.exact/pi-mux/SPEC.md#稼働一覧) の応答で、セッション ID が一致する `sessions` の要素の `reloadStatus` に従う。端末と VS Code のどちらからリロードした場合も、同じ応答で判定する。
+リロード状態の表示は、セッション ID が一致する list の `sessions` 要素の `reloadStatus` に従う。端末と VS Code のどちらからリロードした場合も、同じ応答で判定する。
 
-| 条件 | 表示 |
-| --- | --- |
-| 正常応答で `reloadStatus` が `waiting-reload` | 左端の状態アイコンにリロードマークを添え、行のヒントに `Reload pending` を追加する |
-| 正常応答で該当のセッションに有効な `reloadStatus` がない | リロードマークと `Reload pending` を表示しない |
-| 一覧の取得に失敗 | 最後の正常な一覧とリロード待ちの表示を保つ |
+| 条件 | 左端の状態アイコン | ヒントの追加行 |
+| --- | --- | --- |
+| 正常応答で `reloadStatus` が `waiting-reload` | スロット右上に静止したリロードマーク | `Reload pending` |
+| 正常応答で `reloadStatus` が `reloading` | スロットに spinner | `Reloading` |
+| 正常応答で該当のセッションに有効な `reloadStatus` がない | 追加なし | なし |
+| 一覧の取得に失敗 | 最後の正常な一覧のリロード状態の表示を保持 | 最後の正常な一覧のリロード状態のヒントを保持 |
 
-リロードマークは Inactive・フェーズ情報なしの行でも表示条件を満たせば表示し、実行フェーズのアイコンや公開遅延ドットと同時に表示できる。見た目は `DESIGN.md` に従う。行のヒントは行ボタンのアクセシブルな説明を兼ねる。ヒントの行順は、表示名、セッション ID、フェーズ、`State update delayed`、`Reload pending`、`Unread` とし、該当する行だけを表示する。
+リロード状態のアイコンとヒントは、Inactive やフェーズ情報なしの行にも表示する。リロードマークは実行フェーズのアイコンや公開遅延ドットと同時に表示できる。`reloading` 中は実行フェーズのアイコンとヒントを表示せず、未読にしない。spinner は `prefers-reduced-motion: reduce` で静止表示する。見た目は `DESIGN.md` に従う。
+
+行のヒントは行ボタンのアクセシブルな説明を兼ねる。ヒントの行順は、表示名、セッション ID、フェーズ、`State update delayed`、リロード状態（`Reload pending` または `Reloading`）、`Unread` とし、該当する行だけを表示する。
 
 拡張機能の起動時に list の取得を開始し、終了まで定期取得を続ける。次の定期取得は、直前の取得が成功または失敗してから、一覧が表示中なら約250ミリ秒後、未表示または非表示なら約1秒後に開始する。次の定期取得を待っている間に一覧が非表示になった場合も、非表示中の間隔に切り替える。
 
-一覧を再表示・再生成したら、直ちに最新の list を取得する。すでに取得中なら、その取得の完了直後に開始する。同時に list 取得を重ねず、古い応答で新しい状態を上書きしない。表示中は稼働 Pi の集合・workspace・title・実行フェーズ・リロード待ちを更新する。非表示中は UI 配信を停止する。保存済み会話の取得は「保存履歴の更新」に従う。
+一覧を再表示・再生成したら、直ちに最新の list を取得する。すでに取得中なら、その取得の完了直後に開始する。同時に list 取得を重ねず、古い応答で新しい状態を上書きしない。表示中は稼働 Pi の集合・workspace・title・実行フェーズ・リロード状態を更新する。非表示中は UI 配信を停止する。保存済み会話の取得は「保存履歴の更新」に従う。
 
 Active で `waiting-user` のセッションについて、稼働一覧の `lastRun` と agent-kit で最後に正常に開いた時刻を照合する。時刻はセッション ID ごとに VS Code の拡張ストレージに保存し、Webview の再生成や VS Code の再起動後も使う。
 
@@ -299,7 +313,7 @@ Active で `waiting-user` のセッションについて、稼働一覧の `last
 
 ### 単一行更新の性能
 
-Webview に一覧を描画済みで、グループ・行の集合と順序、表示モード、開閉状態、表示に使うローカル日付が直前と同じとき、1セッションの表示名・更新日時・実行フェーズ・未読・リロード待ちだけが変わる一覧データの受信には、次の件数予算を適用する。一覧のほかの値は直前と同じとする。
+Webview に一覧を描画済みで、グループ・行の集合と順序、表示モード、開閉状態、表示に使うローカル日付が直前と同じとき、1セッションの表示名・更新日時・実行フェーズ・未読・リロード状態だけが変わる一覧データの受信には、次の件数予算を適用する。一覧のほかの値は直前と同じとする。
 
 | 変更対象行の状態 | 受信1回当たりの変更対象行の再生成 | 受信1回当たりの未変更行の再生成 |
 | --- | --- | --- |
@@ -438,7 +452,7 @@ close は保存済み会話・workspace 登録を保持する。同居する別 
 
 | 項目 | 表示条件 | 操作 |
 | --- | --- | --- |
-| `Reload Pi Session` | 稼働中の Pi がある行。一時 Pi も含む | その行の ID を指定して `pi-mux reload <session-id>` を呼ぶ。入力待ちになるまで待つ間も一覧を操作でき、選択や Terminal の表示先は切り替えない。CLI が失敗したとき、または指定 ID の置き換え完了を返さなかったときは対象と理由を通知する |
+| `Reload Pi Session` | 稼働中の Pi があり、`reloading` でない行。一時 Pi も含む。開いているメニューでは、最新の正常応答で行が `reloading` になった時点でこの項目を選択不可にする | その行の ID を指定して `pi-mux reload <session-id>` を呼ぶ。入力待ちになるまで待つ間も一覧を操作でき、選択や Terminal の表示先は切り替えない。CLI が失敗したとき、または指定 ID の置き換え完了を返さなかったときは対象と理由を通知する |
 | `Deactivate` | Active の行 | 行内の `Deactivate` と同じ操作 |
 | `Activate` | Inactive の行 | 行内の `Activate` と同じ操作 |
 | `Copy Session ID` | すべての行 | その行の ID だけをクリップボードへコピーする。失敗時は理由を通知する |

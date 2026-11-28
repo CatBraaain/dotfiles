@@ -333,6 +333,10 @@ it.skipIf(!tmux || !node)(
       assert.deepEqual(log(sibling), [other]);
       assert.equal(observeWindowsIdentity(siblingProcess, inspectWindowsProcess), "present");
       assert.equal(completed, false);
+      assert.equal(
+        (await activeSessions()).find(({ id }) => id === target)?.reloadStatus,
+        "reloading",
+      );
       writeFileSync(join(root, target + ".publish"), "");
       const result = await reload;
       assert.equal(result.code, 0, JSON.stringify(result));

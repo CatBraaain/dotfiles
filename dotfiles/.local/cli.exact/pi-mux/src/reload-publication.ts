@@ -1,12 +1,18 @@
 import type { ReleaseLock } from "./locks";
 import { matchesLaunch } from "./pane-inventory";
-import type { ReloadWaiting, ReloadWaitingTarget } from "./reload-waiting";
+import {
+  replacingTarget,
+  type ReloadWaiting,
+  type ReloadWaitingIdentity,
+  waitingTarget,
+} from "./reload-waiting";
 import type { Pane } from "./session-model";
 
 export type ReloadPublication = {
   pane: Pane;
   launchToken: string;
   preserveWarm: boolean;
+  temporary: boolean;
   deadlineMs: number;
 };
 
@@ -24,9 +30,12 @@ export function publishWaitingTargets(
     waiting,
     inFlight,
   }: { waiting: ReloadWaiting; inFlight: ReadonlyMap<string, ReloadPublication> },
-  queued: readonly ReloadWaitingTarget[] = [],
+  queued: readonly ReloadWaitingIdentity[] = [],
 ): void {
-  waiting.replace([...queued, ...[...inFlight.values()].map(({ pane }) => pane)]);
+  waiting.replace([
+    ...queued.map(waitingTarget),
+    ...[...inFlight.values()].map(({ pane, temporary }) => replacingTarget(pane, temporary)),
+  ]);
 }
 
 export function reportReloadFailure(

@@ -1,6 +1,6 @@
 # pi-mux の仕様
 
-`pi-mux` は、固定した会話IDの pi を専用tmux内で起動・再接続し、workspace登録と復元対象の会話集合を保存・復元するCLIである。利用者と、実装・保守・評価を行う開発者に向け、起動後に観測できる振る舞いを定める。本書を最上位の正本とする。
+`pi-mux` は、固定した会話IDの pi を専用tmux内で起動・再接続し、workspace登録と復元対象の会話集合を保存・復元するCLIである。利用者と、実装・保守・評価を行う開発者に向け、観測できる振る舞いと本文で指定する実現方法を定める。それ以外の実現方法は実装に委ねる。本書を最上位の正本とする。
 
 会話は pi の会話IDで識別する。pi実体は、動作中の piプロセスとその実行PTYを指す。空新規は、動作中で、最初の user または assistantメッセージが保存されておらず、会話ファイルの実体がない新規会話を指す。
 
@@ -432,7 +432,7 @@ Windows では、Git for Windows の Bash で使う `/c/path` などのドライ
 | オプション | 対象と出力 |
 | --- | --- |
 | 指定なし | [統合一覧](#統合一覧)：稼働中のpiと通常側の保存会話を1つの一覧にする |
-| `--active` | [稼働一覧](#稼働一覧)：履歴の列挙を行わない |
+| `--active` | [稼働一覧](#稼働一覧)：保存会話を一覧の掲載対象として列挙しない |
 | `--all` | [保存済み一覧](#保存済み一覧)を出力する。専用tmuxを参照しない。任意で `--cwd <absolute-cwd>` を指定できる |
 | `--displayed` | [表示中の会話一覧](#表示中の会話一覧)。任意で `--client-pid <pid>` を指定できる |
 
@@ -466,13 +466,17 @@ JSONは `[{cwd,sessions:[{id,file,active,saved,state,title,publishPending,lastRu
 
 登録済みcwdと専用tmuxの稼働piを統合する。表は `WORKSPACE`・`SESSION ID`・`STATE`・`TITLE` の順で、稼働piごとに1行を表示する。workspaceはJSONと同じ順で、各workspaceでは `sessions`、`empty` の順に表示する。`empty` の行は状態を `unsaved` とし、稼働piがないworkspaceは表に行を作らない。
 
-JSONでは `[{"cwd":"/path/to/workspace","sessions":[{"id":"session-id","file":"/path/to/session.jsonl","state":null,"title":null,"publishPending":null}],"empty":[{"id":"empty-session-id","file":"/path/to/session.jsonl"}]}]` 形式のJSON配列と末尾改行を返す。workspaceの `cwd` は絶対パス、`sessions` は会話ファイルが存在する稼働piだけの配列であり、該当がなければ空配列になる。復元候補を稼働piとして代用しない。PID・tmux targetは内部検証に使う。
+JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?,reloadStatus?}],empty:[{id,file,temporary?,reloadStatus?}]}]` 形式の配列と末尾改行を返す。workspaceの `cwd` は絶対パスで、`sessions` と `empty` は該当する会話がなければ空配列になる。復元候補を稼働piとして代用しない。PID・tmux targetは内部検証に使う。
 
-各sessionは次の項目を持つ。一時再開中だけ `temporary: true` を追加する。通常状態では `temporary` 属性を省略する。一時再開中も `sessions` に掲載し、`id`・`file`・`state`・`title`・`publishPending` の意味は維持する。
+稼働piは、metadataの `file` が存在すれば `sessions` に、未作成なら `empty` に掲載する。`empty` の要素は `state`・`title`・`publishPending`・`lastRun` を持たない。どちらの配列でも一時再開中だけ `temporary: true` を追加する。
 
-空新規（会話ファイルが未作成の稼働pi）は `sessions` に入れず、workspaceオブジェクトの `empty` 配列に置く。存在判定はmetadataの `file` パスに対する存在チェックによる。`empty` の各要素は `id` と `file` を持ち、`state`・`title`・`publishPending` は持たない。`temporary` の付与は `sessions` と同じで、一時再開中だけ `temporary: true` を追加する。`empty` も該当がなければ空配列になる。
+`list --active --json` は [reload の待機状態](#reload-の待機状態)を `reloadStatus` で示す。`waiting-reload` は掲載対象の稼働piに付ける。`reloading` は、登録済みcwdに属し、対象paneが終了済みでなく現在の専用serverに存在する間、metadataの公開有無にかかわらず付ける。このモードの `reloading` だけが、metadata未公開のpaneを掲載できる例外である。対象paneが終了済みになったか消失した会話は、`reloading` として掲載しない。どちらの状態でもない要素では `reloadStatus` を省略する。`reloading` の掲載と `state`・`title`・`publishPending` の値は `list --active --json` にだけ適用し、ほかのモードでは metadata未公開の間は稼働piとして掲載せず、公開後は通常の稼働piとして掲載する。
 
-`list --active --json` は、[reload の待機状態](#reload-の待機状態)に該当する稼働piの要素に `"reloadStatus": "waiting-reload"` を追加する。`sessions` と `empty` に同じ条件を適用する。それ以外の要素では `reloadStatus` を省略する。掲載対象と `state`・`publishPending` の値は変えない。
+`reloading` の会話は、現在の専用serverで実行中の `reload` が書いた待機レコードのsessionとpaneの照合で特定する。sessionは、Linuxではtmux session ID、Windowsではsession IDと `name` を照合する。対象paneの起動記録 `@pi-mux-launch` との照合は、起動記録が現在のプロセスを指す間の補助とする。Linuxで起動記録が置き換え前のpiプロセスを指す間も、レコードとの照合で掲載を続ける。起動記録が現在のプロセスを指し、その会話IDがレコードと一致しない場合は掲載しない。`id`・`cwd`・`temporary`・`file` には、レコードに保持した置き換え直前の対象paneの値を使う。この照合に必要な追加のtmux照会は、reload待機レコードがある場合だけ行う。
+
+`reloading` の `file` は、metadataの `file`（未作成の保存予定先を含む絶対パス）をレコードから使う。`sessions` と `empty` の区分は、その `file` が `list` の実行時点に実在するかで判定する。置き換え後に会話ファイルが作られた場合も同じで、実在すれば `sessions` に、実在しなければ `empty` に掲載する。`sessions` に掲載する要素の `state` は `null`、`title` は会話ファイルから解決した値（解決できなければ `null`）、`publishPending` は `null` とし、`lastRun` は省略する。
+
+対象paneのmetadataが公開済みでも、`reloading` の間はその会話を1要素として掲載し、通常の稼働piとして重ねて掲載しない。`reloading` の終了後は、稼働piの掲載条件を満たす場合だけ通常の規則で掲載する。
 
 | 項目 | 型 | 値 |
 | --- | --- | --- |
@@ -484,7 +488,7 @@ JSONでは `[{"cwd":"/path/to/workspace","sessions":[{"id":"session-id","file":"
 
 `lastRun` は同じpane optionの会話 ID と version が一致し、`atMs` が正の安全な整数、`aborted` が真偽値のときだけ返す。保存会話を読んで補完しない。欠落や不正値は他の項目に影響しない。
 
-stateとtitleは、同じpane option `@pi_session_state` のJSONから取得する。titleは公開値を優先し、公開値がなければ会話ファイルから解決したタイトル（保存済みセッション名、なければ後述の最初の user メッセージ）を使う。公開形式と更新契約は「state」の「pane optionの公開契約」に従う。接続・セッションのアクティブ化・保存会話の再読み込みを行わず、タイトル公開後の `list` に反映する。
+`reloading` 以外のstateとtitleは、同じpane option `@pi_session_state` のJSONから取得する。titleは公開値を優先し、公開値がなければ会話ファイルから解決したタイトル（保存済みセッション名、なければ後述の最初の user メッセージ）を使う。公開形式と更新契約は「state」の「pane optionの公開契約」に従う。接続・セッションのアクティブ化・保存会話の再読み込みを行わず、タイトル公開後の `list` に反映する。
 
 | 条件 | `state` | `title` |
 | --- | --- | --- |
@@ -493,18 +497,18 @@ stateとtitleは、同じpane option `@pi_session_state` のJSONから取得す�
 
 共通のversion・会話ID検証後はstateとtitleを独立して検証する。titleを持たない旧形式やtitleの型が不正な値でも、有効なstateは保持する。stateが不正でも有効なtitleは保持する。いずれの値が `null` でも、pi自体は一覧に残す。
 
-`publishPending` は、pane option `@pi_session_state_pending` のJSONから取得する。optionが未公開、不正JSON、`version` が1でない、`sessionId` が一覧の会話IDと一致しない、または `attemptAt` が正の整数でない場合は `null` とし、それ以外は `{"attemptAt":<attemptAt>}` を返す。公開形式と除去の契約は「state」の「pane optionの公開契約」に従う。`publishPending` は追加フィールドであり、既存項目の型・値・検証を変えない。`@pi_session_state_pending` が未公開のpaneでは `publishPending` は `null` になり、この項目を解釈しない一覧の読み手は、既存項目だけを同じ契約で扱える。
+`reloading` 以外の`publishPending` は、pane option `@pi_session_state_pending` のJSONから取得する。optionが未公開、不正JSON、`version` が1でない、`sessionId` が一覧の会話IDと一致しない、または `attemptAt` が正の整数でない場合は `null` とし、それ以外は `{"attemptAt":<attemptAt>}` を返す。公開形式と除去の契約は「state」の「pane optionの公開契約」に従う。`publishPending` は追加フィールドであり、既存項目の型・値・検証を変えない。`@pi_session_state_pending` が未公開のpaneでは `publishPending` は `null` になり、この項目を解釈しない一覧の読み手は、既存項目だけを同じ契約で扱える。
 
 会話ファイルから解決したタイトルは、会話ファイル内で最後の `session_info` エントリの `name` とし、セッション名が利用できない場合は最初の user メッセージとする。セッション名は、ファイル末尾から逆順に走査して最初に見つけた `session_info` エントリを使う。`name` が空白のみを含む文字列・空文字列・`undefined` のエントリはセッション名の明示的なクリアとして扱い、さらに前のエントリへは辿らない。これはpi本体がセッション名の共有値として返す規則と同じである。セッション名が利用できない場合、titleは最初の user メッセージへフォールバックする。ファイル先頭から順に走査し、`type` が `message` で `message.role` が `user`、テキスト部分が空でない最初のエントリを使う。`content` が文字列ならそのまま使い、配列なら `type` が `text` のブロックの `text` を単一のスペースで結合する。pi本体のセッション一覧が最初のメッセージとして扱う規則と同じである。フォールバックのタイトルは、改行を含む連続する空白を単一のスペースへ置き換え、前後の空白も取り除いた上で、最初の80 code pointsへ切り詰める。サロゲートペアは1 code pointとして数え、省略記号は付けない。会話ファイルが未作成・読み取れない場合や、セッション名も最初の user メッセージも解決できない場合は、titleを `null` にする。
 
-metadataは会話ID・絶対パスのcwdとfileを検証する。paneを直接占有するpiは、公開したpi PIDとpane PIDの一致を検証する。シェル配下のpiは、公開したpane PIDの一致とpi PIDがその子孫であることを検証し、終了済みpiを一覧から除く。終了済みpaneとmetadata未公開のpaneは含めない。不正metadataはエラーとする。startupを持たないmetadataと、startupが `accepted` または `ready` のmetadataを受け付ける。一覧への掲載は復元成功を示さず、復元では `ready` を必須とする。
+通常の掲載にはmetadataが必要であり、会話IDと絶対パスのcwd・fileを検証する。paneを直接占有するpiは、公開したpi PIDとpane PIDの一致を検証する。シェル配下のpiは、公開したpane PIDの一致とpi PIDがその子孫であることを検証し、終了済みpiを一覧から除く。終了済みpaneは含めない。不正metadataはエラーとする。startupを持たないmetadataと、startupが `accepted` または `ready` のmetadataを受け付ける。一覧への掲載は復元成功を示さず、復元では `ready` を必須とする。
 
 | 状態 | 結果 |
 | --- | --- |
-| 専用serverが未起動、または稼働piがない | 表は見出しだけを表示する。JSONは登録済みworkspaceを空の `sessions`・`empty` とともに返し、登録もなければ `[]` を返す。どちらも終了コード0とする |
+| 専用serverが未起動、または掲載対象の会話がない | 表は見出しだけを表示する。JSONは登録済みworkspaceを空の `sessions`・`empty` とともに返し、登録もなければ `[]` を返す。どちらも終了コード0とする |
 | tmuxからの取得に失敗 | 理由をstderrへ表示し、非0で終了する |
 
-`list` の既定モードと `--active` は未登録の稼働cwdがある場合だけworkspace登録を書き込む。workspace登録と「再取得とキャッシュ」で定めるタイトルキャッシュ以外のディレクトリ作成・JSON書込みを行わない。server起動・復元は行わない。登録の追加時は既存の復元候補とserver世代を保持する。
+`list` の既定モードと `--active` は、metadataで稼働を確認した未登録cwdがある場合だけworkspace登録を書き込む。workspace登録と「再取得とキャッシュ」で定めるタイトルキャッシュ以外のディレクトリ作成・JSON書込みを行わない。server起動・復元は行わない。登録の追加時は既存の復元候補とserver世代を保持する。
 
 #### 表示中の会話一覧
 
@@ -683,7 +687,7 @@ CLIは対象の状態を繰り返し確認し、置き換えの条件を満た�
 
 1. 「snapshotと復元」に従い、現在の通常管理会話・保持中の復元候補・workspace登録を保存する。置き換える会話は、通常管理会話と同じ条件で復元候補に保存する。一時再開と未保存の空新規の復元範囲も同節に従う。
 2. 保存完了を確認した後、新しいpiの起動トークンを発行し、呼び出し環境を準備する。新しいpiの呼び出し環境は現在の呼び出し元に揃え、過去の呼び出しにだけ存在した環境変数を持ち越さない。起動側へ渡す環境変数は、OS共通のJSON形式で所有者だけが読める一時ファイルに書く。
-3. 対象paneのpiプロセスを同じpaneで新しいpiプロセスへ置き換える。起動側は渡された参照を使い、両OSで同じ読み取り処理により一時ファイルを一度だけ読み取って削除する。新しいpiは、同じ会話ID・cwd・tmux session・paneで入力待ちとして起動し、初期入力・LLM再送信・tool再実行・自動続行は行わない。一時再開中のpiは一時再開の状態を、空のwarm会話は `new` の再利用対象であることを維持する。sessionに接続中のtmuxクライアントは切断しない。piの子孫プロセスは、piの終了に伴って終了するものとして扱い、置き換えの確認はpiだけを対象とする。paneの起動記録を新しいプロセスで書き直す。置き換えから新しいpiのmetadata公開までは、対象paneのmetadataは未公開になり、「list」の実体一覧から一時的に除かれる。
+3. [reload の待機状態](#reload-の待機状態)に従って対象を `reloading` として記録し、対象paneのpiプロセスを同じpaneで新しいpiプロセスへ置き換える。起動側は渡された参照を使い、両OSで同じ読み取り処理により一時ファイルを一度だけ読み取って削除する。新しいpiは、同じ会話ID・cwd・tmux session・paneで入力待ちとして起動し、初期入力・LLM再送信・tool再実行・自動続行は行わない。一時再開中のpiは一時再開の状態を、空のwarm会話は `new` の再利用対象であることを維持する。sessionに接続中のtmuxクライアントは切断しない。piの子孫プロセスは、piの終了に伴って終了するものとして扱い、置き換えの確認はpiだけを対象とする。paneの起動記録を新しいプロセスで書き直す。置き換えから新しいpiのmetadata公開までは、対象paneのmetadataは未公開になる。
 4. sessionが対象だけに属すると確認できた場合に限り、sessionの環境変数も更新する。それ以外ではsessionの環境変数を変えず、新しいpiにだけ更新後の環境を渡す。Windows 以外では、置き換えとsessionの環境変数の更新のコマンド列はtmuxのコマンド引数ではなく標準入力に与える。
 
 新しいpiのmetadata公開は会話ごとに上記の排他の外で確認する。先に置き換えたpiが公開待ちでも、条件を満たす別の会話の置き換えに進む。各会話の成功は公開確認後に報告する。後続の対象確認や保存に失敗した場合も、専用serverが同一で公開確認を続けられる限り、開始した置き換えの結果を確認してから終了する。公開確認が終わるまでは、別の `reload` も同じ会話を置き換えない。`reload` の開始時に公開されていたpiが、その `reload` の開始後に別の pi に入れ替わっていた場合、その `reload` はその会話を置き換えず、置き換え済みとして `reloaded <会話ID>` を出力する。
@@ -710,9 +714,16 @@ Windows で Pi とは別の pane プロセスや検証済みの起動ラッパ�
 
 #### reload の待機状態
 
-現在の専用serverで、実行中の `reload` が対象と判定した会話のうち、置き換えの順番・条件または新しいpiの公開確認を待つ会話を `waiting-reload` とする。会話IDを指定した操作ではその会話だけを対象とする。全体リロードでは、実行中に追加で対象となった会話にも同じ条件を適用する。
+現在の専用serverで実行中の `reload` は、対象会話ごとに次の状態を持つ。会話IDを指定した操作ではその会話だけを対象とする。全体リロードでは、実行中に追加で対象となった会話にも同じ規則を適用する。
 
-対象会話の成功・失敗が確定したとき、または対象から外れたときに、その操作の待機状態を解除する。操作が中断・異常終了した場合や専用serverが置き換わった場合も、その操作の待機状態を解除する。複数の操作が重なった場合は、同じ会話を待つ操作が1件以上ある間だけ待機状態を保つ。
+| 状態 | 期間 |
+| --- | --- |
+| `waiting-reload` | 対象になってから、`reloading` として記録するまで |
+| `reloading` | 復元記録の保存完了後、対象paneのプロセスを置き換える直前に待機レコードへ記録してから、`reload` が新しいpiのmetadata公開を確認するまで |
+
+プロセスを置き換える前に、待機レコードにその会話が置き換え中であること、書いた `reload` を識別する情報、対象会話・session・paneを識別する情報、および直前に確認した対象paneの `cwd`・`temporary`・`file` を保存する。直前の再確認で置き換えず待機に戻る場合は `waiting-reload` に戻す。`list` は、書き手がいないレコードを無効として扱う。
+
+対象会話の成功・失敗が確定したとき、または対象から外れたときに、その操作の状態を解除する。操作が中断・異常終了した場合や専用serverが置き換わった場合も、その操作の状態を解除する。複数の操作が重なった場合は、有効な状態が1件以上ある間だけ表示し、同じ会話の `reloading` を `waiting-reload` より優先する。
 
 ### stop
 
@@ -811,6 +822,7 @@ Windows では、tmuxの代わりに PATH上の `tmux` コマンドとして psm
 | メッセージ・閲覧通知 | 対象会話を所有する psmux プロセスに送信操作を送り、そのプロセスと pane の一致を条件に、書き込みと値の読み戻しを同じサーバー側のコマンド列で行う。消費の確認は書き込んだプロセスと pane を対象とする。閲覧通知が時間内に消費されない場合は、同じプロセスと pane の一致を確認できた場合に限り、option の削除を試みる。 |
 | `reload`・通常の `restart` | psmux 3.4.0 では、1セッションに1 pane・1 pi が対応する構成で置き換え・復元を行う。pi-mux 経由の起動・停止・置き換えを同じ排他で扱い、専用管理先と対象を照合して操作の直前に有効な `waiting-user` を再確認する。確認と操作は不可分ではないため、同じ pi の実行フェーズがその間に変わる競合を許容する。psmux の直接操作による同時の分割、pi 起動、同じ pane でのプロセス置き換えは、この排他と競合防御の対象外とする。 |
 | 起動中piの特定 | 起動中の管理piを `/proc` の環境変数とcwdで照会しない。paneの `@pi-mux-launch` の会話ID・PID・トークンの形式の一致だけで特定する |
+| `list --active --json` の置き換え対象 | 置き換え中に起動記録が一時的にない間も、対象session・paneを照合した待機レコードで会話を特定し、掲載を続ける |
 | クライアント特定 | `--client-pid` は、接続中の `psmux` クライアント自身の PID、またはそのクライアントを直接起動した稼働中の `pi-mux` の PID と照合する。親 PID が再利用されている場合は一致とみなさない。一致候補の件数は `switch`・`list --displayed` の規定に従う。親子関係を照合できず別の一致を排除できない場合は、確認済みの一致が1件でもエラーにする |
 | 実行ファイル | npm でグローバルにインストールした `@earendil-works/pi-coding-agent` の CLI を `node.exe` で直接実行する。パッケージは npm のグローバルインストール先から解決する。`pi` コマンドの有無は問わない。`pi-mux.exe` は Windows 上で `bun build --compile` して用意し、クロスコンパイルは行わない |
 | 作業ディレクトリ | pi は対象の作業ディレクトリで起動する。対象が UNC パス（WSL の共有パスを含む）の場合、pi の作業ディレクトリも UNC パスとする。対象ディレクトリで起動できない場合はエラーにする |

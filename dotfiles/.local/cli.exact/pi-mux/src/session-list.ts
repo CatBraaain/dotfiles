@@ -11,16 +11,26 @@ import {
   type SessionState,
 } from "./pane-state";
 import { platform } from "./platform";
-import { readReloadWaiting, waitingKey } from "./reload-waiting";
+import {
+  readReloadWaiting,
+  readReloadWaitingRevision,
+  type ReplacingTarget,
+  waitingKey,
+} from "./reload-waiting";
 import { readSnapshot, registerWorkspaces } from "./restore-state";
-import type { Pane } from "./session-model";
-import { tmux, tmuxQueries } from "./mux";
+import { isRecord, type Pane } from "./session-model";
+import { serverIsAbsent, tmux, tmuxQueries } from "./mux";
 
 const STATE_OPTION = "@pi_session_state";
 const PUBLISH_PENDING_OPTION = "@pi_session_state_pending";
 const PANE_OPTIONS_COMPLETE = "pi-mux-pane-options-complete";
+const MAX_ACTIVE_LIST_ATTEMPTS = 3;
+export const REPLACING_PANES_FORMAT =
+  "#{session_id}\t#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{@pi-mux-launch}";
 
-type ReloadStatus = { reloadStatus?: "waiting-reload" };
+type ReloadStatus = { reloadStatus?: "waiting-reload" | "reloading" };
+
+type PaneIdentity = { session?: string; name?: string; pane?: string };
 
 export type ListedSession = ReloadStatus & {
   id: string;
@@ -41,6 +51,22 @@ export async function listWorkspaces(
   summaries: HistorySummaryCache,
   reload: "include-reload" | "omit-reload" = "omit-reload",
 ): Promise<ListedWorkspace[]> {
+  if (reload === "omit-reload") return await listWorkspacesOnce(config, summaries, reload);
+  for (let attempt = 0; attempt < MAX_ACTIVE_LIST_ATTEMPTS; attempt++) {
+    const revision = readReloadWaitingRevision(config);
+    const workspaces = await listWorkspacesOnce(config, summaries, reload);
+    if (revision === readReloadWaitingRevision(config)) return workspaces;
+  }
+  throw new Error(
+    `Cannot list active sessions: reload waiting records changed during all ${MAX_ACTIVE_LIST_ATTEMPTS} attempts`,
+  );
+}
+
+async function listWorkspacesOnce(
+  config: TmuxConfig,
+  summaries: HistorySummaryCache,
+  reload: "include-reload" | "omit-reload",
+): Promise<ListedWorkspace[]> {
   const panes = await livePanes(config, "list");
   const current = readSnapshot(config);
   if (panes.some(({ cwd }) => !current?.cwds.includes(cwd))) {
@@ -59,8 +85,13 @@ async function collectWorkspaceList(
   reload: "include-reload" | "omit-reload",
   registration: "read" | "register" = "read",
 ): Promise<ListedWorkspace[]> {
-  const saved = panes.filter((pane) => existsSync(pane.file));
-  const unsaved = panes.filter((pane) => !existsSync(pane.file));
+  const reloadWaiting = reload === "include-reload" ? await readReloadWaiting(config) : undefined;
+  const replacing = await liveReplacingTargets(config, reloadWaiting?.reloading ?? []);
+  const published = panes.filter(
+    (pane) => !replacing.some((target) => isSamePane(target, pane) && target.id === pane.id),
+  );
+  const saved = published.filter((pane) => existsSync(pane.file));
+  const unsaved = published.filter((pane) => !existsSync(pane.file));
   const savedQueryCount = platform.windows ? 2 : 3;
   const savedQueries = saved.flatMap(({ name, pane, session }) => [
     ...paneOptionQueries(name, pane),
@@ -71,10 +102,8 @@ async function collectWorkspaceList(
     ...unsaved.map(({ session }) => temporarySessionQuery(session)),
   ];
   const results = await listTmuxQueries(config, commands);
-  const reloadWaiting =
-    reload === "include-reload" && panes.length ? await readReloadWaiting(config) : undefined;
   function statusFor(pane: Pane): ReloadStatus {
-    return reloadWaiting?.has(waitingKey(pane)) ? { reloadStatus: "waiting-reload" } : {};
+    return reloadWaiting?.waiting.has(waitingKey(pane)) ? { reloadStatus: "waiting-reload" } : {};
   }
   const sessions = saved.map((pane, index) => {
     const { id, cwd, file, session } = pane;
@@ -134,7 +163,92 @@ async function collectWorkspaceList(
   );
   for (const { cwd, session } of sessions) workspaces.get(cwd)?.sessions.push(session);
   for (const { cwd, session } of empty) workspaces.get(cwd)?.empty.push(session);
+  for (const target of replacing) appendReloadingRow(target, workspaces, summaries);
   return [...workspaces.values()];
+}
+
+async function liveReplacingTargets(
+  config: TmuxConfig,
+  targets: readonly ReplacingTarget[],
+): Promise<ReplacingTarget[]> {
+  if (!targets.length) return [];
+  const result = await tmux(config, ["list-panes", "-a", "-F", REPLACING_PANES_FORMAT], true);
+  if (isEmptyPaneInventory(config, result)) return [];
+  if (result.exitCode !== 0)
+    throw new Error(`Cannot inspect replacing panes: ${result.stderr.trim()}`);
+  const rows = result.stdout
+    .trimEnd()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => line.split("\t"));
+  return targets.filter((target) => rows.some((row) => isLiveReplacingPane(target, row)));
+}
+
+function isEmptyPaneInventory(
+  config: TmuxConfig,
+  result: Awaited<ReturnType<typeof tmux>>,
+): boolean {
+  return (
+    result.exitCode !== 0 &&
+    (serverIsAbsent(config, result.stderr) ||
+      /^(no sessions|no current target)$/.test(result.stderr.trim()))
+  );
+}
+
+function isLiveReplacingPane(target: ReplacingTarget, row: string[]): boolean {
+  const [session, name, pane, pid, dead, launch] = row;
+  if (dead !== "0" || !isSamePane(target, { session, name, pane })) return false;
+  const currentLaunchId = launchRecordIdFor(launch, Number(pid));
+  return currentLaunchId === undefined || currentLaunchId === target.id;
+}
+
+function launchRecordIdFor(launch: string | undefined, panePid: number): string | undefined {
+  if (!launch) return;
+  let record: unknown;
+  try {
+    record = JSON.parse(launch);
+  } catch {
+    return;
+  }
+  return isRecord(record) && record.pid === panePid && typeof record.id === "string"
+    ? record.id
+    : undefined;
+}
+
+function isSamePane(left: PaneIdentity, right: PaneIdentity): boolean {
+  return (
+    left.session === right.session &&
+    left.pane === right.pane &&
+    (!platform.windows || left.name === right.name)
+  );
+}
+
+function appendReloadingRow(
+  target: ReplacingTarget,
+  workspaces: ReadonlyMap<string, ListedWorkspace>,
+  summaries: HistorySummaryCache,
+): void {
+  const workspace = workspaces.get(target.cwd);
+  if (!workspace) return;
+  const temporary = target.temporary ? { temporary: true as const } : {};
+  if (!existsSync(target.file)) {
+    workspace.empty.push({
+      id: target.id,
+      file: target.file,
+      ...temporary,
+      reloadStatus: "reloading",
+    });
+    return;
+  }
+  workspace.sessions.push({
+    id: target.id,
+    file: target.file,
+    state: null,
+    title: summaries.resolve(target.file).title,
+    publishPending: null,
+    ...temporary,
+    reloadStatus: "reloading",
+  });
 }
 
 function paneOptionQueries(name: string, pane: string): string[][] {

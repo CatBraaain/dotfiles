@@ -178,7 +178,23 @@ describe("PiMux", () => {
     },
   );
 
-  it.each([{}, { reloadStatus: null }, { reloadStatus: "reloading" }, { reloadStatus: true }])(
+  it.each(["waiting-reload", "reloading"])("accepts the reload status %s", async (reloadStatus) => {
+    const sessions = [{ ...liveSession, reloadStatus }];
+    const mux = new PiMux(
+      vi.fn().mockResolvedValue(JSON.stringify([{ cwd: "/project", sessions, empty: [] }])),
+    );
+    const [workspace] = await mux.list();
+    expect(workspace.sessions).toEqual(sessions);
+  });
+  it("accepts a reload status on an unsaved session", async () => {
+    const empty = [{ id: "unsaved", file: "/saved/unsaved.jsonl", reloadStatus: "reloading" }];
+    const mux = new PiMux(
+      vi.fn().mockResolvedValue(JSON.stringify([{ cwd: "/project", sessions: [], empty }])),
+    );
+    const [workspace] = await mux.list();
+    expect(workspace.empty).toMatchObject([{ id: "unsaved", file: "/saved/unsaved.jsonl" }]);
+  });
+  it.each([{}, { reloadStatus: null }, { reloadStatus: "reloaded" }, { reloadStatus: true }])(
     "accepts the active list but ignores an unrecognized or absent reload status: %j",
     async (attributes) => {
       const pending = { ...liveSession, reloadStatus: "waiting-reload" };

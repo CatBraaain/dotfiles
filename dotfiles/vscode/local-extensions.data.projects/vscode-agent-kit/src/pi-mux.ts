@@ -33,9 +33,11 @@ export interface PiMuxSession {
   /** Last state publication attempt that pi-mux has not applied yet; null when none. */
   publishPending?: PiMuxPublishPending | null;
   lastRun?: PiMuxLastRun;
-  reloadStatus?: "waiting-reload";
+  reloadStatus?: PiMuxReloadStatus;
   temporary?: true;
 }
+
+export type PiMuxReloadStatus = "waiting-reload" | "reloading";
 
 export interface PiMuxLastRun {
   atMs: number;
@@ -147,7 +149,7 @@ export class PiMux {
       sessions: workspace.sessions.map(({ lastRun, reloadStatus, ...session }) => ({
         ...session,
         ...(isPiMuxLastRun(lastRun) ? { lastRun } : {}),
-        ...(reloadStatus === "waiting-reload" ? { reloadStatus } : {}),
+        ...(isPiMuxReloadStatus(reloadStatus) ? { reloadStatus } : {}),
       })),
     }));
   }
@@ -303,6 +305,10 @@ function isPiMuxLastRun(value: unknown): value is PiMuxLastRun {
 
 function isPiMuxPublishPending(value: unknown): value is PiMuxPublishPending | null {
   return value === null || (isRecord(value) && isEpochMs(value.attemptAt));
+}
+
+function isPiMuxReloadStatus(value: unknown): value is PiMuxReloadStatus {
+  return value === "waiting-reload" || value === "reloading";
 }
 
 function isPiMuxEmptySession(session: unknown): session is PiMuxEmptySession {

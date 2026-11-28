@@ -23,6 +23,7 @@ export interface WebviewSession {
   /** True while a state publication is known to be incomplete for the session. */
   publishDelayed?: boolean;
   reloadPending?: boolean;
+  reloading?: boolean;
 }
 
 export interface WebviewSessionGroup {

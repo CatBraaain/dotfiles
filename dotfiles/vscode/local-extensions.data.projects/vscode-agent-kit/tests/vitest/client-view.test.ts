@@ -602,6 +602,41 @@ describe("sessionListView", () => {
     );
   });
 
+  it.each([false, true])(
+    "shows the reloading spinner and hint without the phase or unread (inactive: %s)",
+    (isInactive) => {
+      const session = {
+        ...(isInactive ? atlasInactive : atlasActive),
+        state: "waiting-user" as const,
+        hasUnread: true,
+        reloading: true,
+      };
+      const elements = elementsIn(viewFor("all", [{ ...groups[0], sessions: [session] }]));
+      const slot = byClass(elements, "session-status")[0];
+      expect(slot.attrs).toMatchObject({ "data-reloading": "true", "data-unread": "false" });
+      expect(slot.attrs).not.toHaveProperty("data-state");
+      expect(slot.children).toEqual([
+        expect.objectContaining({
+          tag: "svg",
+          attrs: expect.objectContaining({ focusable: "false" }),
+        }),
+      ]);
+      expect(byClass(elements, "session-reload-mark")).toHaveLength(0);
+      expect(byClass(elements, "session-button")[0].attrs?.title).toBe(
+        `${session.displayName}\n${session.sessionId}\nReloading`,
+      );
+    },
+  );
+  it("places Reloading after the delay hint and keeps the delay dot beside the spinner", () => {
+    const session = { ...atlasActive, publishDelayed: true, reloading: true };
+    const elements = elementsIn(viewFor("all", [{ ...groups[0], sessions: [session] }]));
+    const slot = byClass(elements, "session-status")[0];
+    expect(slot.children).toHaveLength(2);
+    expect(byClass(elements, "session-delay-dot")).toHaveLength(1);
+    expect(byClass(elements, "session-button")[0].attrs?.title).toBe(
+      `${session.displayName}\n${session.sessionId}\nState update delayed\nReloading`,
+    );
+  });
   it("omits the publish-delay mark for rows without a fresh delay", () => {
     const elements = elementsIn(
       viewFor("all", [

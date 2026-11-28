@@ -45,6 +45,7 @@ export interface ClientSession {
   /** True while a state publication is known to be incomplete for the session. */
   publishDelayed?: boolean;
   reloadPending?: boolean;
+  reloading?: boolean;
 }
 
 export interface ClientSessionGroup {
@@ -255,15 +256,16 @@ function sessionDescriptor(
   ]
     .filter((className) => className !== "")
     .join(" ");
+  const showsPhase = !session.isInactive && !session.reloading;
+  const showsUnread = showsPhase && session.hasUnread === true;
   const title = [
     session.displayName,
     session.sessionId,
-    phaseLabel(session.isInactive ? undefined : session.state),
+    phaseLabel(showsPhase ? session.state : undefined),
     session.publishDelayed ? PUBLISH_DELAYED_HINT : undefined,
     session.reloadPending ? "Reload pending" : undefined,
-    session.state === "waiting-user" && session.hasUnread && !session.isInactive
-      ? "Unread"
-      : undefined,
+    session.reloading ? RELOADING_HINT : undefined,
+    showsUnread && session.state === "waiting-user" ? "Unread" : undefined,
   ]
     .filter((line) => line !== undefined)
     .join("\n");
@@ -286,9 +288,12 @@ function sessionDescriptor(
             attrs: {
               class: "session-status",
               "data-inactive": String(session.isInactive),
-              "data-unread": String(session.hasUnread === true && !session.isInactive),
-              ...(session.state === undefined ? {} : { "data-state": session.state }),
+              "data-unread": String(showsUnread),
+              ...(session.state === undefined || session.reloading
+                ? {}
+                : { "data-state": session.state }),
               ...(session.publishDelayed ? { "data-delayed": "true" } : {}),
+              ...(session.reloading ? { "data-reloading": "true" } : {}),
               "aria-hidden": "true",
             },
             children: [
@@ -313,6 +318,7 @@ function sessionDescriptor(
 }
 
 function sessionStatusIcons(session: ClientSession): ElementDescriptor[] {
+  if (session.reloading) return [spinnerIcon()];
   if (session.isInactive) return [];
   if (session.state === "running") {
     return [spinnerIcon()];
@@ -348,6 +354,8 @@ function phaseLabel(state: SessionPhase | undefined): string | undefined {
 
 /** Tooltip line for a session whose state publication is incomplete. */
 const PUBLISH_DELAYED_HINT = "State update delayed";
+
+const RELOADING_HINT = "Reloading";
 
 /** Warning dot in the status slot marking a session whose state publication is incomplete. */
 function publishDelayDot(): ElementDescriptor {
@@ -471,7 +479,7 @@ interface DescriptorActions {
   onModeToggle(cwd: string): void;
   onNewSessionClick(cwd: string): void;
   onWorkspaceMenuOpen(menu: WorkspaceMenuState): void;
-  onSessionMenuOpen(menu: SessionMenuState): void;
+  onSessionMenuOpen(menu: SessionMenuRequest): void;
   onSessionClick(sessionId: string): void;
   onDeactivateClick(sessionId: string): void;
   onActivateClick(sessionId: string): void;
@@ -646,10 +654,14 @@ interface WorkspaceMenuState extends MenuPosition {
   cwd: string;
 }
 
-interface SessionMenuState extends MenuPosition {
+interface SessionMenuRequest extends MenuPosition {
   kind: "session";
   sessionId: string;
   anchor: HTMLElement;
+}
+
+interface SessionMenuState extends SessionMenuRequest {
+  reloadOfferedAtOpen: boolean;
 }
 
 type ContextMenuState = WorkspaceMenuState | SessionMenuState;
@@ -1133,7 +1145,15 @@ function SessionsApp({
         bridge.postMessage({ type: "newSession", cwd, requestId });
       },
       onWorkspaceMenuOpen: setContextMenu,
-      onSessionMenuOpen: setContextMenu,
+      onSessionMenuOpen: (menu) =>
+        setContextMenu({
+          ...menu,
+          reloadOfferedAtOpen:
+            store
+              .getSnapshot()
+              .state.groups.flatMap((group) => group.sessions)
+              .find((session) => session.sessionId === menu.sessionId)?.reloading !== true,
+        }),
       onSessionClick: (sessionId) => bridge.postMessage({ type: "openSession", sessionId }),
       onDeactivateClick: (sessionId) => {
         const requestId = store.startDeactivation(sessionId);
@@ -1163,10 +1183,12 @@ function SessionsApp({
       },
     );
   } else if (menuSession !== undefined) {
-    const { sessionId, isInactive, isLive } = menuSession;
-    if (isLive) {
+    const { sessionId, isInactive, isLive, reloading } = menuSession;
+    const reloadOfferedAtOpen = contextMenu?.kind === "session" && contextMenu.reloadOfferedAtOpen;
+    if (isLive && reloadOfferedAtOpen) {
       menuItems.push({
         label: "Reload Pi Session",
+        isDisabled: reloading === true,
         run: () => bridge.postMessage({ type: "reloadSession", sessionId }),
       });
     }

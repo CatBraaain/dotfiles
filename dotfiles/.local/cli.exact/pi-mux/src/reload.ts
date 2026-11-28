@@ -31,7 +31,7 @@ import {
   publishWaitingTargets,
   reportReloadFailure,
 } from "./reload-publication";
-import { ReloadWaiting, type ReloadWaitingTarget } from "./reload-waiting";
+import { ReloadWaiting, type ReloadWaitingIdentity, replacingTarget } from "./reload-waiting";
 import {
   bootstrapServer,
   RELOAD_MANAGED_FLAG,
@@ -169,7 +169,7 @@ async function scanReloadTargets(
   initial: ReloadInventory,
   progress: ReloadState,
   onlyId?: string,
-): Promise<{ ready: ReloadTarget[]; queued: ReloadWaitingTarget[] } | undefined> {
+): Promise<{ ready: ReloadTarget[]; queued: ReloadWaitingIdentity[] } | undefined> {
   const { reloaded, failed, inFlight, confirmed } = progress;
   const isPending = (id: string) =>
     (!onlyId || id === onlyId) && !reloaded.has(id) && !failed.has(id) && !inFlight.has(id);
@@ -230,7 +230,7 @@ async function scanReloadTargets(
     }
     remaining.push(pane);
   }
-  const queued: ReloadWaitingTarget[] = [
+  const queued: ReloadWaitingIdentity[] = [
     ...panes.filter(({ id }) => isPending(id)),
     ...[...starting].flatMap(([id, sessions]) =>
       isPending(id) ? sessions.map((session) => ({ id, session })) : [],
@@ -505,6 +505,7 @@ async function respawnReloadTarget(
       return;
     }
     mayHaveRespawned = true;
+    progress.waiting.markReloading(replacingTarget(pane, temporary));
     const respawned = await tmux(
       config,
       ["source-file", "-"],
@@ -534,8 +535,17 @@ async function respawnReloadTarget(
       reportReloadFailure(progress, pane.id, `tmux if-shell failed: ${respawned.stderr.trim()}`);
       return;
     }
-    if (!mayHaveRespawned) return;
-    return { pane, launchToken, preserveWarm, deadlineMs: Date.now() + STARTUP_TIMEOUT_MS };
+    if (!mayHaveRespawned) {
+      progress.waiting.markWaiting(pane);
+      return;
+    }
+    return {
+      pane,
+      launchToken,
+      preserveWarm,
+      temporary,
+      deadlineMs: Date.now() + STARTUP_TIMEOUT_MS,
+    };
   } finally {
     if (!mayHaveRespawned) files.cancel(launchToken);
   }

@@ -5638,6 +5638,60 @@ describe("session status indicators", () => {
     },
   );
 
+  it.each([false, true])(
+    "updates reloading through the list poll without reload pending or a phase and keeps it on failure (inactive: %s)",
+    async (isInactive) => {
+      const fixture = await deactivateFixture();
+      if (isInactive) fixture.temporary.add(activeSessionId);
+      const { mocks, provider, webview } = fixture;
+      const readList = mocks.list.getMockImplementation()!;
+      let isReloading = false;
+      mocks.list.mockImplementation(async () =>
+        (await readList()).map((workspace) => ({
+          ...workspace,
+          sessions: workspace.sessions.map((session) =>
+            isReloading && session.id === activeSessionId
+              ? { ...session, state: null, reloadStatus: "reloading" }
+              : session,
+          ),
+          empty: [
+            ...workspace.empty,
+            {
+              id: unknownSessionId,
+              file: join(root, "not-yet-saved.jsonl"),
+              reloadStatus: "reloading",
+            },
+          ],
+        })),
+      );
+      await tick(provider);
+      expect(row(webview)).not.toHaveProperty("reloading");
+      isReloading = true;
+      await tick(provider);
+      expect(row(webview)).toMatchObject({
+        isInactive,
+        isLive: true,
+        reloading: true,
+        state: undefined,
+        hasUnread: false,
+        publishDelayed: false,
+      });
+      expect(row(webview)).not.toHaveProperty("reloadPending");
+      expect(row(webview, inactiveSessionId)).not.toHaveProperty("reloading");
+      expect(
+        sentState(webview).groups.flatMap((group) =>
+          group.sessions.map(({ sessionId }) => sessionId),
+        ),
+      ).not.toContain(unknownSessionId);
+      mocks.list.mockRejectedValueOnce(new Error("list unavailable"));
+      await tick(provider);
+      expect(webview.postMessage).toHaveBeenLastCalledWith({ type: "sessionsError" });
+      expect(row(webview).reloading).toBe(true);
+      isReloading = false;
+      await tick(provider);
+      expect(row(webview)).not.toHaveProperty("reloading");
+    },
+  );
   it("re-evaluates a stale attempt without any list change", async () => {
     const fixture = await deactivateFixture();
     const attemptAt = Date.now() - 500;

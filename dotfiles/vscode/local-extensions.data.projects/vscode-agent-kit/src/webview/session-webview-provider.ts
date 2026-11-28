@@ -23,6 +23,7 @@ import { cwdGroupKey } from "../grouping";
 import {
   flattenPiMuxSessions,
   type PiMuxHistoryEntry,
+  type PiMuxReloadStatus,
   type PiMuxViewTarget,
   type PiMuxWorkspace,
 } from "../pi-mux";
@@ -594,9 +595,8 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       liveIds: new Set(live.map(({ id }) => id)),
       phases: phasesFromWorkspaces(workspaces),
       ...indicators,
-      reloadPendingIds: new Set(
-        live.filter(({ reloadStatus }) => reloadStatus === "waiting-reload").map(({ id }) => id),
-      ),
+      reloadPendingIds: reloadStatusIds(live, "waiting-reload"),
+      reloadingIds: reloadStatusIds(live, "reloading"),
     });
   }
 
@@ -1155,6 +1155,15 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
 
 function sessionOpenKey(sessionId: string): string {
   return `sessionLastOpenedAtMs:${sessionId}`;
+}
+
+function reloadStatusIds(
+  live: ReturnType<typeof flattenPiMuxSessions>,
+  reloadStatus: PiMuxReloadStatus,
+): Set<string> {
+  return new Set(
+    live.filter((session) => session.reloadStatus === reloadStatus).map(({ id }) => id),
+  );
 }
 
 function phasesFromWorkspaces(workspaces: readonly PiMuxWorkspace[]): Map<string, SessionPhase> {

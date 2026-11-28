@@ -72,6 +72,19 @@ describe("sessionViewGroups", () => {
     );
   });
 
+  it("marks reloading sessions independently of the inactive state and phase", () => {
+    const groups = sessionViewGroups(
+      sessions,
+      view({ inactiveIds: new Set(["older"]), reloadingIds: new Set(["older", "active"]) }),
+    );
+    expect(
+      groups.flatMap((group) => group.sessions).map((row) => [row.sessionId, row.reloading]),
+    ).toEqual([
+      ["active", true],
+      ["older", true],
+      ["newest", undefined],
+    ]);
+  });
   it("merges sessionless groups into the label ordering", () => {
     const groups = sessionViewGroups(
       sessions,

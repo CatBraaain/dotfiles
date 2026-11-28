@@ -202,6 +202,106 @@ describe("session list loading in the mounted client", () => {
     ]);
   });
 
+  it("spins the reloading spinner in the description color and keeps it static under reduced motion", async () => {
+    await page.addStyleTag({
+      content:
+        ":root { --vscode-descriptionForeground: rgb(1, 2, 3); --vscode-testing-iconPassed: rgb(4, 5, 6); }",
+    });
+    const [current, inactive] = state.groups[0].sessions;
+    await receive({
+      type: "sessions",
+      state: {
+        ...state,
+        groups: [
+          {
+            ...state.groups[0],
+            sessions: [{ ...current, state: "running", reloading: true }, inactive],
+          },
+        ],
+      },
+    });
+    await expectLoaded();
+    const slot = page.locator(`[data-row-session="${sessionId}"] .session-status`);
+    expect(await slot.getAttribute("data-reloading")).toBe("true");
+    expect(await slot.getAttribute("data-state")).toBeNull();
+    const spinner = slot.locator("svg");
+    expect(await spinner.locator("path").getAttribute("d")).toBe("M21 12a9 9 0 1 1-6.219-8.56");
+    const animation = await spinner.evaluate((svg) => {
+      const style = getComputedStyle(svg);
+      return {
+        name: style.animationName,
+        duration: style.animationDuration,
+        timing: style.animationTimingFunction,
+        color: style.color,
+      };
+    });
+    expect(animation).toEqual({
+      name: "session-spin",
+      duration: "1s",
+      timing: "linear",
+      color: "rgb(1, 2, 3)",
+    });
+
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    expect(await spinner.evaluate((svg) => getComputedStyle(svg).animationName)).toBe("none");
+  });
+
+  it("offers Reload Pi Session only while the row is not reloading", async () => {
+    const [current, inactive] = state.groups[0].sessions;
+    const live = { ...current, isLive: true };
+    const stateWith = (session: typeof live): WebviewState => ({
+      ...state,
+      groups: [{ ...state.groups[0], sessions: [session, inactive] }],
+    });
+    await receive({ type: "sessions", state: stateWith(live) });
+    await expectLoaded();
+    const menu = page.getByRole("menu", { name: "Session actions" });
+    const items = menu.getByRole("menuitem");
+    await page.locator(`[data-row-session="${sessionId}"]`).click({ button: "right" });
+    await expect
+      .poll(() => items.allTextContents())
+      .toEqual(["Reload Pi Session", "Deactivate", "Copy Session ID"]);
+    await receive({ type: "sessions", state: stateWith({ ...live, reloading: true }) });
+    const reload = menu.getByRole("menuitem", { name: "Reload Pi Session" });
+    await expect.poll(() => reload.isEnabled()).toBe(false);
+    await reload.press("Enter");
+    expect(await menu.isVisible()).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect.poll(() => menu.isVisible()).toBe(false);
+    await page.locator(`[data-row-session="${sessionId}"]`).click({ button: "right" });
+    await expect.poll(() => items.allTextContents()).toEqual(["Deactivate", "Copy Session ID"]);
+
+    const requests = await page.evaluate(() =>
+      (Reflect.get(window, "__requests") as { type: string }[]).map(({ type }) => type),
+    );
+    expect(requests).not.toContain("reloadSession");
+  });
+
+  it("keeps keyboard focus on Reload Pi Session when the open menu's row becomes reloading", async () => {
+    const [current, inactive] = state.groups[0].sessions;
+    const live = { ...current, isLive: true };
+    const stateWith = (session: typeof live): WebviewState => ({
+      ...state,
+      groups: [{ ...state.groups[0], sessions: [session, inactive] }],
+    });
+    await receive({ type: "sessions", state: stateWith(live) });
+    await expectLoaded();
+    const menu = page.getByRole("menu", { name: "Session actions" });
+    await page.locator(`[data-session="${sessionId}"]`).press("Shift+F10");
+    await expect.poll(() => page.locator(":focus").textContent()).toBe("Reload Pi Session");
+    await receive({ type: "sessions", state: stateWith({ ...live, reloading: true }) });
+    const reload = menu.getByRole("menuitem", { name: "Reload Pi Session" });
+    await expect.poll(() => reload.isEnabled()).toBe(false);
+    expect(await page.locator(":focus").textContent()).toBe("Reload Pi Session");
+    await page.keyboard.press("Enter");
+    expect(await menu.isVisible()).toBe(true);
+
+    const requests = await page.evaluate(() =>
+      (Reflect.get(window, "__requests") as { type: string }[]).map(({ type }) => type),
+    );
+    expect(requests).not.toContain("reloadSession");
+  });
+
   it("supports keyboard navigation and keeps the session menu usable in a short viewport", async () => {
     await page.setViewportSize({ width: 320, height: 95 });
     await receive({
