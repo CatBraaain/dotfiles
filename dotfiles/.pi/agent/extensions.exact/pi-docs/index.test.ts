@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, it } from "bun:test";
+import { afterEach, beforeEach, describe, it, spyOn } from "bun:test";
 import {
   createExtensionRuntime,
   ExtensionRunner,
@@ -30,8 +31,9 @@ beforeEach(async () => {
   originalEnvironment = Object.fromEntries(
     environmentNames.map((name) => [name, process.env[name]]),
   );
-  await mkdir("/tmp/work/dotfiles", { recursive: true });
-  fixtureRoot = await mkdtemp("/tmp/work/dotfiles/pi-docs-tests-");
+  const fixtureParent = join(tmpdir(), "work", "dotfiles");
+  await mkdir(fixtureParent, { recursive: true });
+  fixtureRoot = await mkdtemp(join(fixtureParent, "pi-docs-tests-"));
   process.env.PI_CODING_AGENT_DIR = join(fixtureRoot, "agent");
   process.env.PI_PACKAGE_DIR = join(fixtureRoot, "installed pi $&");
   assert.equal(getAgentDir(), join(fixtureRoot, "agent"));
@@ -142,6 +144,37 @@ describe("dynamic pi-docs skill", () => {
     assert.ok(content.includes(`\`${getExamplesPath()}/extensions/\``));
   });
 
+  it("reuses identical cached content without rewriting it on discovery", async () => {
+    const { runner, errors } = createRunner();
+    const initial = await runner.emitResourcesDiscover(fixtureRoot, "startup");
+    const skillPath = initial.skillPaths[0]!.path;
+    const content = await readFile(skillPath, "utf8");
+    const markerTime = new Date("2000-01-01T00:00:00Z");
+    await utimes(skillPath, markerTime, markerTime);
+    const cachedMtime = (await stat(skillPath)).mtimeMs;
+
+    for (const reason of ["startup", "reload"] as const) {
+      const discovered = await runner.emitResourcesDiscover(fixtureRoot, reason);
+      assert.deepEqual(errors, []);
+      assert.deepEqual(discovered.skillPaths, initial.skillPaths);
+      assert.equal((await stat(skillPath)).mtimeMs, cachedMtime);
+      assert.equal(await readFile(skillPath, "utf8"), content);
+    }
+  });
+
+  it("regenerates cached content that does not match its hash", async () => {
+    const { runner, errors } = createRunner();
+    const initial = await runner.emitResourcesDiscover(fixtureRoot, "startup");
+    const skillPath = initial.skillPaths[0]!.path;
+    const content = await readFile(skillPath);
+    await writeFile(skillPath, Buffer.alloc(content.length));
+
+    const discovered = await runner.emitResourcesDiscover(fixtureRoot, "reload");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(discovered.skillPaths, initial.skillPaths);
+    assert.deepEqual(await readFile(skillPath), content);
+  });
+
   it("retains earlier content when reload changes the host package path", async () => {
     const { runner, errors } = createRunner();
     const initial = await runner.emitResourcesDiscover(fixtureRoot, "startup");
@@ -173,6 +206,26 @@ describe("dynamic pi-docs skill", () => {
     assert.equal(dirname(skillPaths[0]!), join(getAgentDir(), "cache", "pi-docs", contentHash));
     assert.ok(content.includes(`\`${getReadmePath()}\``));
     assert.deepEqual(await readdir(dirname(skillPaths[0]!)), ["SKILL.md"]);
+  });
+
+  it("uses matching content from another writer when publication fails", async () => {
+    const fs = await import("node:fs/promises");
+    const rename = spyOn(fs, "rename").mockImplementationOnce(async (temporaryPath, skillPath) => {
+      await fs.copyFile(temporaryPath, skillPath);
+      throw Object.assign(new Error("Destination is open"), { code: "EPERM" });
+    });
+    try {
+      const { runner, errors } = createRunner();
+      const result = await runner.emitResourcesDiscover(fixtureRoot, "startup");
+      assert.equal(rename.mock.calls.length, 1);
+      assert.deepEqual(errors, []);
+      assert.equal(result.skillPaths.length, 1);
+      const skillPath = result.skillPaths[0]!.path;
+      assert.ok((await readFile(skillPath, "utf8")).includes(`\`${getReadmePath()}\``));
+      assert.deepEqual(await readdir(dirname(skillPath)), ["SKILL.md"]);
+    } finally {
+      rename.mockRestore();
+    }
   });
 
   it("reports filesystem failures without registering a skill", async () => {
