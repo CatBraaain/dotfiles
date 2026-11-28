@@ -354,6 +354,7 @@ async function runtimeHarness(withAgents = false, unavailableModels: string[] = 
                   config: {
                     default: "main",
                     defaultMode: "standard",
+                    fallbackModel: { provider: "handoff-test", model: "low-model" },
                     modes: {
                       standard: {
                         middle: [{ provider: "handoff-test", model: "fake-model" }],

@@ -1183,6 +1183,7 @@ describe("real SDK title command dispatch", () => {
               config: {
                 default: "main",
                 defaultMode: "standard",
+                fallbackModel: { provider: "fallback-test", model: "unavailable" },
                 modes: {
                   standard: {
                     middle: [{ provider: "title-test", model: "parent" }],

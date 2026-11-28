@@ -106,6 +106,7 @@ export interface AgentConfig {
   default: Agent;
   settings?: Record<string, readonly SettingsRule[]>;
   defaultMode: string;
+  fallbackModel: Pick<ModelCandidate, "provider" | "model">;
   providerConcurrencyLimits?: ProviderConcurrencyLimits;
   modes: Record<string, Record<string, readonly ModelCandidate[]>>;
   agents: Record<Agent, AgentDefinition>;
@@ -216,6 +217,14 @@ function parseProviderSettings(
   };
 }
 
+function parseModelReference(value: string): AgentConfig["fallbackModel"] | undefined {
+  const separator = value.indexOf("/");
+  if (separator === -1) return;
+  const provider = value.slice(0, separator);
+  const model = value.slice(separator + 1);
+  if (provider.trim() && model.trim()) return { provider, model };
+}
+
 function parseCandidates(raw: unknown, className: string): ModelCandidate[] | string {
   if (!Array.isArray(raw)) return `class ${className} must be an array of candidates`;
   const candidates: ModelCandidate[] = [];
@@ -265,6 +274,10 @@ export function parseAgentConfig(source: string): ConfigLoadResult {
       return { error: "default and agents are required" };
     }
     if (!isNonEmptyString(document.defaultMode)) return { error: "defaultMode is required" };
+    const fallbackModel =
+      typeof document.fallbackModel === "string" && parseModelReference(document.fallbackModel);
+    if (!fallbackModel)
+      return { error: "fallbackModel is required and must be <provider>/<model>" };
     if (!isRecord(document.modes)) return { error: "modes are required" };
     if (!Object.hasOwn(document.modes, document.defaultMode)) {
       return { error: `default mode ${document.defaultMode} is not defined` };
@@ -365,6 +378,7 @@ export function parseAgentConfig(source: string): ConfigLoadResult {
         default: document.default,
         ...providerSettings,
         defaultMode: document.defaultMode,
+        fallbackModel,
         modes,
         agents,
       },
@@ -1355,7 +1369,9 @@ export default function agentsExtension(
 
   // ── model routing state ─────────────────────────────────────────────
   let manual = false; // user picked a model manually -> suspend auto-routing
-  let pendingAgentMessageRouting: Promise<string | null> | undefined;
+  let pendingAgentMessageRouting: Promise<ConversationModelResult> | undefined;
+  let requestHasImages = false;
+  let manualSelectionVersion = 0;
   let selectionSource: SelectionSource = "auto";
   let pendingModelSwitch: { targetKey: string; manualOverride?: Model<Api> } | undefined;
   let cooldowns = new Map<string, number>(); // modelKey -> expiry epoch ms
@@ -1465,6 +1481,7 @@ export default function agentsExtension(
     notifySwitch?: boolean;
     isCurrent?: () => boolean;
     tryNextOnError?: boolean;
+    onApplyError?: (error: unknown) => void;
   }
 
   async function applyModels(
@@ -1472,7 +1489,7 @@ export default function agentsExtension(
     ctx: ExtensionContext,
     options: ModelApplyOptions,
   ): Promise<string | null> {
-    const { signal, notifySwitch = true, isCurrent, tryNextOnError } = options;
+    const { signal, notifySwitch = true, isCurrent, tryNextOnError, onApplyError } = options;
     for (const model of models) {
       if (signal?.aborted || isCurrent?.() === false) return null;
       if (ctx.model && ctx.model.provider === model.provider && ctx.model.id === model.id) {
@@ -1483,6 +1500,7 @@ export default function agentsExtension(
         applied = await switchTo(model, ctx);
       } catch (error) {
         if (!tryNextOnError) throw error;
+        onApplyError?.(error);
         if (ctx.hasUI) ctx.ui.notify(`Could not apply model ${modelKey(model)}.`, "warning");
         continue;
       }
@@ -1496,15 +1514,17 @@ export default function agentsExtension(
     return null;
   }
 
+  interface ClassModelOptions extends ModelApplyOptions {
+    mode?: string;
+    className?: string;
+    freeSlotFirst?: boolean;
+    preferredModelKey?: string;
+  }
+
   async function applyClassModel(
     agent: Agent,
     ctx: ExtensionContext,
-    options: ModelApplyOptions & {
-      mode?: string;
-      className?: string;
-      freeSlotFirst?: boolean;
-      preferredModelKey?: string;
-    } = {},
+    options: ClassModelOptions = {},
   ): Promise<string | null> {
     const {
       mode,
@@ -1530,9 +1550,84 @@ export default function agentsExtension(
     return applyModels(models, ctx, applyOptions);
   }
 
-  function notifyNoModel(agent: Agent, ctx: ExtensionContext, level: "warning" | "error"): void {
-    const className = effectiveClass(agent) ?? "unknown";
-    const message = `no available model for agent ${agent}: class ${className}`;
+  type ConversationModelResult =
+    | { kind: "applied"; key: string }
+    | { kind: "unavailable"; reason: string }
+    | { kind: "interrupted" };
+
+  async function applyConversationModel(
+    ctx: ExtensionContext,
+    options: ClassModelOptions & {
+      requireImageFallback?: boolean;
+      propagateApplyError?: boolean;
+    } = {},
+  ): Promise<ConversationModelResult> {
+    const { requireImageFallback, propagateApplyError, ...applyOptions } = options;
+    let firstApplyFailure: { error: unknown } | undefined;
+    function unavailable(reason: string): ConversationModelResult {
+      if (propagateApplyError && firstApplyFailure) throw firstApplyFailure.error;
+      return { kind: "unavailable", reason };
+    }
+    const selectionVersion = manualSelectionVersion;
+    const isCurrent = () =>
+      !applyOptions.signal?.aborted &&
+      manualSelectionVersion === selectionVersion &&
+      applyOptions.isCurrent?.() !== false;
+    const normal = await applyClassModel(currentAgent, ctx, {
+      ...applyOptions,
+      isCurrent,
+      tryNextOnError: true,
+      onApplyError: (error) => {
+        firstApplyFailure ??= { error };
+      },
+    });
+    if (!isCurrent()) return { kind: "interrupted" };
+    if (normal) return { kind: "applied", key: normal };
+
+    const configured = config.fallbackModel;
+    const reference = modelKey({ provider: configured.provider, id: configured.model });
+    const [resolved] = resolveCandidates([configured], listChatModelIds(ctx));
+    const model = resolved && ctx.modelRegistry.find(resolved.provider, resolved.model);
+    if (!model) {
+      return unavailable(`final fallback ${reference} is not registered`);
+    }
+    const key = modelKey(model);
+    if (
+      (requireImageFallback || (options.className ?? effectiveClass(currentAgent)) === "vision") &&
+      !modelSupportsImages(model)
+    ) {
+      return unavailable(`final fallback ${key} does not support images`);
+    }
+
+    const previousKey = ctx.model && modelKey(ctx.model);
+    let applied: boolean | null;
+    try {
+      if (key === previousKey) {
+        const available = await ctx.modelRegistry.getAvailableOfType("chat", model.provider, {
+          signal: options.signal,
+        });
+        applied = available.some(({ id }) => id === model.id);
+      } else {
+        applied = await switchTo(model, ctx);
+      }
+    } catch {
+      applied = false;
+    }
+    if (applied === null || !isCurrent()) return { kind: "interrupted" };
+    if (!applied) {
+      return unavailable(
+        `could not apply final fallback ${key} (check authentication and model configuration)`,
+      );
+    }
+    if (key !== previousKey && options.notifySwitch !== false && ctx.hasUI) {
+      ctx.ui.notify(`agent model → ${key}`, "info");
+    }
+    return { kind: "applied", key };
+  }
+
+  function notifyNoModel(ctx: ExtensionContext, level: "warning" | "error", reason: string): void {
+    const className = effectiveClass(currentAgent) ?? "unknown";
+    const message = `no available model for agent ${currentAgent}: class ${className}; ${reason}`;
     if (ctx.hasUI) ctx.ui.notify(message, level);
     else if (level === "error") {
       process.stderr.write(`${message}\n`);
@@ -1588,6 +1683,7 @@ export default function agentsExtension(
 
   pi.on("session_start", async (event, ctx) => {
     providerSlots.activate(ctx);
+    requestHasImages = false;
     if (event.reason === "reload") {
       // 設定を読み込み直す。手動選択状態・実効 class・cooldown は維持し、モデルは変更しない。
       const saved = takeSavedRoutingState();
@@ -1621,11 +1717,8 @@ export default function agentsExtension(
         : (takeSavedRoutingState()?.cooldowns ?? new Map());
     currentAgent = initialAgent(config, pi.getFlag("agent") as string | undefined);
     applyAgentTools(ctx, currentAgent);
-    const applied = await applyClassModel(currentAgent, ctx, {
-      signal: ctx.signal,
-      freeSlotFirst: true,
-    });
-    if (!applied) notifyNoModel(currentAgent, ctx, "warning");
+    const applied = await applyConversationModel(ctx, { signal: ctx.signal, freeSlotFirst: true });
+    if (applied.kind === "unavailable") notifyNoModel(ctx, "warning", applied.reason);
   });
 
   pi.on("session_shutdown", async () => {
@@ -1645,16 +1738,15 @@ export default function agentsExtension(
   function applyPromptModel(
     ctx: ExtensionContext,
     canSelect: () => boolean = () => true,
-  ): Promise<string | null> {
+  ): Promise<ConversationModelResult> {
     const isCurrent = () => !manual && canSelect();
     return enqueueRoutingChange(async () => {
-      if (!isCurrent()) return null;
-      return applyClassModel(currentAgent, ctx, {
+      if (!isCurrent()) return { kind: "interrupted" };
+      return applyConversationModel(ctx, {
         signal: ctx.signal,
         isCurrent,
         freeSlotFirst: true,
         preferredModelKey: recentSessionModelKey(ctx.sessionManager),
-        tryNextOnError: true,
       });
     });
   }
@@ -1664,10 +1756,11 @@ export default function agentsExtension(
     if (submission && (await submission) === "discard") return { action: "handled" };
     if (!manual && event.streamingBehavior === undefined && ctx.isIdle()) {
       const applied = await applyPromptModel(ctx, () => ctx.isIdle());
-      if (!applied && !manual && ctx.isIdle()) {
-        notifyNoModel(currentAgent, ctx, "error");
+      if (applied.kind === "unavailable" && !manual && ctx.isIdle()) {
+        notifyNoModel(ctx, "error", applied.reason);
         return { action: "handled" };
       }
+      if (ctx.signal?.aborted) return { action: "handled" };
     }
     if (event.images?.length) {
       if (pendingAgentMessageRouting) await pendingAgentMessageRouting;
@@ -1762,10 +1855,11 @@ export default function agentsExtension(
       pendingAgentMessageRouting = applyPromptModel(ctx).catch(() => {
         if (ctx.hasUI)
           ctx.ui.notify("Could not select a model for the incoming agent message.", "warning");
-        return null;
+        return { kind: "interrupted" };
       });
       try {
-        await pendingAgentMessageRouting;
+        const applied = await pendingAgentMessageRouting;
+        if (applied.kind === "unavailable") notifyNoModel(ctx, "warning", applied.reason);
       } finally {
         pendingAgentMessageRouting = undefined;
       }
@@ -1793,6 +1887,7 @@ export default function agentsExtension(
       (!event.model || pendingModelSwitch.targetKey === modelKey(event.model));
     if (!isManualSelect(event.source, isOwnSwitch)) return;
     if (pendingModelSwitch) pendingModelSwitch.manualOverride = event.model;
+    manualSelectionVersion += 1;
     manual = true;
     selectionSource = "manual";
     tuiHandle?.requestRender();
@@ -1812,7 +1907,7 @@ export default function agentsExtension(
     rateLimitedModelKey: string,
     cooldownMs: number,
     ctx: ExtensionContext,
-  ): Promise<boolean> {
+  ): Promise<ConversationModelResult> {
     recordCooldown(cooldowns, rateLimitedModelKey, cooldownMs, Date.now());
     const observation = { source: "assistant_error", rateLimitedModelKey };
     recordRateLimitEvent({
@@ -1822,12 +1917,20 @@ export default function agentsExtension(
       cooldownUntil: cooldowns.get(rateLimitedModelKey),
     });
 
-    let switchedTo: string | null;
     try {
-      switchedTo = await applyClassModel(currentAgent, ctx, {
+      const result = await applyConversationModel(ctx, {
         signal: ctx.signal,
         notifySwitch: false,
+        requireImageFallback: requestHasImages,
       });
+      const switchedTo = "key" in result ? result.key : null;
+      recordRateLimitEvent({
+        ...observation,
+        event: "fallback_finished",
+        switchedTo,
+        outcome: switchedTo ? "switched" : "unavailable",
+      });
+      return result;
     } catch (error) {
       recordRateLimitEvent({
         ...observation,
@@ -1837,34 +1940,6 @@ export default function agentsExtension(
       });
       throw error;
     }
-    recordRateLimitEvent({
-      ...observation,
-      event: "fallback_finished",
-      switchedTo,
-      outcome: switchedTo ? "switched" : "unavailable",
-    });
-    if (switchedTo) {
-      if (ctx.hasUI)
-        ctx.ui.notify(
-          `rate limited on ${rateLimitedModelKey}; switched to ${switchedTo}`,
-          "warning",
-        );
-      return true;
-    }
-    return false;
-  }
-
-  function notifyNoFallback(
-    rateLimitedModelKey: string,
-    errorMessage: string | undefined,
-    ctx: ExtensionContext,
-  ): void {
-    if (!ctx.hasUI) return;
-    const originalError = errorMessage ? `\n${errorMessage}` : "";
-    ctx.ui.notify(
-      `rate limited on ${rateLimitedModelKey}; no fallback available${originalError}\nResend your message to retry.`,
-      "error",
-    );
   }
 
   function makeFallbackAppliedMessage(
@@ -1905,8 +1980,21 @@ export default function agentsExtension(
     http429RetryAfterMs.set(modelKey(ctx.model), parseRetryAfter(event.headers["retry-after"]));
   });
 
+  function hasImageContent(message: object): boolean {
+    return (
+      "content" in message &&
+      Array.isArray(message.content) &&
+      message.content.some((item) => item?.type === "image")
+    );
+  }
+
+  pi.on("context", (event) => {
+    requestHasImages = event.messages.some(hasImageContent);
+  });
+
   pi.on("turn_end", async () => {
     http429RetryAfterMs.clear();
+    requestHasImages = false;
   });
 
   pi.on("message_end", async (event, ctx) => {
@@ -1934,9 +2022,20 @@ export default function agentsExtension(
     const cooldownMs = isZaiProvider(message.provider)
       ? DEFAULT_COOLDOWN_MS
       : (http429RetryAfterMs.get(messageModelKey) ?? DEFAULT_COOLDOWN_MS);
-    const fallbackSucceeded = await fallbackAfterQuotaExhaustion(messageModelKey, cooldownMs, ctx);
-    if (fallbackSucceeded) return { message: makeFallbackAppliedMessage(message, messageModelKey) };
-    notifyNoFallback(messageModelKey, message.errorMessage, ctx);
+    const result = await fallbackAfterQuotaExhaustion(messageModelKey, cooldownMs, ctx);
+    if (result.kind === "applied") {
+      if (ctx.hasUI) {
+        ctx.ui.notify(`rate limited on ${messageModelKey}; switched to ${result.key}`, "warning");
+      }
+      return { message: makeFallbackAppliedMessage(message, messageModelKey) };
+    }
+
+    if (result.kind === "unavailable" && ctx.hasUI) {
+      ctx.ui.notify(
+        `rate limited on ${messageModelKey}; no fallback available: ${result.reason}\n${message.errorMessage ?? ""}\nResend your message to retry.`,
+        "error",
+      );
+    }
   });
 
   // ── tool gating & agent commands ─────────────────────────────────────
@@ -1950,8 +2049,11 @@ export default function agentsExtension(
   // SPEC「モデルの適用タイミング」: 現在の実効 class の候補を適用し、全候補不成立なら
   // warning で通知してモデルを維持する。
   async function applyCurrentClass(ctx: ExtensionContext): Promise<void> {
-    const applied = await applyClassModel(currentAgent, ctx);
-    if (!applied) notifyNoModel(currentAgent, ctx, "warning");
+    const applied = await applyConversationModel(ctx, {
+      signal: ctx.signal,
+      propagateApplyError: true,
+    });
+    if (applied.kind === "unavailable") notifyNoModel(ctx, "warning", applied.reason);
   }
 
   async function handleClassChange(

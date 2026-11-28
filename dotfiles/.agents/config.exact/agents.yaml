@@ -1,5 +1,6 @@
 default: main
 defaultMode: standard
+fallbackModel: openai-codex/gpt-<LATEST>-luna
 
 settings:
   zai:

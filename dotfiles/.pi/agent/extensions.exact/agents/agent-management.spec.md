@@ -15,6 +15,7 @@ agent定義・設定検証・選択・状態表示と、実行できない場合
 ```yaml
 default: main
 defaultMode: standard
+fallbackModel: <provider>/<model>
 
 settings:
   zai:
@@ -88,6 +89,7 @@ agents:
 | `default` | 新規セッションと保存済みセッションで開始するagent |
 | `agents.<name>` | agent の定義 |
 | `defaultMode` | 初期mode の既定値。定義済みのmode名を指定する。配布設定は `standard` |
+| `fallbackModel` | 全mode・classで共通の[最終フォールバック](model-routing.spec.md#最終フォールバック)。必須。候補の `model` と同じ形式の文字列を1件指定する。配布値は `agents.yaml` が定め、暗黙の既定値はない |
 | `modes.<mode>.<class>` | modeごとの完全なclassテーブル。値はモデル候補の配列で、配列の先頭から fallback順序として評価する。mode名・class名はいずれも設定で定める文字列 |
 | 候補の `model` | 候補のモデル。`<provider>/<model>` 形式の文字列で、最初の `/` で provider と model に分割する（`commandcode/z-ai/glm-5.3-flash` なら provider が `commandcode`、model が `z-ai/glm-5.3-flash`）。model 部分には `<LATEST>` トークンを含められる（[モデル選択](model-routing.spec.md)） |
 | 候補の `weight` | usage スコアリング（[モデル選択](model-routing.spec.md)）での静的な重み。正の有限数。省略時は `1` |
@@ -122,6 +124,7 @@ agents:
 - `agents` の各定義がオブジェクトでない
 - agent の `class` がない、文字列でない
 - `defaultMode` がない・非空文字列でない、または `modes` に定義されていない
+- `fallbackModel` がない・文字列でない、または最初の `/` で分けた provider と model のどちらかが空か空白のみ。モデル登録と認証は使用時に確認する
 - `modes` がない・オブジェクトでない、各modeがオブジェクトでない
 - 各modeのclass名集合が `defaultMode` のclass名集合と異なる（欠落・余分なclassがある）
 - agent がmodeテーブルに定義されていないclass を参照している

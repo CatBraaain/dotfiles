@@ -60,6 +60,7 @@ it("records the template and agent switches as native system-message differences
               config: {
                 default: "main",
                 defaultMode: "standard",
+                fallbackModel: { provider: "fallback-test", model: "unavailable" },
                 modes: { standard: { middle: [{ provider: model.provider, model: model.id }] } },
                 agents: {
                   main: {

@@ -339,6 +339,7 @@ async function consumeParentResult(message: AssistantMessage): Promise<any> {
         config: {
           default: "parent",
           defaultMode: "standard",
+          fallbackModel: { provider: "fallback-test", model: "unavailable" },
           modes: { standard: { free: [] } },
           agents: {
             parent: { class: "free", tools: ["*"], subagents: ["child"], systemPrompt: [] },

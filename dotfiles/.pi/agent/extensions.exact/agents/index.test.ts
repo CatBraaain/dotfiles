@@ -102,9 +102,14 @@ function usageFixture(
   );
 }
 
+const unavailableFallbackModel = { provider: "fallback-test", model: "unavailable" };
+const unavailableFallbackReference = `${unavailableFallbackModel.provider}/${unavailableFallbackModel.model}`;
+const fallbackNotRegistered = `final fallback ${unavailableFallbackReference} is not registered`;
+
 const config: AgentConfig = {
   default: "manager",
   defaultMode: "standard",
+  fallbackModel: unavailableFallbackModel,
   modes: {
     standard: {
       middle: [
@@ -208,7 +213,10 @@ function succeedChild(child: FakeChild): void {
 interface CaptureOptions {
   flags?: Record<string, string | boolean | undefined>;
   inheritedMode?: string;
-  findModel?: (provider: string, id: string) => { provider: string; id: string } | undefined;
+  findModel?: (
+    provider: string,
+    id: string,
+  ) => { provider: string; id: string; input?: string[] } | undefined;
   models?: Array<{ provider: string; id: string }>;
   setModelSucceeds?: boolean | boolean[];
   beforeSetModel?: (model: { provider: string; id: string }) => Promise<void>;
@@ -409,7 +417,17 @@ function captureAgentsExtension(
       },
       hasConfiguredAuth: options.hasConfiguredAuth ?? (() => true),
       getApiKeyAndHeaders: options.resolveAuth ?? (async () => ({ ok: true as const })),
-      find: options.findModel ?? ((provider: string, id: string) => ({ provider, id })),
+      async getAvailableOfType(_type: string, provider: string) {
+        const current = context.model;
+        return current?.provider === provider && (options.hasConfiguredAuth?.(current) ?? true)
+          ? [current]
+          : [];
+      },
+      find(provider: string, id: string) {
+        if (provider === unavailableFallbackModel.provider && id === unavailableFallbackModel.model)
+          return undefined;
+        return options.findModel ? options.findModel(provider, id) : { provider, id };
+      },
       getModelsOfType: (_type: string, provider?: string) => {
         modelQueries.push(provider ?? "");
         return (options.models ?? []).filter((model) => model.provider === provider);
@@ -637,11 +655,12 @@ describe("best-effort rate-limit observations", () => {
     { kind: "zai_concurrency", records: 1 },
     { kind: "unknown", records: 1 },
     { kind: "unavailable", records: 3 },
-    { kind: "switch_throws", records: 3 },
-    { kind: "aborted", records: 3 },
+    { kind: "registry_throws", records: 3 },
+    { kind: "aborted_before_switch", records: 3 },
+    { kind: "aborted_during_switch", records: 3 },
   ] as const;
   type Scenario = (typeof scenarios)[number]["kind"];
-  const switchFailure = new Error("original switch failure");
+  const registryFailure = new Error("original registry failure");
   const quotaMessage = {
     role: "assistant",
     stopReason: "error",
@@ -653,17 +672,20 @@ describe("best-effort rate-limit observations", () => {
   async function runScenario(kind: Scenario, throwAt = -1) {
     const attempts: Record<string, unknown>[] = [];
     let recordingEnabled = false;
-    let failSwitch = false;
+    let failLookup = false;
     const controller = new AbortController();
     const extension = captureAgentsExtension(
       { config },
       {
         signal: controller.signal,
-        findModel: (provider, id) =>
-          kind === "unavailable" && provider === "commandcode" ? undefined : { provider, id },
-        beforeSetModel: async () => {
-          if (failSwitch) throw switchFailure;
+        findModel(provider, id) {
+          if (failLookup) throw registryFailure;
+          if (kind !== "unavailable" || provider !== "commandcode") return { provider, id };
         },
+        beforeSetModel: async () => {
+          if (recordingEnabled && kind === "aborted_during_switch") controller.abort();
+        },
+        setModelSucceeds: kind === "aborted_during_switch" ? [true, false] : true,
         beforeAppendEntry: (customType, data) => {
           if (!recordingEnabled || customType !== "agents-rate-limit") return;
           attempts.push(data);
@@ -699,14 +721,14 @@ describe("best-effort rate-limit observations", () => {
             errorMessage: "service unavailable",
           });
           break;
-        case "switch_throws":
-          failSwitch = true;
+        case "registry_throws":
+          failLookup = true;
           await assert.rejects(
             extension.messageEnd(quotaMessage),
-            (error) => error === switchFailure,
+            (error) => error === registryFailure,
           );
           break;
-        case "aborted":
+        case "aborted_before_switch":
           controller.abort();
           result = await extension.messageEnd(quotaMessage);
           break;
@@ -957,15 +979,19 @@ describe("rate-limit session observations", () => {
     }
   });
 
-  it("records fallback unavailability without a rewrite or a resend", async () => {
+  it("records fallback unavailability without a retryable rewrite or a resend", async () => {
     const extension = captureAgentsExtension(
       { config },
       { findModel: (provider, id) => (provider === "commandcode" ? undefined : { provider, id }) },
     );
     try {
       await extension.sessionStart("startup");
-      const result = await extension.messageEnd(quotaMessage);
-      assert.equal(result, undefined);
+      const originalMessage = Object.freeze({ ...quotaMessage });
+      assert.equal(await extension.messageEnd(originalMessage), undefined);
+      assert.deepEqual(extension.notificationEvents.at(-1), {
+        message: `rate limited on zai/glm-5.2; no fallback available: ${fallbackNotRegistered}\n${originalMessage.errorMessage}\nResend your message to retry.`,
+        level: "error",
+      });
       assert.deepEqual(rateLimitEntries(extension).at(-1)?.data, {
         event: "fallback_finished",
         source: "assistant_error",
@@ -979,33 +1005,87 @@ describe("rate-limit session observations", () => {
     }
   });
 
-  it("records a failed switch without saving its exception text and preserves the exception", async () => {
-    let failSwitch = false;
-    const failure = new Error("secret-token failed switch");
-    const extension = captureAgentsExtension(
-      { config },
-      {
-        beforeSetModel: async () => {
-          if (failSwitch) throw failure;
+  it.each([
+    { nextApplies: true, selected: "next normal candidate" },
+    { nextApplies: false, selected: "final fallback" },
+  ])(
+    "applies the $selected after a normal switch throws without exposing the exception",
+    async ({ nextApplies }) => {
+      const lastNormal = { provider: "normal-test", id: "backup" };
+      const finalModel = { provider: "final-test", id: "backup" };
+      const privateFailure = "private model application failure";
+      const extension = captureAgentsExtension(
+        {
+          config: {
+            ...config,
+            fallbackModel: { provider: finalModel.provider, model: finalModel.id },
+            modes: {
+              standard: {
+                ...config.modes.standard!,
+                middle: [
+                  ...config.modes.standard!.middle!,
+                  { provider: lastNormal.provider, model: lastNormal.id },
+                ],
+              },
+            },
+          },
         },
-      },
-    );
-    try {
-      await extension.sessionStart("startup");
-      failSwitch = true;
-      await assert.rejects(extension.messageEnd(quotaMessage), (error) => error === failure);
-      assert.deepEqual(rateLimitEntries(extension).at(-1)?.data, {
-        event: "fallback_finished",
-        source: "assistant_error",
-        rateLimitedModelKey: "zai/glm-5.2",
-        switchedTo: null,
-        outcome: "failed",
-      });
-      assert.equal(JSON.stringify(extension.appendedEntries).includes("secret-token"), false);
-    } finally {
-      extension.restore();
-    }
-  });
+        {
+          async beforeSetModel(model) {
+            if (
+              model.provider === "commandcode" ||
+              (!nextApplies && model.provider === lastNormal.provider)
+            )
+              throw new Error(privateFailure);
+          },
+        },
+      );
+      try {
+        await extension.sessionStart("startup");
+        const result = await extension.messageEnd(quotaMessage);
+        const selectedModel = nextApplies ? lastNormal : finalModel;
+        assert.deepEqual(extension.selectedModels, [
+          { provider: "zai", id: "glm-5.2" },
+          { provider: "commandcode", id: "gpt-5.6-luna" },
+          lastNormal,
+          ...(nextApplies ? [] : [finalModel]),
+        ]);
+        assert.deepEqual(extension.context.model, selectedModel);
+        assert.deepEqual(
+          rateLimitEntries(extension).find((entry) => entry.data.event === "fallback_finished")
+            ?.data,
+          {
+            event: "fallback_finished",
+            source: "assistant_error",
+            rateLimitedModelKey: "zai/glm-5.2",
+            switchedTo: `${selectedModel.provider}/${selectedModel.id}`,
+            outcome: "switched",
+          },
+        );
+        assert.deepEqual(result, {
+          message: {
+            ...quotaMessage,
+            errorMessage: "429 rate limit error; already switched to a fallback model",
+          },
+        });
+        assert.deepEqual(extension.notificationEvents.at(-1), {
+          message: `rate limited on zai/glm-5.2; switched to ${selectedModel.provider}/${selectedModel.id}`,
+          level: "warning",
+        });
+        assert.deepEqual(extension.sentMessages, []);
+        assert.ok(
+          !JSON.stringify({
+            entries: extension.appendedEntries,
+            notifications: extension.notifications,
+            result,
+          }).includes(privateFailure),
+        );
+        assert.ok(!JSON.stringify(extension.appendedEntries).includes("secret-token"));
+      } finally {
+        extension.restore();
+      }
+    },
+  );
 });
 
 describe("設定", () => {
@@ -1022,6 +1102,7 @@ describe("設定", () => {
   it("YAML を class つき agent 設定として読み込む", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle:
@@ -1049,6 +1130,7 @@ agents:
   it("YAML アンカーで共有した prompt 要素を配列として読み込む", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1078,6 +1160,7 @@ agents:
         configPath,
         `default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: []
@@ -1125,6 +1208,7 @@ agents:
     const result = parseAgentConfig(`default: 123
 agents: {}
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard: {}`);
     assert.match(result.error ?? "", /default and agents are required/);
@@ -1134,6 +1218,7 @@ modes:
     const result = parseAgentConfig(`default: manager
 agents: []
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard: {}`);
     assert.match(result.error ?? "", /default and agents are required/);
@@ -1142,6 +1227,7 @@ modes:
   it("class の候補要素がオブジェクトでない設定を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [invalid]
@@ -1153,6 +1239,7 @@ agents:
   it("agent 定義がオブジェクトでない設定を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: []
@@ -1164,6 +1251,7 @@ agents:
   it("tools の要素が文字列でない設定を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: []
@@ -1175,6 +1263,7 @@ agents:
   it("subagents の要素が文字列でない設定を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: []
@@ -1186,6 +1275,7 @@ agents:
   it("systemPrompt の要素が文字列でない設定を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: []
@@ -1197,6 +1287,7 @@ agents:
   it("複数の systemPrompt 要素を順序どおりに読み込み、agent 間で共有する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1225,6 +1316,7 @@ agents:
   it("rejects a missing modes table", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 agents:
   manager: {class: middle, tools: [], subagents: [], systemPrompt: []}`);
     assert.match(result.error ?? "", /modes are required/);
@@ -1233,6 +1325,7 @@ agents:
   it("class が配列でないものを拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: {provider: zai}
@@ -1244,6 +1337,7 @@ agents:
   it("/ のない model 持つ候補を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle:
@@ -1257,6 +1351,7 @@ agents:
     for (const model of ["/glm-5.2", "zai/", "/"]) {
       const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: ${JSON.stringify(model)}}]
@@ -1270,6 +1365,7 @@ agents:
     for (const key of ["provider", "adjust", "unknownKey"]) {
       const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2, ${key}: x}]
@@ -1282,6 +1378,7 @@ agents:
   it("agent の class がない設定を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1293,6 +1390,7 @@ agents:
   it("未定義の class を参照する agent を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1304,6 +1402,7 @@ agents:
   it("配列でない systemPrompt を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1319,6 +1418,7 @@ agents:
   it("未定義の default agent を拒否する", () => {
     const result = parseAgentConfig(`default: missing
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1329,6 +1429,7 @@ agents: {}`);
   it("未定義の委譲先を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1344,6 +1445,7 @@ agents:
   it("廃止した profiles キーを agent 定義として受け入れない", () => {
     const result = parseAgentConfig(`default: main
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       high: []
@@ -1355,6 +1457,7 @@ profiles:
   it("vision がない設定を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1366,6 +1469,7 @@ agents:
   it("vision が vision class を参照しない設定を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1378,6 +1482,7 @@ agents:
   it("main と senior の subagents に vision がない設定を拒否する", () => {
     const result = parseAgentConfig(`default: main
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1393,6 +1498,7 @@ agents:
   it("junior が vision を委譲先に持つ設定を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1408,6 +1514,7 @@ agents:
   it("vision が vision class で受け入れられる", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1421,6 +1528,7 @@ agents:
   it("vision と junior の tools・systemPrompt が異なっても設定検証を通す", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1435,6 +1543,7 @@ agents:
   it("否定指定が ! 単体の設定を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1448,6 +1557,7 @@ agents:
   it("同じツールを許可と否定の両方で指定する設定を拒否する", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -1458,10 +1568,55 @@ agents:
     assert.match(result.error ?? "", /both allows and negates tool read/);
   });
 
+  describe("mandatory fallbackModel", () => {
+    const document = {
+      default: "manager",
+      defaultMode: "standard",
+      modes: { standard: { middle: [], vision: [] } },
+      agents: {
+        manager: { class: "middle", tools: [], subagents: [], systemPrompt: [] },
+        vision: { class: "vision", tools: [], subagents: [], systemPrompt: [] },
+      },
+    };
+    const expectedError = "fallbackModel is required and must be <provider>/<model>";
+
+    it("rejects configuration without a fallback instead of supplying a default", () => {
+      const result = parseAgentConfig(stringifyYaml(document));
+      assert.deepEqual(result, { error: expectedError });
+    });
+
+    it.each([
+      { name: "null", fallbackModel: null },
+      { name: "number", fallbackModel: 1 },
+      { name: "mapping", fallbackModel: unavailableFallbackModel },
+      { name: "array", fallbackModel: [unavailableFallbackReference] },
+      { name: "empty string", fallbackModel: "" },
+      { name: "missing separator", fallbackModel: "model" },
+      { name: "empty provider", fallbackModel: "/model" },
+      { name: "empty model", fallbackModel: "provider/" },
+      { name: "blank provider", fallbackModel: " /model" },
+      { name: "blank model", fallbackModel: "provider/ " },
+    ])("rejects $name as a fallback model reference", ({ fallbackModel }) => {
+      const result = parseAgentConfig(stringifyYaml({ ...document, fallbackModel }));
+      assert.deepEqual(result, { error: expectedError });
+    });
+
+    it("splits a fallback reference at its first slash without resolving it at load time", () => {
+      const fallbackModel = "fallback-test/vendor/model-<LATEST>";
+      const result = parseAgentConfig(stringifyYaml({ ...document, fallbackModel }));
+      assert.equal(result.error, undefined);
+      assert.deepEqual(result.config?.fallbackModel, {
+        provider: "fallback-test",
+        model: "vendor/model-<LATEST>",
+      });
+    });
+  });
+
   describe("settings provider entries", () => {
     const document = {
       default: "manager",
       defaultMode: "standard",
+      fallbackModel: unavailableFallbackReference,
       modes: { standard: { middle: [], vision: [] } },
       agents: {
         manager: { class: "middle", tools: [], subagents: [], systemPrompt: [] },
@@ -1566,6 +1721,7 @@ describe("mode configuration", () => {
   const document = {
     default: "manager",
     defaultMode: "custom",
+    fallbackModel: unavailableFallbackReference,
     modes: { custom: table, max: { analysis: [], vision: [{ model: "test/image" }] } },
     agents: {
       manager: { class: "analysis", tools: [], subagents: [], systemPrompt: [] },
@@ -1878,7 +2034,7 @@ describe("拡張の接続", () => {
             hasUI
               ? [
                   {
-                    message: "no available model for agent manager: class middle",
+                    message: `no available model for agent manager: class middle; ${fallbackNotRegistered}`,
                     level: "warning",
                   },
                 ]
@@ -2000,7 +2156,7 @@ describe("拡張の接続", () => {
       assert.deepEqual(await extension.input("hello"), { action: "handled" });
       assert.deepEqual(extension.selectedModels, [...candidates, ...candidates]);
       assert.deepEqual(extension.notificationEvents.at(-1), {
-        message: "no available model for agent manager: class middle",
+        message: `no available model for agent manager: class middle; ${fallbackNotRegistered}`,
         level: "error",
       });
     } finally {
@@ -2157,7 +2313,7 @@ describe("class によるモデルルーティング", () => {
       assert.equal(extension.sentMessages.length, 0);
       assert.deepEqual(
         extension.notifications.at(-1),
-        "no available model for agent manager: class middle",
+        `no available model for agent manager: class middle; ${fallbackNotRegistered}`,
       );
     } finally {
       extension.restore();
@@ -2168,6 +2324,7 @@ describe("class によるモデルルーティング", () => {
     const noDowngradeConfig: AgentConfig = {
       default: "highProfile",
       defaultMode: "standard",
+      fallbackModel: unavailableFallbackModel,
       modes: {
         standard: {
           high: [{ provider: "zai", model: "high-model" }],
@@ -2189,7 +2346,7 @@ describe("class によるモデルルーティング", () => {
       assert.deepEqual(await extension.input("hello"), { action: "handled" });
       assert.deepEqual(extension.context.model, { provider: "external", id: "kept" });
       assert.deepEqual(extension.notificationEvents.at(-1), {
-        message: "no available model for agent highProfile: class high",
+        message: `no available model for agent highProfile: class high; ${fallbackNotRegistered}`,
         level: "error",
       });
     } finally {
@@ -2211,7 +2368,9 @@ describe("class によるモデルルーティング", () => {
       await extension.sessionStart();
       const handledPrompt = await extension.input("hello");
       assert.deepEqual(handledPrompt, { action: "handled" });
-      assert.deepEqual(stderrLines, ["no available model for agent manager: class middle\n"]);
+      assert.deepEqual(stderrLines, [
+        `no available model for agent manager: class middle; ${fallbackNotRegistered}\n`,
+      ]);
       assert.equal(process.exitCode, 1);
     } finally {
       process.stderr.write = originalStderrWrite;
@@ -2318,6 +2477,244 @@ describe("class によるモデルルーティング", () => {
   });
 });
 
+describe("final conversation model fallback", () => {
+  const normalModel = { provider: "zai", id: "glm-5.2" };
+  const fallbackModel = { provider: "zai", model: "backup" };
+  const finalModel = { provider: fallbackModel.provider, id: fallbackModel.model };
+  const imageFinalModel = { ...finalModel, input: ["text", "image"] };
+  const previousModel = { provider: "external", id: "kept", input: ["text", "image"] };
+  const images = [{ type: "image" as const, data: "AA==", mimeType: "image/png" }];
+
+  it("applies the latest registered fallback at startup without scoring or sending", async () => {
+    const latest = { provider: "final-test", id: "model-6.10" };
+    const older = { provider: "final-test", id: "model-6.9" };
+    const registry = [latest, older];
+    let usageCalls = 0;
+    const extension = captureAgentsExtension(
+      {
+        config: {
+          ...config,
+          fallbackModel: { provider: latest.provider, model: "model-<LATEST>" },
+        },
+      },
+      {
+        models: registry,
+        findModel: (provider, id) =>
+          registry.find((model) => model.provider === provider && model.id === id),
+        async executeUsage() {
+          usageCalls++;
+          return { exitCode: 0, stdout: "[]" };
+        },
+      },
+    );
+    try {
+      await extension.sessionStart("startup");
+      assert.deepEqual(extension.selectedModels, [latest]);
+      assert.deepEqual(extension.context.model, latest);
+      assert.deepEqual(extension.notificationEvents, [
+        { message: "agent model → final-test/model-6.10", level: "info" },
+      ]);
+      assert.equal(usageCalls, 0);
+      assert.deepEqual(extension.sentMessages, []);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("rechecks auth without switching when the final model is already active", async () => {
+    let authAvailable = true;
+    const extension = captureAgentsExtension(
+      { config: { ...config, fallbackModel } },
+      {
+        findModel(provider, id) {
+          return provider === imageFinalModel.provider && id === imageFinalModel.id
+            ? imageFinalModel
+            : undefined;
+        },
+        hasConfiguredAuth: () => authAvailable,
+      },
+    );
+    try {
+      await extension.sessionStart("startup");
+      assert.deepEqual(await extension.preflightInput("keep the final model", "interactive"), {
+        action: "continue",
+      });
+      authAvailable = false;
+      assert.deepEqual(await extension.preflightInput("blocked without auth", "interactive"), {
+        action: "handled",
+      });
+      assert.deepEqual(extension.selectedModels, [imageFinalModel]);
+      assert.match(
+        extension.notifications.at(-1) ?? "",
+        /could not apply final fallback.*authentication/,
+      );
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it.each(["low", "vision"])(
+    "applies the fallback on /class:%s without sending",
+    async (className) => {
+      const registry = [normalModel, imageFinalModel];
+      const extension = captureAgentsExtension(
+        { config: { ...config, fallbackModel } },
+        {
+          findModel: (provider, id) =>
+            registry.find((model) => model.provider === provider && model.id === id),
+        },
+      );
+      try {
+        await extension.sessionStart("startup");
+        assert.deepEqual(extension.selectedModels, [normalModel]);
+        await extension.runClassCommand(className);
+        assert.deepEqual(extension.selectedModels, [normalModel, imageFinalModel]);
+        assert.deepEqual(extension.context.model, imageFinalModel);
+        assert.deepEqual(extension.notificationEvents.at(-1), {
+          message: "agent model → zai/backup",
+          level: "info",
+        });
+        assert.deepEqual(extension.agentWidget(), [
+          "🤖 agent: manager",
+          `💎 class: ${className} (manual)`,
+        ]);
+        assert.deepEqual(extension.sentMessages, []);
+      } finally {
+        extension.restore();
+      }
+    },
+  );
+
+  it.each(["short: 0", "a cron score of zero"])(
+    "can send with the fallback despite %s",
+    async (filter) => {
+      const clock = spyOn(Date, "now").mockReturnValue(Date.parse("2026-06-17T11:59:00Z"));
+      let usageCalls = 0;
+      const useCron = filter === "a cron score of zero";
+      const extension = captureAgentsExtension(
+        {
+          config: {
+            ...config,
+            fallbackModel,
+            settings: useCron
+              ? { zai: [{ cron: parseCronExpression("0 12 * * *"), multiply: 0 }] }
+              : {},
+            modes: {
+              standard: {
+                ...config.modes.standard!,
+                middle: [{ provider: normalModel.provider, model: normalModel.id }],
+              },
+            },
+          },
+        },
+        {
+          async executeUsage() {
+            usageCalls++;
+            const short = !useCron && usageCalls === 2 ? 0 : 50;
+            return {
+              exitCode: 0,
+              stdout: usageFixture([{ provider: "zai", short, long: 50, remainingFraction: 1 }]),
+            };
+          },
+        },
+      );
+      try {
+        await extension.sessionStart("startup");
+        assert.deepEqual(extension.selectedModels, [normalModel]);
+        clock.mockReturnValue(Date.parse("2026-06-17T12:00:00Z"));
+
+        assert.deepEqual(await extension.input("hello"), { action: "continue" });
+        assert.deepEqual(extension.selectedModels, [normalModel, finalModel]);
+        assert.deepEqual(extension.context.model, finalModel);
+        assert.equal(usageCalls, 2);
+        assert.deepEqual(extension.sentMessages, []);
+      } finally {
+        clock.mockRestore();
+        extension.restore();
+      }
+    },
+  );
+
+  it.each([
+    { agent: "manager", className: "middle", auth: "missing" },
+    { agent: "manager", className: "middle", auth: "invalid" },
+    { agent: "vision", className: "vision", auth: "missing" },
+    { agent: "vision", className: "vision", auth: "invalid" },
+  ])(
+    "$agent keeps its current model and blocks the prompt when final auth is $auth",
+    async ({ agent, className, auth }) => {
+      const privateFailure = "private auth failure";
+      const extension = captureAgentsExtension(
+        { config: { ...config, fallbackModel } },
+        {
+          flags: { agent },
+          findModel: (provider, id) =>
+            provider === finalModel.provider && id === finalModel.id ? imageFinalModel : undefined,
+          setModelSucceeds: auth !== "missing",
+          async beforeSetModel() {
+            if (auth === "invalid") throw new Error(privateFailure);
+          },
+        },
+      );
+      const message = `no available model for agent ${agent}: class ${className}; could not apply final fallback zai/backup (check authentication and model configuration)`;
+      try {
+        extension.context.model = previousModel;
+        await extension.sessionStart("startup");
+        assert.deepEqual(extension.selectedModels, [imageFinalModel]);
+        assert.deepEqual(extension.context.model, previousModel);
+        assert.deepEqual(extension.notificationEvents, [{ message, level: "warning" }]);
+
+        assert.deepEqual(
+          await extension.input("hello", "interactive", agent === "vision" ? images : undefined),
+          { action: "handled" },
+        );
+        assert.deepEqual(extension.selectedModels, [imageFinalModel, imageFinalModel]);
+        assert.deepEqual(extension.context.model, previousModel);
+        assert.deepEqual(extension.notificationEvents, [
+          { message, level: "warning" },
+          { message, level: "error" },
+        ]);
+        assert.deepEqual(extension.sentMessages, []);
+        assert.deepEqual(extension.spawnCalls, []);
+      } finally {
+        extension.restore();
+      }
+    },
+  );
+
+  it("blocks vision prompts before applying a text-only fallback", async () => {
+    const extension = captureAgentsExtension(
+      { config: { ...config, fallbackModel } },
+      {
+        flags: { agent: "vision" },
+        findModel: (provider, id) =>
+          provider === finalModel.provider && id === finalModel.id
+            ? { ...finalModel, input: ["text"] }
+            : undefined,
+      },
+    );
+    try {
+      extension.context.model = previousModel;
+      await extension.sessionStart("startup");
+      assert.deepEqual(await extension.input("describe the image", "interactive", images), {
+        action: "handled",
+      });
+      const message =
+        "no available model for agent vision: class vision; final fallback zai/backup does not support images";
+      assert.deepEqual(extension.notificationEvents, [
+        { message, level: "warning" },
+        { message, level: "error" },
+      ]);
+      assert.deepEqual(extension.selectedModels, []);
+      assert.deepEqual(extension.context.model, previousModel);
+      assert.deepEqual(extension.sentMessages, []);
+      assert.deepEqual(extension.spawnCalls, []);
+    } finally {
+      extension.restore();
+    }
+  });
+});
+
 describe("provider ごとの同時実行枠", () => {
   beforeEach(() => {
     const loadedKey = Symbol.for("dotfiles.recontext.loaded.v1");
@@ -2330,6 +2727,7 @@ describe("provider ごとの同時実行枠", () => {
       stringifyYaml({
         default: "manager",
         defaultMode: "standard",
+        fallbackModel: unavailableFallbackReference,
         settings: {
           zai: { concurrencyLimit: 1, scoreRules: [{ multiply: "zai.urgency" }] },
           commandcode: { concurrencyLimit: 1 },
@@ -3457,6 +3855,26 @@ describe("mode selection", () => {
     }
   });
 
+  it("propagates the class change error if no replacement can be applied", async () => {
+    const failure = new Error("Model application failed");
+    const extension = captureAgentsExtension(
+      { config: modeConfig },
+      {
+        flags: { agent: "main", max: true },
+        async beforeSetModel(model) {
+          if (model.id === "sol") throw failure;
+        },
+      },
+    );
+    try {
+      await extension.sessionStart("startup");
+      await assert.rejects(extension.requestClassChange("low"), (error) => error === failure);
+      assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "astra" });
+    } finally {
+      extension.restore();
+    }
+  });
+
   it("preserves mode for the recontext class event", async () => {
     const extension = captureAgentsExtension(
       { config: modeConfig },
@@ -3531,7 +3949,11 @@ describe("mode lifecycle", () => {
       assert.deepEqual(after.context.model, { provider: "external", id: "manual" });
       await after.runModeCommand("max");
       assert.deepEqual(after.selectedModels, []);
-      assert.ok(after.notifications.includes("no available model for agent manager: class low"));
+      assert.ok(
+        after.notifications.includes(
+          `no available model for agent manager: class low; ${fallbackNotRegistered}`,
+        ),
+      );
       await after.runModeCommand("standard");
       assert.deepEqual(after.context.model, { provider: "commandcode", id: "gpt-5.6-luna" });
     } finally {
@@ -3643,7 +4065,7 @@ describe("mode routing boundaries", () => {
           ),
         );
         assert.deepEqual(extension.notificationEvents.at(-1), {
-          message: "no available model for agent manager: class middle",
+          message: `no available model for agent manager: class middle; ${fallbackNotRegistered}`,
           level: "error",
         });
       } finally {
@@ -3755,9 +4177,10 @@ describe("mode routing boundaries", () => {
         assert.equal(queries, 3);
         if (expectedProvider === "openai-codex") {
           assert.equal(replacement, undefined);
-          assert.ok(
-            extension.notifications.some((message) => message.includes("no fallback available")),
-          );
+          assert.deepEqual(extension.notificationEvents.at(-1), {
+            message: `rate limited on openai-codex/gpt-6.2-astra; no fallback available: ${fallbackNotRegistered}\ninsufficient_quota\nResend your message to retry.`,
+            level: "error",
+          });
         } else {
           assert.equal(
             replacement.message.errorMessage,
@@ -4028,7 +4451,7 @@ describe("class 選択", () => {
       await extension.sessionStart();
       await extension.runClassCommand("low");
       assert.deepEqual(extension.notificationEvents.at(-1), {
-        message: "no available model for agent manager: class low",
+        message: `no available model for agent manager: class low; ${fallbackNotRegistered}`,
         level: "warning",
       });
       assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (manual)"]);
@@ -4113,6 +4536,7 @@ describe("class 選択", () => {
       const reducedConfig: AgentConfig = {
         default: "manager",
         defaultMode: "standard",
+        fallbackModel: unavailableFallbackModel,
         modes: {
           standard: {
             middle: config.modes.standard!.middle!,
@@ -4756,6 +5180,7 @@ describe("利用枠切れによる切り替え", () => {
     const threeCandidateConfig: AgentConfig = {
       default: "manager",
       defaultMode: "standard",
+      fallbackModel: unavailableFallbackModel,
       modes: {
         standard: {
           middle: [
@@ -4883,6 +5308,7 @@ describe("利用枠切れによる切り替え", () => {
         noFallback.message,
         /^rate limited on commandcode\/gpt-5\.6-luna; no fallback available/,
       );
+      assert.ok(noFallback.message.includes(fallbackNotRegistered));
       assert.ok(noFallback.message.includes(`Error: ${quotaError}`));
       assert.match(noFallback.message, /resend your message/i);
     } finally {
@@ -4990,6 +5416,7 @@ describe("セッションライフサイクル", () => {
     const changedConfig: AgentConfig = {
       default: "manager",
       defaultMode: "standard",
+      fallbackModel: unavailableFallbackModel,
       modes: { standard: { middle: config.modes.standard!.middle! } },
       agents: { manager: config.agents.manager! },
     };
@@ -5086,7 +5513,7 @@ describe("セッションライフサイクル", () => {
     async (reason) => {
       const extension = captureAgentsExtension({ config }, { findModel: () => undefined });
       const currentModel = { provider: "external", id: "kept" };
-      const message = "no available model for agent manager: class middle";
+      const message = `no available model for agent manager: class middle; ${fallbackNotRegistered}`;
       try {
         extension.context.model = currentModel;
         await extension.sessionStart(reason);
@@ -5111,7 +5538,10 @@ describe("セッションライフサイクル", () => {
       extension.context.model = { provider: "external", id: "kept" };
       await extension.runCommand("chat");
       assert.deepEqual(extension.context.model, { provider: "external", id: "kept" });
-      assert.equal(extension.notifications.at(-1), "no available model for agent chat: class low");
+      assert.equal(
+        extension.notifications.at(-1),
+        `no available model for agent chat: class low; ${fallbackNotRegistered}`,
+      );
     } finally {
       extension.restore();
     }
@@ -6062,7 +6492,10 @@ setTimeout(() => process.exit(0), 10_000);`,
   it("exit 0 で出力がなく stderr がある子は stderr を失敗出力として親へ返す", async () => {
     const extension = captureAgentsExtension();
     extension.respondToChild((child) => {
-      child.stderr.emit("data", Buffer.from("no available model for agent worker: class low\n"));
+      child.stderr.emit(
+        "data",
+        Buffer.from(`no available model for agent worker: class low; ${fallbackNotRegistered}\n`),
+      );
       child.emit("close", 0);
     });
     try {
@@ -6071,7 +6504,7 @@ setTimeout(() => process.exit(0), 10_000);`,
       assert.equal(result.isError, true);
       assert.equal(
         result.content[0].text,
-        "Child failed: no available model for agent worker: class low\n",
+        `Child failed: no available model for agent worker: class low; ${fallbackNotRegistered}\n`,
       );
     } finally {
       extension.restore();
@@ -7322,22 +7755,23 @@ describe("recontext によるクラス指定", () => {
     });
   }
 
-  it("continues handling requests after a failed class application", async () => {
-    let failModel = false;
+  it("continues handling class requests after a registry exception", async () => {
+    let failLookup = false;
     const extension = captureAgentsExtension(
       { config: configWithMain },
       {
         flags: { agent: "main" },
-        beforeSetModel: async () => {
-          if (failModel) throw new Error("model failed");
+        findModel(provider, id) {
+          if (failLookup) throw new Error("model registry failed");
+          return { provider, id };
         },
       },
     );
     try {
       await extension.sessionStart();
-      failModel = true;
-      await assert.rejects(extension.runClassCommand("low"), /model failed/);
-      failModel = false;
+      failLookup = true;
+      await assert.rejects(extension.runClassCommand("low"), /model registry failed/);
+      failLookup = false;
       await extension.runClassCommand("high");
       assert.match(extension.agentWidget()!.join("\n"), /class: high/);
     } finally {
@@ -7436,6 +7870,7 @@ describe("settings ルールの設定", () => {
   it("loads candidate settings without routing configuration", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -7463,6 +7898,7 @@ settings:
     scoreRules:
       - multiply: zai.urgency
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle:
@@ -7484,6 +7920,7 @@ agents:
     for (const weight of [0, -1, JSON.stringify("x")]) {
       const result = parseAgentConfig(`default: manager
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2, weight: ${weight}}]
@@ -7507,6 +7944,7 @@ settings:
     scoreRules:
       - multiply: openai-codex.urgency
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -7533,6 +7971,7 @@ settings:
       - cron: "* 1-3 * * 1-5"
         multiply: 0
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -7552,6 +7991,7 @@ settings:
     scoreRules:
       - multiply: 0
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle:
@@ -7575,7 +8015,7 @@ agents:
       `settings:\n  zai:\n    scoreRules:\n      - multiply: 1\n        unknownKey: 1`,
     ]) {
       const result = parseAgentConfig(
-        `default: manager\n${source}\ndefaultMode: standard\nmodes:\n  standard:\n      middle: [{model: zai/glm-5.2}]\n      vision: [{model: zai/glm-5.3-flash}]\nagents:\n  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}\n  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`,
+        `default: manager\n${source}\ndefaultMode: standard\nfallbackModel: ${unavailableFallbackReference}\nmodes:\n  standard:\n      middle: [{model: zai/glm-5.2}]\n      vision: [{model: zai/glm-5.3-flash}]\nagents:\n  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}\n  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`,
       );
       assert.match(result.error ?? "", /rule has an unknown key/);
     }
@@ -7589,6 +8029,7 @@ settings:
     scoreRules:
       - multiply: ${JSON.stringify(multiply)}
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -7607,6 +8048,7 @@ settings:
     scoreRules:
       - multiply: a.b.urgency
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: a.b/glm-5.2}]
@@ -7638,6 +8080,7 @@ agents:
         stringifyYaml({
           default: "manager",
           defaultMode: "standard",
+          fallbackModel: unavailableFallbackReference,
           settings,
           modes: {
             standard: {
@@ -7664,6 +8107,7 @@ settings:
       - cron: ${JSON.stringify(cron)}
         multiply: 0
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -7683,6 +8127,7 @@ settings:
       - cron: 123
         multiply: 0
 defaultMode: standard
+fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
@@ -8625,7 +9070,7 @@ describe("セッション中のモデル維持", () => {
       assert.deepEqual(await extension.input("next"), { action: "handled" });
       assert.deepEqual(extension.context.model, { provider: "a", id: "m" });
       assert.deepEqual(extension.notificationEvents.at(-1), {
-        message: "no available model for agent manager: class middle",
+        message: `no available model for agent manager: class middle; ${fallbackNotRegistered}`,
         level: "error",
       });
     } finally {
@@ -9214,6 +9659,7 @@ describe("shipped agents.yaml through the shared usage entry", () => {
     const flagship = { provider: "zai", model: "glm-<LATEST>" };
     const astra = { provider: "openai-codex", model: "gpt-<LATEST>-astra" };
     assert.equal(shipped.defaultMode, "standard");
+    assert.deepEqual(shipped.fallbackModel, luna);
     assert.deepEqual(shipped.modes.standard, {
       high: [flagship, sol, commandcode, flash],
       middle: [flagship, sol, commandcode],
@@ -9342,16 +9788,18 @@ describe("shipped agents.yaml through the shared usage entry", () => {
       "commandcode/z-ai/glm-5.3-flash",
       "zai/glm-5.3",
     ];
+    const expectedFinal = "openai-codex/gpt-6-luna";
+    const expectedMiddleAttempts = [...expectedMiddleOrder, expectedFinal];
     const clock = spyOn(Date, "now").mockReturnValue(nowMs);
     try {
       await extension.sessionStart();
       assert.equal(usageCalls, 1);
-      assert.deepEqual(appliedModelKeys(), expectedMiddleOrder);
+      assert.deepEqual(appliedModelKeys(), expectedMiddleAttempts);
 
       await extension.input("start");
       assert.equal(usageCalls, 2);
       const beforeClassChange = appliedModelKeys();
-      assert.deepEqual(beforeClassChange, [...expectedMiddleOrder, ...expectedMiddleOrder]);
+      assert.deepEqual(beforeClassChange, [...expectedMiddleAttempts, ...expectedMiddleAttempts]);
 
       extension.context.model = { provider: "external", id: "x" };
       await extension.runClassCommand("high");
@@ -9359,7 +9807,8 @@ describe("shipped agents.yaml through the shared usage entry", () => {
       const highApplied = appliedModelKeys().slice(beforeClassChange.length);
       assert.equal(highApplied[0], "openai-codex/gpt-6.1-sol");
       assert.equal(highApplied[1], "commandcode/z-ai/glm-5.3-flash");
-      assert.deepEqual(highApplied.slice(2).sort(), ["zai/glm-5.3", "zai/glm-5.3-flash"]);
+      assert.deepEqual(highApplied.slice(2, -1).sort(), ["zai/glm-5.3", "zai/glm-5.3-flash"]);
+      assert.equal(highApplied.at(-1), expectedFinal);
     } finally {
       clock.mockRestore();
       extension.restore();
