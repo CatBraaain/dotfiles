@@ -293,13 +293,7 @@ describe("session metadata extension", () => {
     assert.ok(metadata && metadata.type === "custom");
     assert.equal(metadata.customType, WORKSPACES_ENTRY_TYPE);
     assert.deepEqual(metadata.data, { sessionId: h.manager.getSessionId(), workspaces: [path] });
-    const [message, options] = h.messages[0]!;
-    assert.match(String(message.content), /metadata updated/);
-    assert.match(String(message.content), /"added":\[/);
-    assert.match(String(message.content), /"workspaces":\[/);
-    assert.equal(message.display, true);
-    assert.deepEqual(options, { deliverAs: "steer" });
-    assert.equal(h.messages.length, 1);
+    assert.equal(h.messages.length, 0);
   });
 
   it("registers a new worktree below a symlink parent using its real path", async () => {
@@ -468,7 +462,7 @@ describe("session metadata extension", () => {
       `cd ${quote([source])} && git -C ${quote([h.root])} worktree move ${quote([source, destination])}`,
     );
     assert.deepEqual(getWorkspaces(h.manager), [destination]);
-    assert.match(String(h.messages[0]![0].content), /"moved":\[\{"from":/);
+    assert.equal(h.messages.length, 0);
   });
 
   it("unregisters remove without touching other sessions", async () => {
@@ -496,7 +490,7 @@ describe("session metadata extension", () => {
     const path = join(h.directory, "nested");
     await h.bash(quote(["git", "worktree", "add", "-b", "nested", path]), "codemode-parent");
     assert.deepEqual(getWorkspaces(h.manager), [path]);
-    assert.equal(h.messages.length, 1);
+    assert.equal(h.messages.length, 0);
   });
 
   it("records a successful mutation even when a later compound command fails", async () => {
@@ -544,7 +538,7 @@ describe("session metadata extension", () => {
       `${quote(["git", "worktree", "add", "-b", "new-root", source])} && cd ${quote([source])} && ${quote(["git", "worktree", "move", source, destination])}`,
     );
     assert.deepEqual(getWorkspaces(h.manager), [destination]);
-    assert.equal(h.messages.length, 1);
+    assert.equal(h.messages.length, 0);
   });
 
   it("records both worktrees when the first is added to an existing empty directory", async () => {
@@ -557,8 +551,7 @@ describe("session metadata extension", () => {
     const result = await h.bash(addFirst + " && " + addSecond);
     assert.equal(result.outcome.isError, false, result.outcome.result.content[0]!.text);
     assert.deepEqual(getWorkspaces(h.manager), [first, second]);
-    assert.equal(h.messages.length, 1);
-    assert.match(String(h.messages[0]![0].content), /metadata updated/);
+    assert.equal(h.messages.length, 0);
   });
 
   it("does not treat a later addition as the cause of an earlier non-repository scope", async () => {
@@ -602,7 +595,7 @@ describe("session metadata extension", () => {
     assert.deepEqual(getWorkspaces(h.manager), [own]);
   });
 
-  it("serializes sibling automatic updates and emits only actual association changes", async () => {
+  it("serializes sibling automatic updates and appends only actual association changes", async () => {
     const h = await createHarness();
     const first = join(h.directory, "first-sibling");
     const second = join(h.directory, "second-sibling");
@@ -633,7 +626,18 @@ describe("session metadata extension", () => {
       }),
     ]);
     assert.deepEqual(getWorkspaces(h.manager), [first, second]);
-    assert.equal(h.messages.length, 2);
+    const sessionId = h.manager.getSessionId();
+    assert.deepEqual(
+      h.manager
+        .getEntries()
+        .filter((entry) => entry.type === "custom")
+        .map((entry) => entry.data),
+      [
+        { sessionId, workspaces: [first] },
+        { sessionId, workspaces: [first, second] },
+      ],
+    );
+    assert.equal(h.messages.length, 0);
   });
 
   it("does not retain an add removed later in the same command", async () => {
@@ -653,17 +657,14 @@ describe("session metadata extension", () => {
     assert.equal(h.messages.length, 0);
   });
 
-  it("does not describe a custom API update as saved to disk", async () => {
+  it("updates a session before its first save in memory without a notification", async () => {
     const h = await createHarness(false);
     const path = join(h.directory, "pending");
     const result = await h.bash(quote(["git", "worktree", "add", "--detach", path, "HEAD"]));
     assert.equal(result.outcome.isError, false);
     assert.deepEqual(getWorkspaces(h.manager), [path]);
     assert.equal(existsSync(h.manager.getSessionFile()!), false);
-    const content = String(h.messages[0]![0].content);
-    assert.match(content, /metadata updated/);
-    assert.doesNotMatch(content, /persistence|saved to disk|persisted to disk/i);
-    assert.deepEqual(h.messages[0]![1], { deliverAs: "steer" });
+    assert.equal(h.messages.length, 0);
   });
 
   it("reports invalid owned metadata independently of a successful Bash mutation", async () => {
@@ -701,7 +702,7 @@ describe("session metadata extension", () => {
     assert.equal(result.outcome.isError, false);
     assert.deepEqual(getWorkspaces(h.manager), [path]);
     assert.ok(h.queries.length > 0);
-    assert.equal(h.messages.length, 1);
+    assert.equal(h.messages.length, 0);
   });
 
   it("stays silent when the worktree observer cannot parse the command", async () => {
@@ -786,10 +787,12 @@ describe("session metadata extension", () => {
     assert.deepEqual(getWorkspaces(h.manager), [path]);
   });
 
-  it("renders the full successful notification body when expanded", async () => {
+  it("renders the full failure notification body when expanded", async () => {
     const h = await createHarness();
-    const path = join(h.directory, "expanded");
-    await h.bash(quote(["git", "worktree", "add", "--detach", path, "HEAD"]));
+    h.setExecError(new Error("Fixture process failed"));
+    await h.bash(
+      quote(["git", "worktree", "add", "--detach", join(h.directory, "expanded"), "HEAD"]),
+    );
     const message = h.messages[0]![0];
     const renderer = h.renderers.get("session-worktrees")!;
     const options = { expanded: true, outputPad: 0 } as Parameters<Renderer>[1];
@@ -815,21 +818,12 @@ describe("session metadata extension", () => {
     assert.match(String(message.content), /Fixture process failed/);
   });
 
-  it("renders a compact TUI notice while keeping the full model-facing update", async () => {
+  it("sends no notification to the model or TUI when an update succeeds", async () => {
     const h = await createHarness();
     const path = join(h.directory, "visible");
-    await h.bash(quote(["git", "worktree", "add", "-b", "visible", path]));
-    const message = h.messages[0]![0];
-    const renderer = h.renderers.get("session-worktrees")!;
-    const options = { expanded: false, outputPad: 0 } as Parameters<Renderer>[1];
-    const theme = {
-      fg(_color: string, text: string) {
-        return text;
-      },
-    } as Theme;
-
-    const component = renderer({ ...message, role: "custom", timestamp: 1 }, options, theme)!;
-    assert.equal(component.render(100).join("\n").trim(), "Worktree metadata updated (1 change)");
-    assert.match(String(message.content), new RegExp(path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    const result = await h.bash(quote(["git", "worktree", "add", "-b", "visible", path]));
+    assert.equal(result.outcome.isError, false);
+    assert.deepEqual(getWorkspaces(h.manager), [path]);
+    assert.equal(h.messages.length, 0);
   });
 });

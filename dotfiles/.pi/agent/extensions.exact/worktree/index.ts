@@ -4,7 +4,7 @@ import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-cod
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { getWorkspaces, saveWorkspaces, type WorkspaceUpdate } from "./metadata.ts";
+import { getWorkspaces, saveWorkspaces } from "./metadata.ts";
 import {
   applyWorkspaceChanges,
   detectWorkspaceChanges,
@@ -110,8 +110,7 @@ export default function sessionMetadataExtension(pi: ExtensionAPI): void {
         const proposed = applyWorkspaceChanges(previous, changes);
         const live = await retainLiveWorkspaces(proposed, query, after);
         if (!isCurrent(call.generation, ctx, call.sessionId)) return;
-        const update = saveWorkspaces(pi, ctx.sessionManager, call.sessionId, live);
-        if (update.changed) notifyUpdated(pi, previous, update, changes);
+        saveWorkspaces(pi, ctx.sessionManager, call.sessionId, live);
       });
     } catch (error) {
       if (isCurrent(call.generation, ctx, call.sessionId)) notifyFailure(error);
@@ -220,37 +219,6 @@ function serialQueue() {
     );
     return result;
   };
-}
-
-function notifyUpdated(
-  pi: ExtensionAPI,
-  previous: string[],
-  update: WorkspaceUpdate,
-  observed: WorkspaceChanges,
-): void {
-  const moved = observed.moved.filter(
-    ({ from, to }) => previous.includes(from) && update.workspaces.includes(to),
-  );
-  const added = update.workspaces.filter(
-    (path) => !previous.includes(path) && !moved.some((move) => move.to === path),
-  );
-  const removed = previous.filter(
-    (path) => !update.workspaces.includes(path) && !moved.some((move) => move.from === path),
-  );
-  const changes = { added, moved, removed };
-  const count = added.length + moved.length + removed.length;
-  pi.sendMessage(
-    {
-      customType: MESSAGE_TYPE,
-      content: `Session worktree metadata updated. ${JSON.stringify({ changes, workspaces: update.workspaces })}`,
-      display: true,
-      details: {
-        summary: `Worktree metadata updated (${count} ${count === 1 ? "change" : "changes"})`,
-        ...changes,
-      },
-    },
-    { deliverAs: "steer" },
-  );
 }
 
 function errorMessage(error: unknown): string {
