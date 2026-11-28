@@ -31,7 +31,7 @@ modes:
       - model: openai-codex/gpt-<LATEST>-sol
       - model: commandcode/z-ai/glm-<LATEST>-flash
     low:
-      - model: openai-codex/gpt-6-luna
+      - model: openai-codex/gpt-<LATEST>-luna
       - model: zai/glm-<LATEST>-flash
       - model: commandcode/z-ai/glm-<LATEST>-flash
     vision:
