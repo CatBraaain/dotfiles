@@ -169,9 +169,14 @@ function costTotal(value: unknown): number {
 export function loadEntries(path: string): SessionEntry[] | null {
   try {
     const lines = readFileSync(path, "utf8").split("\n");
-    return lines
-      .filter((line) => line.trim().length > 0)
-      .map((line) => JSON.parse(line) as SessionEntry);
+    const entries: SessionEntry[] = [];
+    for (const line of lines) {
+      if (line.trim().length === 0) continue;
+      const entry: unknown = JSON.parse(line);
+      if (entry === null) return null;
+      entries.push(isRecord(entry) ? entry : {});
+    }
+    return entries;
   } catch {
     return null;
   }

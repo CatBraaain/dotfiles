@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { StatsDb, type SessionRecord, type UsageEventRecord } from "./db";
+import { StatsDb, type SessionRecord, type SummaryEvent, type UsageEventRecord } from "./db";
 import { syncStatsDb } from "./main";
 
 const BASE_EPOCH_MS = Date.parse("2026-10-01T00:00:00Z");
@@ -29,7 +29,7 @@ describe("StatsDb", () => {
     db.replaceSessions([{ record, events }]);
     const tracked = db.getTracked();
     assert.deepEqual(tracked.get("/sessions/p/a.jsonl"), { mtimeMs: 1_000, size: 100 });
-    const readBack: UsageEventRecord[] = [];
+    const readBack: SummaryEvent[] = [];
     db.eachEvent((event) => readBack.push(event));
     assert.equal(readBack.length, 2);
     assert.equal(readBack[0]?.tsMs, 5_000);
@@ -50,7 +50,7 @@ describe("StatsDb", () => {
       { record: makeRecord(path, 2_000, 120), events: [makeEvent(path, 7_000, 30)] },
     ]);
     assert.deepEqual(db.getTracked().get(path), { mtimeMs: 2_000, size: 120 });
-    const readBack: UsageEventRecord[] = [];
+    const readBack: SummaryEvent[] = [];
     db.eachEvent((event) => readBack.push(event));
     assert.equal(readBack.length, 1);
     assert.equal(readBack[0]?.tsMs, 7_000);
@@ -147,6 +147,19 @@ describe("syncStatsDb", () => {
     assert.deepEqual(inputTokens, [10, 20]);
   });
 
+  it("does not keep old events after a changed session becomes invalid JSON", () => {
+    const root = makeTempRoot();
+    const db = openMemoryDb();
+    const relativePath = join("--proj--", "a.jsonl");
+    writeSessionFile(root, relativePath, 10);
+    syncStatsDb(db, root);
+    writeFileSync(join(root, relativePath), "{broken json");
+
+    assert.deepEqual(syncStatsDb(db, root), { indexed: 0, removed: 1, total: 1 });
+    assert.equal(db.getTracked().size, 0);
+    assert.equal(db.db.query("SELECT * FROM usage_events").get(), null);
+  });
+
   it("drops records and events for files removed from the scan", () => {
     const root = makeTempRoot();
     const db = openMemoryDb();
@@ -192,6 +205,7 @@ it("applies local date boundaries without losing the original start in the top s
       env: {
         ...process.env,
         HOME: home,
+        USERPROFILE: home,
         XDG_CACHE_HOME: join(home, ".cache"),
         TZ: "America/New_York",
       },

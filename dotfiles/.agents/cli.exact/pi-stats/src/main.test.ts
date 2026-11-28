@@ -1,9 +1,344 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { it } from "bun:test";
+import { PromptCache } from "./prompt-cache";
+
+it("prints only help with no subcommand, even when the session and cache directories are inaccessible", () => {
+  withStatsHome(({ home, sessionsRoot, runCli }) => {
+    rmSync(sessionsRoot, { recursive: true });
+    writeFileSync(sessionsRoot, "not a directory");
+    writeFileSync(join(home, "cache"), "not a directory");
+    const result = runCli();
+
+    assert.equal(result.exitCode, 0, result.stderr.toString());
+    assert.equal(result.stderr.toString(), "");
+    assert.match(result.stdout.toString(), /^usage:/);
+    assert.match(result.stdout.toString(), /pi-stats prompt-cache /);
+    assert.match(result.stdout.toString(), /pi-stats stats /);
+  });
+});
+
+it("rejects prompt-cache options without the subcommand", () => {
+  withStatsHome(({ runCli }) => {
+    const result = runCli("-n", "1");
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.stdout.toString(), "");
+    assert.match(result.stderr.toString(), /^pi-stats: .*\nusage:/);
+  });
+});
+
+it("runs prompt-cache with its existing options and writes per-pair CSV", () => {
+  withStatsHome(({ home, sessionsRoot, runCli }) => {
+    const csvPath = join(home, "pairs.csv");
+    const project = join(sessionsRoot, "--matching--");
+    mkdirSync(project);
+    writeSession(join(project, "session.jsonl"));
+
+    const result = runCli(
+      "prompt-cache",
+      "-m",
+      "PROVIDER/MODEL",
+      "-p",
+      "matching",
+      "-n",
+      "1",
+      "--bins",
+      "1,2",
+      "--top",
+      "1",
+      "--csv",
+      csvPath,
+    );
+
+    assert.equal(result.exitCode, 0, result.stderr.toString());
+    assert.match(result.stdout.toString(), /^sessions analyzed: 1,/);
+    assert.match(result.stdout.toString(), /pair samples: 2 .*\(skipped by compaction: 1\)/);
+    assert.match(result.stdout.toString(), /0m-1m +1m-2m +>2m/);
+    assert.equal(
+      readFileSync(csvPath, "utf8"),
+      "provider,model,session,timestamp,gap_minutes,input,cache_read,total_tokens,hit_rate\n" +
+        "provider,model,--matching--,2026-01-01T00:03:00.000Z,1,5,15,21,0.75\n" +
+        "provider,model,--matching--,2026-01-01T00:05:00.000Z,1,5,15,21,0.75\n",
+    );
+  });
+});
+
+it("persists only selected timelines and reuses them with a different model filter", () => {
+  withStatsHome(({ home, sessionsRoot, runCli }) => {
+    const project = join(sessionsRoot, "--project--");
+    mkdirSync(project);
+    const older = join(project, "older.jsonl");
+    const newer = join(project, "newer.jsonl");
+    writeSession(older);
+    writeSession(newer);
+    setFileTime(older, "2026-01-01T00:00:00Z");
+    setFileTime(newer, "2026-01-02T00:00:00Z");
+
+    const indexed = runCli("prompt-cache", "-n", "1");
+    assert.equal(indexed.exitCode, 0, indexed.stderr.toString());
+    assert.match(indexed.stdout.toString(), /skipped by compaction: 0/);
+    const cachePath = join(home, "cache", "pi-stats", "prompt-cache.db");
+    const cache = new Database(cachePath);
+    try {
+      const rows = cache
+        .query<{ path: string; timeline: string }, []>(
+          "SELECT path, timeline FROM prompt_timelines",
+        )
+        .all();
+      assert.deepEqual(
+        rows.map(({ path }) => path),
+        [newer],
+      );
+      assert.doesNotMatch(rows[0]!.timeline, /private (message|compaction)/);
+      cache.exec(`
+        CREATE TRIGGER reject_cache_rewrite BEFORE INSERT ON prompt_timelines
+        BEGIN
+          SELECT RAISE(ABORT, 'unchanged timeline was written');
+        END
+      `);
+    } finally {
+      cache.close();
+    }
+
+    if (process.platform === "linux") chmodSync(cachePath, 0o644);
+    const reused = runCli("prompt-cache", "-n", "1", "-m", "PROVIDER/MODEL");
+    assert.equal(reused.exitCode, 0, reused.stderr.toString());
+    assert.match(reused.stdout.toString(), /skipped by compaction: 1/);
+  });
+});
+
+it.skipIf(process.platform !== "linux")("creates private SQLite files under umask 022", () => {
+  withStatsHome(({ home, sessionsRoot }) => {
+    const project = join(sessionsRoot, "project");
+    const log = join(project, "session.jsonl");
+    mkdirSync(project);
+    writeSession(log);
+    const { mtimeMs, ctimeMs, size } = statSync(log);
+    const cachePath = join(home, "cache", "pi-stats", "prompt-cache.db");
+    const previousUmask = process.umask(0o022);
+    try {
+      const cache = new PromptCache(cachePath);
+      try {
+        assert.notEqual(
+          cache.loadOrIndex({ path: log, project: "project", mtimeMs, ctimeMs, size }),
+          null,
+        );
+        const cacheFiles = [cachePath, `${cachePath}-wal`, `${cachePath}-shm`];
+        assert.deepEqual(
+          cacheFiles.map((path) => statSync(path).mode & 0o777),
+          [0o600, 0o600, 0o600],
+        );
+      } finally {
+        cache.close();
+      }
+    } finally {
+      process.umask(previousUmask);
+    }
+  });
+});
+
+it.skipIf(process.platform !== "linux")(
+  "makes a pre-existing public database private before indexing",
+  () => {
+    withPublicCacheFixture((cachePath, runCli) => {
+      writePublicFile(cachePath, "");
+
+      const result = runCli("prompt-cache");
+
+      assert.equal(result.exitCode, 0, result.stderr.toString());
+      assert.match(result.stdout.toString(), /pair samples: 2 /);
+      assert.equal(statSync(cachePath).mode & 0o777, 0o600);
+    });
+  },
+);
+
+it.skipIf(process.platform !== "linux")(
+  "refuses public SQLite sidecars without writing to them",
+  () => {
+    for (const suffix of ["-wal", "-shm"]) {
+      withPublicCacheFixture((cachePath, runCli) => {
+        const sidecar = `${cachePath}${suffix}`;
+        writePublicFile(sidecar, "existing file");
+
+        const result = runCli("prompt-cache");
+
+        assert.equal(result.exitCode, 1, suffix);
+        assert.match(result.stderr.toString(), /unsafe prompt cache sidecar/);
+        assert.equal(readFileSync(sidecar, "utf8"), "existing file");
+      });
+    }
+  },
+);
+
+it.skipIf(process.platform !== "linux")("does not chmod a linked database target", () => {
+  for (const link of [symlinkSync, linkSync]) {
+    withPublicCacheFixture((cachePath, runCli) => {
+      const target = `${cachePath}.unrelated`;
+      writePublicFile(target, "");
+      link(target, cachePath);
+
+      const result = runCli("prompt-cache");
+
+      assert.equal(result.exitCode, 1);
+      assert.equal(statSync(target).mode & 0o777, 0o644);
+      assert.equal(readFileSync(target, "utf8"), "");
+    });
+  }
+});
+
+it("preserves both reports when valid scalar and array JSON precede the session entries", () => {
+  withStatsHome(({ home, sessionsRoot, runCli, runStats }) => {
+    const project = join(sessionsRoot, "project");
+    const log = join(project, "session.jsonl");
+    const csv = join(home, "pairs.csv");
+    mkdirSync(project);
+    writeSession(log);
+    const clean = readFileSync(log, "utf8");
+    setFileTime(log, "2026-01-02T00:00:00Z");
+    const promptBefore = runCli("prompt-cache", "--csv", csv);
+    const statsBefore = runStats();
+    assert.equal(promptBefore.exitCode, 0, promptBefore.stderr.toString());
+    assert.equal(statsBefore.exitCode, 0, statsBefore.stderr.toString());
+    assert.match(statsBefore.stdout.toString(), /^events: 5,/);
+    const csvBefore = readFileSync(csv, "utf8");
+
+    writeFileSync(log, `42\n[]\n${clean}`);
+    setFileTime(log, "2026-01-02T00:00:00Z");
+    const promptAfter = runCli("prompt-cache", "--csv", csv);
+    const statsAfter = runStats();
+    assert.equal(promptAfter.exitCode, 0, promptAfter.stderr.toString());
+    assert.equal(statsAfter.exitCode, 0, statsAfter.stderr.toString());
+    assert.deepEqual(promptAfter.stdout, promptBefore.stdout);
+    assert.deepEqual(statsAfter.stdout, statsBefore.stdout);
+    assert.equal(readFileSync(csv, "utf8"), csvBefore);
+  });
+});
+
+it("refreshes local prompt timestamps after a timezone change", () => {
+  withStatsHome(({ home, sessionsRoot }) => {
+    const project = join(sessionsRoot, "project");
+    const log = join(project, "session.jsonl");
+    const csv = join(home, "pairs.csv");
+    mkdirSync(project);
+    writeSession(log);
+    writeFileSync(log, readFileSync(log, "utf8").replace("00:03:00Z", "00:03:00"));
+    const args = ["prompt-cache", "--csv", csv];
+    const cases = [
+      { timeZone: "UTC", pair: "2026-01-01T00:03:00.000Z,1," },
+      { timeZone: "America/New_York", pair: "2026-01-01T05:03:00.000Z,301," },
+    ];
+    for (const { timeZone, pair } of cases) {
+      const first = spawnCli(home, args, timeZone);
+      assert.equal(first.exitCode, 0, first.stderr.toString());
+      assert.match(first.stdout.toString(), /pair samples: 2 /);
+      const firstCsv = readFileSync(csv, "utf8");
+      assert.ok(firstCsv.includes(pair), `${timeZone}: ${firstCsv}`);
+      const reused = spawnCli(home, args, timeZone);
+      assert.equal(reused.exitCode, 0, reused.stderr.toString());
+      assert.deepEqual(reused.stdout, first.stdout);
+      assert.equal(readFileSync(csv, "utf8"), firstCsv);
+    }
+  });
+});
+
+it("reparses original logs instead of using invalid prompt-cache payloads", () => {
+  withStatsHome(({ home, sessionsRoot, runCli }) => {
+    const project = join(sessionsRoot, "project");
+    const csv = join(home, "pairs.csv");
+    mkdirSync(project);
+    writeSession(join(project, "session.jsonl"));
+    const indexed = runCli("prompt-cache", "--csv", csv);
+    assert.equal(indexed.exitCode, 0, indexed.stderr.toString());
+    const expectedCsv = readFileSync(csv, "utf8");
+    const cache = new Database(join(home, "cache", "pi-stats", "prompt-cache.db"));
+    try {
+      for (const payload of ["", "null", "[]", '{"entries":[{"provider":"provider"}]}']) {
+        cache.query("UPDATE prompt_timelines SET timeline = ?").run(payload);
+        const restored = runCli("prompt-cache", "--csv", csv);
+        assert.equal(restored.exitCode, 0, `payload=${payload}: ${restored.stderr}`);
+        assert.deepEqual(restored.stdout, indexed.stdout);
+        assert.equal(readFileSync(csv, "utf8"), expectedCsv);
+        assert.notEqual(
+          cache.query<{ timeline: string }, []>("SELECT timeline FROM prompt_timelines").get()
+            ?.timeline,
+          payload,
+        );
+      }
+    } finally {
+      cache.close();
+    }
+  });
+});
+
+it("refreshes changed prompt-cache sessions and never reports corrupt or deleted pairs", () => {
+  withStatsHome(({ sessionsRoot, runCli }) => {
+    const project = join(sessionsRoot, "--project--");
+    mkdirSync(project);
+    const first = join(project, "first.jsonl");
+    const second = join(project, "second.jsonl");
+    writeSession(first);
+    assert.match(runCli("prompt-cache").stdout.toString(), /pair samples: 2 /);
+
+    writeSession(second, "replacement");
+    writeSession(first, "replacement");
+    const updated = runCli("prompt-cache");
+    assert.equal(updated.exitCode, 0, updated.stderr.toString());
+    assert.match(updated.stdout.toString(), /pair samples: 4 /);
+    assert.match(updated.stdout.toString(), /provider\/replacement/);
+    assert.doesNotMatch(updated.stdout.toString(), /^provider\/model\s+\d/m);
+
+    writeFileSync(first, "{broken json");
+    const partial = runCli("prompt-cache");
+    assert.equal(partial.exitCode, 0, partial.stderr.toString());
+    assert.match(partial.stdout.toString(), /^sessions analyzed: 1,/);
+    assert.match(partial.stdout.toString(), /pair samples: 2 /);
+
+    unlinkSync(second);
+    const empty = runCli("prompt-cache");
+    assert.equal(empty.exitCode, 1);
+    assert.equal(empty.stdout.toString(), "");
+    assert.match(empty.stderr.toString(), /^pi-stats: no consecutive same-model response pairs/);
+  });
+});
+
+it("keeps prompt-cache mtime filters in UTC and ignores nested logs", () => {
+  withStatsHome(({ sessionsRoot, runCli }) => {
+    const project = join(sessionsRoot, "--project--");
+    const archive = join(project, "archive");
+    mkdirSync(archive, { recursive: true });
+    const included = join(project, "included.jsonl");
+    const excluded = join(project, "excluded.jsonl");
+    const nested = join(archive, "nested.jsonl");
+    writeSession(included);
+    writeSession(excluded);
+    writeSession(nested);
+    setFileTime(included, "2026-01-01T00:00:00Z");
+    setFileTime(excluded, "2026-01-02T00:00:00Z");
+    setFileTime(nested, "2026-01-01T12:00:00Z");
+
+    const result = runCli("prompt-cache", "--since", "2026-01-01", "--until", "2026-01-02");
+    assert.equal(result.exitCode, 0, result.stderr.toString());
+    assert.match(
+      result.stdout.toString(),
+      /^sessions analyzed: 1, period \(file mtime\): 2026-01-01 \.\. 2026-01-01/m,
+    );
+  });
+});
 
 it("reports no session files and exits with 1 for an empty sessions directory", () => {
   withStatsHome(({ runStats }) => {
@@ -54,10 +389,58 @@ it("removes and reports stale cache rows when the last session file is deleted",
   });
 });
 
+function writeSession(path: string, model = "model"): void {
+  const usage = { input: 5, cacheRead: 15, totalTokens: 21 };
+  function assistant(
+    id: string,
+    parentId: string | null,
+    minute: number,
+    model: string,
+    tokens?: typeof usage,
+  ) {
+    return {
+      type: "message",
+      id,
+      parentId,
+      timestamp: `2026-01-01T00:0${minute}:00Z`,
+      message: {
+        role: "assistant",
+        provider: "provider",
+        model,
+        usage: tokens,
+        content: "private message content",
+      },
+    };
+  }
+  const entries = [
+    assistant("root", null, 0, model, usage),
+    assistant("off-branch", "root", 1, model, usage),
+    assistant("other-model", "root", 1, "other", usage),
+    {
+      type: "compaction",
+      id: "compaction",
+      parentId: "other-model",
+      summary: "private compaction summary",
+    },
+    assistant("post-compaction", "compaction", 2, model, usage),
+    assistant("pair", "post-compaction", 3, model, usage),
+    assistant("without-usage", "pair", 4, model),
+    assistant("after-missing-usage", "without-usage", 5, model, usage),
+  ];
+  writeFileSync(path, entries.map((entry) => JSON.stringify(entry)).join("\n"));
+}
+
+function setFileTime(path: string, iso: string): void {
+  const date = new Date(iso);
+  utimesSync(path, date, date);
+}
+
 interface StatsHome {
+  home: string;
   sessionsRoot: string;
   dbPath: string;
-  runStats: () => ReturnType<typeof spawnStats>;
+  runCli: (...args: string[]) => ReturnType<typeof spawnCli>;
+  runStats: () => ReturnType<typeof spawnCli>;
 }
 
 function withStatsHome(check: (fixture: StatsHome) => void): void {
@@ -66,17 +449,39 @@ function withStatsHome(check: (fixture: StatsHome) => void): void {
     const sessionsRoot = join(home, ".pi", "agent", "sessions");
     const dbPath = join(home, "stats.db");
     mkdirSync(sessionsRoot, { recursive: true });
-    check({ sessionsRoot, dbPath, runStats: () => spawnStats(home, dbPath) });
+    const runCli = (...args: string[]) => spawnCli(home, args);
+    check({ home, sessionsRoot, dbPath, runCli, runStats: () => runCli("stats", "--db", dbPath) });
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
 }
 
-function spawnStats(home: string, dbPath: string) {
-  return Bun.spawnSync(
-    [process.execPath, join(import.meta.dir, "main.ts"), "stats", "--db", dbPath],
-    {
-      env: { ...process.env, HOME: home, USERPROFILE: home },
+function withPublicCacheFixture(
+  check: (cachePath: string, runCli: StatsHome["runCli"]) => void,
+): void {
+  withStatsHome(({ home, sessionsRoot, runCli }) => {
+    const project = join(sessionsRoot, "project");
+    const cacheDir = join(home, "cache", "pi-stats");
+    mkdirSync(project);
+    mkdirSync(cacheDir, { recursive: true });
+    writeSession(join(project, "session.jsonl"));
+    check(join(cacheDir, "prompt-cache.db"), runCli);
+  });
+}
+
+function writePublicFile(path: string, contents: string): void {
+  writeFileSync(path, contents);
+  chmodSync(path, 0o644);
+}
+
+function spawnCli(home: string, args: string[], timeZone = "America/New_York") {
+  return Bun.spawnSync([process.execPath, join(import.meta.dir, "main.ts"), ...args], {
+    env: {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      XDG_CACHE_HOME: join(home, "cache"),
+      TZ: timeZone,
     },
-  );
+  });
 }

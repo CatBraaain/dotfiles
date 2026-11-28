@@ -1,4 +1,4 @@
-import type { SessionRecord, UsageEventRecord } from "./db";
+import type { SessionRecord, SummaryEvent } from "./db";
 
 const DAY_MS = 86_400_000;
 const NAME_WIDTH_LIMIT = 42;
@@ -67,7 +67,7 @@ export interface SummaryData {
 }
 
 export interface SummarySource {
-  eachEvent: (callback: (event: UsageEventRecord) => void) => void;
+  eachEvent: (callback: (event: SummaryEvent) => void) => void;
   eachSession: (callback: (record: SessionRecord) => void) => void;
 }
 
@@ -76,19 +76,10 @@ interface TotalsAccumulator extends Totals {
 }
 
 function createAccumulator(): TotalsAccumulator {
-  return {
-    requests: 0,
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    totalTokens: 0,
-    cost: 0,
-    sessionIds: new Set<string>(),
-  };
+  return { ...zeroTotals(), sessionIds: new Set<string>() };
 }
 
-function addEvent(acc: TotalsAccumulator, event: UsageEventRecord): void {
+function addEvent(acc: Totals, event: SummaryEvent): void {
   acc.requests += 1;
   acc.input += event.input;
   acc.output += event.output;
@@ -96,10 +87,14 @@ function addEvent(acc: TotalsAccumulator, event: UsageEventRecord): void {
   acc.cacheWrite += event.cacheWrite;
   acc.totalTokens += event.totalTokens;
   acc.cost += event.cost;
+}
+
+function addSessionEvent(acc: TotalsAccumulator, event: SummaryEvent): void {
+  addEvent(acc, event);
   acc.sessionIds.add(event.sessionPath);
 }
 
-function freezeTotals(acc: TotalsAccumulator): Totals {
+function freezeTotals(acc: Totals): Totals {
   return {
     requests: acc.requests,
     input: acc.input,
@@ -130,14 +125,11 @@ export function buildSummary(source: SummarySource, options: SummaryOptions): Su
     { label: "30 days", fromMs: options.nowMs - 30 * DAY_MS },
     { label: "all", fromMs: null },
   ];
-  const periodAccs = periods.map(() => createAccumulator());
+  const periodAccs = periods.map(() => zeroTotals());
   const modelAccs = new Map<string, TotalsAccumulator>();
-  const dailyAccs = new Map<string, TotalsAccumulator>();
+  const dailyAccs = new Map<string, Totals>();
   const projectAccs = new Map<string, TotalsAccumulator>();
-  const sessionAccs = new Map<
-    string,
-    TotalsAccumulator & { modelTokens: Map<string, number> }
-  >();
+  const sessionAccs = new Map<string, Totals & { modelTokens: Map<string, number> }>();
   const todayStartMs = startOfLocalDay(options.nowMs, options.timeZone);
   const dailyCutoffMs = startOfLocalDay(
     todayStartMs - (options.days - 1) * DAY_MS,
@@ -159,14 +151,17 @@ export function buildSummary(source: SummarySource, options: SummaryOptions): Su
     }
     const modelKey = `${event.provider}/${event.model}`;
     const modelLabel = event.provider === "" && event.model === "" ? "(unknown)" : modelKey;
-    addEvent(getOrCreate(modelAccs, modelLabel, createAccumulator), event);
+    addSessionEvent(getOrCreate(modelAccs, modelLabel, createAccumulator), event);
     if (event.tsMs >= dailyCutoffMs) {
       const dateKey = localDateKey(event.tsMs, options.timeZone);
-      addEvent(getOrCreate(dailyAccs, dateKey, createAccumulator), event);
+      addEvent(getOrCreate(dailyAccs, dateKey, zeroTotals), event);
     }
-    addEvent(getOrCreate(projectAccs, projectLabelOf(event.sessionPath, options), createAccumulator), event);
+    addSessionEvent(
+      getOrCreate(projectAccs, projectLabelOf(event.sessionPath, options), createAccumulator),
+      event,
+    );
     const sessionAcc = getOrCreate(sessionAccs, event.sessionPath, () => ({
-      ...createAccumulator(),
+      ...zeroTotals(),
       modelTokens: new Map<string, number>(),
     }));
     addEvent(sessionAcc, event);
@@ -225,9 +220,18 @@ export function buildSummary(source: SummarySource, options: SummaryOptions): Su
     .sort((a, b) => b.totals.cost - a.totals.cost || compareStrings(a.key, b.key))
     .slice(0, options.topProjects);
   const sessions = [...sessionAccs.entries()]
-    .map(([sessionPath, acc]) => buildSessionRow(sessionPath, acc, sessionStarts, options))
-    .sort((a, b) => b.totalTokens - a.totalTokens || compareStrings(a.project, b.project))
-    .slice(0, options.topSessions);
+    .map(([path, totals]) => ({
+      path,
+      totals,
+      project: projectDisplayName(projectLabelOf(path, options)),
+    }))
+    .sort(
+      (a, b) => b.totals.totalTokens - a.totals.totalTokens || compareStrings(a.project, b.project),
+    )
+    .slice(0, options.topSessions)
+    .map(({ path, totals, project }) =>
+      buildSessionRow(totals, project, sessionStarts.get(path), options.timeZone),
+    );
 
   return {
     overview,
@@ -242,7 +246,7 @@ export function buildSummary(source: SummarySource, options: SummaryOptions): Su
 }
 
 function buildDailyRows(
-  dailyAccs: ReadonlyMap<string, TotalsAccumulator>,
+  dailyAccs: ReadonlyMap<string, Totals>,
   startedSessionsByDay: ReadonlyMap<string, number>,
   options: SummaryOptions,
 ): DailyRow[] {
@@ -262,13 +266,11 @@ function buildDailyRows(
   return rows;
 }
 
-
-
 function buildSessionRow(
-  sessionPath: string,
-  acc: TotalsAccumulator & { modelTokens: Map<string, number> },
-  sessionStarts: ReadonlyMap<string, number | null>,
-  options: SummaryOptions,
+  acc: Totals & { modelTokens: Map<string, number> },
+  project: string,
+  startedMs: number | null | undefined,
+  timeZone: string,
 ): SessionListRow {
   let topModel = "";
   let topTokens = -1;
@@ -278,14 +280,11 @@ function buildSessionRow(
       topModel = model;
     }
   }
-  const startedMs = sessionStarts.get(sessionPath);
   const startedLabel =
-    startedMs === undefined || startedMs === null
-      ? "—"
-      : localDateTimeLabel(startedMs, options.timeZone);
+    startedMs === undefined || startedMs === null ? "—" : localDateTimeLabel(startedMs, timeZone);
   return {
     startedLabel,
-    project: projectDisplayName(projectLabelOf(sessionPath, options)),
+    project,
     topModel,
     requests: acc.requests,
     totalTokens: acc.totalTokens,
@@ -371,7 +370,11 @@ export function renderSummary(data: SummaryData): string {
   lines.push("per project (top by cost, sessions = sessions with usage):");
   lines.push(
     renderTable(data.projects, [
-      { header: "project", align: "left", cell: (row) => truncateName(projectDisplayName(row.key)) },
+      {
+        header: "project",
+        align: "left",
+        cell: (row) => truncateName(projectDisplayName(row.key)),
+      },
       { header: "sessions", align: "right", cell: (row) => String(row.sessions) },
       { header: "requests", align: "right", cell: (row) => String(row.totals.requests) },
       { header: "tokens", align: "right", cell: (row) => formatTokens(row.totals.totalTokens) },
@@ -434,9 +437,21 @@ export function truncateName(name: string): string {
   return name.length <= NAME_WIDTH_LIMIT ? name : `${name.slice(0, NAME_WIDTH_LIMIT - 1)}…`;
 }
 
+const localDateFormatters = new Map<string, Intl.DateTimeFormat>();
+
 export function localDateKey(epochMs: number, timeZone: string): string {
-  const parts = dateTimeParts(epochMs, timeZone);
-  return `${parts.year}-${parts.month}-${parts.day}`;
+  const formatter = getOrCreate(
+    localDateFormatters,
+    timeZone,
+    () =>
+      new Intl.DateTimeFormat("sv-SE", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }),
+  );
+  return formatter.format(epochMs);
 }
 
 export function localDateTimeLabel(epochMs: number, timeZone: string): string {

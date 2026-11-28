@@ -32,6 +32,8 @@ export interface UsageEventRecord {
   cost: number;
 }
 
+export type SummaryEvent = Omit<UsageEventRecord, "kind">;
+
 export interface IndexedSession {
   record: SessionRecord;
   events: readonly UsageEventRecord[];
@@ -43,7 +45,7 @@ export interface EventTimeRange {
 }
 
 export function defaultDbPath(): string {
-  const cacheHome = process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache");
+  const cacheHome = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
   return join(cacheHome, "pi-stats", "stats.db");
 }
 
@@ -153,7 +155,7 @@ export class StatsDb {
   }
 
   eachEvent(
-    callback: (event: UsageEventRecord) => void,
+    callback: (event: SummaryEvent) => void,
     { fromMs, untilMs }: EventTimeRange = { fromMs: null, untilMs: null },
   ): void {
     const predicates: string[] = [];
@@ -167,10 +169,13 @@ export class StatsDb {
       bounds.push(untilMs);
     }
     const where = predicates.length === 0 ? "" : ` WHERE ${predicates.join(" AND ")}`;
-    const rows = this.db.query<Record<string, unknown>, number[]>(
-      `SELECT * FROM usage_events${where} ORDER BY ts_ms`,
+    const rows = this.db.query<SummaryEvent, number[]>(
+      `SELECT session_path AS sessionPath, ts_ms AS tsMs, provider, model,
+              input, output, cache_read AS cacheRead, cache_write AS cacheWrite,
+              total_tokens AS totalTokens, cost
+       FROM usage_events${where} ORDER BY ts_ms`,
     );
-    for (const row of rows.iterate(...bounds)) callback(rowToEvent(row));
+    for (const event of rows.iterate(...bounds)) callback(event);
   }
 
   eachSession(callback: (record: SessionRecord) => void): void {
@@ -194,22 +199,6 @@ function eventToParams(event: UsageEventRecord): Record<string, string | number 
     $cacheWrite: event.cacheWrite,
     $totalTokens: event.totalTokens,
     $cost: event.cost,
-  };
-}
-
-function rowToEvent(row: Record<string, unknown>): UsageEventRecord {
-  return {
-    sessionPath: String(row.session_path ?? ""),
-    tsMs: Number(row.ts_ms ?? 0),
-    kind: String(row.kind ?? ""),
-    provider: String(row.provider ?? ""),
-    model: String(row.model ?? ""),
-    input: Number(row.input ?? 0),
-    output: Number(row.output ?? 0),
-    cacheRead: Number(row.cache_read ?? 0),
-    cacheWrite: Number(row.cache_write ?? 0),
-    totalTokens: Number(row.total_tokens ?? 0),
-    cost: Number(row.cost ?? 0),
   };
 }
 

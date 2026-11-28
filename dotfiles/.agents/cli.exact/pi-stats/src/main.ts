@@ -1,32 +1,17 @@
 import { parseArgs } from "node:util";
-import {
-  readFileSync,
-  readdirSync,
-  statSync,
-  writeFileSync,
-  mkdirSync,
-  rmSync,
-  existsSync,
-} from "node:fs";
-import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { readdirSync, statSync, writeFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { PromptCache, type PromptFile } from "./prompt-cache";
 import {
   aggregate,
-  collectSessionPairs,
+  collectTimelinePairs,
   keysByCountDesc,
   parseBinEdgesMin,
   renderTable,
   type Pair,
-  type SessionEntry,
 } from "./stats";
 import { SESSIONS_ROOT, indexSessionFile, listSessionFiles } from "./scan";
-import {
-  StatsDb,
-  defaultDbPath,
-  type EventTimeRange,
-  type IndexedSession,
-  type UsageEventRecord,
-} from "./db";
+import { StatsDb, defaultDbPath, type IndexedSession, type SessionRecord } from "./db";
 import {
   buildSummary,
   renderSummary,
@@ -54,11 +39,12 @@ const CSV_FIELDNAMES = [
 ] as const;
 
 const USAGE = `usage:
-  pi-stats [gap-analysis options]            measure prompt-cache lifetime (default mode)
-  pi-stats stats [stats options]             token/cost/session usage statistics
-  pi-stats -h                                show this help
+  pi-stats                                    show this help
+  pi-stats prompt-cache [prompt-cache options] measure prompt-cache lifetime
+  pi-stats stats [stats options]               token/cost/session usage statistics
+  pi-stats -h                                  show this help
 
-gap-analysis options:
+prompt-cache options:
   -n N            newest N sessions by file mtime
   --since DATE    sessions updated on or after this UTC date (YYYY-MM-DD)
   --until DATE    sessions updated before this UTC date (YYYY-MM-DD)
@@ -111,14 +97,25 @@ interface RunEnv {
 export function run(argv: readonly string[], env: RunEnv = {}): number {
   const stdout = env.stdout ?? console.log;
   const stderr = env.stderr ?? console.error;
-  const isStatsMode = argv[0] === "stats";
-  const rest = isStatsMode ? argv.slice(1) : argv;
+  const [command, ...args] = argv;
   try {
-    if (isStatsMode) return runStats(rest, stdout, stderr);
-    return runGapAnalysis(rest, stdout, stderr);
+    if (command === "stats") return runStats(args, stdout, stderr);
+    if (command === "prompt-cache") return runGapAnalysis(args, stdout, stderr);
+    if (
+      command === undefined ||
+      ((command === "-h" || command === "--help") && args.length === 0)
+    ) {
+      stdout(USAGE);
+      return 0;
+    }
+    throw new ArgError(`unknown command: ${command}`);
   } catch (error) {
     stderr(`pi-stats: ${errorMessage(error)}`);
-    return error instanceof ArgError ? 2 : 1;
+    if (error instanceof ArgError) {
+      stderr(USAGE);
+      return 2;
+    }
+    return 1;
   }
 }
 
@@ -156,11 +153,13 @@ function runStats(
       return 1;
     }
     const projectByPath = new Map<string, string>();
+    const sessions: SessionRecord[] = [];
     db.eachSession((record) => {
+      sessions.push(record);
       projectByPath.set(record.path, record.project);
     });
     const summaryOptions = buildSummaryOptions(options, timeZone, projectByPath);
-    const source = buildFilteredSource(db, options, projectByPath, summaryOptions);
+    const source = buildFilteredSource(db, options, sessions, summaryOptions);
     const data = buildSummary(source, summaryOptions);
     stdout(renderSummary(data));
     return 0;
@@ -197,7 +196,10 @@ export function syncStatsDb(db: StatsDb, root: string = SESSIONS_ROOT): SyncRepo
       batchSourceBytes = 0;
     }
     const session = indexSessionFile(file);
-    if (session === null) continue;
+    if (session === null) {
+      livePaths.delete(file.path);
+      continue;
+    }
     batch.push(session);
     batchSourceBytes += file.size;
     indexed += 1;
@@ -211,34 +213,39 @@ export function syncStatsDb(db: StatsDb, root: string = SESSIONS_ROOT): SyncRepo
 function buildFilteredSource(
   db: StatsDb,
   options: StatsOptions,
-  projectByPath: ReadonlyMap<string, string>,
-  eventTimeRange: EventTimeRange,
+  sessions: readonly SessionRecord[],
+  summaryOptions: SummaryOptions,
 ): SummarySource {
+  const projectPattern = options.project;
+  const modelPattern = options.model?.toLowerCase();
   function matchesProject(sessionPath: string): boolean {
     return (
-      options.project === undefined ||
-      (projectByPath.get(sessionPath) ?? projectOfSession(sessionPath)).includes(options.project)
-    );
-  }
-  function matchesModel(event: UsageEventRecord): boolean {
-    return (
-      options.model === undefined ||
-      `${event.provider}/${event.model}`.toLowerCase().includes(options.model.toLowerCase())
+      projectPattern === undefined ||
+      (summaryOptions.projectBySession.get(sessionPath) ?? projectOfSession(sessionPath)).includes(
+        projectPattern,
+      )
     );
   }
   return {
     eachEvent(callback) {
+      if (projectPattern === undefined && modelPattern === undefined) {
+        db.eachEvent(callback, summaryOptions);
+        return;
+      }
       db.eachEvent((event) => {
         if (!matchesProject(event.sessionPath)) return;
-        if (!matchesModel(event)) return;
+        if (
+          modelPattern !== undefined &&
+          !`${event.provider}/${event.model}`.toLowerCase().includes(modelPattern)
+        )
+          return;
         callback(event);
-      }, eventTimeRange);
+      }, summaryOptions);
     },
     eachSession(callback) {
-      db.eachSession((record) => {
-        if (!matchesProject(record.path)) return;
-        callback(record);
-      });
+      for (const record of sessions) {
+        if (matchesProject(record.path)) callback(record);
+      }
     },
   };
 }
@@ -319,9 +326,9 @@ function runGapAnalysis(
     stdout(USAGE);
     return 0;
   }
-  const files = listSessionFilesLegacy(options);
-  if (files.paths.length === 0) throw new Error("no session files matched the given filters");
-  const { pairs, compactionSkips } = collectPairsFromFiles(files.paths, options.model);
+  const selected = selectPromptFiles(options);
+  if (selected.length === 0) throw new Error("no session files matched the given filters");
+  const { files, pairs, compactionSkips } = collectCachedPairs(selected, options.model);
   if (pairs.length === 0)
     throw new Error("no consecutive same-model response pairs found in the matched sessions");
   if (options.csv !== undefined) writeFileSync(options.csv, pairsToCsv(pairs));
@@ -373,69 +380,70 @@ function parseDateMs(raw: string | undefined): number | null {
   return dateMs;
 }
 
-function listSessionFilesLegacy(options: GapOptions): { paths: string[]; mtimesMs: number[] } {
+function selectPromptFiles(options: GapOptions): PromptFile[] {
   const sinceMs = parseDateMs(options.since);
   const untilMs = parseDateMs(options.until);
-  const matched: { mtimeMs: number; path: string }[] = [];
+  const matched: PromptFile[] = [];
   for (const dirEntry of readdirSync(SESSIONS_ROOT, { withFileTypes: true })) {
     if (!dirEntry.isDirectory()) continue;
     if (options.project !== undefined && !dirEntry.name.includes(options.project)) continue;
     const dirPath = join(SESSIONS_ROOT, dirEntry.name);
     for (const fileName of readdirSync(dirPath)) {
       if (!fileName.endsWith(".jsonl")) continue;
-      const path = join(dirPath, fileName);
-      const mtimeMs = statSync(path).mtimeMs;
-      if (sinceMs !== null && mtimeMs < sinceMs) continue;
-      if (untilMs !== null && mtimeMs >= untilMs) continue;
-      matched.push({ mtimeMs, path });
+      const file = readPromptFileMeta(join(dirPath, fileName), dirEntry.name);
+      if (file === null) continue;
+      if (sinceMs !== null && file.mtimeMs < sinceMs) continue;
+      if (untilMs !== null && file.mtimeMs >= untilMs) continue;
+      matched.push(file);
     }
   }
   matched.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const limited = options.limit !== null ? matched.slice(0, options.limit) : matched;
-  return {
-    paths: limited.map((entry) => entry.path),
-    mtimesMs: limited.map((entry) => entry.mtimeMs),
-  };
+  return options.limit === null ? matched : matched.slice(0, options.limit);
 }
 
-function collectPairsFromFiles(
-  paths: readonly string[],
-  modelPattern: string | undefined,
-): { pairs: Pair[]; compactionSkips: number } {
-  const pairs: Pair[] = [];
-  let compactionSkips = 0;
-  for (const path of paths) {
-    const entries = loadEntries(path);
-    if (entries === null) continue;
-    const sessionName = basename(dirname(path));
-    const result = collectSessionPairs(entries, sessionName, modelPattern);
-    for (const pair of result.pairs) pairs.push(pair);
-    compactionSkips += result.compactionSkips;
-  }
-  return { pairs, compactionSkips };
-}
-
-function loadEntries(path: string): SessionEntry[] | null {
+function readPromptFileMeta(path: string, project: string): PromptFile | null {
   try {
-    const lines = readFileSync(path, "utf8").split("\n");
-    return lines
-      .filter((line) => line.trim().length > 0)
-      .map((line) => JSON.parse(line) as SessionEntry);
+    const file = statSync(path);
+    if (!file.isFile()) return null;
+    return { path, project, mtimeMs: file.mtimeMs, ctimeMs: file.ctimeMs, size: file.size };
   } catch {
     return null;
   }
 }
 
+function collectCachedPairs(
+  selected: readonly PromptFile[],
+  modelPattern: string | undefined,
+): { files: PromptFile[]; pairs: Pair[]; compactionSkips: number } {
+  const files: PromptFile[] = [];
+  const pairs: Pair[] = [];
+  let compactionSkips = 0;
+  const cache = new PromptCache(join(dirname(defaultDbPath()), "prompt-cache.db"));
+  try {
+    for (const file of selected) {
+      const timeline = cache.loadOrIndex(file);
+      if (timeline === null) continue;
+      files.push(file);
+      const result = collectTimelinePairs(timeline, file.project, modelPattern);
+      for (const pair of result.pairs) pairs.push(pair);
+      compactionSkips += result.compactionSkips;
+    }
+  } finally {
+    cache.close();
+  }
+  return { files, pairs, compactionSkips };
+}
+
 function renderReport(
-  files: { paths: readonly string[]; mtimesMs: readonly number[] },
+  files: readonly PromptFile[],
   pairs: readonly Pair[],
   compactionSkips: number,
   options: GapOptions,
 ): string {
-  const oldestDate = new Date(Math.min(...files.mtimesMs)).toISOString().slice(0, 10);
-  const newestDate = new Date(Math.max(...files.mtimesMs)).toISOString().slice(0, 10);
+  const oldestDate = new Date(files.at(-1)!.mtimeMs).toISOString().slice(0, 10);
+  const newestDate = new Date(files[0]!.mtimeMs).toISOString().slice(0, 10);
   const lines = [
-    `sessions analyzed: ${files.paths.length}, period (file mtime): ${oldestDate} .. ${newestDate}`,
+    `sessions analyzed: ${files.length}, period (file mtime): ${oldestDate} .. ${newestDate}`,
     `pair samples: ${pairs.length} consecutive same provider+model responses (skipped by compaction: ${compactionSkips})`,
     "hit rate = cacheRead / (input + cacheRead), averaged per gap-to-previous-response bucket",
     "",
@@ -499,7 +507,10 @@ function errorMessage(error: unknown): string {
 
 if (import.meta.main) {
   const startedMs = Date.now();
-  const exitCode = run(process.argv.slice(2));
-  console.error(`\nelapsed: ${((Date.now() - startedMs) / 1000).toFixed(1)}s`);
+  const args = process.argv.slice(2);
+  const exitCode = run(args);
+  if (args[0] === "stats" || args[0] === "prompt-cache") {
+    console.error(`\nelapsed: ${((Date.now() - startedMs) / 1000).toFixed(1)}s`);
+  }
   process.exit(exitCode);
 }

@@ -52,17 +52,39 @@ export function collectSessionPairs(
   sessionName: string,
   modelPattern: string | undefined,
 ): SessionPairResult {
-  const pairs: Pair[] = [];
-  let compactionSkips = 0;
-  let previous: AssistantCandidate | null = null;
-  let compactionsSincePrevious = 0;
+  return collectTimelinePairs(buildPromptTimeline(entries), sessionName, modelPattern);
+}
+
+export type PromptTimeline = readonly (AssistantCandidate | null)[];
+
+export function buildPromptTimeline(entries: readonly SessionEntry[]): PromptTimeline {
+  const timeline: (AssistantCandidate | null)[] = [];
   for (const entry of activeChain(entries)) {
     if (entry.type === "compaction") {
-      compactionsSincePrevious += 1;
+      timeline.push(null);
       continue;
     }
     const candidate = parseAssistantEntry(entry);
-    if (candidate === null || !matchesModelFilter(candidate, modelPattern)) continue;
+    if (candidate !== null) timeline.push(candidate);
+  }
+  return timeline;
+}
+
+export function collectTimelinePairs(
+  timeline: PromptTimeline,
+  sessionName: string,
+  modelPattern: string | undefined,
+): SessionPairResult {
+  const pairs: Pair[] = [];
+  let compactionSkips = 0;
+  let previous: AssistantCandidate | null = null;
+  let hasCompactionSincePrevious = false;
+  for (const candidate of timeline) {
+    if (candidate === null) {
+      hasCompactionSincePrevious = true;
+      continue;
+    }
+    if (!matchesModelFilter(candidate, modelPattern)) continue;
     if (previous !== null) {
       const isSameModelAsPrevious =
         previous.provider === candidate.provider && previous.model === candidate.model;
@@ -70,8 +92,7 @@ export function collectSessionPairs(
         const gapMinutes = (candidate.epochMs - previous.epochMs) / MS_PER_MINUTE;
         const denominator = candidate.inputTokens + candidate.cacheReadTokens;
         const isUsableSample = gapMinutes >= 0 && denominator > 0;
-        const isSplitByCompaction = compactionsSincePrevious > 0;
-        if (isUsableSample && isSplitByCompaction) {
+        if (isUsableSample && hasCompactionSincePrevious) {
           compactionSkips += 1;
         } else if (isUsableSample) {
           pairs.push(buildPair(candidate, previous, sessionName));
@@ -79,7 +100,7 @@ export function collectSessionPairs(
       }
     }
     previous = candidate;
-    compactionsSincePrevious = 0;
+    hasCompactionSincePrevious = false;
   }
   return { pairs, compactionSkips };
 }

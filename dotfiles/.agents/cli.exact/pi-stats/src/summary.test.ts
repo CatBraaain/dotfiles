@@ -20,7 +20,10 @@ describe("timezone helpers", () => {
   });
 
   it("startOfLocalDay returns JST midnight for a JST instant", () => {
-    assert.equal(startOfLocalDay(Date.UTC(2026, 0, 15, 12, 30), "Asia/Tokyo"), Date.UTC(2026, 0, 14, 15));
+    assert.equal(
+      startOfLocalDay(Date.UTC(2026, 0, 15, 12, 30), "Asia/Tokyo"),
+      Date.UTC(2026, 0, 14, 15),
+    );
   });
 
   it("localDateKey shifts the date by the timezone", () => {
@@ -61,12 +64,32 @@ describe("buildSummary", () => {
     assert.equal(all?.totals.cost, closeTo(0.035));
   });
 
+  it("keeps millisecond-inclusive rolling cutoffs", () => {
+    const sessionPath = "/s/--p1--/a.jsonl";
+    const dayMs = 86_400_000;
+    const events = [30 * dayMs + 1, 30 * dayMs, 7 * dayMs + 1, 7 * dayMs].map((ageMs) =>
+      makeEvent(sessionPath, NOW_MS - ageMs, 1, 0, 1),
+    );
+
+    const { overview } = buildSummary(
+      fakeSource(events, []),
+      makeOptions({ timeZone: "Asia/Kathmandu" }),
+    );
+    assert.deepEqual(
+      overview.map(({ totals }) => totals.requests),
+      [0, 1, 3, 4],
+    );
+  });
+
   it("applies explicit since/until filters in local time", () => {
     const events = [
       makeEvent("/s/--p1--/a.jsonl", Date.UTC(2026, 0, 14, 10, 0), 10, 0, 1),
       makeEvent("/s/--p1--/a.jsonl", Date.UTC(2026, 0, 15, 1, 0), 20, 0, 2),
     ];
-    const data = buildSummary(fakeSource(events, []), makeOptions({ timeZone: "Asia/Tokyo", since: "2026-01-15" }));
+    const data = buildSummary(
+      fakeSource(events, []),
+      makeOptions({ timeZone: "Asia/Tokyo", since: "2026-01-15" }),
+    );
     assert.equal(data.eventCount, 1);
     assert.equal(data.overview[3]?.totals.input, 20);
   });
@@ -93,7 +116,10 @@ describe("buildSummary", () => {
       makeEvent("/s/--p1--/a.jsonl", Date.UTC(2026, 0, 15, 10, 0), 200, 0, 2),
     ];
     const sessions = [makeSession("/s/--p1--/a.jsonl", Date.UTC(2026, 0, 15, 8, 0))];
-    const data = buildSummary(fakeSource(events, sessions), makeOptions({ timeZone: "UTC", days: 3 }));
+    const data = buildSummary(
+      fakeSource(events, sessions),
+      makeOptions({ timeZone: "UTC", days: 3 }),
+    );
     assert.deepEqual(
       data.daily.map((row) => row.dateKey),
       ["2026-01-13", "2026-01-14", "2026-01-15"],
@@ -127,7 +153,10 @@ describe("buildSummary", () => {
       makeEvent("/s/--beta--/b.jsonl", 3_000, 10, 0, 50, "zai", "glm"),
     ];
     const sessions = [makeSession("/s/--alpha--/a.jsonl", Date.UTC(2026, 0, 10, 1, 0))];
-    const data = buildSummary(fakeSource(events, sessions), makeOptions({ topSessions: 1, timeZone: "UTC" }));
+    const data = buildSummary(
+      fakeSource(events, sessions),
+      makeOptions({ topSessions: 1, timeZone: "UTC" }),
+    );
     assert.equal(data.sessions.length, 1);
     assert.equal(data.sessions[0]?.topModel, "anthropic/claude");
     assert.equal(data.sessions[0]?.totalTokens, 1_000);
