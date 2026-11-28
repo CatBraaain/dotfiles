@@ -154,7 +154,7 @@ usage イベントは、次の3種のエントリの usage である。`timestam
 | 行 | 内容 |
 | --- | --- |
 | 1 | `events: <件数>, span (event time): <最古日> .. <最新日> (UTC)`。期間は集計対象イベントの時刻の最古と最新を UTC の `YYYY-MM-DD` で示す |
-| 2 | 見出し `overview (sessions = started in period):` と overview テーブル |
+| 2 | 見出し `overview (session starts in period):` と overview テーブル |
 | 3 | 見出し `per provider/model (top by tokens):` とモデル別テーブル |
 | 4 | 見出し `daily (local time, newest last):` と日別テーブル |
 | 5 | 見出し `per project (top by cost, sessions = sessions with usage):` とプロジェクト別テーブル |
@@ -164,7 +164,7 @@ overview テーブルは `today`・`7 days`・`30 days`・`all` の4行を出す
 
 | テーブル | 列 | 備考 |
 | --- | --- | --- |
-| overview | `period`・`sessions`・`requests`・`input`・`output`・`cache read`・`cache write`・`hit%`・`cost` | `sessions` は期間内に開始されたセッション数。`requests` は usage イベント数 |
+| overview | `period`・`mainagents`・`subagents`・`requests`・`input`・`output`・`cache read`・`cache write`・`hit%`・`cost` | `mainagents` と `subagents` は期間内に開始したセッション数。`subagents/` 配下は `subagents`、それ以外は `mainagents` に数える。`requests` は usage イベント数 |
 | モデル別 | `provider/model`・`sessions`・`requests`・`input`・`output`・`cache read`・`cache write`・`hit%`・`cost` | トークン数降順。`sessions` は usage のあるセッション数。provider・model がともに空のイベントは `(unknown)` にまとめる |
 | 日別 | `date`・`sessions`・`requests`・`input`・`output`・`cache read`・`hit%`・`cost` | ローカルタイムの日付。今日を含む直近 `--days N` 日（既定 14）を古い順に出し、イベントのない日は 0 で埋める。`sessions` はその日に開始されたセッション数 |
 | プロジェクト別 | `project`・`sessions`・`requests`・`tokens`・`hit%`・`cost` | コスト降順。`sessions` は usage のあるセッション数。プロジェクト名は先頭と末尾の `--` を除いて表示する |

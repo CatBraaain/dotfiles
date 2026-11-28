@@ -42,6 +42,11 @@ describe("buildSummary", () => {
     const sessions = [
       makeSession("/s/--p1--/a.jsonl", Date.UTC(2026, 0, 15, 0, 30)),
       makeSession("/s/--p2--/b.jsonl", Date.UTC(2026, 0, 10, 9, 0)),
+      makeSession("/s/--p2--/older.jsonl", Date.UTC(2026, 0, 5, 9, 0)),
+      {
+        ...makeSession("/s/--p2--/subagents/worker.jsonl", Date.UTC(2026, 0, 14, 20, 0)),
+        isSubagent: true,
+      },
     ];
     const data = buildSummary(fakeSource(events, sessions), makeOptions({ timeZone: "UTC" }));
     assert.deepEqual(
@@ -51,16 +56,21 @@ describe("buildSummary", () => {
     const byLabel = new Map(data.overview.map((row) => [row.label, row]));
     const today = byLabel.get("today");
     assert.equal(today?.totals.requests, 1);
-    assert.equal(today?.sessions, 1);
+    assert.equal(today?.mainSessions, 1);
+    assert.equal(today?.subagentSessions, 0);
     assert.equal(today?.hitRate, 1);
     const sevenDays = byLabel.get("7 days");
     assert.equal(sevenDays?.totals.requests, 2);
-    assert.equal(sevenDays?.sessions, 2);
+    assert.equal(sevenDays?.mainSessions, 2);
+    assert.equal(sevenDays?.subagentSessions, 1);
     const thirtyDays = byLabel.get("30 days");
     assert.equal(thirtyDays?.totals.requests, 3);
-    assert.equal(thirtyDays?.sessions, 2);
+    assert.equal(thirtyDays?.mainSessions, 3);
+    assert.equal(thirtyDays?.subagentSessions, 1);
     const all = byLabel.get("all");
     assert.equal(all?.totals.requests, 3);
+    assert.equal(all?.mainSessions, 3);
+    assert.equal(all?.subagentSessions, 1);
     assert.equal(all?.totals.cost, closeTo(0.035));
   });
 

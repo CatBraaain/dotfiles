@@ -15,7 +15,8 @@ export type Totals = {
 
 export interface OverviewRow {
   label: string;
-  sessions: number;
+  mainSessions: number;
+  subagentSessions: number;
   totals: Totals;
   hitRate: number | null;
 }
@@ -172,7 +173,7 @@ export function buildSummary(source: SummarySource, options: SummaryOptions): Su
   });
 
   const startedSessionsByDay = new Map<string, number>();
-  const startedSessionsPerPeriod = periods.map(() => 0);
+  const sessionCountsPerPeriod = periods.map(() => ({ mainSessions: 0, subagentSessions: 0 }));
   const sessionStarts = new Map<string, number | null>();
   source.eachSession((record) => {
     sessionStarts.set(record.path, record.startedMs);
@@ -182,10 +183,11 @@ export function buildSummary(source: SummarySource, options: SummaryOptions): Su
       const dateKey = localDateKey(record.startedMs, options.timeZone);
       startedSessionsByDay.set(dateKey, (startedSessionsByDay.get(dateKey) ?? 0) + 1);
     }
+    const sessionKind = record.isSubagent ? "subagentSessions" : "mainSessions";
     for (let index = 0; index < periods.length; index += 1) {
       const fromMs = periods[index]?.fromMs ?? null;
       if (fromMs !== null && record.startedMs < fromMs) continue;
-      startedSessionsPerPeriod[index] = (startedSessionsPerPeriod[index] ?? 0) + 1;
+      sessionCountsPerPeriod[index]![sessionKind] += 1;
     }
   });
 
@@ -193,7 +195,7 @@ export function buildSummary(source: SummarySource, options: SummaryOptions): Su
     const acc = periodAccs[index]!;
     return {
       label: period.label,
-      sessions: startedSessionsPerPeriod[index] ?? 0,
+      ...sessionCountsPerPeriod[index]!,
       totals: freezeTotals(acc),
       hitRate: hitRateOf(acc),
     };
@@ -323,11 +325,12 @@ export function renderSummary(data: SummaryData): string {
     `events: ${data.eventCount}, span (event time): ${formatSpan(data.oldestEventMs, data.newestEventMs)}`,
   );
   lines.push("");
-  lines.push("overview (sessions = started in period):");
+  lines.push("overview (session starts in period):");
   lines.push(
     renderTable(data.overview, [
       { header: "period", align: "left", cell: (row) => row.label },
-      { header: "sessions", align: "right", cell: (row) => String(row.sessions) },
+      { header: "mainagents", align: "right", cell: (row) => String(row.mainSessions) },
+      { header: "subagents", align: "right", cell: (row) => String(row.subagentSessions) },
       { header: "requests", align: "right", cell: (row) => String(row.totals.requests) },
       { header: "input", align: "right", cell: (row) => formatTokens(row.totals.input) },
       { header: "output", align: "right", cell: (row) => formatTokens(row.totals.output) },

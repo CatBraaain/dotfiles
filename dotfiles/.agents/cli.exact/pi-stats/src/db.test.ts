@@ -215,7 +215,7 @@ it("applies local date boundaries without losing the original start in the top s
   assert.equal(result.exitCode, 0, result.stderr.toString());
   const output = result.stdout.toString();
   assert.match(output, /^events: 2, span \(event time\): 2025-03-09 \.\. 2025-03-10 \(UTC\)$/m);
-  assert.match(output, /^all\s+0\s+2\s+30\s/m);
+  assert.match(output, /^all\s+0\s+0\s+2\s+30\s/m);
   assert.match(output, /^2025-03-08 23:00\s+proj\s+zai\/glm-5\.3-flash\s+2\s+32\s/m);
 });
 

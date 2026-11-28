@@ -352,6 +352,34 @@ it("reports no session files and exits with 1 for an empty sessions directory", 
   });
 });
 
+it("prints separate mainagent and subagent start counts from the stats cache", () => {
+  withStatsHome(({ sessionsRoot, runStats }) => {
+    const project = join(sessionsRoot, "--project--");
+    const subagents = join(project, "subagents");
+    mkdirSync(subagents, { recursive: true });
+    writeSession(join(project, "first.jsonl"));
+    writeSession(join(project, "second.jsonl"));
+    writeSession(join(subagents, "worker.jsonl"));
+
+    const indexed = runStats();
+    assert.equal(indexed.exitCode, 0, indexed.stderr.toString());
+    assert.match(indexed.stdout.toString(), /^all +2 +1 +\d+ +/m);
+    const cached = runStats();
+    assert.equal(cached.exitCode, 0, cached.stderr.toString());
+    assert.match(
+      cached.stderr.toString(),
+      /^pi-stats: indexed 0 new\/changed, removed 0, total 3 files$/m,
+    );
+
+    const stdout = cached.stdout.toString();
+    assert.match(stdout, /^period +mainagents +subagents +requests +input/m);
+    assert.match(stdout, /^all +2 +1 +\d+ +/m);
+    assert.match(stdout, /^date +sessions +requests +input/m);
+    assert.match(stdout, /^provider\/model +sessions +requests +input/m);
+    assert.match(stdout, /^project +sessions +requests +tokens/m);
+  });
+});
+
 it("removes and reports stale cache rows when the last session file is deleted", () => {
   withStatsHome(({ sessionsRoot, dbPath, runStats }) => {
     const projectDir = join(sessionsRoot, "--project--");
