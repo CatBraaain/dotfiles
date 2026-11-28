@@ -196,10 +196,6 @@
     "when": "terminalFindFocused && terminalHasBeenCreated || terminalFindFocused && terminalProcessSupported || terminalFocus && terminalHasBeenCreated || terminalFocus && terminalProcessSupported"
   },
   {
-    "key": "alt+t",
-    "command": "workbench.action.terminal.new"
-  },
-  {
     "key": "alt+up",
     "command": "-markdown.extension.onMoveLineUp",
     "when": "editorTextFocus && !editorReadonly && !suggestWidgetVisible && editorLangId =~ /^markdown$|^rmd$|^quarto$/"
@@ -1342,7 +1338,7 @@
   },
   {
     "key": "ctrl+t",
-    "command": "workbench.action.files.newUntitledFile"
+    "command": "workbench.action.terminal.new"
   },
   {
     "key": "ctrl+tab",
