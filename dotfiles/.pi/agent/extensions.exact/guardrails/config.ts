@@ -511,18 +511,24 @@ export function actionPatterns(entries: PathRuleEntry[] | undefined, action: Pat
     .flatMap((entry) => entry.patterns);
 }
 
-// bun's globSync silently drops dotfiles, so expand by walking the static prefix
-// and testing each path with globToRegExp (same semantics as command matching).
-// Walks the whole prefix subtree; add per-segment matching if large trees get slow.
-function expandGlobPattern(absolutePattern: string, name: string): PathSnapshot {
-  if (process.platform === "win32" && isDrivePath(absolutePattern))
-    return expandWindowsDriveGlob(absolutePattern, name);
-  const directory = legacyGlobPrefix(absolutePattern, name);
-  const regexes = expandBraces(absolutePattern).map((pattern) => globToRegExp(pattern, name));
-  return scanGlob(directory, (path) => regexes.some((regex) => regex.test(path)));
+function isWindowsDriveGlob(absolutePattern: string): boolean {
+  return process.platform === "win32" && isDrivePath(absolutePattern);
 }
 
+function expandGlobPattern(absolutePattern: string, name: string): PathSnapshot {
+  if (isWindowsDriveGlob(absolutePattern)) return expandWindowsDriveGlob(absolutePattern, name);
+  const match = createLegacyGlobMatch(absolutePattern, name);
+  scanGlob(legacyGlobPrefix(absolutePattern, name), [match]);
+  return { paths: match.paths };
+}
+
+type GlobMatch = { matchesPath(path: string): boolean; paths: string[] };
 type GlobEntry = { name: string; isDirectory(): boolean; isSymbolicLink(): boolean };
+
+function createLegacyGlobMatch(absolutePattern: string, name: string): GlobMatch {
+  const regexes = expandBraces(absolutePattern).map((pattern) => globToRegExp(pattern, name));
+  return { matchesPath: (path) => regexes.some((regex) => regex.test(path)), paths: [] };
+}
 
 export function expandWindowsDriveGlob(
   pattern: string,
@@ -545,25 +551,33 @@ export function expandWindowsDriveGlob(
   if (prefix.state === "unverified")
     return { paths: [], uncertainSubtrees: [{ ...uncertainty, directory: prefix.spelling }] };
   if (prefix.state === "missing" || !prefix.directory) return { paths: [] };
-  return scanGlob(
+  const paths: string[] = [];
+  const { uncertainSubtrees } = scanGlob(
     prefix.spelling,
-    (path) => suffix.test(relativeToGlobPrefix(path.replaceAll("\\", "/"), prefix.spelling)),
+    [
+      {
+        paths,
+        matchesPath: (path) =>
+          suffix.test(relativeToGlobPrefix(path.replaceAll("\\", "/"), prefix.spelling)),
+      },
+    ],
     { uncertainty, listDirectory },
   );
+  return uncertainSubtrees.length === 0 ? { paths } : { paths, uncertainSubtrees };
 }
 
 function scanGlob(
   root: string,
-  matchesPath: (path: string) => boolean,
+  matches: GlobMatch[],
   windows?: {
     uncertainty: Omit<UncertainGlobBranch, "directory">;
     listDirectory?: (path: string) => GlobEntry[];
   },
-): PathSnapshot {
-  const paths: string[] = [];
+) {
   const uncertainSubtrees: UncertainGlobBranch[] = [];
+  let hadReadError = false;
   walk(root, 0);
-  return uncertainSubtrees.length === 0 ? { paths } : { paths, uncertainSubtrees };
+  return { uncertainSubtrees, hadReadError };
 
   function walk(directory: string, depth: number): void {
     if (windows && depth >= windows.uncertainty.maxDepth) return;
@@ -573,13 +587,16 @@ function scanGlob(
         ? windows.listDirectory(directory)
         : readdirSync(directory, { withFileTypes: true });
     } catch {
+      hadReadError = true;
       if (windows) uncertainSubtrees.push({ ...windows.uncertainty, directory });
       return;
     }
     for (const entry of entries) {
       if (windows && entry.isSymbolicLink()) continue;
       const path = windows ? win32.join(directory, entry.name) : join(directory, entry.name);
-      if (matchesPath(path)) paths.push(path);
+      for (const match of matches) {
+        if (match.matchesPath(path)) match.paths.push(path);
+      }
       if (entry.isDirectory()) walk(path, depth + 1);
     }
   }
@@ -648,6 +665,73 @@ type UncertainGlobBranch = {
 export type PathSnapshot = { paths: string[]; uncertainSubtrees?: UncertainGlobBranch[] };
 export type GlobCache = Map<string, PathSnapshot>;
 
+function globCacheKey(resolvedPattern: string, name: string): string {
+  return JSON.stringify([resolvedPattern, name]);
+}
+
+function* resolvePathPatterns(
+  patterns: string[] | undefined,
+  cwd: string,
+  gitMainWorktreePath: string | undefined,
+  allowAllPaths: boolean,
+): IterableIterator<string> {
+  for (const pattern of patterns ?? []) {
+    for (const variableExpanded of expandRuntimeVariables(pattern, gitMainWorktreePath, cwd)) {
+      for (const expandedPattern of expandBraces(variableExpanded)) {
+        yield allowAllPaths && expandedPattern === "*" ? "/" : resolvePattern(expandedPattern, cwd);
+      }
+    }
+  }
+}
+
+function* resolveStartupPatterns(
+  config: GuardrailConfig,
+  cwd: string,
+  mainWorktree: string,
+): IterableIterator<string> {
+  for (const entry of config.read ?? []) {
+    yield* resolvePathPatterns(entry.patterns, cwd, mainWorktree, entry.action === "allow");
+  }
+  for (const entry of config.write ?? []) {
+    yield* resolvePathPatterns(entry.patterns, cwd, mainWorktree, false);
+  }
+  yield* resolvePathPatterns(config.credentials, cwd, mainWorktree, false);
+}
+
+export function warmGlobCache(
+  config: GuardrailConfig,
+  cwd: string,
+  mainWorktree: string,
+): GlobCache {
+  const name = repositoryName(cwd, mainWorktree);
+  const globCache: GlobCache = new Map();
+  const matchesByRoot = new Map<string, GlobMatch[]>();
+  for (const pattern of resolveStartupPatterns(config, cwd, mainWorktree)) {
+    if (!hasGlob(pattern)) continue;
+    const key = globCacheKey(pattern, name);
+    if (globCache.has(key)) continue;
+    if (process.platform === "win32") {
+      globCache.set(key, expandGlobPattern(pattern, name));
+      continue;
+    }
+    const root = legacyGlobPrefix(pattern, name);
+    const match = createLegacyGlobMatch(pattern, name);
+    globCache.set(key, { paths: match.paths });
+    const matches = matchesByRoot.get(root);
+    if (matches) matches.push(match);
+    else matchesByRoot.set(root, [match]);
+  }
+  for (const [root, matches] of matchesByRoot) {
+    const { hadReadError } = scanGlob(root, matches);
+    if (!hadReadError) continue;
+    for (const match of matches.slice(1)) {
+      match.paths.length = 0;
+      scanGlob(root, [match]);
+    }
+  }
+  return globCache;
+}
+
 export function expandPathPatterns(
   patterns: string[] | undefined,
   cwd: string,
@@ -666,24 +750,22 @@ export function expandPathSnapshot(
   globCache?: GlobCache,
 ): PathSnapshot {
   const name = repositoryName(cwd, gitMainWorktreePath);
+  const paths: string[] = [];
   const uncertainSubtrees: UncertainGlobBranch[] = [];
-  const paths = (patterns ?? []).flatMap((pattern) =>
-    expandRuntimeVariables(pattern, gitMainWorktreePath, cwd).flatMap((variableExpanded) =>
-      expandBraces(variableExpanded).flatMap((expandedPattern) => {
-        if (allowAllPaths && expandedPattern === "*") return ["/"];
-        const resolvedPattern = resolvePattern(expandedPattern, cwd);
-        if (!hasGlob(resolvedPattern)) return [restoreRepositoryName(resolvedPattern, name)];
-        const cacheKey = JSON.stringify([resolvedPattern, name]);
-        let expanded = globCache?.get(cacheKey);
-        if (expanded === undefined) {
-          expanded = expandGlobPattern(resolvedPattern, name);
-          globCache?.set(cacheKey, expanded);
-        }
-        if (expanded.uncertainSubtrees) uncertainSubtrees.push(...expanded.uncertainSubtrees);
-        return expanded.paths;
-      }),
-    ),
-  );
+  for (const pattern of resolvePathPatterns(patterns, cwd, gitMainWorktreePath, allowAllPaths)) {
+    if (!hasGlob(pattern)) {
+      paths.push(restoreRepositoryName(pattern, name));
+      continue;
+    }
+    const key = globCacheKey(pattern, name);
+    let expanded = globCache?.get(key);
+    if (!expanded) {
+      expanded = expandGlobPattern(pattern, name);
+      globCache?.set(key, expanded);
+    }
+    for (const path of expanded.paths) paths.push(path);
+    if (expanded.uncertainSubtrees) uncertainSubtrees.push(...expanded.uncertainSubtrees);
+  }
   return uncertainSubtrees.length === 0 ? { paths } : { paths, uncertainSubtrees };
 }
 

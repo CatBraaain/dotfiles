@@ -27,22 +27,7 @@ export type DynamicPaths = Map<string, Set<"read" | "write">>;
 
 export type SandboxMode = "fs" | "bash";
 
-/**
- * Expand every configured glob once (§3 startup semantics) so later
- * re-expansions reuse the first result and never pick up paths created during
- * the session.
- */
-export function warmGlobCache(
-  config: GuardrailConfig,
-  cwd: string,
-  mainWorktree: string,
-): GlobCache {
-  const globCache: GlobCache = new Map();
-  expandPathSection(config.read, cwd, true, mainWorktree, globCache);
-  expandPathSection(config.write, cwd, false, mainWorktree, globCache);
-  expandPathSnapshot(config.credentials, cwd, mainWorktree, false, globCache);
-  return globCache;
-}
+export { warmGlobCache } from "./config.ts";
 
 export function resolvePolicyWorktreePath(cwd: string): string {
   return resolveGitMainWorktreePath(cwd) ?? resolve(cwd);

@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { execFileSync, spawn } from "node:child_process";
 import * as childProcess from "node:child_process";
+import * as fs from "node:fs";
 import {
   existsSync,
   mkdirSync,
@@ -39,6 +40,7 @@ import {
   compileCommandRuleEntries,
   defaultGuardrailConfigPath,
   expandPathSection,
+  expandPathSnapshot,
   parseGuardrailConfig,
   resolveCommandAction,
   resolveCommandActionMatch,
@@ -49,7 +51,7 @@ import {
 } from "./config.ts";
 import { startStderrTeeReceiver } from "../tools/run-tools.ts";
 import { realBwrapTest, WORKER_ENTRYPOINT } from "./bwrap-test-support.ts";
-import { writePaths } from "./sandbox.ts";
+import { warmGlobCache, writePaths } from "./sandbox.ts";
 
 function sourcePathFromSymlink(symlinkPath: URL): URL {
   const target = readFileSync(symlinkPath, "utf8").trim();
@@ -2079,6 +2081,103 @@ describe("§3.b glob パターン", () => {
       mkdirSync(join(dir, "uv", "nested", "deep"), { recursive: true });
       const section = expandPathSection([{ action: "allow", patterns: [join(dir, "**")] }], "/cwd");
       assert.equal(resolvePathAction(section, join(dir, "uv", "nested", "deep")), "allow");
+    }),
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "shares one startup walk and retains the ordered results for each glob",
+    withGlobDir((dir) => {
+      const nested = join(dir, "nested");
+      const rootHidden = join(dir, ".hidden");
+      const nestedHidden = join(nested, ".hidden");
+      const nestedKeep = join(nested, ".keep");
+      mkdirSync(nested);
+      writeFileSync(rootHidden, "");
+      writeFileSync(nestedHidden, "");
+      writeFileSync(nestedKeep, "");
+
+      const config = parseGuardrailConfig(
+        JSON.stringify({
+          read: [{ allow: "*" }, { deny: ["**/{.keep,.hidden}", "**/.keep"] }],
+          write: [{ allow: "**/.hidden" }, { deny: "**/.hidd?n" }],
+          credentials: ["**/.[hk]*"],
+        }),
+      );
+      const listDirectory = fs.readdirSync;
+      const list = spyOn(fs, "readdirSync").mockImplementation((...args) => {
+        const [path, options] = args;
+        if (
+          (path === dir || path === nested) &&
+          typeof options === "object" &&
+          options?.withFileTypes
+        ) {
+          return listDirectory(path, { withFileTypes: true }).sort((a, b) =>
+            b.name.localeCompare(a.name, "en"),
+          );
+        }
+        return Reflect.apply(listDirectory, fs, args);
+      });
+      try {
+        const cache = warmGlobCache(config, dir, dir);
+        const read = expandPathSection(config.read, dir, true, dir, cache);
+        const write = expandPathSection(config.write, dir, false, dir, cache);
+        const credentials = expandPathSnapshot(config.credentials, dir, dir, false, cache);
+        assert.deepEqual(read, [
+          { action: "allow", paths: ["/"] },
+          { action: "deny", paths: [nestedKeep, nestedHidden, rootHidden, nestedKeep] },
+        ]);
+        assert.deepEqual(write, [
+          { action: "allow", paths: [nestedHidden, rootHidden] },
+          { action: "deny", paths: [nestedHidden, rootHidden] },
+        ]);
+        assert.deepEqual(credentials.paths, [nestedKeep, nestedHidden, rootHidden]);
+        assert.equal(resolvePathAction(write, rootHidden), "deny");
+        assert.deepEqual(
+          list.mock.calls.map(([path]) => path),
+          [dir, nested],
+        );
+      } finally {
+        list.mockRestore();
+      }
+    }),
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "retains later credential matches when the first startup scan cannot read a branch",
+    withGlobDir((dir) => {
+      const brieflyUnreadable = join(dir, "briefly-unreadable");
+      const alwaysUnreadable = join(dir, "always-unreadable");
+      mkdirSync(brieflyUnreadable);
+      mkdirSync(alwaysUnreadable);
+      writeFileSync(join(brieflyUnreadable, ".deny"), "");
+      const credential = join(brieflyUnreadable, ".private");
+      writeFileSync(credential, "");
+      writeFileSync(join(alwaysUnreadable, ".private"), "");
+      const config = parseGuardrailConfig(
+        JSON.stringify({
+          read: [{ deny: "**/.deny" }],
+          credentials: ["**/.private"],
+        }),
+      );
+      const listDirectory = fs.readdirSync;
+      let transientReads = 0;
+      const list = spyOn(fs, "readdirSync").mockImplementation((...args) => {
+        const [path] = args;
+        if (path === alwaysUnreadable || (path === brieflyUnreadable && ++transientReads === 1)) {
+          throw Object.assign(new Error("Permission denied"), { code: "EACCES" });
+        }
+        return Reflect.apply(listDirectory, fs, args);
+      });
+      try {
+        const cache = warmGlobCache(config, dir, dir);
+        const read = expandPathSection(config.read, dir, true, dir, cache);
+        const credentials = expandPathSnapshot(config.credentials, dir, dir, false, cache);
+        assert.deepEqual(read, [{ action: "deny", paths: [] }]);
+        assert.deepEqual(credentials.paths, [credential]);
+        assert.equal(transientReads, 2);
+      } finally {
+        list.mockRestore();
+      }
     }),
   );
 
