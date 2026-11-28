@@ -17,6 +17,7 @@ import {
   createEventBus,
   InteractiveMode,
   SessionManager,
+  VERSION,
   type EntryRenderer,
   type ExtensionAPI,
   type ExtensionContext,
@@ -463,7 +464,7 @@ describe("reload input proof", () => {
         const stderr = spyOn(process.stderr, "write").mockReturnValue(true);
         const fixture = startupPaneFixture();
         const handlers = captureHandlers(fixture.execute);
-        const { ctx } = context();
+        const { ctx, notifications } = context();
         try {
           if (observer === "missing") {
             await handlers.get("resources_discover")!({ reason: "startup" }, ctx);
@@ -482,11 +483,17 @@ describe("reload input proof", () => {
           assert.equal(fixture.startup, "ready");
           assert.equal(fixture.reloadReadiness, undefined);
           assert.deepEqual(fixture.proofCalls, []);
-          assert.ok(
-            stderr.mock.calls.some(([line]) =>
-              String(line).includes("reload readiness not published"),
-            ),
-          );
+          assert.deepEqual(notifications, [
+            {
+              text: `pi-mux: reload readiness not published: ${
+                observer === "missing"
+                  ? `cannot verify the input wait in pi ${VERSION}`
+                  : "cannot install the input wait observer"
+              }`,
+              type: "warning",
+            },
+          ]);
+          assert.deepEqual(stderr.mock.calls, []);
         } finally {
           InteractiveMode.prototype.getUserInput = getUserInput;
           stderr.mockRestore();
@@ -1016,12 +1023,14 @@ describe("fixed conversation identity", () => {
             await handlers.get("startup")!("", ctx);
             assert.equal(published, phase !== "publication");
             assert.equal(shutdowns, phase === "publication" ? 1 : 0);
+            const [reloadDiagnostic, ...readiness] = notifications;
+            assert.match(reloadDiagnostic!.text, /^pi-mux: reload readiness not published: /);
+            assert.equal(reloadDiagnostic!.type, "warning");
             assert.equal(
-              notifications.length,
+              readiness.length,
               phase === "publication" || phase === "unverifiable-publication" ? 1 : 0,
             );
-            if (phase === "unverifiable-publication")
-              assert.equal(notifications[0]?.type, "warning");
+            if (phase === "unverifiable-publication") assert.equal(readiness[0]?.type, "warning");
             assert.equal(restoring, phase !== "committed-publication");
           } finally {
             process.exitCode = previousExitCode ?? 0;

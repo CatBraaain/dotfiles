@@ -328,7 +328,7 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
         reloadProof = proof;
         startReloadPublisher();
       } else if (proof) {
-        reloadDiagnostic("the reloaded context does not match the observed launch");
+        reloadDiagnostic(ctx, "the reloaded context does not match the observed launch");
       }
       const token = process.env.PI_TMUX_LAUNCH_TOKEN;
       const request = startupCommand && token && startupRequestKey(startupCommand, token);
@@ -480,7 +480,7 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
         try {
           reloadProof = prepareReloadProof(reloadMode?.take(), ctx, sessionFile, identity, token);
         } catch (error) {
-          reloadDiagnostic(`cannot install the input wait observer: ${String(error)}`);
+          reloadDiagnostic(ctx, `cannot install the input wait observer: ${String(error)}`);
         }
       }
       const metadata = Buffer.from(
@@ -577,7 +577,7 @@ type DeferredAcceptance = {
 const DEFERRED_ACCEPTANCE = Symbol.for("pi-mux-bridge.deferred-acceptance");
 const DEFERRED_STARTUP = Symbol.for("pi-mux-bridge.deferred-startup");
 const RELOAD_PROOF = Symbol.for("pi-mux-bridge.reload-proof");
-const VERIFIED_SDK_VERSIONS = new Set(["1.4.0", "1.6.1"]);
+const VERIFIED_SDK_VERSIONS = new Set(["1.4.0", "1.6.1", "1.7.0"]);
 const INITIAL_RELOAD_PUBLICATION_RETRY_DELAY_MS = 1_000;
 const MAX_RELOAD_PUBLICATION_RETRY_DELAY_MS = 30_000;
 const STARTUP_INPUT_DRAINED_ACK = "PI_MUX_STARTUP_INPUT_DRAINED";
@@ -619,7 +619,7 @@ function captureInteractiveMode() {
   try {
     if (!process.env.TMUX || !isDedicatedSocket()) return;
   } catch (error) {
-    reloadDiagnostic(String(error));
+    reloadDiagnostic(undefined, String(error));
     return;
   }
   let getMode: (() => InteractiveMode) | undefined;
@@ -666,7 +666,7 @@ function finishReloadProof(proof: ReloadProof): void {
     Reflect.deleteProperty(sdk.InteractiveMode.prototype, RELOAD_PROOF);
 }
 
-// Pi has no extension event after CLI prompts; observe the editor wait in run(): https://github.com/earendil-works/pi/blob/v1.6.1/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+// Pi has no extension event after CLI prompts; observe the editor wait in run(): https://github.com/earendil-works/pi/blob/v1.7.0/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 function prepareReloadProof(
   mode: InteractiveMode | undefined,
   ctx: ExtensionContext,
@@ -675,7 +675,7 @@ function prepareReloadProof(
   token: string,
 ): ReloadProof | undefined {
   if (!mode || !hasObservableEditorWait(mode)) {
-    reloadDiagnostic(`cannot verify the input wait in pi ${sdk.VERSION ?? "unknown"}`);
+    reloadDiagnostic(ctx, `cannot verify the input wait in pi ${sdk.VERSION ?? "unknown"}`);
     return;
   }
   const id = ctx.sessionManager.getSessionId();
@@ -691,7 +691,7 @@ function prepareReloadProof(
     Object.hasOwn(mode, "getUserInput") ||
     currentReloadProof()
   ) {
-    reloadDiagnostic("cannot verify the launch identity");
+    reloadDiagnostic(ctx, "cannot verify the launch identity");
     return;
   }
 
@@ -707,12 +707,12 @@ function prepareReloadProof(
     stopWaiting,
   };
   if (!Reflect.set(mode, "getUserInput", observeEditorWait)) {
-    reloadDiagnostic("cannot install the input wait observer");
+    reloadDiagnostic(ctx, "cannot install the input wait observer");
     return;
   }
   if (!Reflect.set(sdk.InteractiveMode.prototype, RELOAD_PROOF, proof)) {
     stopWaiting();
-    reloadDiagnostic("cannot retain the input wait observer");
+    reloadDiagnostic(ctx, "cannot retain the input wait observer");
     return;
   }
   return proof;
@@ -725,7 +725,7 @@ function prepareReloadProof(
     if (this !== mode || proof.controller.signal.aborted) return getUserInput.call(this);
     if (!hasObservableEditorWait(this)) {
       finishReloadProof(proof);
-      reloadDiagnostic(`cannot verify the input queue in pi ${sdk.VERSION}`);
+      reloadDiagnostic(ctx, `cannot verify the input queue in pi ${sdk.VERSION}`);
       return getUserInput.call(this);
     }
     const manager = this["sessionManager"];
@@ -737,7 +737,7 @@ function prepareReloadProof(
       manager.getCwd() !== proof.cwd
     ) {
       finishReloadProof(proof);
-      reloadDiagnostic("input wait no longer matches the launch session");
+      reloadDiagnostic(ctx, "input wait no longer matches the launch session");
       return getUserInput.call(this);
     }
     const isQueueEmpty = this["pendingUserInputs"].length === 0;
@@ -826,8 +826,10 @@ function attachReloadPublisher(proof: ReloadProof, pi: Pick<ExtensionAPI, "exec"
   }
 }
 
-function reloadDiagnostic(reason: string): void {
-  process.stderr.write(`pi-mux: reload readiness not published: ${reason}\n`);
+function reloadDiagnostic(ctx: ExtensionContext | undefined, reason: string): void {
+  const message = `pi-mux: reload readiness not published: ${reason}`;
+  if (ctx) ctx.ui.notify(message, "warning");
+  else process.stderr.write(`${message}\n`);
 }
 
 function backgroundExecutor(pi: Pick<ExtensionAPI, "exec">, ctx: ExtensionContext): Execute {
