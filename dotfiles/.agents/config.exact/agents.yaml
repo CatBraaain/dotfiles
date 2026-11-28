@@ -1,6 +1,9 @@
 default: main
 defaultMode: standard
 
+providerConcurrencyLimits:
+  zai: 5
+
 settings:
   zai:
     - multiply: zai.urgency
