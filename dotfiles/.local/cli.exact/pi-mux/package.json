@@ -1,5 +1,12 @@
 {
   "name": "pi-mux-cli",
   "private": true,
-  "main": "./src/main.ts"
+  "main": "./src/main.ts",
+  "scripts": {
+    "check": "vp check",
+    "fix": "vp check --fix"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.2"
+  }
 }

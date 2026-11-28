@@ -1359,14 +1359,14 @@ spyOn(fs, "readFileSync").mockImplementation((...args) => {
       const expected = JSON.parse(seeded.stdout);
 
       for (const corruption of invalidGroups) {
-        const group = JSON.parse(readFileSync(cacheFile, "utf8"));
-        const corrupted =
+        const group: Record<string, unknown> = JSON.parse(readFileSync(cacheFile, "utf8"));
+        const corrupted: string =
           typeof corruption === "string" ? corruption : JSON.stringify({ ...group, ...corruption });
         writeFileSync(cacheFile, corrupted);
         const result = fixture.history();
         assert.equal(result.status, 0, result.stderr);
         assert.deepEqual(JSON.parse(result.stdout), expected, corrupted);
-        const rebuilt = JSON.parse(readFileSync(cacheFile, "utf8"));
+        const rebuilt: { version: unknown } = JSON.parse(readFileSync(cacheFile, "utf8"));
         assert.equal(rebuilt.version, 6);
         assert.deepEqual(
           new Set(fixture.reads().map(({ file }) => file)),
