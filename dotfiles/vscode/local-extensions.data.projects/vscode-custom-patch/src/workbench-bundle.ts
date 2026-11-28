@@ -10,18 +10,36 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { prepareAgentWorktreeVisibility, prepareScmBridge } from "./scm-bridge.ts";
+import {
+  prepareAgentWorktreeVisibility,
+  prepareScmBridge,
+  readScmBridgeRevision,
+} from "./scm-bridge.ts";
 import { prepareExplorerSort } from "./sort-explorer.ts";
 
 type BundleResult = "patched" | "unpatched" | "fresh" | "bundle-unwritable" | "bundle-invalid";
 type BundleOptions = { scmSelectionSource?: string; sortExplorer?: boolean };
 
+const bundleRelativePath = join("vs", "workbench", "workbench.desktop.main.js");
 const scmBridge = sectionMarkers("SCM bridge");
 const explorerSort = sectionMarkers("sort-explorer");
 const agentWorktrees = sectionMarkers("agent worktree visibility");
 
+export function readInstalledScmBridgeRevision(appOut: string): string | undefined {
+  const bundlePath = join(appOut, bundleRelativePath);
+  if (!lstatSync(bundlePath, { throwIfNoEntry: false })?.isFile()) return undefined;
+  const current = readFileSync(bundlePath, "utf8");
+  const withoutBridge = stripSection(current, scmBridge);
+  if (withoutBridge === null || withoutBridge === current) return undefined;
+  const bridge = current.slice(
+    withoutBridge.length + scmBridge.start.length,
+    -scmBridge.end.length,
+  );
+  return readScmBridgeRevision(bridge);
+}
+
 export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {}): BundleResult {
-  const bundlePath = join(appOut, "vs", "workbench", "workbench.desktop.main.js");
+  const bundlePath = join(appOut, bundleRelativePath);
   try {
     const stats = lstatSync(bundlePath, { throwIfNoEntry: false });
     if (!stats?.isFile()) return "fresh";

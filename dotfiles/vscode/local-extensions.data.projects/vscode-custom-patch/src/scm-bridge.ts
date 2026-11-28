@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+
+export const SCM_BRIDGE_REVISION_COMMAND = "_vscodeCustomPatch.scmBridgeRevision";
+
 const IDENTIFIER = "[$A-Za-z_][$\\w]*";
 
 export function prepareScmBridge(bundle: string, scmSelectionSource: string): string | undefined {
@@ -21,7 +25,8 @@ export function prepareScmBridge(bundle: string, scmSelectionSource: string): st
   const [, registry, handlerStart] = uniqueMatch(bundle, activeProviderRegistration) ?? [];
   if (!registry || !handlerStart?.replaceAll(/\s/g, "").includes(`.get(${viewService})`)) return;
 
-  return `;(() => {
+  const revisionCommand = JSON.stringify(SCM_BRIDGE_REVISION_COMMAND);
+  const initializer = `;((scmBridgeRevision) => {
   try {
     if (typeof ${registry} !== "undefined" && typeof ${viewService} === "function" && ${viewService}.toString() === "scmView") {
       ((module) => {
@@ -32,7 +37,27 @@ ${scmSelectionSource}
   } catch (error) {
     console.warn("Agent Kit SCM bridge could not register", error);
   }
-})();`;
+  try {
+    if (typeof ${registry} !== "undefined" && typeof ${registry}?.getCommand === "function" &&
+        typeof ${registry}.registerCommand === "function" && !${registry}.getCommand(${revisionCommand})) {
+      ${registry}.registerCommand(${revisionCommand}, () => scmBridgeRevision);
+    }
+  } catch (error) {
+    console.warn("Agent Kit SCM bridge could not report its revision", error);
+  }
+})`;
+  return `${initializer}("${revisionOf(initializer)}");`;
+}
+
+export function readScmBridgeRevision(bridgeSource: string): string | undefined {
+  const invocation = /\("([0-9a-f]{64})"\);$/.exec(bridgeSource);
+  if (!invocation) return undefined;
+  const revision = invocation[1];
+  return revision === revisionOf(bridgeSource.slice(0, invocation.index)) ? revision : undefined;
+}
+
+function revisionOf(initializer: string): string {
+  return createHash("sha256").update(initializer).digest("hex");
 }
 
 export function prepareAgentWorktreeVisibility(bundle: string): string | undefined {
