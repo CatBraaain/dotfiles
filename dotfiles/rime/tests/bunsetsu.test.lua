@@ -150,7 +150,8 @@ end
 
 local function select_clause_text(bunsetsu, context, index, text)
     local state = bunsetsu.state(context)
-    state.active = index
+    bunsetsu.move(context, index - state.active)
+    context:set_option("_kagiroi_hide_candidates", false)
     bunsetsu.render(context)
     local clause = state.clauses[index]
     for position, choice in ipairs(clause.candidates) do
@@ -339,8 +340,9 @@ do
         "raw-tail commits save partial vocabulary and boundaries without a whole-reading vocabulary record")
     bunsetsu, context = pos_engine(dictionary, matrix, histories, function() return true end)
     bunsetsu.start(context, "あいq")
-    check(bunsetsu.display(context) == "阿伊q" and #bunsetsu.state(context).clauses == 3,
-        "partial learning overcomes the connection difference without changing raw-tail boundaries")
+    check(bunsetsu.display(context) == "亜伊q" and #bunsetsu.state(context).clauses == 3,
+        "partial learning does not replace the initial raw-tail conversion")
+    check(select_clause_text(bunsetsu, context, 1, "阿"), "the learned alternative remains available beside the raw tail")
 end
 
 print("== 1e. negative internal dictionary costs retain partial learning strength")
@@ -371,8 +373,8 @@ do
         end
         bunsetsu, context = pos_engine(dictionary, matrix, histories, function() return false end)
         bunsetsu.start(context, "あいう")
-        check(bunsetsu.display(context) == "亜伊宇",
-            "a partial route with internal cost minus eight hundred benefits from count " .. count)
+        check(bunsetsu.display(context) == "愛宇" and bunsetsu.state(context).clauses[1].candidates[2].text == "亜伊宇",
+            "a partial route with negative internal cost ranks as an alternative, not the initial choice, at count " .. count)
     end
 end
 
@@ -516,8 +518,9 @@ do
         local bunsetsu, context = pos_engine(dictionary, pos_matrix({1, 2, 3, 4}), histories,
             function() return false end)
         bunsetsu.start(context, "あいう")
-        check(bunsetsu.display(context) == "亜伊宇" and #selected_route(bunsetsu, context) == 3,
-            "typed and legacy multiword histories work inside a longer reading")
+        check(bunsetsu.display(context) == "愛宇", "partial multiword history does not change initial selection")
+        check(select_clause_text(bunsetsu, context, 1, "亜伊宇") and #selected_route(bunsetsu, context) == 3,
+            "typed and legacy multiword histories remain usable within the candidate list")
         record_learning(bunsetsu, context, histories)
         check(histories[1].commit_count == 8 and histories[1].text == "亜伊" .. suffix,
             "learning a longer reading preserves the old partial record without inferred ids or boundaries")
@@ -715,8 +718,8 @@ do
         local bunsetsu, context = pos_engine(dictionary, pos_matrix({1, 2, 3, 4, 5, 6}), histories,
             function() return false end)
         bunsetsu.start(context, "あいうえお")
-        check(selected_route(bunsetsu, context)[variant_index].left_id == 6,
-            "partial history initially selects its learned internal POS")
+        check(selected_route(bunsetsu, context)[variant_index].left_id == variant_index,
+            "another reading does not change the initial internal POS")
         local shifts = variant_index == 2 and 2 or 3
         for _ = 1, shifts do bunsetsu.resize(context, -1) end
         local clause_index, word_index = variant_index == 2 and 1 or 2, 2
@@ -725,6 +728,9 @@ do
             and state.clauses[2].reading == (variant_index == 2 and "えお" or "うえお"),
             "manual boundaries remain unchanged when history crosses both clause edges")
         local clause, learned_route, ordinary_route = state.clauses[clause_index], false, false
+        bunsetsu.move(context, clause_index - state.active)
+        context:set_option("_kagiroi_hide_candidates", false)
+        bunsetsu.render(context)
         for _, choice in ipairs(clause.unfiltered) do
             local word = choice.route_words and choice.route_words[word_index]
             if word and word.left_id == 6 then learned_route = true end
@@ -830,9 +836,14 @@ do
     end
     check(isolated_target_rank > 30, "the isolated premise extends beyond the first thirty candidates")
     check(select_clause_text(bunsetsu, context, 2, "隣2"), "the alternate neighbor remains in the same verb form")
-    check(clause.candidates[1].text == "候65" and bunsetsu.display(context) == "候1隣2",
-        "context promotes the deepest text while preserving the neighboring selected display")
-    for index = 2, #clause.candidates do
+    check(clause.candidates[2].text == "候2" and bunsetsu.display(context) == "候1隣2",
+        "the newly selected neighbor does not rerank the closed list")
+    bunsetsu.move(context, -1)
+    context:set_option("_kagiroi_hide_candidates", false)
+    bunsetsu.render(context)
+    check(clause.candidates[1].text == "候1" and clause.candidates[2].text == "候65",
+        "reopening pins the selected text and promotes the deepest alternative")
+    for index = 3, #clause.candidates do
         check(clause.candidates[index].text == "候" .. (index - 1),
             "every remaining page follows its independent contextual cost at rank " .. index)
     end
@@ -967,11 +978,13 @@ do
         function(_, left_id) return left_id == 694 or left_id == 695 end)
     bunsetsu.start(context, "あいう")
     local clause = bunsetsu.state(context).clauses[1]
-    local previously_present = false
-    for _, choice in ipairs(clause.candidates) do if choice.text == "遅勝" then previously_present = true end end
-    check(not previously_present, "the negative-tail target is absent from the initial stock and contextual head")
+    check(clause.candidates[1].text ~= "遅勝" and clause.candidates[2].text ~= "遅勝",
+        "neutral discovery cannot promote the expensive route under the original neighbor")
     check(select_clause_text(bunsetsu, context, 2, "隣2"), "the new neighbor exposes the negative-tail context")
-    check(clause.candidates[1].text == "遅勝", "the independent cost of minus 9990 wins within the fixed two-word frame")
+    bunsetsu.move(context, -1)
+    context:set_option("_kagiroi_hide_candidates", false)
+    bunsetsu.render(context)
+    check(clause.candidates[2].text == "遅勝", "the independent cost of minus 9990 wins among alternatives in the fixed frame")
     local scored = false
     for _, choice in ipairs(clause.unfiltered) do
         if choice.text == "遅勝" and choice.own == 10000 - 20000 + 10 then scored = true end
@@ -979,7 +992,7 @@ do
     check(scored, "discovery retains the complete negative-tail route rather than pruning its expensive prefix")
 end
 
-print("== 23. selection paging and menu sync propagate same-text route identities without changing other displays")
+print("== 23. selection paging and menu sync retain the other clauses and their exact routes")
 do
     local dictionary = {
         { surface = "あ", candidate = "赤", left_id = 1851, right_id = 1851, cost = 1 },
@@ -1033,19 +1046,19 @@ do
         end
         local outer, middle = state.clauses[1], state.clauses[2]
         check(bunsetsu.display(context) == "赤同隣11"
-            and outer.candidates[outer.selected].left_id == 1898
-            and middle.candidates[middle.selected].left_id == 695,
-            operation .. ": the best compatible representatives propagate across two unchanged displays")
+            and outer.candidates[outer.selected].left_id == 1851
+            and middle.candidates[middle.selected].left_id == 694,
+            operation .. ": changing the active choice does not replace either untouched route")
         check(select_clause_text(bunsetsu, context, 3, "未採点") and bunsetsu.display(context) == "赤同未採点",
             operation .. ": an unscored boundary retains both surrounding displays")
         check(select_clause_text(bunsetsu, context, 3, "隣1") and bunsetsu.display(context) == "赤同隣1"
             and outer.candidates[outer.selected].left_id == 1851
             and middle.candidates[middle.selected].left_id == 694,
-            operation .. ": returning to the original neighbor restores both best representatives")
+            operation .. ": restoring the original neighbor still leaves both untouched routes unchanged")
     end
 end
 
-print("== 23a. candidate traversal keeps its order through mutual route reevaluation")
+print("== 23a. candidate traversal keeps its order and the neighboring route unchanged")
 do
     local dictionary = {
         { surface = "あ", candidate = "switch", left_id = 2, right_id = 2, cost = 20 },
@@ -1089,7 +1102,7 @@ do
         local width = operation.expanded and 30 or 10
         local pages = math.ceil(#order / width)
         local steps = operation.page and pages or #order
-        local expected_index, seen, neighbor_ids, updated_route = 1, {}, {}, false
+        local expected_index, seen = 1, {}
         for step = 1, steps do
             local first = operation.page and math.floor((clause.selected - 1) / width) * width + 1 or clause.selected
             local last = operation.page and math.min(first + width - 1, #clause.candidates) or first
@@ -1110,22 +1123,19 @@ do
             for index, choice in ipairs(clause.candidates) do actual_order[index] = choice.text end
             local chosen, adjacent = clause.candidates[clause.selected], neighbor.candidates[neighbor.selected]
             check(table.concat(actual_order, "|") == expected_order,
-                operation.name .. ": mutual reevaluation preserves the displayed order at step " .. step)
+                operation.name .. ": the open list preserves its order at step " .. step)
             check(clause.selected == expected_index and chosen.text == order[expected_index],
                 operation.name .. ": selection follows the retained order and page heads at step " .. step)
-            check(adjacent.text == "neighbor", operation.name .. ": adjacent reevaluation retains its selected text")
-            neighbor_ids[adjacent.left_id] = true
+            check(adjacent.text == "neighbor" and adjacent.left_id == 3,
+                operation.name .. ": the adjacent selection keeps its text and route")
             if chosen.text == "switch" then
-                updated_route = chosen.left_id == 6 and adjacent.left_id == 4
-                check(updated_route, operation.name .. ": feedback selects the best same-text route in the active clause")
+                check(chosen.left_id == 2, operation.name .. ": the chosen route was ranked against the fixed neighbor")
             end
         end
         local reached = 0
         for _ in pairs(seen) do reached = reached + 1 end
         check(reached == #order and clause.selected == 1,
             operation.name .. ": traversal reaches every candidate and wraps to the first")
-        check(neighbor_ids[3] and neighbor_ids[4] and updated_route,
-            operation.name .. ": traversal exercises mutual route changes rather than a fixed neighbor")
     end
     local bunsetsu, context = pos_engine(dictionary, matrix, {}, function() return true end)
     bunsetsu.start(context, "あう")
@@ -1138,21 +1148,21 @@ do
     check(clause.candidates[1].text == "left1" and clause.selected == 31
         and clause.candidates[clause.selected].text == "switch",
         "paging retains the old display order while selecting switch")
-    check(clause.candidates[clause.selected].left_id == 6
-        and neighbor.candidates[neighbor.selected].left_id == 4,
-        "reopening starts after real mutual reevaluation changed both selected routes")
+    check(clause.candidates[clause.selected].left_id == 2
+        and neighbor.candidates[neighbor.selected].left_id == 3,
+        "paging selects the ranked route without replacing the neighbor")
     context:set_option("_kagiroi_expand_candidates", false)
     context:set_option("_kagiroi_hide_candidates", true)
     bunsetsu.render(context)
     check(bunsetsu.display(context) == "switchneighbor", "closing keeps both selected displays")
     context:set_option("_kagiroi_hide_candidates", false)
     bunsetsu.render(context)
-    check(clause.candidates[1].text == "switch" and clause.selected == 1,
-        "reopening ranks the retained selection in the current context")
+    check(clause.candidates[1].text == "switch" and clause.candidates[1].left_id == 2 and clause.selected == 1,
+        "reopening pins the retained text and route")
     bunsetsu.select(context, 1)
     check(clause.candidates[1].text == "switch" and clause.selected == 2
         and clause.candidates[clause.selected].text == "left1",
-        "Space advances through the refreshed order without moving it during feedback")
+        "Space advances through the refreshed order")
 end
 
 print("== 24. reranking preserves filtered choices unscored order and the target reading")
@@ -1237,20 +1247,20 @@ do
             check(select_clause_text(bunsetsu, context, 1, "🔴"), "the outer filter addition is selectable before resize")
         end
         local outer_text = filtered and "🔴" or "赤"
+        local before = state.clauses[1].candidates[state.clauses[1].selected]
         state.active = 2
         context:set_option("_kagiroi_hide_candidates", true)
         bunsetsu.resize(context, -1)
         local outer, left, right = state.clauses[1], state.clauses[2], state.clauses[3]
         check(left.reading == "い" and right.reading == "さかな"
-            and selected_route(bunsetsu, context, 2)[1].left_id == 695,
-            "resize reparses both readings and selects the best compatible lexical route")
-        check(outer.candidates[outer.selected].text == outer_text
-            and outer.candidates[outer.selected].left_id == 1898,
-            "the outer display is retained while its best compatible source route changes")
-        check(left.selected == 1 and left.candidates[1].text == "左2"
+            and selected_route(bunsetsu, context, 2)[1].left_id == 694,
+            "resize reparses both readings against the selected outer route")
+        check(outer.candidates[outer.selected] == before and before.text == outer_text and before.left_id == 1851,
+            "the untouched outer display and source route are unchanged")
+        check(left.selected == 1 and left.candidates[1].text == "左1"
             and right.selected == 1 and right.candidates[1].text == "右",
             "both resized selections follow independent final-neighbor connection minima")
-        local expected = outer_text .. "左2右"
+        local expected = outer_text .. "左1右"
         for _ = 1, 3 do
             bunsetsu.render(context)
             check(bunsetsu.display(context) == expected, "repeated publication retains the settled choices and filter addition")
@@ -1454,9 +1464,10 @@ do
                 function() return false end)
             for _, reading in ipairs(case.readings) do
                 bunsetsu.start(context, reading[1])
-                check(bunsetsu.display(context) == reading[2]
+                local expected = reading[1] == case.surface and reading[2] or reading[2]:gsub("亜", "阿")
+                check(bunsetsu.display(context) == expected and select_clause_text(bunsetsu, context, 1, reading[2])
                     and #selected_route(bunsetsu, context) == utf8.len(reading[1]),
-                    "legacy learning ranks only the original word slots in " .. reading[1])
+                    "legacy histories rank only the matching whole reading initially and remain usable in the list: " .. reading[1])
             end
             record_learning(bunsetsu, context, histories)
             check(#histories == 3 and legacy.text == stored_text and legacy.candidate == case.candidate
@@ -1557,8 +1568,8 @@ do
         { surface = "さかな", candidate = "魚2", left_id = 1898, right_id = 1898, cost = 100 },
     }
     local matrix = pos_matrix({ 1909, 1841, 1920, 694, 695, 1851, 1898 }, {
-        ["694 1851"] = 9000, ["694 1898"] = 10,
-        ["695 1851"] = 10, ["695 1898"] = 9000,
+        ["694 1851"] = 90, ["694 1898"] = 9000,
+        ["695 1851"] = 9000, ["695 1898"] = 10,
     })
     local bunsetsu, context = pos_engine(dictionary, matrix, {}, function() return true end)
     bunsetsu.start(context, "あいさかな")
@@ -1570,7 +1581,9 @@ do
     local left_choice, right_choice = left.candidates[left.selected], right.candidates[right.selected]
     local final_connection = matrix[left_choice.right_id .. " " .. right_choice.left_id]
     check(left.reading == "い" and right.reading == "さかな" and left.selected == 1 and right.selected == 1,
-        "both changed clauses initialize to the final filtered first candidate in their new fixed frames")
+        "both changed clauses initialize in their new fixed frames")
+    check(left_choice.text == "取2" and right_choice.text == "魚2" and final_connection == 10,
+        "joint evaluation finds the best pair instead of getting stuck on the provisional pair")
     for _, id in ipairs({ 694, 695 }) do
         check(final_connection <= matrix[id .. " " .. right_choice.left_id],
             "the left first minimizes independent costs under the final right selection")
@@ -1622,7 +1635,7 @@ do
         "ignoring an unavailable middle-word history does not rewrite its stored row")
 end
 
-print("== 38. initial conversion settles a changed same-text representative before selecting its neighbor")
+print("== 38. initial conversion does not rescore the selected route using another reading")
 do
     local dictionary = {
         { surface = "あ", candidate = "赤", left_id = 1851, right_id = 1851, cost = 100 },
@@ -1646,49 +1659,52 @@ do
     local state = bunsetsu.state(context)
     local left, right = state.clauses[1], state.clauses[2]
     check(left.reading == "あ" and right.reading == "い"
-        and selected_route(bunsetsu, context, 1)[1].left_id == 1898
-        and selected_route(bunsetsu, context, 2)[1].left_id == 695,
-        "initial clauses retain their reading boundaries and use the best learned and connected lexical ids")
-    check(#left.candidates == 1 and left.candidates[left.selected].left_id == 1898,
-        "the first conversion must switch the deduped representative to the learned same-POS route")
+        and selected_route(bunsetsu, context, 1)[1].left_id == 1851
+        and selected_route(bunsetsu, context, 2)[1].left_id == 694,
+        "initial clauses retain their reading boundaries and original whole-reading path")
+    check(#left.candidates == 1 and left.candidates[left.selected].left_id == 1851,
+        "the list pins the original same-text route rather than replacing it")
     local bird_cost = 100 + matrix["1898 694"]
     local alternative_cost = 200 + matrix["1898 695"]
     check(alternative_cost == 200 and bird_cost == 600 and alternative_cost < bird_cost,
         "independent costs under the final representative require the alternate neighbor")
-    check(right.selected == 1 and right.candidates[1].text == "取"
-        and right.candidates[right.selected].left_id == 695 and bunsetsu.display(context) == "赤取",
-        "initial neighbor order selection and preview all use the final representative rather than its beam seed")
+    check(right.selected == 1 and right.candidates[1].text == "鳥"
+        and right.candidates[right.selected].left_id == 694 and bunsetsu.display(context) == "赤鳥",
+        "the neighbor keeps the whole-reading selection despite the alternate partial history")
 end
 
-print("== 39. choosing the left clause reverses the right ranking while retaining its selected display")
+print("== 39. reopening a clause ranks alternatives using the newly selected neighbor")
 do
     local dictionary = {
         { surface = "あ", candidate = "赤", left_id = 1851, right_id = 1851, cost = 100 },
         { surface = "あ", candidate = "朱", left_id = 1898, right_id = 1898, cost = 200 },
         { surface = "い", candidate = "鳥", left_id = 694, right_id = 694, cost = 100 },
         { surface = "い", candidate = "鶏", left_id = 695, right_id = 695, cost = 200 },
+        { surface = "い", candidate = "梟", left_id = 696, right_id = 696, cost = 300 },
     }
-    local matrix = pos_matrix({ 1851, 1898, 694, 695 }, {
+    local matrix = pos_matrix({ 1851, 1898, 694, 695, 696 }, {
         ["1851 694"] = 0, ["1851 695"] = 1000,
         ["1898 694"] = 1000, ["1898 695"] = 0,
     })
     local bunsetsu, context = pos_engine(dictionary, matrix, {}, function() return true end)
     bunsetsu.start(context, "あい")
     local right = bunsetsu.state(context).clauses[2]
-    check(right.candidates[1].text == "鳥" and right.candidates[right.selected].text == "鳥"
-        and 100 + matrix["1851 694"] < 200 + matrix["1851 695"],
-        "before left selection the right head and selected display follow the original independent minimum")
-    check(select_clause_text(bunsetsu, context, 1, "朱"), "a different same-POS left candidate remains selectable")
-    check(200 + matrix["1898 695"] < 100 + matrix["1898 694"]
-        and right.candidates[1].text == "鶏" and right.candidates[right.selected].text == "鳥"
-        and bunsetsu.display(context) == "朱鳥",
-        "left selection reverses the right head without replacing its existing selected display")
-    check(select_clause_text(bunsetsu, context, 1, "赤") and right.candidates[1].text == "鳥"
-        and right.candidates[right.selected].text == "鳥" and bunsetsu.display(context) == "赤鳥",
-        "returning to the original left candidate restores the right order without changing its display")
+    check(select_clause_text(bunsetsu, context, 2, "鳥") and right.candidates[2].text == "梟",
+        "the right alternatives initially rank the owl ahead of the chicken")
+    local old_order, pinned = right.candidates, right.candidates[1]
+    check(select_clause_text(bunsetsu, context, 1, "朱"), "a different POS left candidate remains selectable")
+    check(right.candidates == old_order and right.candidates[right.selected] == pinned
+        and bunsetsu.display(context) == "朱鳥", "the closed right list and its chosen route stay untouched")
+    check(select_clause_text(bunsetsu, context, 2, "鳥") and right.candidates[1] == pinned
+        and right.candidates[2].text == "鶏" and right.candidates[3].text == "梟",
+        "reopening pins the chosen route and reverses the two alternatives under the new left selection")
+    local reopened_order = right.candidates
+    bunsetsu.select(context, 1)
+    check(right.selected == 2 and bunsetsu.display(context) == "朱鶏" and right.candidates == reopened_order,
+        "the next candidate changes only the right selection and leaves the open order intact")
 end
 
-print("== 40. a resized pair settles a long chain of same-text representatives to independent final-context minima")
+print("== 40. a resized pair uses fixed context without changing a long chain of untouched routes")
 do
     local prefix_readings = { "あ", "い", "う", "え", "お", "か", "き", "く" }
     local dictionary, word_costs = {}, {}
@@ -1729,7 +1745,7 @@ do
             and state.clauses[#prefix_readings + 1].reading == "とり"
             and state.clauses[#prefix_readings + 2].reading == "さ",
             "the boundary change regenerates the final pair without changing any prefix reading")
-        local expected_ids = { 1851, 1898, 1898, 1898, 1898, 1898, 1898, 1898, 1898, 695 }
+        local expected_ids = { 1851, 1851, 1851, 1851, 1851, 1851, 1851, 1851, 1898, 695 }
         local expected_display = "同1同2同3同4同5同6同7同8取魚"
         for index, clause in ipairs(state.clauses) do
             local chosen = clause.candidates[clause.selected]
@@ -1742,10 +1758,12 @@ do
             local costs = word_costs[clause.reading]
             local chosen_cost = costs[chosen.left_id]
                 + matrix[previous_id .. " " .. chosen.left_id] + matrix[chosen.right_id .. " " .. following_id]
-            for id, own in pairs(costs) do
-                local alternative = own + matrix[previous_id .. " " .. id] + matrix[id .. " " .. following_id]
-                check(chosen_cost <= alternative,
-                    "each final representative minimizes independent costs under both final neighbors at clause " .. index)
+            if index > #prefix_readings then
+                for id, own in pairs(costs) do
+                    local alternative = own + matrix[previous_id .. " " .. id] + matrix[id .. " " .. following_id]
+                    check(chosen_cost <= alternative,
+                        "each changed route minimizes costs under both final neighbors at clause " .. index)
+                end
             end
         end
         check(state.clauses[#prefix_readings + 1].selected == 1
@@ -1786,8 +1804,10 @@ do
         local chosen_left, chosen_right = left.candidates[left.selected], right.candidates[right.selected]
         check(#left.candidates == 1 and #right.candidates == 1 and left.selected == 1 and right.selected == 1,
             "same-text route changes retain one final first candidate per resized clause")
-        check(chosen_left.left_id == 694 and chosen_left.right_id == 695 and chosen_right.left_id == 1898,
-            "both representative identities switch beyond their stock rows and retain stable tie order")
+        check(chosen_left.left_id == 695 and chosen_left.right_id == 695 and chosen_right.left_id == 1898,
+            "both representative identities use the new connection and ties follow dictionary order")
+        context:set_option("_kagiroi_hide_candidates", false)
+        bunsetsu.render(context)
         local tied_left_ids = {}
         for _, choice in ipairs(left.unfiltered) do
             if choice.right_id == 695 and choice.own == 500 then tied_left_ids[choice.left_id] = true end
@@ -1798,7 +1818,7 @@ do
             "independent final-context costs favor the chosen right id and tie both best left routes")
         for _ = 1, 3 do
             bunsetsu.render(context)
-            check(bunsetsu.display(context) == "同魚" and left.candidates[left.selected].left_id == 694
+            check(bunsetsu.display(context) == "同魚" and left.candidates[left.selected].left_id == 695
                 and left.candidates[left.selected].right_id == 695 and right.candidates[right.selected].left_id == 1898,
                 "equal-cost same-text representatives and preview remain unchanged after publication")
         end
@@ -1862,9 +1882,10 @@ do
     bunsetsu.start(context, "かんな")
     local clause = bunsetsu.state(context).clauses[1]
     check(clause.quality == true, "a flipping synthesis turns the quality gate on")
-    check(clause_texts(clause) == "環奈/神奈/感な",
-        "whole-reading words rank above the corrected synthesis")
-    local whole = clause.candidates[1]
+    check(clause_texts(clause) == "感な/環奈/神奈" and clause.unfiltered[1].text == "環奈"
+        and clause.unfiltered[2].text == "神奈",
+        "whole-reading words outrank the corrected synthesis without replacing the pinned initial path")
+    local whole = clause.candidates[2]
     check(corrected_route_score(whole, matrix, 1200) == 1200,
         "the single-word whole route keeps its own score")
     local synthesis
@@ -1875,6 +1896,13 @@ do
         "the corrected score adds the risk beyond the whole-word margin")
     check(select_clause_text(bunsetsu, context, 1, "感な") and bunsetsu.display(context) == "感な",
         "the corrected synthesis remains selectable")
+    context:set_option("_kagiroi_hide_candidates", true)
+    bunsetsu.start(context, "かんな", "カンナ")
+    check(bunsetsu.display(context) == "カンナ" and not context:has_menu(),
+        "Henkan keeps its katakana override and the list closed")
+    bunsetsu.restore_from_henkan(context)
+    check(bunsetsu.display(context) == "環奈" and not context:has_menu(),
+        "Space after Henkan uses the corrected whole-word first choice, unlike ordinary Space")
 end
 
 print("== 44. sub-clauses, flip-free and wordless readings keep the plain order")
@@ -1982,8 +2010,8 @@ do
     bunsetsu.start(context, "かんな")
     local clause = bunsetsu.state(context).clauses[1]
     check(clause.quality == true, "the same-text synthesis flips below the whole-reading route")
-    check(#clause.candidates == 1 and clause.candidates[1].text == "環奈" and #clause.candidates[1].route_words == 1,
-        "a same-text display keeps the better whole-word route after the correction")
+    check(#clause.candidates == 1 and clause.candidates[1].text == "環奈" and #clause.candidates[1].route_words == 2,
+        "a same-text display keeps the pinned synthesis despite correction")
     local routes = {}
     for _, choice in ipairs(clause.unfiltered) do
         if choice.text == "環奈" then routes[#routes + 1] = corrected_route_score(choice, matrix, 1200) end
@@ -2006,10 +2034,10 @@ do
     bunsetsu.start(context, "かんな")
     local clause = bunsetsu.state(context).clauses[1]
     check(clause.quality == true, "a whole-reading word absent from the stock list still anchors the gate")
-    check(clause.candidates[1].text == "環奈" and #clause.candidates[1].route_words == 1,
-        "the dictionary-only whole-reading word is supplied and ranks by its own score")
-    check(clause.candidates[2].text == "感な",
-        "the synthesis ranks below the independently anchored whole word")
+    check(clause.candidates[2].text == "環奈" and #clause.candidates[2].route_words == 1,
+        "the dictionary-only whole-reading word is still supplied")
+    check(clause.candidates[1].text == "感な" and clause.unfiltered[1].text == "環奈",
+        "the pinned synthesis keeps its selection although its score is worse than the whole word")
 end
 
 print("== 47. a missing connection is not a zero-cost connection")
@@ -2028,8 +2056,9 @@ do
     bunsetsu.start(context, "あい")
     local clause = bunsetsu.state(context).clauses[1]
     check(clause.quality == true, "the connected same-text synthesis flips below the whole word")
-    check(bunsetsu.display(context) == "赤鳥" and #clause.candidates[1].route_words == 1,
-        "the whole-word route wins over the 800-cost same-text composition")
+    check(bunsetsu.display(context) == "赤鳥" and #clause.candidates[1].route_words == 2
+        and #clause.unfiltered[1].route_words == 1,
+        "the whole-word route scores higher, but does not replace the pinned route")
 
     matrix["2 3"] = nil
     local completed, display = pcall(function()
@@ -2066,6 +2095,39 @@ do
         "the lowest-cost prefix and the first tied continuation win at the same clause boundary")
     check(continuation_lookups <= homophone_count * 3,
         "continuation lookups avoid a second scan for every homophone (got " .. continuation_lookups .. ")")
+end
+
+print("== 48a. first conversion reuses connection costs without dropping tied continuations")
+do
+    local dictionary = {
+        { surface = "あ", candidate = "亜", left_id = 2, right_id = 2, cost = 100 },
+        { surface = "い", candidate = "伊", left_id = 3, right_id = 3, cost = 100 },
+        { surface = "い", candidate = "井", left_id = 3, right_id = 3, cost = 100 },
+        { surface = "い", candidate = "異", left_id = 4, right_id = 4, cost = 1 },
+        { surface = "い", candidate = "居", left_id = 4, right_id = 4, cost = 1 },
+    }
+    local matrix = pos_matrix({ 2, 3, 4 })
+    matrix["2 4"] = nil
+    local bunsetsu, context, viterbi = new_engine(dictionary, matrix, {}, false, function() return false end)
+    local get_matrix_cost = viterbi._get_matrix_cost
+    local lookups = { [3] = 0, [4] = 0 }
+    function viterbi:_get_matrix_cost(right_id, left_id)
+        if right_id == 2 and lookups[left_id] then lookups[left_id] = lookups[left_id] + 1 end
+        return get_matrix_cost(self, right_id, left_id)
+    end
+
+    context:set_option("_kagiroi_hide_candidates", true)
+    bunsetsu.start(context, "あい")
+    check(lookups[3] == 1 and lookups[4] == 1,
+        ("first conversion queries each available or missing connection once (got %d and %d)")
+            :format(lookups[3], lookups[4]))
+    check(bunsetsu.display(context) == "亜伊", "the first tied continuation wins on initial conversion")
+
+    context:set_option("_kagiroi_hide_candidates", false)
+    bunsetsu.render(context)
+    local candidates = bunsetsu.state(context).clauses[1].candidates
+    check(#candidates == 2 and candidates[1].text == "亜伊" and candidates[2].text == "亜井",
+        "opening the list keeps the other tied continuation but excludes unconnected words")
 end
 
 print("== 49. a learned continuation keeps its tie-break priority")
@@ -2157,7 +2219,7 @@ do
         "direct collection matches the filtered stream's inherited and explicit comments")
 
     context:set_option("emoji", true)
-    check(context.filter_collections > 0 and clause_texts(clause) == "朱/🔴/赤",
+    check(context.filter_collections > 0 and clause_texts(clause) == "朱/赤/🔴",
         "enabling emoji recollects through the filter and keeps the transformed candidate")
 end
 
@@ -2175,6 +2237,147 @@ do
     for _, overrides in ipairs(configs) do
         local _, context = red_candidate_engine(collection_config(overrides))
         check(context.filter_collections > 0, "fallback collects candidates for " .. next(overrides))
+    end
+end
+
+print("== 52. candidate routes sharing a final word keep separate learning and tie-breaks")
+do
+    local dictionary = {
+        { surface = "あ", candidate = "亜", left_id = 1, right_id = 1, cost = 0 },
+        { surface = "い", candidate = "衣", left_id = 2, right_id = 3, cost = 1000 },
+        { surface = "い", candidate = "衣", left_id = 2, right_id = 4, cost = 0 },
+        { surface = "い", candidate = "伊", left_id = 2, right_id = 4, cost = 0 },
+        { surface = "い", candidate = "伊", left_id = 2, right_id = 3, cost = 0 },
+        { surface = "う", candidate = "宇", left_id = 5, right_id = 5, cost = 0 },
+    }
+    local learned_entry = "亜衣宇|1851 1851\tp2:c あ,亜,1,1;い,衣,2,3;う,宇,5,5"
+    local alternate_entry = "亜伊宇|1851 1851\tp2:c あ,亜,1,1;い,伊,2,4;う,宇,5,5"
+    local histories = { { surface = "あいう", text = learned_entry, commit_count = 1 } }
+    local bunsetsu, context = pos_engine(dictionary, pos_matrix({ 1, 2, 3, 4, 5 }), histories,
+        function() return false end)
+    local state = bunsetsu.start(context, "あいう")
+    check(clause_texts(state.clauses[1]) == "亜衣宇/亜伊宇",
+        "the learned route ranks first and alternate forms stay distinct")
+    local learned_route = selected_route(bunsetsu, context)
+    check(learned_route and learned_route[2] and learned_route[2].right_id == 3,
+        "the learned form keeps the learned middle part of speech")
+    check(select_clause_text(bunsetsu, context, 1, "亜伊宇") and bunsetsu.display(context) == "亜伊宇",
+        "selection displays the alternate form")
+    local alternate_route = selected_route(bunsetsu, context)
+    check(alternate_route and alternate_route[2] and alternate_route[2].right_id == 4,
+        "the alternate form keeps the first equal-cost dictionary route")
+    record_learning(bunsetsu, context, histories)
+    check(history_count(histories, alternate_entry) == 1 and history_count(histories, learned_entry) == 1,
+        "only the selected alternate route is learned")
+end
+
+print("== 53. equal-cost matches at different text offsets keep dictionary traversal order")
+do
+    local dictionary = {
+        { surface = "あ", candidate = "亜", left_id = 1, right_id = 2, cost = 100 },
+        { surface = "あ", candidate = "亜亜", left_id = 1, right_id = 3, cost = 100 },
+        { surface = "い", candidate = "語", left_id = 4, right_id = 5, cost = 100 },
+        { surface = "い", candidate = "亜語", left_id = 4, right_id = 5, cost = 100 },
+        { surface = "あい", candidate = "愛", left_id = 6, right_id = 6, cost = 0 },
+    }
+    local bunsetsu, context = pos_engine(dictionary, pos_matrix({ 1, 2, 3, 4, 5, 6 }), {},
+        function() return false end)
+    bunsetsu.start(context, "あい")
+    check(select_clause_text(bunsetsu, context, 1, "亜亜語"), "both routes produce a single selectable form")
+    local route = selected_route(bunsetsu, context)
+    check(route and route[2] and route[2].candidate == "語",
+        "the earlier dictionary node wins even when its prefix consumes more bytes")
+end
+
+print("== 54. typing and first Space do not build clause candidate lists")
+do
+    local dictionary = {
+        { surface = "あ", candidate = "亜", left_id = 1, right_id = 1, cost = 10 },
+        { surface = "あ", candidate = "阿", left_id = 2, right_id = 2, cost = 20 },
+        { surface = "い", candidate = "伊", left_id = 3, right_id = 3, cost = 10 },
+        { surface = "い", candidate = "衣", left_id = 4, right_id = 4, cost = 20 },
+    }
+    local histories = {}
+    local translated = {}
+    local function offer_alternate(reading, text, id)
+        return function(seg)
+            translated[#translated + 1] = reading
+            local candidate = Candidate("kagiroi", seg.start, seg._end, text, "")
+            candidate.phrase = { text = text .. "|" .. id .. " " .. id, custom_code = reading .. " " }
+            yield(candidate)
+        end
+    end
+    local readings = { ["あ"] = offer_alternate("あ", "阿", 2), ["い"] = offer_alternate("い", "衣", 4) }
+    local bunsetsu, context, viterbi = new_engine(dictionary, pos_matrix({ 1, 2, 3, 4 }), readings,
+        false, function() return true end, histories)
+    local lookups, lookup = {}, viterbi._lookup
+    function viterbi:_lookup(reading)
+        lookups[#lookups + 1] = reading
+        return lookup(self, reading)
+    end
+    context:set_option("_kagiroi_hide_candidates", true)
+    for _, reading in ipairs({ "あ", "あい" }) do
+        local segment = Segment(0, #reading)
+        for _ in coroutine.wrap(function() bunsetsu.func(reading, segment, context.translator_env) end) do end
+    end
+    check(#lookups == 0 and #translated == 0, "ordinary typing performs no candidate lookup or generation")
+    local state = bunsetsu.start(context, "あい")
+    check(table.concat(lookups, "/") == "あ/あい/い" and #translated == 0 and context.filter_collections == 0,
+        "first Space reads the full lattice once without rebuilding or filtering clause candidates")
+    check(not context:has_menu() and bunsetsu.display(context) == "亜伊" and #state.clauses == 2
+        and #state.clauses[1].candidates == 1 and #state.clauses[2].candidates == 1,
+        "the closed preview contains exactly the selected paths from both clauses")
+    record_learning(bunsetsu, context, histories)
+    check(history_count(histories, "亜伊|1851 1851\tp2:s あ,亜,1,1;い,伊,3,3") == 1
+        and history_count(histories, "あい|1851 1851\tb1 1,1") == 1 and #translated == 0,
+        "confirmation with the list closed learns the selected route and boundaries without generating alternatives")
+    context:set_option("_kagiroi_hide_candidates", false)
+    bunsetsu.render(context)
+    local left, right = state.clauses[1], state.clauses[2]
+    check(table.concat(translated, "/") == "あ" and #right.candidates == 1,
+        "opening the first list runs only the active translator")
+    check(left.candidates[1].text == "亜" and left.candidates[1].route_words[1].left_id == 1,
+        "the initial selection and exact lexical route are pinned first")
+    bunsetsu.select(context, 1)
+    check(bunsetsu.display(context) == "阿伊" and left.selected == 2 and #translated == 1,
+        "opening advances once and does not build the neighboring list")
+    bunsetsu.move(context, 1)
+    check(not context:has_menu() and #translated == 1 and bunsetsu.display(context) == "阿伊",
+        "moving closes the list without generating or changing the other clause")
+    context:set_option("_kagiroi_hide_candidates", false)
+    bunsetsu.render(context)
+    check(table.concat(translated, "/") == "あ/い" and right.candidates[1].text == "伊",
+        "the second clause generates alternates only when its list opens")
+end
+
+print("== 55. first discovery uses the neutral limit only for a multi-clause list")
+do
+    local dictionary = {
+        { surface = "あ", candidate = "亜", left_id = 1, right_id = 1, cost = 1 },
+    }
+    for index = 1, 65 do
+        dictionary[#dictionary + 1] = {
+            surface = "い", candidate = "衣" .. index, left_id = 1, right_id = 1, cost = index,
+        }
+    end
+    local bunsetsu, context = new_engine(dictionary, pos_matrix({ 1 }), {}, false, function() return false end)
+    for _, case in ipairs({
+        { reading = "あい", count = 31, clauses = 1 },
+        { reading = "あいq", count = 61, clauses = 2 },
+    }) do
+        context:set_option("_kagiroi_hide_candidates", true)
+        local state = bunsetsu.start(context, case.reading)
+        check(#state.clauses == case.clauses and #state.clauses[1].candidates == 1,
+            "the target starts with just the chosen route for " .. case.reading)
+        context:set_option("_kagiroi_hide_candidates", false)
+        bunsetsu.render(context)
+        local candidates = state.clauses[1].candidates
+        check(#candidates == case.count and candidates[1].text == "亜衣1",
+            "first opening pins the selection and uses the discovery limit for " .. case.reading)
+        if case.clauses == 2 then
+            check(state.clauses[2].reading == "q" and #state.clauses[2].candidates == 1,
+                "the unscored neighbor makes the active context neutral without opening its list")
+        end
     end
 end
 

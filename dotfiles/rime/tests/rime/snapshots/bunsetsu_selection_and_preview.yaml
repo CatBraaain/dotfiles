@@ -58,26 +58,26 @@ cases:
     selected_clause: 2
   - name: 保持した選択から次候補へ
     input: kyouhashoukou{SPACE}{LEFT}{RIGHT}{RIGHT}{LEFT}{SPACE}{TAB}{RIGHT}{SPACE}{DOWN}{ESCAPE}{LEFT}{RIGHT}{SPACE}
-    display: [きょうは, 将校]
+    display: [きょうは, 商工]
     selected_clause: 2
-    candidates: [商工, 昇降, 消耗, 将校, 症候, 焼香, 紹興, 小康, しょうこう, 彰晃]
+    candidates: [消耗, 商工, 昇降, 将校, 症候, 焼香, 紹興, 小康, しょうこう, 彰晃]
   - name: 一覧表示中の右端停止
     input: kyouhashoukou{SPACE}{LEFT}{RIGHT}{RIGHT}{LEFT}{SPACE}{TAB}{RIGHT}{SPACE}{DOWN}{ESCAPE}{LEFT}{RIGHT}{SPACE}{RIGHT}
-    display: [きょうは, 将校]
+    display: [きょうは, 商工]
     selected_clause: 2
-    candidates: [商工, 昇降, 消耗, 将校, 症候, 焼香, 紹興, 小康, しょうこう, 彰晃]
+    candidates: [消耗, 商工, 昇降, 将校, 症候, 焼香, 紹興, 小康, しょうこう, 彰晃]
   - name: 選択を保った一覧終了
     input: kyouhashoukou{SPACE}{LEFT}{RIGHT}{RIGHT}{LEFT}{SPACE}{TAB}{RIGHT}{SPACE}{DOWN}{ESCAPE}{LEFT}{RIGHT}{SPACE}{RIGHT}{ESCAPE}
-    display: [きょうは, 将校]
+    display: [きょうは, 商工]
     selected_clause: 2
   - name: 一覧終了後の次候補選択
     input: kyouhashoukou{SPACE}{LEFT}{RIGHT}{RIGHT}{LEFT}{SPACE}{TAB}{RIGHT}{SPACE}{DOWN}{ESCAPE}{LEFT}{RIGHT}{SPACE}{RIGHT}{ESCAPE}{SPACE}
-    display: [きょうは, 症候]
+    display: [きょうは, 昇降]
     selected_clause: 2
     candidates: [商工, 昇降, 消耗, 将校, 症候, 焼香, 紹興, 小康, しょうこう, 彰晃]
   - name: 選択を保った一覧終了
     input: kyouhashoukou{SPACE}{LEFT}{RIGHT}{RIGHT}{LEFT}{SPACE}{TAB}{RIGHT}{SPACE}{DOWN}{ESCAPE}{LEFT}{RIGHT}{SPACE}{RIGHT}{ESCAPE}{SPACE}{ESCAPE}
-    display: [きょうは, 症候]
+    display: [きょうは, 昇降]
     selected_clause: 2
   - name: 全文節の読みへの取消
     input: kyouhashoukou{SPACE}{LEFT}{RIGHT}{RIGHT}{LEFT}{SPACE}{TAB}{RIGHT}{SPACE}{DOWN}{ESCAPE}{LEFT}{RIGHT}{SPACE}{RIGHT}{ESCAPE}{SPACE}{ESCAPE}{ESCAPE}

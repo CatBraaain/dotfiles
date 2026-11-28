@@ -7,6 +7,8 @@ local variants = require("kagiroi/char_variants")
 local segmenter_loaded, segmenter = pcall(require, "kagiroi/segmenter")
 
 local kContextualDiscoveryLimit = 30
+local kNeutralDiscoveryLimit = 2 * kContextualDiscoveryLimit
+local kDiscoveryContextLimit = 12
 local kKanjiCandidateId = 1920
 local kHistoryIds = "1851 1851"
 local kHistoryMarker = "\tp2"
@@ -299,13 +301,10 @@ function Top.init(env)
     sessions[env.session_id] = env
     local context = env.engine.context
     env.option_connection = context.option_update_notifier:connect(function(_, option)
-        if option == "_kagiroi_hide_candidates" and not context:get_option(option) and env.conversion then
-            env.conversion.clauses[env.conversion.active].ranked_context = nil
-        elseif option == "emoji" and env.conversion then
-            for _, clause in ipairs(env.conversion.clauses) do
-                clause.filtered = false
-            end
-            Top.render(context)
+        if option == "_kagiroi_hide_candidates" and context:get_option(option) and env.conversion then
+            env.conversion.list_clause = nil
+        elseif option == "emoji" and env.conversion and env.conversion.list_clause then
+            Top.refresh_filters(context)
         end
     end)
 end
@@ -338,36 +337,12 @@ local function choice_candidate(choice, seg, env)
     return ShadowCandidate(candidate, "kagiroi", choice.text, choice.comment or "")
 end
 
-local function restore_filtered_selection(clause, candidates)
-    local previous = clause.candidates[clause.selected]
-    clause.candidates, clause.selected, clause.filtered = candidates, 1, true
-    if previous then
-        for index, choice in ipairs(candidates) do
-            if choice.text == previous.text and choice.source_text == previous.source_text then
-                clause.selected = index
-                return
-            end
-        end
-        for index, choice in ipairs(candidates) do
-            if choice.text == previous.text then
-                clause.selected = index
-                return
-            end
-        end
-        for index, choice in ipairs(candidates) do
-            if choice.source_text == previous.source_text then
-                clause.selected = index
-                return
-            end
-        end
-    end
-end
-
 local function append_filtered_choice(candidates, choice, source)
     if choice.entry then choice.entry = DictEntry(choice.entry) end
     if source then
         choice.left_id, choice.right_id = source.left_id, source.right_id
-        if source.text == choice.text then choice.route_words = source.route_words end
+        if source.text == choice.text then choice.route_words = source.route_words
+        else choice.learned_source = source end
     end
     candidates[#candidates + 1] = choice
 end
@@ -378,7 +353,7 @@ local function save_filtered(clause, translation)
         local entry_text = choice.entry and choice.entry.text
         if entry_text and not sources[entry_text] then sources[entry_text] = choice end
     end
-    local candidates, seen = {}, {}
+    local candidates, unscored, seen = {}, {}, {}
     for candidate in translation:iter() do
         local text = candidate.text
         if not seen[text] then
@@ -386,11 +361,16 @@ local function save_filtered(clause, translation)
             local genuine = candidate:get_genuine()
             local phrase = genuine:to_phrase()
             local entry = phrase and phrase.entry
-            append_filtered_choice(candidates, { text = text, comment = candidate.comment,
-                source_text = genuine.text, entry = entry }, entry and sources[entry.text])
+            local source = entry and sources[entry.text]
+            local filter_source = source and source.text or not entry and genuine.text
+            local target = source and source.text == text and source.score ~= nil and candidates or unscored
+            append_filtered_choice(target, { text = text, comment = candidate.comment,
+                source_text = genuine.text, entry = entry,
+                filter_source_text = filter_source ~= text and filter_source or nil }, source)
         end
     end
-    restore_filtered_selection(clause, candidates)
+    for _, choice in ipairs(unscored) do candidates[#candidates + 1] = choice end
+    clause.candidates = candidates
 end
 
 local function collect_without_transforms(clause)
@@ -409,7 +389,7 @@ local function collect_without_transforms(clause)
                 source_text = entry_text or text, entry = entry }, entry_text and sources[entry_text])
         end
     end
-    restore_filtered_selection(clause, candidates)
+    clause.candidates = candidates
 end
 
 local function entry_ids(entry)
@@ -466,6 +446,28 @@ local function right_boundary_term(env, context, right_id)
     return matrix_cost(env, right_id, context.next_left_id)
 end
 
+local function same_route_word(left, right)
+    return left == right or left.surface == right.surface and left.candidate == right.candidate
+        and left.left_id == right.left_id and left.right_id == right.right_id
+end
+
+local function matches_history(words, first, last, history)
+    local route = history.route
+    if route and #route ~= last - first + 1 then return false end
+    local reading_offset, text_offset = 1, 1
+    for index = first, last do
+        local word = words[index]
+        local expected = route and route[index - first + 1]
+        if route and (not expected or not same_route_word(word, expected)) then return false end
+        local reading_last = reading_offset + #word.surface - 1
+        local text_last = text_offset + #word.candidate - 1
+        if history.reading:sub(reading_offset, reading_last) ~= word.surface
+            or history.text:sub(text_offset, text_last) ~= word.candidate then return false end
+        reading_offset, text_offset = reading_last + 1, text_last + 1
+    end
+    return reading_offset == #history.reading + 1 and text_offset == #history.text + 1
+end
+
 local function route_history_discount(state, active, choice)
     local histories = state.histories
     if not histories or #histories == 0 then return 0 end
@@ -487,34 +489,25 @@ local function route_history_discount(state, active, choice)
             position = position + utf8.len(clause.reading)
         end
     end
-    local matches = {}
+    local matches, reading_length
     for _, history in ipairs(histories) do
         local first, last = starts[history.first], ends[history.last]
-        if first and last and first <= last then
-            local readings, texts, matches_route = {}, {}, true
-            if history.route and #history.route ~= last - first + 1 then matches_route = false end
-            for index = first, last do
-                local word = words[index]
-                readings[#readings + 1], texts[#texts + 1] = word.surface, word.candidate
-                local saved = history.route and history.route[index - first + 1]
-                if history.route and (not saved or saved.surface ~= word.surface
-                    or saved.candidate ~= word.candidate or saved.left_id ~= word.left_id
-                    or saved.right_id ~= word.right_id) then matches_route = false end
-            end
-            if matches_route and table.concat(readings) == history.reading
-                and table.concat(texts) == history.text then
-                matches[last] = matches[last] or {}
-                matches[last][#matches[last] + 1] = {
-                    first = first, bonus = lexical_history_bonus(history, utf8.len(state.reading)),
-                }
-            end
+        if first and last and first <= last and matches_history(words, first, last, history) then
+            matches = matches or {}
+            reading_length = reading_length or utf8.len(state.reading)
+            local ending = matches[last] or {}
+            ending[#ending + 1] = { first = first, bonus = lexical_history_bonus(history, reading_length) }
+            matches[last] = ending
         end
     end
+    if not matches then return 0 end
     local discounts = { [0] = 0 }
-    for index in ipairs(words) do
+    for index = 1, #words do
         local best = discounts[index - 1]
-        for _, match in ipairs(matches[index] or {}) do
-            best = math.max(best, discounts[match.first - 1] + match.bonus)
+        if matches[index] then
+            for _, match in ipairs(matches[index]) do
+                best = math.max(best, discounts[match.first - 1] + match.bonus)
+            end
         end
         discounts[index] = best
     end
@@ -674,10 +667,15 @@ local function dictionary_nodes(env, reading)
     return starting
 end
 
-local function best_completion(successors, right_id, remaining, completions, env)
+local function best_completion(successors, right_id, remaining, completions, env, connections)
     local best_cost, best_successor
     for _, successor in ipairs(successors) do
-        local connection = matrix_cost(env, right_id, successor.left_id)
+        local left_id = successor.left_id
+        local connection = connections[left_id]
+        if connection == nil then
+            connection = matrix_cost(env, right_id, left_id) or false
+            connections[left_id] = connection
+        end
         local tail = remaining[successor]
         if connection and tail then
             local cost = connection + successor.wcost + tail
@@ -694,6 +692,7 @@ end
 local function completion_costs(starting, length, env, context)
     local remaining, completions = {}, {}
     local searched_nodes_by_end = {}
+    local connections_by_right_id = {}
     for position = length, 1, -1 do
         for _, node in ipairs(starting[position] or {}) do
             if node._end == length then
@@ -708,8 +707,13 @@ local function completion_costs(starting, length, env, context)
                 if searched_node then
                     remaining[node], completions[node] = remaining[searched_node], completions[searched_node]
                 else
+                    local connections = connections_by_right_id[node.right_id]
+                    if not connections then
+                        connections = {}
+                        connections_by_right_id[node.right_id] = connections
+                    end
                     remaining[node], completions[node] = best_completion(starting[node._end + 1] or {},
-                        node.right_id, remaining, completions, env)
+                        node.right_id, remaining, completions, env, connections)
                     searched_nodes_by_right_id[node.right_id] = node
                 end
             end
@@ -719,6 +723,9 @@ local function completion_costs(starting, length, env, context)
 end
 
 local function ranked_path_enum(reading, env, context, stock_texts, starting)
+    local single_clause = context.at_start and context.at_end
+    local neutral = (context.prev_right_id or 0) == 0 and (context.next_left_id or 0) == 0
+    local limit = not single_clause and neutral and kNeutralDiscoveryLimit or kContextualDiscoveryLimit
     local length = utf8.len(reading)
     local remaining, completions = completion_costs(starting, length, env, context)
     local heap, cheapest_prefix = {}, {}
@@ -756,7 +763,7 @@ local function ranked_path_enum(reading, env, context, stock_texts, starting)
         end
     end
     local results, seen = {}, {}
-    while heap[1] and #results < kContextualDiscoveryLimit do
+    while heap[1] and #results < limit do
         local path = heap_pop(heap, completions)
         local node = path.node
         if cheapest_prefix[node][path.key] == path.prefix then
@@ -865,7 +872,6 @@ end
 
 
 local function advance_route_patterns(previous, node, patterns)
-    if not patterns or #patterns == 0 then return nil, "" end
     local progress, keys = {}, {}
     for index, pattern in ipairs(patterns) do
         local matched = previous and previous[index]
@@ -891,6 +897,27 @@ local function advance_route_patterns(previous, node, patterns)
             or "t" .. escape_history_field(matched)
     end
     return progress, table.concat(keys, ";")
+end
+
+local function bind_route_patterns(patterns)
+    if not patterns or #patterns == 0 then return nil end
+    local advances_by_node = {}
+    local initial = { key = "" }
+    return function(previous, node)
+        previous = previous or initial
+        local advances = advances_by_node[node]
+        if not advances then
+            advances = {}
+            advances_by_node[node] = advances
+        end
+        local next_state = advances[previous.key]
+        if not next_state then
+            local progress, key = advance_route_patterns(previous.progress, node, patterns)
+            next_state = { progress = progress, key = key }
+            advances[previous.key] = next_state
+        end
+        return next_state
+    end
 end
 
 local function prune_frontier(frontier)
@@ -934,7 +961,7 @@ local function prune_frontier(frontier)
     for index = count + 1, original_count do frontier[index] = nil end
 end
 
-local function quality_text_route_pairs(starting, length, text, matrix_cost)
+local function quality_text_route_pairs(starting, length, text, matrix_cost, advance_patterns)
     local has_whole_word = #whole_word_nodes(starting, length) > 0
     local function inner_risk(node)
         if not has_whole_word then return 0 end
@@ -993,8 +1020,8 @@ local function quality_text_route_pairs(starting, length, text, matrix_cost)
                                             + (has_whole_word and math.max(0, connection) or 0)
                                         local first_left = incoming.first_left or node.left_id
                                         local next_offset = from + candidate_len - 1
-                                        local progress, pattern_key = advance_route_patterns(incoming.pattern_progress,
-                                            node, starting.route_patterns)
+                                        local pattern_state = advance_patterns and advance_patterns(incoming.pattern_state, node)
+                                        local pattern_key = pattern_state and pattern_state.key or ""
                                         if node._end == length then
                                             if next_offset == #text then
                                                 local key = first_left .. " " .. node.right_id .. " " .. pattern_key
@@ -1016,7 +1043,7 @@ local function quality_text_route_pairs(starting, length, text, matrix_cost)
                                             end
                                             frontier[#frontier + 1] = { node = node, first_left = first_left,
                                                 offset = next_offset, own = own, risk = risk,
-                                                prev = incoming, pattern_progress = progress }
+                                                prev = incoming, pattern_state = pattern_state }
                                         end
                                     end
                                 end
@@ -1091,6 +1118,7 @@ local function attach_histories(starting, env)
 end
 
 local function constrain_boundaries(starting, length, boundaries)
+    local constrained = { histories = starting.histories, reading_length = length }
     local last = length
     for position = length, 1, -1 do
         if boundaries and boundaries[position] then last = position end
@@ -1098,8 +1126,9 @@ local function constrain_boundaries(starting, length, boundaries)
         for _, node in ipairs(starting[position] or {}) do
             if node._end <= last then nodes[#nodes + 1] = node end
         end
-        starting[position] = nodes
+        constrained[position] = nodes
     end
+    return constrained
 end
 
 local function add_fallback_nodes(starting, reading, boundaries)
@@ -1135,15 +1164,7 @@ local function whole_reading_histories(starting)
     return whole
 end
 
-local function ranked_path(reading, env, context, boundaries, fallback, dictionary_only)
-    local length = utf8.len(reading)
-    local starting = dictionary_nodes(env, reading)
-    constrain_boundaries(starting, length, boundaries)
-    if fallback then add_fallback_nodes(starting, reading, boundaries) end
-    if not dictionary_only then
-        starting.histories = whole_reading_histories(starting)
-        attach_histories(starting, env)
-    end
+local function best_path(starting, length, env, context)
     local remaining, completions = completion_costs(starting, length, env, context)
     local best_node, best = nil, math.huge
     for _, node in ipairs(starting[1] or {}) do
@@ -1218,6 +1239,7 @@ end
 
 local function quality_attach_pair_routes(candidates, reading, env, starting, route_cache)
     local length = utf8.len(reading)
+    local advance_patterns = bind_route_patterns(starting.route_patterns)
     local has_whole_word = #whole_word_nodes(starting, length) > 0
     local rows_by_text, texts = index_choice_pairs(candidates)
     local choice_indexes = {}
@@ -1226,7 +1248,7 @@ local function quality_attach_pair_routes(candidates, reading, env, starting, ro
         local route_pairs = route_cache[text]
         if not route_pairs then
             route_pairs = quality_text_route_pairs(starting, length, text,
-                bind_matrix_cost(env))
+                bind_matrix_cost(env), advance_patterns)
             route_cache[text] = route_pairs
         end
         for _, route in ipairs(route_pairs) do
@@ -1243,7 +1265,7 @@ local function quality_attach_pair_routes(candidates, reading, env, starting, ro
                     index = { signatures = {}, unassigned = 1 }
                     choice_indexes[choices] = index
                     for choice_position, choice in ipairs(choices) do
-                        local match_pair = not has_whole_word and not choice.path_hint and not starting.route_patterns
+                        local match_pair = not has_whole_word and not starting.route_patterns
                         if match_pair then
                             index.first_pair = index.first_pair or choice_position
                         elseif choice.route_words then
@@ -1278,84 +1300,119 @@ end
 
 
 
-local function plain_text_route_pairs(starting, length, text, matrix_cost)
+local function index_route_nodes(starting, length)
+    local starts = {}
+    for position = 1, length do
+        local by_text, lengths, seen_lengths = {}, {}, {}
+        for order, node in ipairs(starting[position] or {}) do
+            local text = node.candidate
+            if type(text) == "string" and text ~= "" then
+                local matching = by_text[text]
+                if not matching then
+                    matching = {}
+                    by_text[text] = matching
+                end
+                matching[#matching + 1] = { node = node, order = order }
+                if not seen_lengths[#text] then
+                    lengths[#lengths + 1] = #text
+                    seen_lengths[#text] = true
+                end
+            end
+        end
+        starts[position] = { by_text = by_text, lengths = lengths }
+    end
+    return starts
+end
+
+local function match_route_nodes(start, text, incoming_states)
+    local matches, by_node, by_offset = {}, {}, {}
+    for _, incoming in ipairs(incoming_states) do
+        local offset = incoming.offset
+        local suffix_matches = by_offset[offset]
+        if not suffix_matches then
+            suffix_matches = {}
+            by_offset[offset] = suffix_matches
+            for _, length in ipairs(start.lengths) do
+                if offset + length <= #text then
+                    local nodes = start.by_text[text:sub(offset + 1, offset + length)]
+                    if nodes then
+                        for _, match_node in ipairs(nodes) do
+                            suffix_matches[#suffix_matches + 1] = match_node
+                        end
+                    end
+                end
+            end
+        end
+        for _, match_node in ipairs(suffix_matches) do
+            local matched = by_node[match_node]
+            if not matched then
+                matched = { node = match_node.node, order = match_node.order, incoming = {} }
+                matches[#matches + 1] = matched
+                by_node[match_node] = matched
+            end
+            matched.incoming[#matched.incoming + 1] = incoming
+        end
+    end
+    table.sort(matches, function(a, b) return a.order < b.order end)
+    return matches
+end
+
+local function plain_text_route_pairs(starts, length, text, matrix_cost, advance_patterns)
     local states = { [0] = { { offset = 0 } } }
     local pairs_by_key, states_by_node = {}, {}
     local sequence = 0
-    local text_len = #text
     for position = 1, length do
         local incoming_states = states[position - 1]
         if incoming_states then
-            local incoming_by_byte = {}
-            for _, incoming in ipairs(incoming_states) do
-                local first = text:byte(incoming.offset + 1)
-                if first then
-                    local list = incoming_by_byte[first]
-                    if not list then
-                        list = {}
-                        incoming_by_byte[first] = list
+            for _, matched in ipairs(match_route_nodes(starts[position], text, incoming_states)) do
+                local node = matched.node
+                local candidate_len = #node.candidate
+                for _, incoming in ipairs(matched.incoming) do
+                    local own, first_left
+                    if incoming.first_left then
+                        local conn = matrix_cost(incoming.node.right_id, node.left_id)
+                        if conn then
+                            own, first_left = incoming.own + conn
+                                + node.wcost, incoming.first_left
+                        end
+                    else
+                        own, first_left = node.wcost, node.left_id
                     end
-                    list[#list + 1] = incoming
-                end
-            end
-            for _, node in ipairs(starting[position] or {}) do
-                local candidate = node.candidate
-                if type(candidate) == "string" and candidate ~= "" then
-                    local candidate_len = #candidate
-                    local matched_incoming = incoming_by_byte[candidate:byte(1)]
-                    if matched_incoming then
-                        for _, incoming in ipairs(matched_incoming) do
-                            local from = incoming.offset + 1
-                            if from + candidate_len - 1 <= text_len
-                                and text:sub(from, from + candidate_len - 1) == candidate then
-                                local own, first_left
-                                if incoming.first_left then
-                                    local conn = matrix_cost(incoming.node.right_id, node.left_id)
-                                    if conn then
-                                        own, first_left = incoming.own + conn
-                                            + node.wcost, incoming.first_left
-                                    end
-                                else
-                                    own, first_left = node.wcost, node.left_id
-                                end
-                                if own then
-                                    local next_offset = from + candidate_len - 1
-                                    local progress, pattern_key = advance_route_patterns(incoming.pattern_progress,
-                                        node, starting.route_patterns)
-                                    if node._end == length then
-                                        if next_offset == #text then
-                                            local key = first_left .. " " .. node.right_id .. " " .. pattern_key
-                                            local current = pairs_by_key[key]
-                                            if not current or own < current.own then
-                                                sequence = sequence + 1
-                                                pairs_by_key[key] = { left_id = first_left, right_id = node.right_id,
-                                                    own = own, words = route_words_of(incoming, node), order = sequence }
-                                            end
-                                        end
-                                    else
-                                        local bucket = states[node._end] or {}
-                                        local node_states = states_by_node[node] or {}
-                                        states_by_node[node] = node_states
-                                        local key = first_left .. " " .. next_offset .. " " .. pattern_key
-                                        local existing = node_states[key]
-                                        if existing then
-                                            if own < existing.own then
-                                                existing.own, existing.prev = own, incoming
-                                            end
-                                        else
-                                            local state = {
-                                                node = node,
-                                                first_left = first_left,
-                                                offset = next_offset,
-                                                own = own, prev = incoming, pattern_progress = progress,
-                                            }
-                                            bucket[#bucket + 1] = state
-                                            node_states[key] = state
-                                        end
-                                        states[node._end] = bucket
-                                    end
+                    if own then
+                        local next_offset = incoming.offset + candidate_len
+                        local pattern_state = advance_patterns and advance_patterns(incoming.pattern_state, node)
+                        local pattern_key = pattern_state and pattern_state.key or ""
+                        if node._end == length then
+                            if next_offset == #text then
+                                local key = first_left .. " " .. node.right_id .. " " .. pattern_key
+                                local current = pairs_by_key[key]
+                                if not current or own < current.own then
+                                    sequence = sequence + 1
+                                    pairs_by_key[key] = { left_id = first_left, right_id = node.right_id,
+                                        own = own, words = route_words_of(incoming, node), order = sequence }
                                 end
                             end
+                        else
+                            local bucket = states[node._end] or {}
+                            local node_states = states_by_node[node] or {}
+                            states_by_node[node] = node_states
+                            local key = first_left .. " " .. next_offset .. " " .. pattern_key
+                            local existing = node_states[key]
+                            if existing then
+                                if own < existing.own then
+                                    existing.own, existing.prev = own, incoming
+                                end
+                            else
+                                local state = {
+                                    node = node,
+                                    first_left = first_left,
+                                    offset = next_offset,
+                                    own = own, prev = incoming, pattern_state = pattern_state,
+                                }
+                                bucket[#bucket + 1] = state
+                                node_states[key] = state
+                            end
+                            states[node._end] = bucket
                         end
                     end
                 end
@@ -1372,24 +1429,36 @@ local function plain_text_route_pairs(starting, length, text, matrix_cost)
     return routes
 end
 
+local function same_route_words(a, b)
+    if a == b then return true end
+    if #a ~= #b then return false end
+    for index = 1, #a do
+        if not same_route_word(a[index], b[index]) then return false end
+    end
+    return true
+end
+
 local function plain_attach_pair_routes(candidates, reading, env, starting, route_cache)
     local length = utf8.len(reading)
+    local advance_patterns = bind_route_patterns(starting.route_patterns)
     local rows_by_text, texts = index_choice_pairs(candidates)
+    local starts
     for _, text in ipairs(texts) do
         local rows = rows_by_text[text]
         local route_pairs = route_cache[text]
         if not route_pairs then
-            route_pairs = plain_text_route_pairs(starting, length, text,
-                bind_matrix_cost(env))
+            starts = starts or index_route_nodes(starting, length)
+            route_pairs = plain_text_route_pairs(starts, length, text,
+                bind_matrix_cost(env), advance_patterns)
             route_cache[text] = route_pairs
         end
         for _, route in ipairs(route_pairs) do
             local choices = pair_choices(rows, route.left_id, route.right_id)
             local matched = false
             for _, choice in ipairs(choices) do
-                local match_pair = not choice.path_hint and not starting.route_patterns
+                local match_pair = not starting.route_patterns
                 if not choice.route_words or match_pair
-                    or route_signature(choice.route_words) == route_signature(route.words) then
+                    or same_route_words(choice.route_words, route.words) then
                     choice.own, choice.base_own = route.own, nil
                     choice.route_words = route.words
                     matched = true
@@ -1467,11 +1536,10 @@ local function quality_gate_decision(candidates, reading, env, context, starting
     return true, false
 end
 
-local function attach_contextual_costs(candidates, reading, env, context)
+local function attach_contextual_costs(candidates, reading, env, context, starting)
     local stock_texts = {}
     for _, choice in ipairs(candidates) do stock_texts[choice.text] = true end
     candidates.stock_texts = stock_texts
-    local starting = dictionary_nodes(env, reading)
     attach_histories(starting, env)
     context = context or { at_start = true, at_end = true }
     local route_cache = {}
@@ -1509,31 +1577,67 @@ local function connection_key(context)
         context.prev_right_id or 0, context.next_left_id or 0 }, ":")
 end
 
-local function context_key(context)
-    local parts = { connection_key(context) }
-    if context and context.state then
-        for index, clause in ipairs(context.state.clauses) do
-            if index ~= context.index then
-                local choice = clause.candidates[clause.selected]
-                parts[#parts + 1] = escape_history_field(clause.reading)
-                    .. ":" .. escape_history_field(clause.override or choice.text)
-                    .. history_suffix("c", not clause.override and choice.route_words or nil)
-            end
+local function selected_endpoint_aliases(clause, env, endpoint)
+    if not clause or clause.override or type(env.viterbi._lookup) ~= "function" then return {} end
+    local choice = clause.candidates[clause.selected]
+    local route = choice.route_words or (choice.learned_source and choice.learned_source.route_words)
+    if not route then return {} end
+    local word = endpoint == "right_id" and route[#route] or route[1]
+    local aliases, seen = {}, { [word[endpoint]] = true }
+    for lex in env.viterbi:_lookup(word.surface) do
+        local id = lex[endpoint]
+        if not lex.learned and lex.candidate == word.candidate and not seen[id] then
+            aliases[#aliases + 1], seen[id] = id, true
+            if #aliases == kDiscoveryContextLimit then break end
         end
     end
-    return table.concat(parts, ":")
+    return aliases
+end
+
+local function discovery_contexts(env, context)
+    local contexts, seen = { context }, { [connection_key(context)] = true }
+    if context.at_start and context.at_end then return contexts end
+    local function offer(previous, following)
+        if #contexts >= kDiscoveryContextLimit then return end
+        local branch = { at_start = context.at_start, at_end = context.at_end,
+            prev_right_id = previous, next_left_id = following }
+        local key = connection_key(branch)
+        if not seen[key] then
+            contexts[#contexts + 1], seen[key] = branch, true
+        end
+    end
+    local previous, following = context.prev_right_id, context.next_left_id
+    offer(previous, 0)
+    offer(0, following)
+    offer(0, 0)
+    local clauses, index = context.state.clauses, context.index
+    local previous_aliases = selected_endpoint_aliases(clauses[index - 1], env, "right_id")
+    local following_aliases = selected_endpoint_aliases(clauses[index + 1], env, "left_id")
+    for position = 1, math.max(#previous_aliases, #following_aliases) do
+        if previous_aliases[position] then offer(previous_aliases[position], following) end
+        if following_aliases[position] then offer(previous, following_aliases[position]) end
+    end
+    for _, left in ipairs(previous_aliases) do
+        for _, right in ipairs(following_aliases) do offer(left, right) end
+    end
+    return contexts
 end
 
 local function reorder_contextual(clause, env, context)
-    local key = connection_key(context)
-    clause.discovered_contexts = clause.discovered_contexts or {}
-    if context and not clause.discovered_contexts[key] then
-        local enumerated = ranked_path_enum(clause.reading, env, context, clause.stock_texts, clause.starting)
-        apply_enumerated_paths(clause.unfiltered, clause.reading, enumerated)
+    local discovered = false
+    for _, branch in ipairs(discovery_contexts(env, context)) do
+        local key = connection_key(branch)
+        if not clause.discovered_contexts[key] then
+            local paths = ranked_path_enum(clause.reading, env, branch, clause.stock_texts, clause.starting)
+            apply_enumerated_paths(clause.unfiltered, clause.reading, paths)
+            clause.discovered_contexts[key] = true
+            discovered = true
+        end
+    end
+    if discovered then
         if clause.quality then quality_attach_pair_routes(clause.unfiltered, clause.reading, env, clause.starting, clause.route_cache)
         else plain_attach_pair_routes(clause.unfiltered, clause.reading, env, clause.starting, clause.route_cache) end
     end
-    clause.discovered_contexts[key] = true
     local scored, unscored = {}, {}
     for _, choice in ipairs(clause.unfiltered) do
         if not choice.order then
@@ -1541,16 +1645,13 @@ local function reorder_contextual(clause, env, context)
             choice.order = clause.next_order
         end
         local score = context and contextual_score(choice, env, context)
+        choice.score = score
         if score then
             scored[#scored + 1] = { choice = choice, score = score, position = choice.order }
         else
             unscored[#unscored + 1] = choice
         end
     end
-    if #scored == 0 then return end
-    local preserve_filtered_choice = clause.candidates ~= clause.unfiltered
-    local chosen = clause.candidates[clause.selected]
-    local chosen_entry_text = chosen.entry and chosen.entry.text
     table.sort(scored, function(a, b)
         if a.score ~= b.score then return a.score < b.score end
         return a.position < b.position
@@ -1559,41 +1660,33 @@ local function reorder_contextual(clause, env, context)
     for _, item in ipairs(scored) do reordered[#reordered + 1] = item.choice end
     for _, choice in ipairs(unscored) do reordered[#reordered + 1] = choice end
     clause.unfiltered = reordered
-    clause.filtered = nil
-    if preserve_filtered_choice then return end
-    clause.candidates = reordered
-    for index, choice in ipairs(reordered) do
-        if choice == chosen or (choice.text == chosen.text
-            and (choice.entry and choice.entry.text) == chosen_entry_text) then
-            clause.selected = index
-            return
-        end
-    end
-    clause.selected = 1
 end
 
-local function add_route_hint(candidates, reading, words, env)
-    local left_id, right_id = words[1].left_id, words[#words].right_id
-    local signature = route_signature(words)
-    for _, choice in ipairs(candidates) do
-        if choice.left_id == left_id and choice.right_id == right_id
-            and choice.route_words and route_signature(choice.route_words) == signature then return end
-    end
-    local own, texts = 0, {}
-    for index, word in ipairs(words) do
-        if index > 1 then own = own + matrix_cost(env, words[index - 1].right_id, word.left_id) end
-        own = own + word.wcost
+local function path_choice(reading, words)
+    if not words then return { text = reading } end
+    local texts, is_dictionary = {}, true
+    for _, word in ipairs(words) do
         texts[#texts + 1] = word.candidate
+        if word.fallback then is_dictionary = false end
     end
     local text = table.concat(texts)
-    local entry = DictEntry()
-    entry.text = text .. "|" .. left_id .. " " .. right_id
-    entry.custom_code = reading .. " "
-    candidates[#candidates + 1] = { text = text, comment = "", entry = entry,
-        left_id = left_id, right_id = right_id, own = own, route_words = words, path_hint = true }
+    local left_id, right_id = words[1].left_id, words[#words].right_id
+    local choice = { text = text, left_id = left_id, right_id = right_id }
+    if is_dictionary then
+        local entry = DictEntry()
+        entry.text = text .. "|" .. left_id .. " " .. right_id
+        entry.custom_code = reading .. " "
+        choice.entry, choice.route_words = entry, words
+    end
+    return choice
 end
 
-local function new_clause(reading, env, context, path_spec)
+local function closed_clause(reading, choice)
+    return { reading = reading, candidates = { choice }, selected = 1 }
+end
+
+local function populate_candidates(clause, env, context, route_patterns, starting)
+    local reading = clause.reading
     local seg = Segment(0, #reading)
     -- The kagiroi_kanji script_translator only queries segments carrying the kagiroi tag (librime script_translator.cc)
     seg.tags = Set({ env.tag, "kagiroi" })
@@ -1621,43 +1714,20 @@ local function new_clause(reading, env, context, path_spec)
     end
     collect(stock.func)
     collect(variants.func)
-    if path_spec and path_spec.text then
-        local matched = false
-        for _, choice in ipairs(candidates) do
-            local left_id, right_id = entry_ids(choice.entry)
-            if choice.text == path_spec.text and left_id == path_spec.left_id
-                and right_id == path_spec.right_id then matched = true break end
-        end
-        if not matched then
-            local entry = DictEntry()
-            entry.text = path_spec.text .. "|" .. path_spec.left_id .. " " .. path_spec.right_id
-            entry.custom_code = reading .. " "
-            candidates[#candidates + 1] = { text = path_spec.text, comment = "", entry = entry }
-        end
+    local selected = clause.candidates[clause.selected]
+    if selected.entry and not seen[selected.text] then
+        candidates[#candidates + 1] = { text = selected.text, entry = selected.entry }
+    end
+    clause.unfiltered = candidates
+    if viterbi_supports_context(env) then
+        starting = starting or dictionary_nodes(env, reading)
+        starting.route_patterns = route_patterns
+        clause.starting, clause.route_cache = attach_contextual_costs(candidates, reading, env, context, starting)
+        clause.quality = candidates.quality_gate == true
+        clause.stock_texts = candidates.stock_texts
+        clause.discovered_contexts = { [connection_key(context)] = true }
     end
     if #candidates == 0 then candidates[1] = { text = reading } end
-    local clause = { reading = reading, unfiltered = candidates, candidates = candidates, selected = 1 }
-    if viterbi_supports_context(env) then
-        clause.starting, clause.route_cache = attach_contextual_costs(clause.unfiltered, reading, env, context)
-        clause.quality = clause.unfiltered.quality_gate == true
-        if #candidates == 0 then candidates[1] = { text = reading } end
-        clause.own_attached = true
-        clause.stock_texts = clause.unfiltered.stock_texts
-        if path_spec and path_spec.words then add_route_hint(candidates, reading, path_spec.words, env) end
-        clause.discovered_contexts = { [connection_key(context or { at_start = true, at_end = true })] = true }
-        if path_spec and path_spec.text then
-            local signature = path_spec.words and route_signature(path_spec.words)
-            for index, choice in ipairs(clause.unfiltered) do
-                if choice.text == path_spec.text and choice.left_id == path_spec.left_id
-                    and choice.right_id == path_spec.right_id
-                    and (not signature or choice.route_words and route_signature(choice.route_words) == signature) then
-                    clause.selected = index
-                    break
-                end
-            end
-        end
-    end
-    return clause
 end
 
 local function is_kana(codepoint)
@@ -1705,25 +1775,43 @@ local function boundary_histories(env, reading)
     return histories
 end
 
-local function split_via_path(reading, env, context, all_reading)
-    if not segmenter_loaded then return nil end
-    local path, score, boundaries
-    if env.viterbi.query_dict then
-        path, score = ranked_path(reading, env, context, nil, all_reading)
-        if all_reading and path then
-            for _, history in ipairs(boundary_histories(env, reading)) do
-                local alternative, cost = ranked_path(reading, env, context, history.boundaries, true)
-                if alternative and cost <= score then
-                    path, score, boundaries = alternative, cost, history.boundaries
-                end
-                local dictionary_path, dictionary_cost = ranked_path(reading, env, context, history.boundaries, true, true)
-                local boundary_score = dictionary_cost and dictionary_cost - history_bonus(history.commit_count)
-                if dictionary_path and boundary_score <= score then
-                    path, score, boundaries = dictionary_path, boundary_score, history.boundaries
-                end
+local function analyze_path(reading, env, context, starting, with_fallback, with_boundaries)
+    local length = utf8.len(reading)
+    local function search(boundaries, dictionary_only)
+        local constrained = constrain_boundaries(starting, length, boundaries)
+        if with_fallback then add_fallback_nodes(constrained, reading, boundaries) end
+        if not dictionary_only then
+            constrained.histories = whole_reading_histories(constrained)
+            attach_histories(constrained, env)
+        end
+        return best_path(constrained, length, env, context)
+    end
+    local path, score = search()
+    local boundaries
+    if with_boundaries and path then
+        for _, history in ipairs(boundary_histories(env, reading)) do
+            local alternative, cost = search(history.boundaries)
+            if alternative and cost <= score then
+                path, score, boundaries = alternative, cost, history.boundaries
+            end
+            local dictionary_path, dictionary_cost = search(history.boundaries, true)
+            local boundary_score = dictionary_cost - history_bonus(history.commit_count)
+            if dictionary_path and boundary_score <= score then
+                path, score, boundaries = alternative or dictionary_path, boundary_score, history.boundaries
             end
         end
-    else path = best_path_nodes(env.viterbi) end
+    end
+    return path, boundaries
+end
+
+local function split_via_path(reading, env, context, starting)
+    if not segmenter_loaded then return nil end
+    local path, boundaries
+    if starting then
+        path, boundaries = analyze_path(reading, env, context, starting, true, true)
+    else
+        path = best_path_nodes(env.viterbi)
+    end
     if not path or #path == 0 then return nil end
     local specs = {}
     local covered = 0
@@ -1741,21 +1829,19 @@ local function split_via_path(reading, env, context, all_reading)
         end
     end
     if #current > 0 or covered ~= #reading then return nil end
-    local mapped = {}
+    local clauses = {}
     for _, group in ipairs(specs) do
-        local texts = {}
-        local spec = { reading = "", words = group }
-        if not group[1].fallback then spec.left_id = group[1].left_id end
-        mapped[#mapped + 1] = spec
-        for _, node in ipairs(group) do
-            texts[#texts + 1] = node.candidate
-            spec.reading = spec.reading .. node.surface
-            spec.right_id = node.right_id
-            if node.fallback then spec.left_id = nil end
-        end
-        spec.text = table.concat(texts)
+        local readings = {}
+        for _, word in ipairs(group) do readings[#readings + 1] = word.surface end
+        local clause_reading = table.concat(readings)
+        clauses[#clauses + 1] = closed_clause(clause_reading, path_choice(clause_reading, group))
     end
-    return mapped
+    return clauses
+end
+
+local function selected_ids(clause)
+    local choice = clause.candidates[clause.selected]
+    if not clause.override then return choice.left_id, choice.right_id end
 end
 
 local function clause_context(state, index)
@@ -1771,20 +1857,13 @@ local function clause_context(state, index)
     local prev = state.clauses[index - 1]
     local next_clause = state.clauses[index + 1]
     if prev then
-        local left_id, right_id = entry_ids(prev.candidates[prev.selected].entry)
-        if not right_id then return nil end
-        context.prev_right_id = right_id
+        local _, right_id = selected_ids(prev)
+        context.prev_right_id = right_id or 0
     end
     if next_clause then
-        local left_id = entry_ids(next_clause.candidates[next_clause.selected].entry)
-        if not left_id then return nil end
-        context.next_left_id = left_id
+        context.next_left_id = selected_ids(next_clause) or 0
     end
     return context
-end
-
-local function selected_ids(clause)
-    return entry_ids(clause.candidates[clause.selected].entry)
 end
 
 local function collect_through_filters(context, state, index)
@@ -1800,80 +1879,15 @@ local function collect_through_filters(context, state, index)
     state.collecting = false
 end
 
-local function retain_candidate_order(clause, retained_order)
-    local positions = {}
-    for position, choice in ipairs(retained_order) do positions[choice.text] = position end
-    for position, choice in ipairs(clause.candidates) do
-        positions[choice.text] = positions[choice.text] or #retained_order + position
-    end
-    local selected = clause.candidates[clause.selected]
-    table.sort(clause.candidates, function(a, b) return positions[a.text] < positions[b.text] end)
-    for position, choice in ipairs(clause.candidates) do
-        if choice == selected then clause.selected = position break end
-    end
-end
-
-local function settle_contextual(context, state, env, retained_clause)
-    local collect_directly = env.supports_direct_collection and not context:get_option("emoji")
-    local queue, queued = {}, {}
-    local function enqueue(index)
-        if state.clauses[index] and not queued[index] then
-            queue[#queue + 1] = index
-            queued[index] = true
-        end
-    end
-    for index in ipairs(state.clauses) do enqueue(index) end
-    local cursor = 1
-    while cursor <= #queue do
-        local index = queue[cursor]
-        cursor = cursor + 1
-        queued[index] = nil
-        local clause = state.clauses[index]
-        local score_context = state.contextual and clause.own_attached and clause_context(state, index) or nil
-        local key = context_key(score_context)
-        local select_first = state.first_choices and state.first_choices[index]
-        local before_left, before_right = selected_ids(clause)
-        local before_choice = clause.candidates[clause.selected]
-        local before_route = history_suffix("c", before_choice.route_words)
-        if not clause.filtered or clause.ranked_context ~= key then
-            local retained_order = clause == retained_clause and clause.candidates
-            if state.contextual and clause.own_attached then reorder_contextual(clause, env, score_context) end
-            if collect_directly then collect_without_transforms(clause)
-            else collect_through_filters(context, state, index) end
-            if retained_order then retain_candidate_order(clause, retained_order) end
-            clause.ranked_context = key
-        end
-        if select_first then
-            if score_context then
-                local first_score = contextual_score(clause.candidates[1], env, score_context)
-                local chosen_score = contextual_score(clause.candidates[clause.selected], env, score_context)
-                if first_score and (not chosen_score or first_score < chosen_score) then clause.selected = 1 end
-            else
-                clause.selected = 1
-            end
-        end
-        local after_left, after_right = selected_ids(clause)
-        if before_left ~= after_left then enqueue(index - 1) end
-        if before_right ~= after_right then enqueue(index + 1) end
-        local after_choice = clause.candidates[clause.selected]
-        if before_choice.text ~= after_choice.text or before_route ~= history_suffix("c", after_choice.route_words) then
-            for other in ipairs(state.clauses) do if other ~= index then enqueue(other) end end
-        end
-    end
-    state.first_choices = nil
-end
-
 local function split(reading, env)
-    local specs, clauses = {}, {}
-    local contextual = false
-    local position = 1
+    local bos_eos = { at_start = true, at_end = true }
+    local starting
     if type(env.viterbi._lookup) == "function" and env.viterbi.query_dict then
-        local mapped = split_via_path(reading, env, { at_start = true, at_end = true }, true)
-        if mapped then
-            specs, contextual = mapped, true
-            position = #reading + 1
-        end
+        starting = dictionary_nodes(env, reading)
+        local clauses = split_via_path(reading, env, bos_eos, starting)
+        if clauses then return clauses, starting.histories end
     end
+    local clauses, position = {}, 1
     while position <= #reading do
         local kana = is_kana(utf8.codepoint(reading, position))
         local run_end = position
@@ -1881,117 +1895,155 @@ local function split(reading, env)
             if is_kana(codepoint) ~= kana then break end
             run_end = position + offset - 1 + #utf8.char(codepoint)
         end
-        local remaining = reading:sub(position, run_end - 1)
-        if kana then
-            if type(env.viterbi._lookup) ~= "function" or not env.viterbi.query_dict then
-                env.viterbi:analyze(remaining)
-            end
-            if viterbi_supports_context(env) then
-                local mapped = split_via_path(remaining, env, {
-                    at_start = position == 1, at_end = run_end > #reading,
-                    prev_right_id = 0, next_left_id = 0,
-                })
-                if mapped then
-                    contextual = true
-                    for _, spec in ipairs(mapped) do specs[#specs + 1] = spec end
-                    goto continue_run
-                end
-            end
+        local run = reading:sub(position, run_end - 1)
+        local mapped
+        if kana and not starting then
+            env.viterbi:analyze(run)
+            if viterbi_supports_context(env) then mapped = split_via_path(run, env, bos_eos) end
         end
-        while remaining ~= "" do
-            local prefix = remaining
-            if kana and not viterbi_supports_context(env) then
-                env.viterbi:analyze(remaining)
-                local lex = env.viterbi:best_n_prefix()()
-                if lex and lex.surface ~= "" then prefix = lex.surface end
-            end
-            specs[#specs + 1] = { reading = prefix }
-            remaining = remaining:sub(#prefix + 1)
+        for _, clause in ipairs(mapped or { closed_clause(run, path_choice(run)) }) do
+            clauses[#clauses + 1] = clause
         end
-        ::continue_run::
         position = run_end
     end
-    for index, spec in ipairs(specs) do
-        local context = {
-            at_start = index == 1, at_end = index == #specs,
-            prev_right_id = specs[index - 1] and specs[index - 1].right_id or 0,
-            next_left_id = specs[index + 1] and specs[index + 1].left_id or 0,
-        }
-        clauses[#clauses + 1] = new_clause(spec.reading, env, context, spec.left_id and spec or nil)
-    end
-    return clauses, contextual
+    return clauses, starting and starting.histories
 end
 
-local function prepare_route_patterns(state, env)
+local function route_patterns(state, index)
     local first = 1
-    for _, clause in ipairs(state.clauses) do
-        local last = first + utf8.len(clause.reading) - 1
-        local patterns, seen = {}, {}
-        for _, history in ipairs(state.histories or {}) do
-            if history.first <= last and history.last >= first then
-                local pattern = { first = math.max(first, history.first) - first + 1,
-                    last = math.min(last, history.last) - first + 1 }
-                local valid = true
-                if history.route then
-                    pattern.words = {}
-                    local position = history.first
-                    for _, word in ipairs(history.route) do
-                        local word_end = position + utf8.len(word.surface) - 1
-                        if position <= last and word_end >= first then
-                            if position < first or word_end > last then valid = false break end
-                            pattern.words[#pattern.words + 1] = {
-                                start = position - first + 1, _end = word_end - first + 1,
-                                surface = word.surface, candidate = word.candidate,
-                                left_id = word.left_id, right_id = word.right_id,
-                            }
-                        end
-                        position = word_end + 1
+    for previous = 1, index - 1 do first = first + utf8.len(state.clauses[previous].reading) end
+    local last = first + utf8.len(state.clauses[index].reading) - 1
+    local patterns, seen = {}, {}
+    for _, history in ipairs(state.histories or {}) do
+        if history.first <= last and history.last >= first then
+            local pattern = { first = math.max(first, history.first) - first + 1,
+                last = math.min(last, history.last) - first + 1 }
+            local valid = true
+            if history.route then
+                pattern.words = {}
+                local position = history.first
+                for _, word in ipairs(history.route) do
+                    local word_end = position + utf8.len(word.surface) - 1
+                    if position <= last and word_end >= first then
+                        if position < first or word_end > last then valid = false break end
+                        pattern.words[#pattern.words + 1] = {
+                            start = position - first + 1, _end = word_end - first + 1,
+                            surface = word.surface, candidate = word.candidate,
+                            left_id = word.left_id, right_id = word.right_id,
+                        }
                     end
-                end
-                local signature = pattern.first .. ":" .. pattern.last
-                    .. history_suffix("c", pattern.words)
-                if valid and not seen[signature] then
-                    seen[signature] = true
-                    patterns[#patterns + 1] = pattern
+                    position = word_end + 1
                 end
             end
-        end
-        if clause.starting then
-            clause.starting.route_patterns = #patterns > 0 and patterns or nil
-            -- Route pairs cached during split already match a clause without
-            -- route patterns, so only clauses that gained patterns recompute
-            -- their DP.
-            if clause.starting.route_patterns then
-                clause.route_cache = {}
+            local signature = pattern.first .. ":" .. pattern.last .. history_suffix("c", pattern.words)
+            if valid and not seen[signature] then
+                seen[signature] = true
+                patterns[#patterns + 1] = pattern
             end
-            if clause.quality then quality_attach_pair_routes(clause.unfiltered, clause.reading, env, clause.starting, clause.route_cache)
-            else plain_attach_pair_routes(clause.unfiltered, clause.reading, env, clause.starting, clause.route_cache) end
-            clause.filtered, clause.ranked_context = nil, nil
         end
-        first = last + 1
     end
+    return #patterns > 0 and patterns or nil
+end
+
+local function collect_candidates(context, state, env, index)
+    if env.supports_direct_collection and not context:get_option("emoji") then
+        collect_without_transforms(state.clauses[index])
+    else
+        collect_through_filters(context, state, index)
+    end
+end
+
+local function collect_ranked_candidates(context, state, env, index, starting)
+    local clause = state.clauses[index]
+    local score_context = clause_context(state, index)
+    if not clause.unfiltered then
+        populate_candidates(clause, env, score_context, route_patterns(state, index), starting)
+    end
+    if clause.starting then reorder_contextual(clause, env, score_context) end
+    collect_candidates(context, state, env, index)
+end
+
+local function retain_available_selection(selected, clause)
+    local source_text = selected.filter_source_text
+    if not source_text then return selected end
+    local source_choice
+    for _, choice in ipairs(clause.candidates) do
+        if choice.text == selected.text then return selected end
+        if choice.text == source_text then source_choice = choice end
+    end
+    return source_choice or clause.candidates[1] or path_choice(clause.reading)
+end
+
+local function open_list(context, state, env)
+    local clause = state.clauses[state.active]
+    local selected = clause.candidates[clause.selected]
+    collect_ranked_candidates(context, state, env, state.active)
+    selected = retain_available_selection(selected, clause)
+    local candidates = { selected }
+    for _, choice in ipairs(clause.candidates) do
+        if choice.text ~= selected.text then
+            candidates[#candidates + 1] = choice
+        elseif (not selected.entry and not choice.entry)
+            or (selected.entry and choice.entry and selected.entry.text == choice.entry.text) then
+            selected.comment, selected.source_text = choice.comment, choice.source_text
+        end
+    end
+    clause.candidates, clause.selected = candidates, 1
+    state.list_clause = clause
+end
+
+function Top.refresh_filters(context)
+    local state = Top.state(context)
+    local clause = state.list_clause
+    local previous = clause.candidates
+    local selected = previous[clause.selected]
+    collect_candidates(context, state, session(context), state.active)
+    local choices, candidates = {}, {}
+    for _, choice in ipairs(clause.candidates) do choices[choice.text] = true end
+    for index, choice in ipairs(previous) do
+        if choices[choice.text] or (index == 1 and not choice.filter_source_text) then
+            candidates[#candidates + 1] = choice
+            choices[choice.text] = nil
+        end
+    end
+    for _, choice in ipairs(clause.candidates) do
+        if choices[choice.text] then candidates[#candidates + 1] = choice end
+    end
+    local selected_index, source_index
+    for index, choice in ipairs(candidates) do
+        if choice == selected then selected_index = index end
+        if choice.text == selected.filter_source_text then source_index = index end
+    end
+    clause.candidates, clause.selected = candidates, selected_index or source_index or 1
+    Top.render(context)
 end
 
 function Top.start(context, reading, katakana)
     local env = session(context)
-    local clauses, contextual
+    local clauses, histories
     if katakana then
-        clauses = { new_clause(reading, env) }
-        contextual = clauses[1].own_attached == true
+        clauses = { closed_clause(reading, path_choice(reading)) }
+        clauses[1].override = katakana
     else
-        clauses, contextual = split(reading, env)
+        clauses, histories = split(reading, env)
     end
-    if katakana then clauses[1].override = katakana end
     env.conversion = { reading = reading, clauses = clauses, active = 1,
-        henkan = katakana ~= nil, contextual = contextual,
-        histories = contextual and dictionary_nodes(env, reading).histories or {} }
-    if contextual then
-        prepare_route_patterns(env.conversion, env)
-        env.conversion.first_choices = {}
-        for index in ipairs(clauses) do env.conversion.first_choices[index] = true end
-    end
+        henkan = katakana ~= nil, histories = histories }
     Top.render(context)
     return env.conversion
+end
+
+function Top.restore_from_henkan(context)
+    local env, state = session(context), Top.state(context)
+    local reading = state.reading
+    local starting = viterbi_supports_context(env) and dictionary_nodes(env, reading)
+    state.henkan, state.histories = false, starting and starting.histories
+    local clause = state.clauses[1]
+    clause.override = nil
+    collect_ranked_candidates(context, state, env, 1, starting)
+    if #clause.candidates == 0 then clause.candidates[1] = path_choice(reading) end
+    clause.selected = 1
+    Top.render(context)
 end
 
 function Top.sync(context)
@@ -2003,7 +2055,7 @@ function Top.sync(context)
         local selected = state.window_start + segment.selected_index + 1
         if selected ~= clause.selected then
             clause.selected = selected
-            Top.render(context, clause)
+            Top.render(context)
         end
     end
 end
@@ -2018,12 +2070,14 @@ function Top.display(context)
     return table.concat(parts)
 end
 
-function Top.render(context, retained_clause)
+function Top.render(context)
     local state = Top.state(context)
-    local active_index = state.active
-    settle_contextual(context, state, session(context), retained_clause)
-    state.active = active_index
     local hidden = context:get_option("_kagiroi_hide_candidates")
+    if hidden then
+        state.list_clause = nil
+    elseif state.list_clause ~= state.clauses[state.active] then
+        open_list(context, state, session(context))
+    end
     local prefix, suffix = {}, {}
     for index, clause in ipairs(state.clauses) do
         local text = clause.override or clause.candidates[clause.selected].text
@@ -2068,6 +2122,75 @@ function Top.move(context, direction)
     Top.render(context)
 end
 
+local function add_fixed_route(starting, clause, offset)
+    local choice = clause.candidates[clause.selected]
+    local left_id, right_id = selected_ids(clause)
+    local words = not clause.override and choice.route_words or { {
+        surface = clause.reading, candidate = clause.override or choice.text,
+        left_id = left_id or 0, right_id = right_id or 0, wcost = 0, fallback = true,
+    } }
+    for _, word in ipairs(words) do
+        local node = {
+            start = offset + 1, _end = offset + utf8.len(word.surface),
+            surface = word.surface, candidate = word.candidate,
+            left_id = word.left_id, right_id = word.right_id,
+            wcost = word.wcost, fallback = word.fallback,
+        }
+        starting[node.start] = { node }
+        offset = node._end
+    end
+end
+
+local function add_changed_routes(starting, reading, offset, env)
+    local local_nodes = dictionary_nodes(env, reading)
+    add_fallback_nodes(local_nodes, reading)
+    for position, nodes in ipairs(local_nodes) do
+        starting[offset + position] = nodes
+        for _, node in ipairs(nodes) do
+            node.start, node._end = offset + node.start, offset + node._end
+        end
+    end
+end
+
+local function select_resized_clauses(context, state, env, first, last)
+    if not viterbi_supports_context(env) then return end
+    if first == 1 and last == 1 and #state.clauses == 1 then
+        local clause = state.clauses[1]
+        collect_ranked_candidates(context, state, env, 1)
+        local selected = clause.candidates[1] or path_choice(clause.reading)
+        clause.candidates, clause.selected = { selected }, 1
+        return
+    end
+
+    local length = utf8.len(state.reading)
+    local starting = { histories = state.histories, reading_length = length }
+    local ends, offset = {}, 0
+    for index, clause in ipairs(state.clauses) do
+        if index >= first and index <= last then
+            add_changed_routes(starting, clause.reading, offset, env)
+        else
+            add_fixed_route(starting, clause, offset)
+        end
+        offset = offset + utf8.len(clause.reading)
+        ends[index] = offset
+    end
+    attach_histories(starting, env)
+    local path = best_path(starting, length, env, { at_start = true, at_end = true })
+    if not path then return end
+    local position = 1
+    for index, ending in ipairs(ends) do
+        local words = {}
+        while path[position] and path[position]._end <= ending do
+            if index >= first and index <= last then words[#words + 1] = path[position] end
+            position = position + 1
+        end
+        if #words > 0 then
+            local clause = state.clauses[index]
+            clause.candidates[1] = path_choice(clause.reading, words)
+        end
+    end
+end
+
 function Top.resize(context, direction)
     Top.sync(context)
     local state = Top.state(context)
@@ -2086,32 +2209,16 @@ function Top.resize(context, direction)
         right_reading = right_reading:sub(second)
     end
     local env = session(context)
-    local left_context = {
-        at_start = index == 1,
-        at_end = index == #state.clauses or (index + 1 == #state.clauses and right_reading == ""),
-        prev_right_id = 0, next_left_id = 0,
-    }
-    local right_reshaped = right_reading ~= ""
-    local right_context = {
-        at_start = false, at_end = index + 1 >= #state.clauses,
-        prev_right_id = 0, next_left_id = 0,
-    }
-    local before = state.clauses[index - 1]
-    local after = state.clauses[index + (right and 2 or 1)]
-    if before then
-        local _, right_id = entry_ids(before.candidates[before.selected].entry)
-        left_context.prev_right_id = right_id or 0
+    state.clauses[index] = closed_clause(left_reading, path_choice(left_reading))
+    if right_reading == "" then
+        table.remove(state.clauses, index + 1)
+    elseif right then
+        state.clauses[index + 1] = closed_clause(right_reading, path_choice(right_reading))
+    else
+        table.insert(state.clauses, index + 1, closed_clause(right_reading, path_choice(right_reading)))
     end
-    if after then right_context.next_left_id = entry_ids(after.candidates[after.selected].entry) or 0 end
-
-    state.clauses[index] = new_clause(left_reading, env, left_context)
-    if right_reading == "" then table.remove(state.clauses, index + 1)
-    elseif right then state.clauses[index + 1] = new_clause(right_reading, env, right_context)
-    else table.insert(state.clauses, index + 1, new_clause(right_reading, env, right_context)) end
     state.henkan = false
-    if state.contextual then prepare_route_patterns(state, env) end
-    state.first_choices = { [index] = true }
-    if right_reshaped then state.first_choices[index + 1] = true end
+    select_resized_clauses(context, state, env, index, right_reading ~= "" and index + 1 or index)
     -- A boundary that actually moved closes a visible list and clears its
     -- expansion; the hidden conversion keeps its visibility, and an
     -- unchanged boundary keeps everything (dotfiles/rime/SPEC.md,
@@ -2134,7 +2241,7 @@ function Top.select(context, direction, arrows)
     end
     clause.selected = first + (clause.selected - first + direction) % count
     clause.override = nil
-    Top.render(context, clause)
+    Top.render(context)
 end
 
 function Top.page(context, direction)
@@ -2152,19 +2259,13 @@ function Top.page(context, direction)
     if page < 0 then page = last_page elseif page > last_page then page = 0 end
     clause.selected = page * width + 1
     clause.override = nil
-    Top.render(context, clause)
+    Top.render(context)
 end
 
 local function selected_choice(clause)
     if clause.override then return nil end
     local chosen = clause.candidates[clause.selected]
-    if not chosen or not chosen.entry then return nil end
-    for _, choice in ipairs(clause.unfiltered) do
-        if choice.entry and choice.entry.text == chosen.entry.text then
-            return choice
-        end
-    end
-    return chosen
+    if chosen and chosen.entry then return chosen.learned_source or chosen end
 end
 
 local function history_entry(scope, reading, text, route)
@@ -2252,7 +2353,11 @@ function Top.func(input, seg, env)
         return
     end
     if not seg:has_tag("bunsetsu_active") then return end
-    for _, choice in ipairs(state.clauses[state.active].unfiltered) do
+    local clause = state.clauses[state.active]
+    if state.collecting then
+        for _, choice in ipairs(clause.unfiltered) do yield(choice_candidate(choice, seg, env)) end
+    else
+        local choice = clause.candidates[clause.selected]
         yield(choice_candidate(choice, seg, env))
     end
 end
@@ -2269,7 +2374,11 @@ Top.filter = {
         local context = env.engine.context
         local state = Top.state(context)
         local clause = state.clauses[state.active]
-        if state.collecting then save_filtered(clause, translation) end
+        if state.collecting then
+            save_filtered(clause, translation)
+        elseif context:get_option("_kagiroi_hide_candidates") then
+            return
+        end
         local first = state.collecting and 1 or state.window_start + 1
         local last = context:get_option("_kagiroi_expand_candidates") and #clause.candidates
             or math.min(#clause.candidates, first + 9)

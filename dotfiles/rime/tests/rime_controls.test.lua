@@ -5,31 +5,66 @@ package.path = test_dir .. "/?.lua;" .. arg[1]:match("^(.*)/kagiroi/") .. "/?.lu
 package.preload["kagiroi/zenkaku_text"] = function() return dofile(arg[2]) end
 local rime_mocks = require("rime_mocks")
 rime_mocks.install_globals()
+package.preload["kagiroi/segmenter"] = function()
+    return { is_boundary_internal = function(right, left) return right ~= left end }
+end
 package.preload["kagiroi/kagiroi_translator"] = function()
+    local function offered_for(input, env)
+        local choices = {}
+        for _, item in ipairs(env.engine.context.mock_candidates) do
+            local offered = type(item) == "table" and item or { text = item }
+            if not offered.readings or offered.readings[input] then choices[#choices + 1] = offered end
+        end
+        return choices
+    end
+    local function is_fixture_kana_run(reading, input)
+        local run = ""
+        for _, codepoint in utf8.codes(reading) do
+            if codepoint >= 0x3040 and codepoint <= 0x30ff then
+                run = run .. utf8.char(codepoint)
+            else
+                if run == input then return true end
+                run = ""
+            end
+        end
+        return run == input
+    end
     return {
         init = function(env)
             env.tag = "kagiroi"
             env.hira2kata_opencc = function() return Opencc() end
             env.viterbi = {
-                analyze = function(self, reading) self.reading = reading end,
-                best_n_prefix = function(self)
-                    return function() return { surface = self.reading } end
-                end,
+                analyze = function() end,
                 best_n = function() return function() return {} end end,
-                clear = function() end,
+                query_dict = function() end,
+                _get_matrix_cost = function() return 0 end,
+                _lookup = function(_, input)
+                    return coroutine.wrap(function()
+                        for index, offered in ipairs(offered_for(input, env)) do
+                            local phrase = offered.phrase
+                            local left, right
+                            if not offered.readings and not phrase and is_fixture_kana_run(env.fixture_reading, input) then
+                                left, right = 1, 1
+                            elseif phrase and phrase.custom_code == input .. " " then
+                                left, right = phrase.text:match("|(%d+) (%d+)$")
+                            end
+                            if left and right and not (left == "1920" and right == "1920") then
+                                coroutine.yield({ candidate = offered.text, surface = input,
+                                    left_id = tonumber(left), right_id = tonumber(right), cost = index })
+                            end
+                        end
+                    end)
+                end,
             }
             env.mem = { start_session = function() end, finish_session = function() end,
                 update_userdict = function() end }
         end,
         fini = function() end,
         func = function(input, seg, env)
-            for _, item in ipairs(env.engine.context.mock_candidates) do
-                local offered = type(item) == "table" and item or { text = item }
-                if not offered.readings or offered.readings[input] then
-                    local candidate = Candidate("kagiroi", seg.start, seg._end, offered.text, "")
-                    candidate.phrase = offered.phrase
-                    yield(candidate)
-                end
+            for _, offered in ipairs(offered_for(input, env)) do
+                local candidate = Candidate("kagiroi", seg.start, seg._end, offered.text, "")
+                candidate.phrase = offered.phrase
+                yield(candidate)
             end
         end,
     }
@@ -217,6 +252,8 @@ end
 
 local function press(env, keycode, modifiers)
     modifiers = modifiers or {}
+    local context = env.engine.context
+    if not bunsetsu.state(context) then env.fixture_reading = context.input end
     return processor.func({
         keycode = keycode,
         release = function() return modifiers.release or false end,
@@ -348,11 +385,11 @@ assert(press(env, 0x20) == kAccepted, "the learning test must open the candidate
 assert(press(env, 0xff0d) == kAccepted, "Enter must commit the conversion")
 assert(context.commits[1] == "下ネ", "Enter must commit the displayed clauses")
 assert(#learned == 4, "Enter must learn both clauses, their join and boundaries")
-assert(learned[1].text == "下|1851 1851\tp2:c" and learned[1].custom_code == "か ",
+assert(learned[1].text == "下|1851 1851\tp2:c か,下,2820,2820" and learned[1].custom_code == "か ",
     "each clause must learn its own entry first")
-assert(learned[2].text == "ネ|1851 1851\tp2:c" and learned[2].custom_code == "1 ",
+assert(learned[2].text == "ネ|1851 1851\tp2:c 1,ネ,2830,2830" and learned[2].custom_code == "1 ",
     "the second clause must follow the first")
-assert(learned[3].text == "下ネ|1851 1851\tp2:s" and learned[3].custom_code == "か1 ",
+assert(learned[3].text == "下ネ|1851 1851\tp2:s か,下,2820,2820;1,ネ,2830,2830" and learned[3].custom_code == "か1 ",
     "the join must carry the whole reading with the generic noun ids")
 
 env, context = new_environment({
@@ -370,7 +407,7 @@ assert(#learned == 4 and learned[4].text == "か1|1851 1851\tb1 1,1",
     "a hidden conversion must learn the same vocabulary and boundaries as an open list")
 
 env, context = new_environment({
-    { text = "下", phrase = { text = "下|2820 2820", custom_code = "かな " } },
+    { text = "下", phrase = { text = "下|1920 1920", custom_code = "かな " } },
 })
 learned = {}
 env.mem = recording_mem(learned)
@@ -396,7 +433,7 @@ assert(press(env, 0x20) == kAccepted and press(env, 0x20) == kAccepted,
     "the unlearned-clause test must convert and open the candidate list")
 assert(press(env, 0xff0d) == kAccepted,
     "the unlearned-clause test must commit with the list open")
-assert(#learned == 2 and learned[1].text == "ネ|1851 1851\tp2:c"
+assert(#learned == 2 and learned[1].text == "ネ|1851 1851\tp2:c 1,ネ,2830,2830"
     and learned[2].text == "か1|1851 1851\tb1 1,1",
     "a non-dictionary clause excludes the vocabulary join but not the boundary history")
 
@@ -412,7 +449,7 @@ for _, visible in ipairs({ false, true }) do
         if visible then press(env, 0x20) end
         assert(#learned == 0, "conversion and selection alone must not learn")
         press(env, key)
-        assert(#learned == 2 and learned[1].text == "仮名|1851 1851\tp2:c"
+        assert(#learned == 2 and learned[1].text == "仮名|1851 1851\tp2:c かな,仮名,1851,1851"
             and learned[2].text == "かな|1851 1851\tb1 2",
             "Enter, KP_Enter and next-input keys must learn equally with open and closed lists")
     end

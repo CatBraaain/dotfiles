@@ -114,10 +114,7 @@ end
 local function reveal_conversion(context, env)
     context:set_option("_kagiroi_off_pending", false)
     if env.conversion.henkan then
-        env.conversion.henkan = false
-        env.conversion.clauses[1].override = nil
-        env.conversion.clauses[1].selected = 1
-        bunsetsu.render(context)
+        bunsetsu.restore_from_henkan(context)
         return kAccepted
     end
     context:set_option("_kagiroi_hide_candidates", false)
@@ -530,7 +527,6 @@ function Top.func(key_event, env)
             end
             return kAccepted
         elseif env.conversion then
-            -- The second Space reveals the list from the stored query.
             return reveal_conversion(context, env)
         else
             -- The first Space resolves the reading and converts the whole

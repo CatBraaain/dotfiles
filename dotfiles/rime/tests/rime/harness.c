@@ -4300,6 +4300,40 @@ static void test_typing_preview_is_reading(void) {
     }
 }
 
+static Bool highlight_curry_emoji(void) {
+    RIME_STRUCT(RimeContext, context);
+    if (!current_menu(&context)) {
+        check(False, "the emoji clause must expose a menu");
+        return False;
+    }
+    int count = context.menu.num_candidates;
+    check(count > 0 && count <= 10, "the filtered clause must expose at most ten final candidates before Tab");
+    rime->free_context(&context);
+    press(kTab);
+    RimeCandidateListIterator iterator = {0};
+    if (!rime->candidate_list_begin(session, &iterator)) return False;
+    int emoji_index = -1, emoji_count = 0;
+    for (int index = 0; rime->candidate_list_next(&iterator); ++index) {
+        if (strcmp(iterator.candidate.text, "🍛") == 0) {
+            emoji_index = index;
+            ++emoji_count;
+        }
+    }
+    rime->candidate_list_end(&iterator);
+    check(emoji_count == 1, "stock uniquifier semantics must remove duplicate filtered emoji text");
+    check(emoji_index >= 0, "the complete list must retain the stock filter's 🍛 addition");
+    if (emoji_index < 0) return False;
+    if (!current_menu(&context)) return False;
+    int initial = context.menu.page_no * 30 + context.menu.highlighted_candidate_index;
+    rime->free_context(&context);
+    for (int i = initial; i > 0; --i) press(kUp);
+    for (int i = 0; i < emoji_index; ++i) press(kDown);
+    char selected[256];
+    selected_text(selected, sizeof(selected));
+    check(strcmp(selected, "🍛") == 0, "Down must select the actual filtered emoji");
+    return strcmp(selected, "🍛") == 0;
+}
+
 static Bool select_curry_emoji(char* expected, size_t size) {
     fresh_session();
     /* A reading that no other test commits: the joined sentence entry this
@@ -4315,30 +4349,7 @@ static Bool select_curry_emoji(char* expected, size_t size) {
     press(kSpace);
     rime->set_option(session, "emoji", 1);
     check(option("emoji"), "the explicit option setting must enable the stock emoji filter");
-    RIME_STRUCT(RimeContext, context);
-    if (!current_menu(&context)) {
-        check(False, "the emoji clause must expose a menu");
-        return False;
-    }
-    int emoji_index = -1, emoji_count = 0;
-    for (int i = 0; i < context.menu.num_candidates; ++i) {
-        if (strcmp(context.menu.candidates[i].text, "🍛") == 0) {
-            emoji_index = i;
-            ++emoji_count;
-        }
-    }
-    check(emoji_count == 1, "stock uniquifier semantics must remove duplicate filtered emoji text");
-    int count = context.menu.num_candidates;
-    int initial = context.menu.highlighted_candidate_index;
-    check(count > 0 && count <= 10, "the filtered clause must expose at most ten final candidates before Tab");
-    rime->free_context(&context);
-    check(emoji_index >= 0, "the stock one-to-many filter must offer 🍛");
-    if (emoji_index < 0) return False;
-    int steps = (emoji_index - initial + count) % count;
-    for (int i = 0; i < steps; ++i) press(kDown);
-    char selected[256];
-    selected_text(selected, sizeof(selected));
-    check(strcmp(selected, "🍛") == 0, "Down must select the actual filtered emoji");
+    if (!highlight_curry_emoji()) return False;
     snprintf(expected, size, "%s🍛", prefix);
     check(preview_equals(expected), "emoji selection must update only the active clause in the full preview");
     return True;
@@ -4377,7 +4388,25 @@ static void test_bunsetsu_filtered_identity(void) {
           "Enter after closing the menu must commit the same filtered full preview");
 
     if (!select_curry_emoji(expected, sizeof(expected))) return;
+    press(kEscape);
+    rime->set_option(session, "emoji", 0);
+    check(!option("emoji") && menu_hidden(), "disabling emoji must not open a closed list");
+    press(kSpace);
+    press(kTab);
+    check(full_list_index_of("🍛") < 0, "reopening with emoji off must not reinsert the old emoji");
+    press(kUp);
+    selected_text(selected, sizeof(selected));
     char prefix[1024], ordinary[1100];
+    check(without_last_utf8_character(expected, prefix, sizeof(prefix)),
+          "the selected emoji must have a removable codepoint");
+    snprintf(ordinary, sizeof(ordinary), "%sカレー", prefix);
+    check(strcmp(selected, "カレー") == 0 && preview_equals(ordinary),
+          "reopening must pin the disabled emoji's source and preserve the other clause");
+    rime->set_option(session, "emoji", 1);
+    check(full_list_index_of("🍛") >= 0 && preview_equals(ordinary),
+          "reenabling emoji must offer its addition again without selecting it");
+
+    if (!select_curry_emoji(expected, sizeof(expected))) return;
     check(without_last_utf8_character(expected, prefix, sizeof(prefix)),
           "the selected emoji must have a removable codepoint");
     snprintf(ordinary, sizeof(ordinary), "%sカレー", prefix);
@@ -4395,8 +4424,7 @@ static void test_bunsetsu_filtered_identity(void) {
     check(menu_hidden(), "first conversion with emoji already enabled must keep the menu hidden");
     press(kRight);
     press(kSpace);
-    selected_text(selected, sizeof(selected));
-    check(strcmp(selected, "🍛") == 0, "first conversion must collect filtered choices for every clause before reveal");
+    if (!highlight_curry_emoji()) return;
     preview_text(expected, sizeof(expected));
     press(kKeypadEnter);
     check(take_commit(commit, sizeof(commit)) && strcmp(commit, expected) == 0,
@@ -4650,8 +4678,14 @@ static void test_bunsetsu_mutual_candidate_traversal(void) {
         check(active_reading_equals("ない"), "the traversal fixture must split nai from de");
         char expected[capacity][256], current[capacity][256];
         int total = read_candidate_texts(expected, capacity);
-        check(total > 30, "the split nai fixture must span multiple expanded pages");
+        check(total >= 70, "the split nai list must retain at least the old initial candidate count");
         if (total <= 30) return;
+        check(full_list_index_of("那偉") >= 0 && full_list_index_of("奈偉") >= 0
+                  && full_list_index_of("那威") >= 0 && full_list_index_of("奈威") >= 0
+                  && full_list_index_of("名異") >= 0,
+              "opening must retain candidates from the old initial list");
+        check(full_list_index_of("奈好") >= 0,
+              "opening must already offer the candidate formerly reached only by contextual traversal");
         int index = 0, completed = 0;
         Bool reached[capacity] = {False};
         for (int step = 0; step < capacity * 2; ++step) {
@@ -4703,15 +4737,12 @@ static void test_bunsetsu_mutual_candidate_traversal(void) {
             }
             press(operations[operation].key);
             int current_total = read_candidate_texts(current, capacity);
-            check(current_total >= total, "mutual reevaluation must retain every offered candidate");
-            if (current_total < total) return;
+            check(current_total == total, "traversal must not add or remove candidates from the open list");
+            if (current_total != total) return;
             int same_order = 1;
             for (int choice = 0; choice < total; ++choice)
                 if (strcmp(current[choice], expected[choice]) != 0) same_order = 0;
-            check(same_order, "mutual reevaluation must retain the complete displayed order");
-            for (int choice = total; choice < current_total; ++choice)
-                snprintf(expected[choice], sizeof(expected[choice]), "%s", current[choice]);
-            total = current_total;
+            check(same_order, "traversal must retain the complete displayed order");
         }
         check(completed, "mutual traversal must reach every candidate and cycle back to the first");
         char commit[512];
@@ -4743,12 +4774,14 @@ static void test_bunsetsu_reopened_contextual_order(void) {
         check(False, "reopening must expose the active clause's candidates");
         return;
     }
-    check(context.menu.num_candidates > 0 && strcmp(context.menu.candidates[0].text, "ない") == 0,
-          "reopening must order the menu by its current adjacent context");
+    check(context.menu.num_candidates > 1 && strcmp(context.menu.candidates[0].text, "ない") == 0,
+          "reopening must pin the retained choice while ranking the alternatives");
+    char expected[512];
+    snprintf(expected, sizeof(expected), "%sで",
+             context.menu.num_candidates > 1 ? context.menu.candidates[1].text : "");
+    check(context.menu.highlighted_candidate_index == 1 && preview_equals(expected),
+          "Space must advance to the second choice and leave the other clause unchanged");
     rime->free_context(&context);
-    selected_text(selected, sizeof(selected));
-    check(strcmp(selected, "無い") == 0 && preview_equals("無いで"),
-          "Space must advance from the retained choice in the refreshed order");
     char commit[512];
     check(!take_commit(commit, sizeof(commit)), "reopening must remain uncommitted");
 }
@@ -5137,8 +5170,8 @@ static void test_bunsetsu_henkan_exception_and_expansion(void) {
 }
 
 static void test_bunsetsu_hidden_resize_and_hiragana(void) {
-    const char* contextual_left_first = "今日は過";
-    const char* contextual_right_first = "レー";
+    const char* contextual_left_first = "今日履か";
+    const char* contextual_right_first = "れー";
     char expected[1024], commit[1024];
     fresh_session();
     type_text("kyouhakare-12");
