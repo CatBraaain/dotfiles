@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it, jest } from "bun:test";
+import type { ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { Component } from "@earendil-works/pi-tui";
+import { previewPromptSubmission } from "./preview.ts";
+
+const ESC = "\x1b";
+const ESC_RELEASE = "\x1b[27;1:3u";
+const DELAY_MS = 1000;
+
+type TerminalListener = Parameters<ExtensionUIContext["onTerminalInput"]>[0];
+type WidgetFactory = NonNullable<Parameters<ExtensionUIContext["setWidget"]>[1]>;
+
+function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
+  let widget: (Component & { dispose?(): void }) | undefined;
+  let listener: TerminalListener | undefined;
+  let placement: string | undefined;
+  let redrawCount = 0;
+  const ui = {
+    onTerminalInput(handler: TerminalListener) {
+      listener = handler;
+      return () => {
+        listener = undefined;
+      };
+    },
+    setWidget(_key: string, factory?: WidgetFactory, options?: { placement?: string }) {
+      widget?.dispose?.();
+      widget = factory?.(
+        {
+          terminal: { rows: 24 },
+          requestRender: () => {
+            redrawCount++;
+          },
+        } as Parameters<WidgetFactory>[0],
+        { fg: (_color: string, line: string) => line } as Parameters<WidgetFactory>[1],
+      );
+      placement = options?.placement;
+    },
+  } as unknown as ExtensionUIContext;
+  const ctx = { mode, isIdle: () => isIdle, ui };
+  return {
+    start(text: string, source = "interactive" as const) {
+      return previewPromptSubmission({ source, text }, ctx);
+    },
+    ctx,
+    render(width: number) {
+      return widget?.render(width).map((line) => line.trimEnd());
+    },
+    press(key: string) {
+      return listener?.(key);
+    },
+    placement: () => placement,
+    redrawCount: () => redrawCount,
+    removeWidget() {
+      ui.setWidget("send-delay", undefined);
+    },
+  };
+}
+
+describe("send-delay", () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("immediately previews the submitted text above the editor and wraps it", async () => {
+    const harness = createHarness();
+    const pending = harness.start("日本語\nalpha beta gamma");
+    assert.equal(harness.placement(), "aboveEditor");
+    assert.deepEqual(harness.render(10), ["──────────", "日本語", "alpha beta", "gamma"]);
+    assert.deepEqual(harness.render(16), ["────────────────", "日本語", "alpha beta gamma"]);
+    harness.press(ESC);
+    await pending;
+  });
+
+  it("shows the beginning and end with an omission marker if the preview cannot fit", async () => {
+    const harness = createHarness();
+    const text = Array.from({ length: 10 }, (_, index) => `Line ${index + 1}`).join("\n");
+    const pending = harness.start(text);
+    assert.deepEqual(harness.render(10), [
+      "──────────",
+      "Line 1",
+      "Line 2",
+      "Line 3",
+      "…",
+      "Line 8",
+      "Line 9",
+      "Line 10",
+    ]);
+    harness.press(ESC);
+    await pending;
+  });
+
+  it("animates the bar while leaving the submitted text visible", async () => {
+    const harness = createHarness();
+    const pending = harness.start("prompt");
+    jest.advanceTimersByTime(500);
+    assert.ok(harness.redrawCount() > 0);
+    assert.deepEqual(harness.render(10), ["━━━━━─────", "prompt"]);
+    harness.press(ESC);
+    await pending;
+  });
+
+  it("does not allow normal submission until one second has elapsed", async () => {
+    const harness = createHarness();
+    const pending = harness.start("prompt");
+    let decision;
+    void pending?.then((result) => {
+      decision = result;
+    });
+    jest.advanceTimersByTime(DELAY_MS - 1);
+    await Promise.resolve();
+    assert.equal(decision, undefined);
+    jest.advanceTimersByTime(1);
+    assert.equal(await pending, "send");
+    assert.equal(harness.render(10), undefined);
+    assert.equal(harness.press(ESC), undefined);
+  });
+
+  it("consumes Escape to discard the prompt and stops rendering", async () => {
+    const harness = createHarness();
+    const pending = harness.start("mistake");
+    jest.advanceTimersByTime(DELAY_MS - 1);
+    assert.deepEqual(harness.press(ESC), { consume: true });
+    assert.equal(await pending, "discard");
+    assert.equal(harness.render(10), undefined);
+    assert.equal(harness.press(ESC), undefined);
+    const redrawCount = harness.redrawCount();
+    jest.advanceTimersByTime(DELAY_MS);
+    assert.equal(harness.redrawCount(), redrawCount);
+  });
+
+  it("does not consume other keys or the Escape release event", async () => {
+    const harness = createHarness();
+    const pending = harness.start("prompt");
+    assert.equal(harness.press("q"), undefined);
+    assert.equal(harness.press(ESC_RELEASE), undefined);
+    jest.advanceTimersByTime(DELAY_MS);
+    assert.equal(harness.press(ESC), undefined);
+    assert.equal(await pending, "send");
+  });
+
+  it("does not allow Enter to submit a second prompt during the preview", async () => {
+    const harness = createHarness();
+    const pending = harness.start("first prompt");
+    assert.deepEqual(harness.press("\r"), { consume: true });
+    assert.equal(harness.press("n"), undefined);
+    harness.press(ESC);
+    assert.equal(await pending, "discard");
+    assert.equal(harness.press("\r"), undefined);
+  });
+
+  it("discards the pending prompt if the widget is removed by the host", async () => {
+    const harness = createHarness();
+    const pending = harness.start("prompt");
+    harness.removeWidget();
+    assert.equal(await pending, "discard");
+    assert.equal(harness.press(ESC), undefined);
+  });
+
+  it("does not render terminal control sequences in a pasted prompt", async () => {
+    const harness = createHarness();
+    const pending = harness.start("\x1b[31mred\x1b[0m\r\nbe\x07ll");
+    assert.deepEqual(harness.render(10), ["──────────", "red", "be�ll"]);
+    harness.press(ESC);
+    await pending;
+  });
+
+  it("does not delay already active sessions or non-interactive inputs", () => {
+    const event = { source: "interactive", text: "prompt" } as const;
+    assert.equal(previewPromptSubmission(event, createHarness("tui", false).ctx), undefined);
+    assert.equal(previewPromptSubmission(event, createHarness("print").ctx), undefined);
+    assert.equal(
+      previewPromptSubmission({ ...event, source: "rpc" }, createHarness().ctx),
+      undefined,
+    );
+    assert.equal(
+      previewPromptSubmission({ ...event, source: "extension" }, createHarness().ctx),
+      undefined,
+    );
+    assert.equal(
+      previewPromptSubmission({ ...event, streamingBehavior: "steer" }, createHarness().ctx),
+      undefined,
+    );
+    assert.equal(
+      previewPromptSubmission({ ...event, streamingBehavior: "followUp" }, createHarness().ctx),
+      undefined,
+    );
+  });
+});

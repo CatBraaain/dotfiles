@@ -40,6 +40,7 @@ import {
 import { parseCronExpression } from "./cron.ts";
 import { subagentSessionDir } from "./session-path.ts";
 import { registerAgentTool } from "./agent.ts";
+import { previewPromptSubmission } from "../send-delay/preview.ts";
 import { registerSessionTitle } from "../session-title/extension.ts";
 import {
   CLASS_CHANGE_EVENT,
@@ -1603,6 +1604,8 @@ export default function agentsExtension(
   // ── pre-prompt model selection ──────────────────────────────────────
 
   pi.on("input", async (event, ctx) => {
+    const submission = previewPromptSubmission(event, ctx);
+    if (submission && (await submission) === "discard") return { action: "handled" };
     if (!manual) {
       const applied = modelResolved
         ? await retainModelOrSwitch(ctx, ctx.signal)
