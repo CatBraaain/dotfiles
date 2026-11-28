@@ -7240,6 +7240,67 @@ esac`);
     }
   }, 20000);
 
+  it("continues reloading other conversations when a starting pane's environment read fails with ESRCH", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startReload> | undefined;
+    try {
+      prepareManagedPi(fixture);
+      const missingId = addManagedSession(fixture, "missing", "running");
+      const remainingId = addManagedSession(fixture, "remaining", "running");
+      const missingPid = fixture.tmux(["display-message", "-p", "-t", "missing", "#{pane_pid}"]);
+      const preload = join(fixture.directory, "fail-starting-pane-environment.ts");
+      writeFileSync(
+        preload,
+        `
+import { spyOn } from "bun:test";
+import * as fs from "node:fs";
+const readFile = fs.readFileSync;
+spyOn(fs, "readFileSync").mockImplementation((...args) => {
+  if (args[0] === ${JSON.stringify(`/proc/${missingPid}/environ`)}) {
+    throw Object.assign(new Error("No such process reading starting pane environment"), { code: "ESRCH" });
+  }
+  return Reflect.apply(readFile, fs, args);
+});
+`,
+      );
+      child = startReload(fixture, [], preload);
+      await waitUntil(() => waitingReloadIds(fixture).includes(missingId));
+      fixture.tmux([
+        "set-option",
+        "-p",
+        "-t",
+        "missing",
+        "@pi-mux-launch",
+        JSON.stringify({
+          id: missingId,
+          pid: Number(missingPid),
+          token: fixture.launchTokenOf("missing"),
+        }),
+        ";",
+        "set-option",
+        "-pu",
+        "-t",
+        "missing",
+        "@pi-tmux-session",
+      ]);
+      await waitUntil(
+        () =>
+          child?.exitCode !== null ||
+          !reloadRecordTargets(fixture).some(({ id }) => id === missingId),
+      );
+      restartState(fixture, "remaining", remainingId, "waiting-user");
+
+      const result = await finishReload(child);
+      assert.equal(result.status, 2, result.stderr);
+      assert.equal(result.stderr.trim(), `pi-mux: reload ${missingId}: The pi is not running`);
+      assert.equal(result.stdout.trim(), `reloaded ${remainingId}`);
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
   it("restores the saved set when no server exists", async () => {
     const fixture = new SessionFixture();
     try {

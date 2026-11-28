@@ -332,8 +332,9 @@ function verifiedStartingId(pid: number, launch: string): string | undefined {
     )
       return record.id;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT" && platform.processIsAlive(pid))
-      throw error;
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT" || code === "ESRCH") return;
+    if (platform.processIsAlive(pid)) throw error;
   }
 }
 
