@@ -7,9 +7,15 @@ import {
   resolveAuth,
   type AuthOptions,
 } from "./auth";
-import { renderUsageTable } from "./format";
-import { summarizeProviderUsageJson } from "./summary";
+import { renderUsageResults, renderUsageTable } from "./format";
+import { formatUsageResultJson, summarizeProviderUsageJson, type UsageResult } from "./summary";
 import { queryProviders } from "./query";
+import {
+  queryShared,
+  runQueryWorker,
+  workerInvocation,
+  type ProviderRequest,
+} from "./shared-query";
 import type { ProviderUsageState, UsageProviderAdapter } from "./types";
 import { errorMessage, redactUsageError } from "./util";
 
@@ -21,6 +27,7 @@ const USAGE = `usage: usage [<provider> ...] [--json]
 export interface RunEnv extends AuthOptions {
   adapters?: readonly UsageProviderAdapter[];
   renderProviderState?: (state: ProviderUsageState) => string;
+  query?: (requests: readonly ProviderRequest[]) => Promise<UsageResult[]>;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
 }
@@ -77,12 +84,26 @@ export async function run(argv: string[], env: RunEnv = {}): Promise<number> {
     const selected = adapters.filter((adapter) =>
       requested.size > 0 ? requested.has(adapter.id) : hasConfiguredAuth(adapter.id, context),
     );
+    const currentProvider = canonicalProviderId(context.defaultProvider ?? "");
+    const resolveProviderAuth = (id: string) => resolveAuth(requested.get(id) ?? id, context);
+    const displayState = (id: string) => (id === currentProvider ? "current" : "configured");
+    if (env.query && !env.renderProviderState && selected.length > 0) {
+      const requests = selected.map(({ id }) => ({
+        providerId: id,
+        resolution: resolveProviderAuth(id),
+      }));
+      const results = await env.query(requests);
+      const currentIndex = results.findIndex(({ provider }) => provider === currentProvider);
+      if (currentIndex > 0) results.unshift(...results.splice(currentIndex, 1));
+      const output = options.json
+        ? JSON.stringify(results.map(formatUsageResultJson), null, 2)
+        : renderUsageResults(results);
+      if (output) stdout(output);
+      return results.every(({ status }) => status !== "ready") ? 1 : 0;
+    }
     const states = await queryProviders(selected, {
-      resolveAuth: (providerId) => resolveAuth(requested.get(providerId) ?? providerId, context),
-      displayState: (providerId) =>
-        providerId === canonicalProviderId(context.defaultProvider ?? "")
-          ? "current"
-          : "configured",
+      resolveAuth: resolveProviderAuth,
+      displayState,
     });
     const output = options.json
       ? JSON.stringify(
@@ -126,4 +147,16 @@ function validateProviders(
   }
 }
 
-if (import.meta.main) process.exit(await run(process.argv.slice(2)));
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  const cohort = workerInvocation(args);
+  if (cohort) {
+    try {
+      await runQueryWorker(cohort);
+      process.exit(0);
+    } catch {
+      process.exit(1);
+    }
+  }
+  process.exit(await run(args, { query: queryShared }));
+}

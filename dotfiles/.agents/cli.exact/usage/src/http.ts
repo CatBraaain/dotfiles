@@ -1,7 +1,7 @@
 import type { ResolvedAuth } from "./types";
 import { abortError, errorMessage, redactSecrets } from "./util";
 
-const MAX_SUCCESS_BODY_BYTES = 64 * 1024;
+export const MAX_SUCCESS_BODY_BYTES = 64 * 1024;
 const MAX_ERROR_BODY_BYTES = 4 * 1024;
 
 export interface ProviderJsonRequest {

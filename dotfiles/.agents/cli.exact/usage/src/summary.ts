@@ -11,7 +11,17 @@ export interface UsageSummary {
   longResetsAt: number | null;
 }
 
+export interface UsageResult extends UsageSummary {
+  longWindowMinutes: number | null;
+  status: ProviderUsageState["status"];
+}
+
 export function summarizeProviderUsage(state: ProviderUsageState): UsageSummary {
+  const { provider, short, shortResetsAt, long, longResetsAt } = summarizeResult(state);
+  return { provider, short, shortResetsAt, long, longResetsAt };
+}
+
+export function summarizeResult(state: ProviderUsageState): UsageResult {
   const windows = state.status === "ready" ? selectWindows(state.report) : undefined;
   return {
     provider: state.providerId,
@@ -19,17 +29,23 @@ export function summarizeProviderUsage(state: ProviderUsageState): UsageSummary 
     shortResetsAt: resetTime(windows?.short),
     long: roundedRemaining(windows?.long),
     longResetsAt: resetTime(windows?.long),
+    longWindowMinutes: windows?.long?.windowMinutes ?? null,
+    status: state.status,
   };
 }
 
 export function summarizeProviderUsageJson(state: ProviderUsageState) {
-  const summary = summarizeProviderUsage(state);
+  return formatUsageResultJson(summarizeResult(state));
+}
+
+export function formatUsageResultJson(result: UsageResult) {
   return {
-    ...summary,
-    longWindowMinutes:
-      state.status === "ready" ? (selectWindows(state.report).long?.windowMinutes ?? null) : null,
-    shortResetsAt: formatLocalDateTime(summary.shortResetsAt),
-    longResetsAt: formatLocalDateTime(summary.longResetsAt),
+    provider: result.provider,
+    short: result.short,
+    shortResetsAt: formatLocalDateTime(result.shortResetsAt),
+    long: result.long,
+    longResetsAt: formatLocalDateTime(result.longResetsAt),
+    longWindowMinutes: result.longWindowMinutes,
   };
 }
 

@@ -1,0 +1,89 @@
+import { appendFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { ADAPTERS } from "./adapters";
+import { run } from "./main";
+import { networkFlags } from "./runtime-context";
+import { queryShared, runQueryWorker, workerInvocation } from "./shared-query";
+import type { UsageProviderAdapter } from "./types";
+
+const directory = process.env.USAGE_TEST_DIRECTORY!;
+const audit = join(directory, "test-audit");
+const args = process.argv.slice(2);
+const simulatedAdapters = ADAPTERS.map((adapter): UsageProviderAdapter => ({
+  ...adapter,
+  async query(auth) {
+    if (process.env.ZAI_API_KEY) throw new Error("Fixture found an inherited provider secret.");
+    const token = auth.apiKey ?? auth.headers.Authorization ?? "";
+    if (
+      token === "Bearer oversized-refresh" &&
+      auth.secrets.some((secret) => secret.startsWith("refresh-must-stay-local"))
+    ) {
+      throw new Error("Unexpected oversized refresh in worker.");
+    }
+    if (token === "Bearer carry-redaction" && !auth.secrets.includes("\ufffd".repeat(65_500))) {
+      throw new Error("Response redaction was lost from the request.");
+    }
+    const http2 = networkFlags().includes("--experimental-http2-fetch");
+    appendFileSync(audit, `${adapter.id} started\nhttp2 ${http2}\n`);
+    if (token.startsWith("crash-")) process.exit(17);
+    if (token.startsWith("slow-")) await Bun.sleep(1_200);
+    if (token.startsWith("pending-")) await Bun.sleep(600);
+    if (token.startsWith("capacity-")) {
+      const deadlineMs = performance.now() + 8_000;
+      const releasePath = join(directory, "test-release");
+      while (!existsSync(releasePath) && performance.now() < deadlineMs) await Bun.sleep(15);
+      if (!existsSync(releasePath)) throw new Error("Fixture was not released.");
+    }
+    if (token.startsWith("slow-fail-")) throw new Error("Fixture provider failed.");
+    appendFileSync(audit, `${adapter.id} settled\n`);
+    return {
+      providerId: adapter.id,
+      providerName: adapter.displayName,
+      capturedAt: Date.now(),
+      source: "fixture",
+      semantics: adapter.semantics,
+      buckets: token.startsWith("empty-")
+        ? []
+        : [
+            {
+              id: "week",
+              label: "Weekly",
+              unit: "percent",
+              windowMinutes: 10_080,
+              remaining: token.startsWith("alternate-") ? 25 : 75,
+              resetsAt: Date.parse("2026-06-21T00:00:00") / 1_000,
+            },
+          ],
+      metrics: token.startsWith("large-")
+        ? Array.from({ length: 12_000 }, (_, i) => ({
+            id: String(i),
+            label: "Not shared",
+            value: "x".repeat(100),
+          }))
+        : [],
+    };
+  },
+}));
+
+function trace(event: string): void {
+  appendFileSync(audit, `${event} ${Date.now()}\n`);
+}
+
+const cohort = workerInvocation(args);
+if (cohort) {
+  try {
+    await runQueryWorker(cohort, directory, simulatedAdapters, { settled: () => trace("settled") });
+    process.exit(0);
+  } catch {
+    process.exit(1);
+  }
+}
+process.exit(
+  await run(args, {
+    query: (requests) =>
+      queryShared(requests, directory, {
+        accepted: () => trace("accepted"),
+        busy: () => trace("busy"),
+      }),
+  }),
+);

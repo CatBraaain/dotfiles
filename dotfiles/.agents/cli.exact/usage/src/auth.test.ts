@@ -131,6 +131,7 @@ describe("resolveAuth", () => {
     assert.deepEqual(result, {
       status: "resolved",
       type: "oauth",
+      expiresAtMs: NOW_MS + 1,
       auth: {
         headers: { Authorization: "Bearer access-token", "ChatGPT-Account-Id": "account" },
         secrets: ["access-token", "refresh-token", "Bearer access-token", "account"],

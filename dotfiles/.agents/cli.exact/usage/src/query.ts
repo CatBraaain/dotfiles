@@ -1,4 +1,4 @@
-import type { AuthResolution } from "./auth";
+import { authAt, type AuthResolution } from "./auth";
 import type {
   ProviderUsageState,
   ResolvedAuth,
@@ -13,6 +13,7 @@ const QUERY_CONCURRENCY = 2;
 export interface QueryOptions {
   resolveAuth: (providerId: string) => AuthResolution | Promise<AuthResolution>;
   displayState: (providerId: string) => UsageDisplayState;
+  authClock?: () => number;
 }
 
 export async function queryProviders(
@@ -31,7 +32,8 @@ export async function queryProviders(
       };
       let auth: ResolvedAuth | undefined;
       try {
-        const resolution = await options.resolveAuth(adapter.id);
+        const resolved = await options.resolveAuth(adapter.id);
+        const resolution = options.authClock ? authAt(resolved, options.authClock()) : resolved;
         if (resolution.status === "unavailable") {
           return {
             ...base,
@@ -41,7 +43,7 @@ export async function queryProviders(
         }
         auth = resolution.auth;
         const report = await adapter.query(auth, signal, QUERY_TIMEOUT_MS, async () => {});
-        return redactReportStrings({ ...base, status: "ready", report }, auth.secrets);
+        return { ...base, status: "ready", report: redactReportStrings(report, auth.secrets) };
       } catch (error) {
         return {
           ...base,

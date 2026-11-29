@@ -196,6 +196,21 @@ describe("queryProviders", () => {
 });
 
 describe("query output secrecy", () => {
+  it("keeps provider identity and statuses separate from report redaction", async () => {
+    const [state] = await queryProviders([adapter("zai")], {
+      resolveAuth: () => ({
+        status: "resolved",
+        type: "api_key",
+        auth: { headers: {}, secrets: ["zai", "ready", "configured"] },
+      }),
+      displayState: () => "configured",
+    });
+    assert.equal(state?.providerId, "zai");
+    assert.equal(state?.status, "ready");
+    assert.equal(state?.displayState, "configured");
+    if (state?.status === "ready") assert.equal(state.report.providerId, "<redacted>");
+  });
+
   it("redacts every string field of an injected successful report before truncation", async () => {
     const secret = "report-secret-" + "x".repeat(800);
     const reflected = "field " + secret + "\nend";

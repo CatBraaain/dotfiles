@@ -8,7 +8,7 @@ export const PROVIDER_ENV_VARS: Readonly<Record<string, string>> = {
 };
 
 export type AuthResolution =
-  | { status: "resolved"; type: "oauth" | "api_key"; auth: ResolvedAuth }
+  | { status: "resolved"; type: "oauth" | "api_key"; auth: ResolvedAuth; expiresAtMs?: number }
   | { status: "unavailable"; message: string };
 
 export interface AuthOptions {
@@ -91,12 +91,7 @@ function resolveStoredCredential(
       !Number.isFinite(expires)
     )
       return invalidCredential();
-    if (expires <= nowMs) {
-      return {
-        status: "unavailable",
-        message: "OAuth credential has expired. Sign in again with pi.",
-      };
-    }
+    if (expires <= nowMs) return expiredAuth();
     const headers: Record<string, string> = {};
     if (providerId === "openai-codex") {
       if (
@@ -119,6 +114,7 @@ function resolveStoredCredential(
     return {
       status: "resolved",
       type: "oauth",
+      expiresAtMs: expires,
       auth: {
         headers,
         secrets: [access, refresh, authorization, headers["ChatGPT-Account-Id"] ?? ""].filter(
@@ -147,6 +143,18 @@ function apiKeyAuth(key: string): AuthResolution {
     type: "api_key",
     auth: { apiKey: key, headers: { Authorization: authorization }, secrets: [key, authorization] },
   };
+}
+
+export function authAt(resolution: AuthResolution, nowMs: number): AuthResolution {
+  return resolution.status === "resolved" &&
+    resolution.expiresAtMs !== undefined &&
+    resolution.expiresAtMs <= nowMs
+    ? expiredAuth()
+    : resolution;
+}
+
+function expiredAuth(): AuthResolution {
+  return { status: "unavailable", message: "OAuth credential has expired. Sign in again with pi." };
 }
 
 function invalidCredential(): AuthResolution {
