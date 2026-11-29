@@ -9,13 +9,12 @@ import {
   stripTerminalSequences,
   Text,
   truncateToWidth,
+  visibleWidth,
 } from "@earendil-works/pi-tui";
 
 const WIDGET_KEY = "send-delay";
 const SEND_DELAY_MS = 2500;
-const PROGRESS_STEPS = 10;
-const PROGRESS_STEP_MS = SEND_DELAY_MS / PROGRESS_STEPS;
-const FRAME_INTERVAL_MS = 33;
+const COUNTDOWN_STEP_MS = 500;
 const PREVIEW_HEIGHT_FRACTION = 1 / 3;
 
 type SubmissionDecision = "send" | "discard";
@@ -63,29 +62,41 @@ async function waitForSubmission(
       WIDGET_KEY,
       (tui, theme) => {
         const body = new Text(terminalSafeText(stripTerminalSequences(text)), 0, 0);
-        const frameTimer = setInterval(() => tui.requestRender(), FRAME_INTERVAL_MS);
+        const countdownTimer = setInterval(() => tui.requestRender(), COUNTDOWN_STEP_MS);
         isWidgetMounted = true;
         return {
           render(width) {
             if (width < 1) return [];
             const elapsedMs = performance.now() - startedAtMs;
-            const elapsedSteps = Math.min(Math.floor(elapsedMs / PROGRESS_STEP_MS), PROGRESS_STEPS);
-            const filledColumns = Math.floor((width * elapsedSteps) / PROGRESS_STEPS);
-            const bar =
-              theme.fg("accent", "█".repeat(filledColumns)) +
-              theme.fg("muted", "█".repeat(width - filledColumns));
             const bodyRows = Math.max(
               1,
               Math.floor(tui.terminal.rows * PREVIEW_HEIGHT_FRACTION) - 1,
             );
-            const bodyLines = fitBody(body.render(width), width, bodyRows);
-            return [bar, ...bodyLines.map((line) => theme.fg("text", line)), bar];
+            const padding = theme.bg("userMessageBg", " ".repeat(width));
+            const defaultSidePadding = " ";
+            const sidePadding = width > 2 * defaultSidePadding.length ? defaultSidePadding : "";
+            const bodyWidth = width - 2 * sidePadding.length;
+            const bodyLines = fitBody(body.render(bodyWidth), bodyWidth, bodyRows).map((line) => {
+              const trailingSpace = " ".repeat(bodyWidth - visibleWidth(line));
+              const styledText = theme.fg("userMessageText", line);
+              return theme.bg(
+                "userMessageBg",
+                sidePadding + styledText + trailingSpace + sidePadding,
+              );
+            });
+            const remainingSteps = Math.max(
+              1,
+              Math.ceil((SEND_DELAY_MS - elapsedMs) / COUNTDOWN_STEP_MS),
+            );
+            const remainingSeconds = ((remainingSteps * COUNTDOWN_STEP_MS) / 1000).toFixed(1);
+            const status = formatCountdown(remainingSeconds, width);
+            return [padding, ...bodyLines, padding, theme.fg("muted", status)];
           },
           invalidate() {
             body.invalidate();
           },
           dispose() {
-            clearInterval(frameTimer);
+            clearInterval(countdownTimer);
             isWidgetMounted = false;
             resolve("discard");
           },
@@ -99,6 +110,13 @@ async function waitForSubmission(
     unsubscribe?.();
     if (isWidgetMounted) ui.setWidget(WIDGET_KEY, undefined);
   }
+}
+
+function formatCountdown(seconds: string, width: number): string {
+  const time = `${seconds}s`;
+  const labels = [`Sending in ${time} · Esc to cancel`, `${time} Esc`, time];
+  const label = labels.find((candidate) => visibleWidth(candidate) <= width);
+  return label ?? stripTerminalSequences(truncateToWidth(time, width, "…"));
 }
 
 function restorePrompt(ui: ExtensionUIContext, text: string): void {
@@ -122,12 +140,13 @@ function fitBody(lines: string[], width: number, maxRows: number): string[] {
   let visibleLines = lines;
   if (lines.length > maxRows) {
     if (maxRows === 1) {
-      return [truncateToWidth(lines[0] ?? "", width - 1, "").trimEnd() + "…"];
+      const firstLine = truncateToWidth(lines[0] ?? "", width - 1, "");
+      return [stripTerminalSequences(firstLine).trimEnd() + "…"];
     }
     const lastRows = Math.floor((maxRows - 1) / 2);
     const firstRows = maxRows - lastRows - 1;
     const tail = lastRows > 0 ? lines.slice(-lastRows) : [];
     visibleLines = [...lines.slice(0, firstRows), "…", ...tail];
   }
-  return visibleLines.map((line) => truncateToWidth(line, width, ""));
+  return visibleLines.map((line) => stripTerminalSequences(truncateToWidth(line, width, "…")));
 }

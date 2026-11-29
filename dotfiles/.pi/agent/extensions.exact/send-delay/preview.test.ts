@@ -7,6 +7,8 @@ import { previewPromptSubmission } from "./preview.ts";
 const ESC = "\x1b";
 const ESC_RELEASE = "\x1b[27;1:3u";
 const DELAY_MS = 2500;
+const USER_MESSAGE_BG = "\x1b[44m";
+const RESET_BG = "\x1b[49m";
 
 type TerminalListener = Parameters<ExtensionUIContext["onTerminalInput"]>[0];
 type WidgetFactory = NonNullable<Parameters<ExtensionUIContext["setWidget"]>[1]>;
@@ -47,6 +49,9 @@ function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
             foregroundCalls.push([color, line]);
             return line;
           },
+          bg(color: string, line: string) {
+            return color === "userMessageBg" ? USER_MESSAGE_BG + line + RESET_BG : line;
+          },
         } as Parameters<WidgetFactory>[1],
       );
       placement = options?.placement;
@@ -61,7 +66,12 @@ function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
     foregroundCalls,
     notifications,
     render(width: number) {
-      return widget?.render(width).map((line) => line.trimEnd());
+      return widget
+        ?.render(width)
+        .map((line) => line.replace(USER_MESSAGE_BG, "").replace(RESET_BG, "").trimEnd());
+    },
+    renderStyled(width: number) {
+      return widget?.render(width);
     },
     press(key: string) {
       return listener?.(key);
@@ -87,18 +97,42 @@ describe("send-delay", () => {
     const pending = harness.start("日本語\nalpha beta gamma");
     assert.equal(harness.placement(), "aboveEditor");
     assert.deepEqual(harness.render(10), [
-      "██████████",
-      "日本語",
-      "alpha beta",
-      "gamma",
-      "██████████",
+      "",
+      " 日本語",
+      " alpha",
+      " beta",
+      " gamma",
+      "",
+      "2.5s Esc",
     ]);
-    assert.deepEqual(harness.render(16), [
-      "████████████████",
-      "日本語",
-      "alpha beta gamma",
-      "████████████████",
-    ]);
+    assert.deepEqual(harness.render(18), ["", " 日本語", " alpha beta gamma", "", "2.5s Esc"]);
+    harness.press(ESC);
+    await pending;
+  });
+
+  it("colors the preview body and its padding with the user message background", async () => {
+    const harness = createHarness();
+    const pending = harness.start("日本語");
+    const blankRow = USER_MESSAGE_BG + " ".repeat(8) + RESET_BG;
+    const textRow = USER_MESSAGE_BG + " 日本語 " + RESET_BG;
+    assert.deepEqual(harness.renderStyled(8), [blankRow, textRow, blankRow, "2.5s Esc"]);
+    harness.press(ESC);
+    await pending;
+  });
+
+  it("drops both side margins when there is no room for a text cell between them", async () => {
+    const harness = createHarness();
+    const pending = harness.start("AB");
+    assert.equal(harness.renderStyled(3)?.[1], USER_MESSAGE_BG + " A " + RESET_BG);
+    assert.equal(harness.renderStyled(2)?.[1], USER_MESSAGE_BG + "AB" + RESET_BG);
+    harness.press(ESC);
+    await pending;
+  });
+
+  it("shows an omission marker when a wide character cannot fit between the margins", async () => {
+    const harness = createHarness();
+    const pending = harness.start("日");
+    assert.equal(harness.renderStyled(3)?.at(-3), USER_MESSAGE_BG + " … " + RESET_BG);
     harness.press(ESC);
     await pending;
   });
@@ -108,74 +142,61 @@ describe("send-delay", () => {
     const text = Array.from({ length: 10 }, (_, index) => `Line ${index + 1}`).join("\n");
     const pending = harness.start(text);
     assert.deepEqual(harness.render(10), [
-      "██████████",
-      "Line 1",
-      "Line 2",
-      "Line 3",
-      "…",
-      "Line 8",
-      "Line 9",
-      "Line 10",
-      "██████████",
+      "",
+      " Line 1",
+      " Line 2",
+      " Line 3",
+      " …",
+      " Line 8",
+      " Line 9",
+      " Line 10",
+      "",
+      "2.5s Esc",
     ]);
+    assert.equal(harness.renderStyled(10)?.[4], USER_MESSAGE_BG + " …" + " ".repeat(8) + RESET_BG);
     harness.press(ESC);
     await pending;
   });
 
-  it("animates identical full-height bars above and below the submitted text", async () => {
+  it("prioritizes the remaining time and key in narrow previews", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
-    jest.advanceTimersByTime(DELAY_MS / 2);
-    assert.ok(harness.redrawCount() > 0);
-    assert.deepEqual(harness.render(10), ["██████████", "prompt", "██████████"]);
+    assert.equal(harness.render(8)?.at(-1), "2.5s Esc");
+    assert.equal(harness.render(7)?.at(-1), "2.5s");
+    assert.equal(harness.render(1)?.at(-1), "…");
     harness.press(ESC);
     await pending;
   });
 
-  it("advances by one tenth every 250 ms without moving between steps", async () => {
+  it("redraws the countdown once every half second until sending", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
-    const width = 25;
-    const stepMs = 250;
-    const filledColumnsByStep = [0, 2, 5, 7, 10, 12, 15, 17, 20, 22];
+    const secondsByStep = ["2.5", "2.0", "1.5", "1.0", "0.5"];
 
-    for (const [step, filledColumns] of filledColumnsByStep.entries()) {
-      const expectedBarColors = [
-        ["accent", "█".repeat(filledColumns)],
-        ["muted", "█".repeat(width - filledColumns)],
-      ];
-      harness.foregroundCalls.length = 0;
-      harness.render(width);
-      assert.deepEqual(
-        harness.foregroundCalls.slice(0, 2),
-        expectedBarColors,
-        `start of step ${step}`,
-      );
+    for (const [step, seconds] of secondsByStep.entries()) {
+      const status = `Sending in ${seconds}s · Esc to cancel`;
+      assert.equal(harness.redrawCount(), step);
+      assert.equal(harness.render(40)?.at(-1), status, `start of step ${step}`);
 
-      jest.advanceTimersByTime(stepMs - 1);
-      harness.foregroundCalls.length = 0;
-      harness.render(width);
-      assert.deepEqual(
-        harness.foregroundCalls.slice(0, 2),
-        expectedBarColors,
-        `end of step ${step}`,
-      );
+      jest.advanceTimersByTime(499);
+      assert.equal(harness.redrawCount(), step);
+      assert.equal(harness.render(40)?.at(-1), status, `end of step ${step}`);
       jest.advanceTimersByTime(1);
     }
     assert.equal(await pending, "send");
+    assert.equal(harness.render(40), undefined);
   });
 
-  it("uses separate theme colors for elapsed progress, the remaining track, and the prompt", async () => {
+  it("uses the user message text color for the prompt and muted text for the countdown", async () => {
     const harness = createHarness();
     const pending = harness.start("the prompt");
-    jest.advanceTimersByTime(DELAY_MS / 2);
-    harness.render(10);
+    jest.advanceTimersByTime(1000);
+    harness.render(40);
     harness.press(ESC);
     await pending;
     assert.deepEqual(harness.foregroundCalls, [
-      ["accent", "█████"],
-      ["muted", "█████"],
-      ["text", "the prompt"],
+      ["userMessageText", "the prompt" + " ".repeat(28)],
+      ["muted", "Sending in 1.5s · Esc to cancel"],
     ]);
   });
 
@@ -266,7 +287,7 @@ describe("send-delay", () => {
   it("does not render terminal control sequences in a pasted prompt", async () => {
     const harness = createHarness();
     const pending = harness.start("\x1b[31mred\x1b[0m\r\nbe\x07ll");
-    assert.deepEqual(harness.render(10), ["██████████", "red", "be�ll", "██████████"]);
+    assert.deepEqual(harness.render(10), ["", " red", " be�ll", "", "2.5s Esc"]);
     harness.press(ESC);
     await pending;
   });
