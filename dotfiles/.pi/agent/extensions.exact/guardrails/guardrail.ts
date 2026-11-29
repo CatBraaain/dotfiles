@@ -103,6 +103,12 @@ export type ToolContext = {
   ui?: ToolUI;
 };
 
+type SelectCommandApproval = (
+  question: string,
+  details: string,
+  options: string[],
+) => Promise<string | undefined>;
+
 function canonicalWritePath(path: string): string {
   try {
     lstatSync(path);
@@ -317,18 +323,39 @@ function commandMatchNote({ matched, compoundPatterns }: CommandActionMatch): st
 const MATCH_HIGHLIGHT = "\x1b[7m\x1b[33m";
 const MATCH_HIGHLIGHT_END = "\x1b[27m";
 
-function highlightCommandMatch(raw: string, span: MatchSpan, accentStart: string): string {
-  let highlighted = raw;
-  for (const range of [...span.ranges].sort((left, right) => right.index - left.index)) {
-    highlighted =
-      highlighted.slice(0, range.index) +
+function plainDisplayText(text: string): string {
+  return text;
+}
+
+function escapeTerminalControls(text: string): string {
+  return text.replace(/[⟪\p{Cc}\p{Bidi_Control}]/gu, (character) => {
+    if (character === "\n") return character;
+    if (character === "⟪") return "⟪⟪";
+    const hexCode = character.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0");
+    return `⟪U+${hexCode}⟫`;
+  });
+}
+
+function highlightCommandMatch(
+  raw: string,
+  span: MatchSpan,
+  accentStart: string,
+  displayText = plainDisplayText,
+): string {
+  let highlighted = "";
+  let cursor = 0;
+  for (const { index, length } of [...span.ranges].sort(
+    (left, right) => left.index - right.index,
+  )) {
+    highlighted +=
+      displayText(raw.slice(cursor, index)) +
       MATCH_HIGHLIGHT +
-      highlighted.slice(range.index, range.index + range.length) +
+      displayText(raw.slice(index, index + length)) +
       MATCH_HIGHLIGHT_END +
-      accentStart +
-      highlighted.slice(range.index + range.length);
+      accentStart;
+    cursor = index + length;
   }
-  return highlighted;
+  return highlighted + displayText(raw.slice(cursor));
 }
 
 const startup = Symbol("Guardrails startup");
@@ -878,6 +905,7 @@ export class Guardrail {
     command: string,
     reason: string,
     context: ToolContext,
+    selectCommandApproval?: SelectCommandApproval,
   ): Promise<CommandPermissionRequest> {
     const match = resolveCommandActionMatch(this.commandEntries, command);
     const { action } = match;
@@ -893,7 +921,10 @@ export class Guardrail {
     const ui = context.ui;
     return this.withUiLock(async () => {
       const approval = this.commandPatternApproval(command, approvalKey, generation);
-      return approval ?? this.confirmCommandPermission(command, reason, ui, generation, match);
+      return (
+        approval ??
+        this.confirmCommandPermission(command, reason, ui, generation, match, selectCommandApproval)
+      );
     });
   }
 
@@ -903,25 +934,23 @@ export class Guardrail {
     ui: ToolUI,
     generation: number,
     match: CommandActionMatch,
+    selectCommandApproval?: SelectCommandApproval,
   ): Promise<CommandPermissionRequest> {
     const { matchSpan, ordered } = match;
     const approvalKey = commandPatternApprovalKey(match);
     const orderedPattern = ordered ? approvalKey : undefined;
     const question = "Allow command execution?";
-    // Same highlight rule as the `ask` dialog (§2.3): show where the pattern
-    // approvalKey, unless the UI lacks a theme or NO_COLOR is set.
+    const displayText = selectCommandApproval ? escapeTerminalControls : plainDisplayText;
     const display =
       matchSpan !== undefined && ui.theme && !process.env.NO_COLOR
-        ? highlightCommandMatch(command, matchSpan, ui.theme.getFgAnsi("accent"))
-        : command;
-    const details = `${display}\nreason: ${reason}\n${commandMatchNote(match)}`;
-    if (ui.select) {
-      const selectedOption = await ui.select(`${question}\n${details}`, [
-        ALLOW_ONCE_OPTION,
-        ALLOW_TURN_OPTION,
-        ALLOW_SESSION_OPTION,
-        DENY_OPTION,
-      ]);
+        ? highlightCommandMatch(command, matchSpan, ui.theme.getFgAnsi("accent"), displayText)
+        : displayText(command);
+    const details = `${display}\nreason: ${displayText(reason)}\n${displayText(commandMatchNote(match))}`;
+    if (selectCommandApproval || ui.select) {
+      const options = [ALLOW_ONCE_OPTION, ALLOW_TURN_OPTION, ALLOW_SESSION_OPTION, DENY_OPTION];
+      const selectedOption = selectCommandApproval
+        ? await selectCommandApproval(question, details, options)
+        : await ui.select?.(`${question}\n${details}`, options);
       if (selectedOption === ALLOW_TURN_OPTION && approvalKey !== undefined) {
         if (generation !== this.turnApprovalGeneration)
           return { status: "denied", command, reason: EXPIRED_TURN_APPROVAL };

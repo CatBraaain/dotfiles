@@ -4435,8 +4435,14 @@ commands:
         undefined,
         {
           cwd: process.cwd(),
+          mode: "rpc",
           hasUI: true,
-          ui: grantUi,
+          ui: {
+            ...grantUi,
+            custom() {
+              assert.fail("RPC must use the standard approval dialog");
+            },
+          },
         },
       );
     assert.deepEqual(result.content, [
@@ -4449,6 +4455,77 @@ commands:
       status: "granted",
       command: "sudo reboot",
       grant: "once",
+    });
+  });
+
+  it(
+    "renders terminal control characters as text without changing the approved command",
+    withAskPermissionGuardrail(
+      () => `commands:
+  - sudo:
+      - ask_with_reason: []`,
+      async (_dir, guardrail) => {
+        const command = "sudo 'first\x1b[2Jlast or literal ⟪U+001B⟫'";
+        const reason = "Inspect\x9b2J the output\u202e";
+        const outcome = await guardrail.requestCommandPermission(
+          command,
+          reason,
+          { hasUI: true, ui: noDialogUi },
+          async (_question, details, options) => {
+            assert.ok(details.includes("sudo 'first⟪U+001B⟫[2Jlast or literal ⟪⟪U+001B⟫'"));
+            assert.ok(details.includes("reason: Inspect⟪U+009B⟫2J the output⟪U+202E⟫"));
+            return options[0];
+          },
+        );
+        assert.deepEqual(outcome, { status: "granted", command, grant: "once" });
+      },
+    ),
+  );
+
+  it("asks for command approval inline in TUI and returns the selected scope", async () => {
+    const execute = (await captureRegisteredTools()).get("ask_permission").execute;
+    const result = await execute(
+      "t",
+      { command: "sudo reboot", reason: "to restart the hung service" },
+      undefined,
+      undefined,
+      {
+        mode: "tui",
+        hasUI: true,
+        ui: {
+          ...noDialogUi,
+          async custom(
+            factory: Parameters<ExtensionToolContext["ui"]["custom"]>[0],
+            options: { overlay?: boolean; blocked?: { kind: string } },
+          ) {
+            assert.equal(options.overlay, false);
+            assert.equal(options.blocked?.kind, "permission");
+            return await new Promise((resolve) => {
+              const dialog = factory(
+                { terminal: { rows: 24 }, requestRender() {}, mode: "fullscreen" } as Parameters<
+                  typeof factory
+                >[0],
+                plainTheme as Parameters<typeof factory>[1],
+                {
+                  getKeys: () => [],
+                  matches: (data: string, binding: string) => data === binding,
+                } as unknown as Parameters<typeof factory>[2],
+                resolve,
+              );
+              assert.ok(!(dialog instanceof Promise));
+              assert.ok(dialog.render(80).join("\n").includes("to restart the hung service"));
+              dialog.handleInput?.("tui.select.down");
+              dialog.handleInput?.("tui.select.confirm");
+            });
+          },
+        },
+      },
+    );
+    assert.deepEqual(result.details, {
+      status: "granted",
+      command: "sudo reboot",
+      grant: "turn",
+      approvedPattern: '{"command":"sudo","args":[]}',
     });
   });
 
