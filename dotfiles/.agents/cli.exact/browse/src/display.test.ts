@@ -44,7 +44,7 @@ describe("server display mode", () => {
 });
 
 describe("headed helper processes", () => {
-  it("starts detached Xvfb, waits for its socket, then starts denied-by-default localhost VNC", () => {
+  it("starts both detached helpers in order when VNC is requested at startup", () => {
     const report = runDisplay("start");
     assert.equal(report.error, undefined);
     const launches = report.events.filter(([name]) => name === "spawn");
@@ -114,4 +114,111 @@ describe("headed helper processes", () => {
       0,
     );
   });
+});
+
+describe.skipIf(process.platform !== "linux")("Linux VNC handoff", () => {
+  it("waits for a denied-by-default localhost server before opening VNC", () => {
+    const report = runDisplay("handoff-start");
+    assert.equal(report.error, undefined);
+    const events = report.events.filter(([, command]) => command !== "pgrep");
+    assert.deepEqual(
+      events.map(([name]) => name),
+      ["spawn", "unref", "wait", "destroy", "request", "request"],
+    );
+    const [, executable, args, options] = events[0]!;
+    assert.equal(executable, "x11vnc");
+    assert.deepEqual(args, [
+      "-display",
+      ":99",
+      "-localhost",
+      "-rfbport",
+      "5900",
+      "-forever",
+      "-nopw",
+      "-deny_all",
+    ]);
+    assert.equal(options.detached, true);
+    assert.deepEqual(events.at(-1), [
+      "request",
+      "x11vnc",
+      ["-display", ":99", "-sync", "-R", "nodeny"],
+    ]);
+  });
+
+  for (const scenario of [
+    "handoff-headless",
+    "handoff-orphan",
+    "handoff-endpoint-mismatch",
+    "handoff-other-xserver",
+  ]) {
+    it(`does not start VNC for ${scenario} even with a live X11 socket`, () => {
+      const report = runDisplay(scenario);
+      assert.match(report.error!, /No local headed Camoufox/);
+      assert.ok(!report.events.some(([, command]) => command === "x11vnc"));
+    });
+  }
+
+  for (const scenario of ["handoff-nonlocal", "handoff-nonlocal-ipv6", "handoff-other-port"]) {
+    it(`does not admit clients for ${scenario}`, () => {
+      const report = runDisplay(scenario);
+      assert.match(report.error!, /not listening on localhost:5900 only/);
+      assert.deepEqual(
+        report.events.filter(([name]) => name === "request"),
+        [["request", "x11vnc", ["-display", ":99", "-Q", "pid"]]],
+      );
+    });
+  }
+
+  it("retries while the port is open but the VNC control channel is not ready", () => {
+    const report = runDisplay("handoff-control-delayed");
+    assert.equal(report.error, undefined);
+    const requests = report.events.filter(
+      ([name, command]) => name === "request" && command === "x11vnc",
+    );
+    assert.deepEqual(
+      requests.map(([, , args]) => args.at(-2)),
+      ["-Q", "-Q", "-R"],
+    );
+  });
+
+  it("starts VNC after navigating to the Twitter login page", () => {
+    const report = runDisplay("handoff-login");
+    assert.equal(report.error, undefined);
+    assert.match(report.stderr, /VNC access is open/);
+    const navigation = report.events.findIndex(
+      ([name, args]) => name === "playwright" && args[0] === "open",
+    );
+    const startup = report.events.findIndex(
+      ([name, command]) => name === "spawn" && command === "x11vnc",
+    );
+    const admission = report.events.findIndex(
+      ([name, command, args]) =>
+        name === "request" && command === "x11vnc" && args.at(-1) === "nodeny",
+    );
+    assert.deepEqual(report.events[navigation], ["playwright", ["open", "https://x.com/login"]]);
+    assert.ok(startup > navigation && admission > startup);
+  });
+
+  it("continues waiting for login when VNC cannot start", () => {
+    const report = runDisplay("handoff-login-missing-vnc");
+    assert.equal(report.error, undefined);
+    assert.match(report.stderr, /Could not open VNC access/);
+    assert.ok(
+      report.events.some(([name, args]) => name === "playwright" && args[0] === "run-code"),
+    );
+  });
+
+  for (const [scenario, expectedError] of [
+    ["handoff-missing-vnc", /not on PATH/],
+    ["handoff-exited", /exited before it could start/],
+    ["handoff-timeout", /did not start listening/],
+  ] as const) {
+    it(`does not admit clients after ${scenario}`, () => {
+      const report = runDisplay(scenario);
+      assert.match(report.error!, expectedError);
+      assert.ok(
+        !report.events.some(([name, command]) => name === "request" && command === "x11vnc"),
+      );
+    });
+  }
 });

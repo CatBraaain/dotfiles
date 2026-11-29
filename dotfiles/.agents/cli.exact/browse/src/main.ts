@@ -13,7 +13,7 @@ import {
   stateDir,
   withLockCli,
 } from "./config";
-import { runX11vncRequest } from "./display";
+import { hideVnc } from "./display";
 import { fetchCamoufoxFallback, fetchOne, type FetchOutcome } from "./fetch";
 import { loginTwitter } from "./twitter-auth";
 import { fetchJson, formatSearchMarkdown, searchJson } from "./output";
@@ -23,6 +23,7 @@ import {
   restartCamoufoxServer,
   restartInFlight,
   runCamoufoxServer,
+  showCamoufoxDisplay,
   startCamoufoxServer,
   stopCamoufoxServer,
   waitForRestartToFinish,
@@ -199,7 +200,7 @@ async function main(): Promise<void> {
       await serverCommand(rest);
       break;
     case "display":
-      displayCommand(rest);
+      await displayCommand(rest);
       break;
     case SERVER_SUBCOMMAND:
       if (rest.length !== 1 || rest[0] !== camoufoxServerPort()) {
@@ -257,7 +258,7 @@ function emitFetchOutcome(args: FetchArgs, outcome: FetchOutcome): void {
   else console.log(outcome.markdown);
 }
 
-function displayCommand(argv: string[]): void {
+async function displayCommand(argv: string[]): Promise<void> {
   const action = argv[0];
   if (argv.length !== 1 || (action !== "show" && action !== "hide")) {
     usageFail(DISPLAY_USAGE);
@@ -266,8 +267,13 @@ function displayCommand(argv: string[]): void {
     console.error(`browse display ${action} is not supported on Windows.`);
     return;
   }
-  const requests = action === "show" ? ["nodeny"] : ["deny", "disconnect:all"];
-  for (const request of requests) runX11vncRequest(request, action);
+  try {
+    if (action === "show") await showCamoufoxDisplay();
+    else hideVnc();
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    fail(`display ${action} failed: ${detail.replace(/\s+/g, " ")}`);
+  }
 }
 
 // Spec: `server` の action がない・未知の action・余分な引数 → `browse server` の usage。

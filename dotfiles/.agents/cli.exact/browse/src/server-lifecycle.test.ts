@@ -426,16 +426,22 @@ describe("internal server contract", () => {
   });
 
   it.skipIf(process.platform === "win32")(
-    "prepares headed helpers first and forces Xvfb and X11 even when Wayland is inherited",
+    "prepares Xvfb before headed launch and defers VNC startup on Linux",
     () => {
       const report = runServer("internal-headed", {
         CAMOUFOX_HEADLESS: "0",
         WAYLAND_DISPLAY: "wayland-0",
       });
       assert.equal(report.error, undefined);
-      const names = report.events.map(([name]) => name);
-      assert.ok(names.indexOf("display") < names.indexOf("vnc"));
-      assert.ok(names.indexOf("vnc") < names.indexOf("launchOptions"));
+      const startup = report.events
+        .map(([name]) => name)
+        .filter((name) => ["display", "vnc", "launchOptions"].includes(name));
+      assert.deepEqual(
+        startup,
+        process.platform === "linux"
+          ? ["display", "launchOptions"]
+          : ["display", "vnc", "launchOptions"],
+      );
       const fingerprint = report.events.find(([name]) => name === "launchOptions")?.[1];
       const launch = report.events.find(([name]) => name === "launchServer")?.[1];
       assert.equal(fingerprint.headless, false);

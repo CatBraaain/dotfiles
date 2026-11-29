@@ -31,7 +31,7 @@ import {
   WEBSOCKET_HEALTH_TIMEOUT_MS,
   withLockCli,
 } from "./config";
-import { ensureDisplay, ensureX11vnc, DISPLAY_NUMBER, resolveHeadless } from "./display";
+import { ensureDisplay, ensureX11vnc, DISPLAY_NUMBER, resolveHeadless, showVnc } from "./display";
 import { openLinuxProcess } from "./linux-process";
 import { loadCliPlaywrightCore } from "./playwright-cli";
 import { delay, selfRunArgv, selfRunPath } from "./util";
@@ -420,7 +420,7 @@ export async function runCamoufoxServer(): Promise<void> {
 
   if (!headless) {
     await ensureDisplay();
-    await ensureX11vnc();
+    if (process.platform !== "linux") await ensureX11vnc();
   }
 
   // Fingerprint: freshly generated on every server start (os spoofed to
@@ -509,12 +509,57 @@ async function stopServerProcess(target: ServerProcess, port: string): Promise<v
   }
 }
 
+export function showCamoufoxDisplay(): Promise<void> {
+  return showVnc(hasLocalHeadedCamoufox);
+}
+
+function hasLocalHeadedCamoufox(): boolean {
+  const endpoint = new URL(camoufoxBaseUrl());
+  const port = camoufoxServerPort(endpoint);
+  const server = findServerProcess(port);
+  if (!server) return false;
+  const serverBaseUrl = linuxProcessEnv(server.pid, "CAMOUFOX_BASE_URL");
+  if (new URL(serverBaseUrl ?? CAMOUFOX_DEFAULT_BASE_URL).href !== endpoint.href) return false;
+  const children = findLinuxPids(["-P", String(server.pid)]);
+  return (
+    children.some(linuxBrowserUsesXvfb) &&
+    linuxProcessIdentity(server.pid, port) === server.identity
+  );
+}
+
+function linuxBrowserUsesXvfb(pid: number): boolean {
+  try {
+    const args = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+    if (!args.includes("-juggler-pipe") || args.includes("-headless")) return false;
+    return linuxProcessEnv(pid, "DISPLAY") === `:${DISPLAY_NUMBER}`;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+function linuxProcessEnv(pid: number, key: string): string | undefined {
+  const prefix = key + "=";
+  return readFileSync(`/proc/${pid}/environ`, "utf8")
+    .split("\0")
+    .find((entry) => entry.startsWith(prefix))
+    ?.slice(prefix.length);
+}
+
 function findLinuxServerProcesses(port: string): ServerProcess[] {
   if (process.platform !== "linux") {
     throw new Error("Camoufox process discovery is only supported on Linux and Windows");
   }
   const pattern = SERVER_SUBCOMMAND + " " + port + "$";
-  const sweep = spawnSync("pgrep", ["-u", String(process.geteuid?.()), "-f", "--", pattern], {
+  return findLinuxPids(["-f", "--", pattern]).flatMap((pid) => {
+    const identity = linuxProcessIdentity(pid, port);
+    return identity === undefined ? [] : [{ pid, identity }];
+  });
+}
+
+function findLinuxPids(args: string[]): number[] {
+  const sweep = spawnSync("pgrep", ["-u", String(process.geteuid?.()), ...args], {
     encoding: "utf8",
     timeout: SERVER_STOP_TIMEOUT_MS,
   });
@@ -523,13 +568,8 @@ function findLinuxServerProcesses(port: string): ServerProcess[] {
     const reason = sweep.error?.message || sweep.stderr?.trim() || sweep.signal || sweep.status;
     throw new Error("Cannot find local Camoufox processes: pgrep: " + reason);
   }
-
   const pids = new Set(sweep.stdout.trim().split(/\s+/).map(Number));
-  return [...pids].flatMap((pid) => {
-    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return [];
-    const identity = linuxProcessIdentity(pid, port);
-    return identity === undefined ? [] : [{ pid, identity }];
-  });
+  return [...pids].filter((pid) => Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid);
 }
 
 function linuxProcessStartTicks(proc: string): string | undefined {

@@ -145,7 +145,7 @@ hangしたcamoufox server の復旧用に、[`browse server stop`](#browse-serve
 
 | 条件・状態 | 操作 | 結果 |
 | --- | --- | --- |
-| 実行 | 準備 | Linux で `~/.agents/cli/with-lock` があるときは renderスロットを取得する。camoufox server を確保し、session `twitter-login` で `https://x.com/login` を開く。x11vnc が利用可能なら VNC接続受付を開く（`display show` と同じ要求。失敗時は無視して続行する） |
+| 実行 | 準備 | Linux で `~/.agents/cli/with-lock` があるときは renderスロットを取得する。camoufox server を確保し、session `twitter-login` で `https://x.com/login` を開く。`display show` と同じ条件で画面を公開する。公開できなくてもログイン待ちへ進む |
 | 準備後 | 待ち合わせ | 「ログイン待ち」である旨と `browse display show` の案内を stderr へ出力し、x.com / twitter.com の cookie に `auth_token` が現れるまで pollする。poll間隔5秒、上限10分 |
 | `auth_token` を確認したら | 保存 | x.com / twitter.com の cookie を `twifork` の `load_cookies` が受け付ける `{name: value}` の flat JSON に変換し、`<XDG_CACHE_HOME または ~/.cache>/pi/web-search/twitter-cookies.json` に保存する |
 | 保存成功 | 終了 | `Logged in. Cookies saved to <path>` を1行stdout へ出力し、終了コード0 で終わる |
@@ -154,13 +154,17 @@ hangしたcamoufox server の復旧用に、[`browse server stop`](#browse-serve
 
 ## `browse display show` / `browse display hide`
 
-Xvfb `:99` 上の headed browser を VNC で人間へ引き継ぐための接続受付を切り替える。ブラウザ、ページ、cookie、playwright-cliセッションは再起動しない。headless browserそのものを headed に変更する操作ではない。Windows は未対応の案内を stderr に1行出し、VNC を操作せず終了コード0 で終わる。下表は Windows 以外に適用する。
+Xvfb `:99` 上の headed browser を VNC で人間へ引き継ぐための接続受付を切り替える。ブラウザ、ページ、cookie、playwright-cliセッションは再起動しない。headless browser そのものを headed に変更する操作ではない。Windows は未対応の案内を stderr に1行出し、VNC を操作せず終了コード0 で終わる。下表は Windows 以外に適用する。
+
+x11vnc の待受先は localhost のポート5900 に限定し、起動時は接続を拒否する。x11vnc は `display show` や `login twitter` の終了後も稼働し、後続の `display show` / `display hide` で制御できる。
 
 | 条件・状態 | 操作 | 結果 |
 | --- | --- | --- |
-| `browse display show` を実行し、稼働中の x11vnc を制御できる | `:99` の VNC接続受付を開く | 新しいVNC接続を受け付け、終了コード0 で終わる |
-| `browse display hide` を実行し、稼働中の x11vnc を制御できる | 新しいVNC接続を拒否し、接続中のクライアントを切断する | 画面を非公開にし、終了コード0 で終わる |
-| x11vnc が未導入、VNC server が未起動、または `:99` を制御できない | 実行 | エラー1行を stderr へ出力し、終了コード1 で終わる |
+| `:99` の x11vnc が稼働中で制御できる | `browse display show` | 既存の x11vnc で接続受付を開き、終了コード0 で終わる |
+| Linux で引き継ぎ対象のローカル camoufox が headed で `Xvfb :99` を使っており、x11vnc は未起動 | `browse display show` | x11vnc をバックグラウンドで起動する。起動が完了してから接続受付を開き、終了コード0 で終わる |
+| 既存・新規のどちらの x11vnc でも接続受付を開けない | `browse display show` | エラー1行を stderr へ出力し、終了コード1 で終わる |
+| `:99` の x11vnc が稼働中で制御できる | `browse display hide` | 新しい接続を拒否し、接続中のクライアントを切断する。x11vnc は停止せず、終了コード0 で終わる |
+| x11vnc が未起動か制御できない | `browse display hide` | x11vnc は起動しない。エラー1行を stderr へ出力し、終了コード1 で終わる |
 
 ## camoufox server のモード
 
@@ -175,14 +179,12 @@ Xvfb `:99` 上の headed browser を VNC で人間へ引き継ぐための接続
 | Windows 以外で `CAMOUFOX_HEADLESS=1` | headless |
 | Windows 以外で上記以外 | headed |
 
-headless のときは Xvfb と x11vnc を起動せず、`which` による x11vnc の探索も行わない。headless と headed の両方で Firefox の content・GMP・RDD・socket process sandbox を有効に保つ。headed のとき、server は起動時に次のとおり補助プロセスを整える:
+headless の server 起動時は Xvfb と x11vnc を起動せず、x11vnc の探索も行わない。headless と headed の両方で Firefox の content・GMP・RDD・socket process sandbox を有効に保つ。headed のとき、server は起動時に次のとおり補助プロセスを整える:
 
 - ディスプレイの socket（`/tmp/.X11-unix/X99`。ファイルシステムsocket または Linux abstract socket）が存在しなければ `Xvfb :99` をバックグラウンドで起動し、socket が出現するのを待ってからブラウザを起動する。10秒以内に出現しなければ起動を断念し、server はエラーメッセージを出力して終了コード1 で終わる
 - ブラウザは起動時に `DISPLAY=:99` と Wayland の無効化（`MOZ_ENABLE_WAYLAND=0`）を与えられ、ウィンドウは Xvfb の :99 へ出る。`WAYLAND_DISPLAY` がある環境（WSLg など）でも、実画面（Wayland・XWayland を含む）にはウィンドウを表示しない
-- x11vnc が PATH に存在しポート5900 ですでに待ち受けていなければ、`-deny_all`（既定は誰も接続できない）付きでバックグラウンド起動して、人間が VNC でページを引き取れる状態にする。x11vnc が PATH に無ければ警告をログへ出して続行する（画面の引き取りだけが使えない）
-- Xvfb と x11vnc は server より長生きするdetachedプロセスで、server は起動のたびに両者の存在を再確認し、無いときだけ起動する
-
-画面の公開はブラウザの再起動を伴わない。VNC接続の受付は `browse display show` / `browse display hide` で切り替える。
+- Linux では server 起動時に x11vnc の探索・起動を行わない。x11vnc の起動は[画面引き継ぎ](#browse-display-show--browse-display-hide)の条件に従う
+- Linux 以外の headed server では、x11vnc が PATH にありポート5900 が空いていれば x11vnc をバックグラウンドで起動する。x11vnc が PATH に無ければ警告をログへ出して続行する
 
 server の実行環境は環境変数で上書きできる:
 
@@ -194,7 +196,7 @@ server の実行環境は環境変数で上書きできる:
 
 fingerprint生成に使うcamoufox-js は、`~/.pi/agent` 配下から解決する。
 
-server は SIGINT / SIGTERM を受け取ったとき、browser server を closeし、終了コード0 で終わる。Xvfb と x11vnc はこの時点で停止せず、次回の server起動で再利用される。
+server は SIGINT / SIGTERM を受け取ったとき、browser server を closeし、終了コード0 で終わる。稼働中の Xvfb と x11vnc はこの時点で停止しない。
 
 ## `browse search "<query>"`
 

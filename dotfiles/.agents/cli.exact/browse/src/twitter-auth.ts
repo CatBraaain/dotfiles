@@ -17,8 +17,7 @@ import {
   TWITTER_COOKIE_FILE,
   TWITTER_LOGIN_SESSION_KEY,
 } from "./config";
-import { openVncQuietly } from "./display";
-import { ensureCamoufoxServer } from "./server";
+import { ensureCamoufoxServer, showCamoufoxDisplay } from "./server";
 import { delay, runWithStdin } from "./util";
 import { parseTwitterListUrl, parseTweetUrl, type TweetUrl } from "./twitter";
 
@@ -43,11 +42,12 @@ export async function loginTwitter(): Promise<void> {
       ["open", "https://x.com/login"],
       AbortSignal.timeout(SERVER_WAIT_TIMEOUT_MS),
     );
-    if (openVncQuietly()) {
+    try {
+      await showCamoufoxDisplay();
       console.error(
         "VNC access is open. If you don't see a browser window, connect a VNC client to 127.0.0.1:5900.",
       );
-    } else {
+    } catch {
       console.error("Could not open VNC access; use the local browser window if one is visible.");
     }
     console.error(

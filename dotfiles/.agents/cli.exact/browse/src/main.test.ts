@@ -14,6 +14,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import * as os from "node:os";
 import { join } from "node:path";
 import { RESTART_LOCK_FILE } from "./config";
+import { VNC_PID } from "./fixtures/vnc-listener";
 import { createWithLockHome, withLockMainPath } from "./fixtures/with-lock";
 import { restartInFlight, waitForRestartToFinish } from "./server";
 
@@ -42,6 +43,7 @@ if [ "$request" = "$X11VNC_FAIL_REQUEST" ]; then
   exit "\${X11VNC_EXIT}"
 fi
 case "$request" in
+  *"-Q pid") printf '%s\\n' aro=pid:${VNC_PID} ;;
   *"-R nodeny") printf '%s\\n' accepting > "$X11VNC_STATE" ;;
   *"-R deny") printf '%s\\n' denied > "$X11VNC_STATE" ;;
   *"-R disconnect:all") printf '%s\\n' disconnected >> "$X11VNC_STATE" ;;
@@ -104,13 +106,18 @@ function runBrowse(
   logPath: string,
   extraEnv: Record<string, string> = {},
 ): CommandResult {
-  const result = spawnSync(process.execPath, [browseProjectDir, ...args], {
+  const displayFixture = args[0] === "display";
+  const preloadArgs = displayFixture
+    ? ["--preload", join(import.meta.dir, "fixtures/cli-environment.ts")]
+    : [];
+  const result = spawnSync(process.execPath, [...preloadArgs, browseProjectDir, ...args], {
     encoding: "utf8",
     env: {
       ...process.env,
       ...extraEnv,
       PATH: `${binDir}:${process.env.PATH ?? ""}`,
       X11VNC_LOG: logPath,
+      ...(displayFixture && { BROWSE_FIXTURE_SCENARIO: "display-control" }),
     },
   });
   return {
@@ -363,9 +370,10 @@ describe("browse display", () => {
     const statePath = join(root, "vnc-state");
     try {
       createFakeX11vnc(root);
+      const sync = process.platform === "linux" ? "-sync " : "";
       for (const [action, failedRequest] of [
-        ["show", "-display :99 -R nodeny"],
-        ["hide", "-display :99 -R disconnect:all"],
+        ["show", `-display :99 ${sync}-R nodeny`],
+        ["hide", `-display :99 ${sync}-R disconnect:all`],
       ] as const) {
         const result = runBrowse(["display", action], root, logPath, {
           X11VNC_ERROR: "first error\nsecond error",

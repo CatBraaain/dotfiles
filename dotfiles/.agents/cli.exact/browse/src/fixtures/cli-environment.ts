@@ -1,14 +1,44 @@
-import { mock } from "bun:test";
+import { mock, spyOn } from "bun:test";
 import * as childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
 import { appendFileSync, existsSync } from "node:fs";
+import * as fs from "node:fs";
+import net from "node:net";
+import { basename } from "node:path";
 import * as camoufox from "../camoufox";
 import { withLockCli } from "../config";
 import * as server from "../server";
 import * as util from "../util";
+import { vncProcFixture } from "./vnc-listener";
 
 const scenario = process.env.BROWSE_FIXTURE_SCENARIO ?? "success";
 const fixturePlatform = process.env.BROWSE_FIXTURE_PLATFORM;
 if (fixturePlatform) Object.defineProperty(process, "platform", { value: fixturePlatform });
+
+if (scenario === "display-control") {
+  const { fdDir, fds, files } = vncProcFixture(scenario);
+  const nativeExists = fs.existsSync;
+  const nativeRead = fs.readFileSync;
+  const nativeReadDir = fs.readdirSync;
+  const nativeReadlink = fs.readlinkSync;
+  mock.module("node:fs", () => ({
+    ...fs,
+    existsSync: (path: string) => files.has(path) || nativeExists(path),
+    readFileSync: (path: string, options?: unknown) =>
+      files.get(path) ?? nativeRead(path, options as never),
+    readdirSync: (path: string, options?: unknown) =>
+      path === fdDir
+        ? [...fds.keys()].map((fd) => basename(fd))
+        : nativeReadDir(path, options as never),
+    readlinkSync: (path: string, options?: unknown) =>
+      fds.get(path) ?? nativeReadlink(path, options as never),
+  }));
+  spyOn(net, "connect").mockImplementation((() => {
+    const socket = Object.assign(new EventEmitter(), { destroy() {} });
+    queueMicrotask(() => socket.emit("connect"));
+    return socket;
+  }) as never);
+}
 
 const nativeSpawnSync = childProcess.spawnSync;
 function trace(event: Record<string, unknown>): void {
@@ -26,6 +56,9 @@ mock.module("node:child_process", () => ({
   ...childProcess,
   spawnSync: (command: string, args: string[], options: childProcess.SpawnSyncOptions = {}) => {
     trace({ event: "spawnSync", command, args });
+    if (command === "x11vnc" && scenario === "display-control") {
+      return nativeSpawnSync(command, args, options);
+    }
     if (scenario === "lock-spawn-enoent" && command === "pgrep") return { status: 1 };
     if (process.platform !== "linux" || command !== withLockCli()) {
       throw new Error(`unexpected process: ${command}`);
