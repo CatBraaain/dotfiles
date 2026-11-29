@@ -98,9 +98,11 @@ async function runSearchCommand(
   options: Options,
 ): Promise<number> {
   const files = listSessionFiles(root, filters);
+  const scanDay = filters.since === filters.until ? filters.since : undefined;
   const hits = await runSearch(files, options.positional[0]!, {
     limit: options.limit,
     role: options.role,
+    scanDay,
   });
   if (options.json) {
     for (const hit of hits) {

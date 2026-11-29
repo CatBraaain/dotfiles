@@ -36,6 +36,7 @@ export type SearchOptions = {
   limit?: number;
   role?: RoleFilter;
   rgCommand?: string;
+  scanDay?: string;
 };
 
 type RgLine = { file: SessionFile; line: number; raw: string };
@@ -66,6 +67,10 @@ export async function runSearch(
   const filesByPath = new Map(files.map((file) => [file.path, file]));
   // rg receives directories, not each file: Windows caps a command line at 32,767 characters (https://learn.microsoft.com/cpp/windows/command-line-parameters).
   const projectDirs = [...new Set(files.map((file) => dirname(file.path)))];
+  const hasCustomRgConfig = Boolean(process.env.RIPGREP_CONFIG_PATH);
+  const { scanDay } = options;
+  const dayArgs =
+    !hasCustomRgConfig && scanDay !== undefined ? ["--glob", `${scanDay}T*.jsonl`] : [];
   const child = spawn(
     rgCommand,
     [
@@ -79,6 +84,7 @@ export async function runSearch(
       "--max-depth",
       "1",
       "--no-ignore",
+      ...dayArgs,
       "--",
       query,
       ...projectDirs,
@@ -103,7 +109,6 @@ export async function runSearch(
     child.stdout.destroy();
   });
   const originals = new OriginalLineReader();
-  const hasCustomRgConfig = Boolean(process.env.RIPGREP_CONFIG_PATH);
   let eventSearch: StreamingEventSearch | undefined;
   async function matchEvents(eventLines: string[]): Promise<number[]> {
     if (hasCustomRgConfig) return matchConfiguredEvents(rgCommand, query, eventLines);

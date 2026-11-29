@@ -178,6 +178,89 @@ describe("runSearch", () => {
   });
 });
 
+describe("date-scoped search", () => {
+  it("scans only the requested day without changing the filtered results", () => {
+    const root = createSessionTree();
+    const homeDir = join(root, "home");
+    const sessionsRoot = join(homeDir, ".pi", "agent", "sessions");
+    const projectDir = join(sessionsRoot, "--proj--");
+    const otherProjectDir = join(sessionsRoot, "--other--");
+    const day = "2026-10-21";
+    const previousDay = "2026-10-20";
+    const sessionId = "00000000-0000-0000-0000-000000000001";
+    writeSession(sessionsRoot, sessionId, [
+      JSON.stringify({
+        type: "message",
+        message: { role: "assistant", content: "needle skipped" },
+      }),
+      userLineWithText("needle first"),
+      userLineWithText("needle second"),
+    ]);
+    writeFileSync(
+      join(projectDir, `${previousDay}T00-00-00-000Z_${sessionId}.jsonl`),
+      `${userLineWithText("needle outside the day")}\n`,
+    );
+    mkdirSync(otherProjectDir);
+    writeFileSync(
+      join(otherProjectDir, `${day}T00-00-00-000Z_${sessionId}.jsonl`),
+      `${userLineWithText("needle outside the project")}\n`,
+    );
+
+    const realRg = Bun.which("rg");
+    assert.ok(realRg, "the search fixture needs ripgrep in PATH");
+    const statsPath = join(root, "rg-stats.txt");
+    const configPath = join(root, "rg-config");
+    writeFileSync(configPath, "--threads=1\n");
+    compileFakeRg(
+      root,
+      `const result = Bun.spawnSync([${JSON.stringify(realRg)}, "--stats", ...process.argv.slice(2)]);
+const stats = result.stdout.toString().match(/^(\\d+) files searched\\r?$/m);
+await Bun.write(${JSON.stringify(statsPath)}, stats?.[1] ?? "missing");
+process.stdout.write(result.stdout);
+process.stderr.write(result.stderr);
+process.exit(result.exitCode);`,
+    );
+
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => name.toUpperCase() !== "PATH"),
+    );
+    env.PATH = [join(root, "dist"), process.env.PATH].join(delimiter);
+    const searchArgs = ["search", "needle", "--project", "--proj--", "--role", "user", "--json"];
+    const singleDay = ["--since", day, "--until", day];
+    const singleDayHits = ["needle first", "needle second"];
+    const bothDaysHits = ["needle first", "needle outside the day", "needle second"];
+    for (const [label, dates, config, expectedScans, expectedTexts] of [
+      ["single day", singleDay, undefined, 1, singleDayHits],
+      ["empty config path", singleDay, "", 1, singleDayHits],
+      ["custom config", singleDay, configPath, 2, singleDayHits],
+      ["only since", ["--since", day], undefined, 2, singleDayHits],
+      ["multiple days", ["--since", previousDay, "--until", day], undefined, 2, bothDaysHits],
+      ["no dates", [], undefined, 2, bothDaysHits],
+    ] as const) {
+      rmSync(statsPath, { force: true });
+      const result = spawnFixtureCli([...searchArgs, ...dates], homeDir, {
+        ...env,
+        RIPGREP_CONFIG_PATH: config,
+      });
+      assert.equal(result.exitCode, 0, `${label}: ${result.stderr.toString()}`);
+      assert.equal(readFileSync(statsPath, "utf8"), String(expectedScans), label);
+      const texts = result.stdout
+        .toString()
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).text);
+      assert.deepEqual(texts.sort(), expectedTexts, label);
+    }
+
+    const limited = spawnFixtureCli([...searchArgs, "--limit", "1", ...singleDay], homeDir, {
+      ...process.env,
+      RIPGREP_CONFIG_PATH: undefined,
+    });
+    assert.equal(limited.exitCode, 0, limited.stderr.toString());
+    assert.equal(JSON.parse(limited.stdout.toString()).text, "needle first");
+  });
+});
+
 function userLineWithText(text: string): string {
   return JSON.stringify({
     type: "message",
