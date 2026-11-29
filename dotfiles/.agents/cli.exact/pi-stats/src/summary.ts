@@ -120,8 +120,11 @@ function isMomentInRange(momentMs: number, options: SummaryOptions): boolean {
 }
 
 export function buildSummary(source: SummarySource, options: SummaryOptions): SummaryData {
+  const localNow = toLocalDateTime(options.nowMs, options.timeZone);
+  const firstDailyDate = localNow.toPlainDate().subtract({ days: options.days - 1 });
+  const dailyCutoffMs = firstDailyDate.toZonedDateTime(options.timeZone).epochMilliseconds;
   const periods = [
-    { label: "today", fromMs: startOfLocalDay(options.nowMs, options.timeZone) },
+    { label: "today", fromMs: localNow.startOfDay().epochMilliseconds },
     { label: "7 days", fromMs: options.nowMs - 7 * DAY_MS },
     { label: "30 days", fromMs: options.nowMs - 30 * DAY_MS },
     { label: "all", fromMs: null },
@@ -131,11 +134,6 @@ export function buildSummary(source: SummarySource, options: SummaryOptions): Su
   const dailyAccs = new Map<string, Totals>();
   const projectAccs = new Map<string, TotalsAccumulator>();
   const sessionAccs = new Map<string, Totals & { modelTokens: Map<string, number> }>();
-  const todayStartMs = startOfLocalDay(options.nowMs, options.timeZone);
-  const dailyCutoffMs = startOfLocalDay(
-    todayStartMs - (options.days - 1) * DAY_MS,
-    options.timeZone,
-  );
   let eventCount = 0;
   let oldestEventMs: number | null = null;
   let newestEventMs: number | null = null;
@@ -211,7 +209,7 @@ export function buildSummary(source: SummarySource, options: SummaryOptions): Su
     .sort((a, b) => b.totals.totalTokens - a.totals.totalTokens || compareStrings(a.key, b.key))
     .slice(0, options.topModels);
 
-  const daily = buildDailyRows(dailyAccs, startedSessionsByDay, options);
+  const daily = buildDailyRows(dailyAccs, startedSessionsByDay, firstDailyDate, options.days);
   const projects = [...projectAccs.entries()]
     .map(([key, acc]) => ({
       key,
@@ -250,13 +248,12 @@ export function buildSummary(source: SummarySource, options: SummaryOptions): Su
 function buildDailyRows(
   dailyAccs: ReadonlyMap<string, Totals>,
   startedSessionsByDay: ReadonlyMap<string, number>,
-  options: SummaryOptions,
+  firstDate: Temporal.PlainDate,
+  days: number,
 ): DailyRow[] {
-  const todayStartMs = startOfLocalDay(options.nowMs, options.timeZone);
   const rows: DailyRow[] = [];
-  for (let offset = options.days - 1; offset >= 0; offset -= 1) {
-    const dayStartMs = todayStartMs - offset * DAY_MS;
-    const dateKey = localDateKey(dayStartMs, options.timeZone);
+  for (let offset = 0; offset < days; offset += 1) {
+    const dateKey = firstDate.add({ days: offset }).toString();
     const acc = dailyAccs.get(dateKey);
     rows.push({
       dateKey,
@@ -463,10 +460,11 @@ export function localDateTimeLabel(epochMs: number, timeZone: string): string {
 }
 
 export function startOfLocalDay(epochMs: number, timeZone: string): number {
-  const offset = tzOffsetMs(epochMs, timeZone);
-  const localMs = epochMs + offset;
-  const dayStartLocal = localMs - (((localMs % DAY_MS) + DAY_MS) % DAY_MS);
-  return dayStartLocal - offset;
+  return toLocalDateTime(epochMs, timeZone).startOfDay().epochMilliseconds;
+}
+
+function toLocalDateTime(epochMs: number, timeZone: string): Temporal.ZonedDateTime {
+  return Temporal.Instant.fromEpochMilliseconds(epochMs).toZonedDateTimeISO(timeZone);
 }
 
 function zeroTotals(): Totals {
@@ -532,17 +530,4 @@ function dateTimeParts(epochMs: number, timeZone: string): DateTimeParts {
     hour: byType.get("hour") ?? "00",
     minute: byType.get("minute") ?? "00",
   };
-}
-
-export function tzOffsetMs(epochMs: number, timeZone: string): number {
-  const parts = dateTimeParts(epochMs, timeZone);
-  const asUtc = Date.UTC(
-    Number(parts.year),
-    Number(parts.month) - 1,
-    Number(parts.day),
-    Number(parts.hour),
-    Number(parts.minute),
-  );
-  const alignedEpoch = Math.floor(epochMs / 60_000) * 60_000;
-  return asUtc - alignedEpoch;
 }

@@ -74,16 +74,17 @@ describe("buildSummary", () => {
     assert.equal(all?.totals.cost, closeTo(0.035));
   });
 
-  it("keeps millisecond-inclusive rolling cutoffs", () => {
+  it("keeps millisecond-inclusive 24-hour rolling cutoffs across a clock change", () => {
     const sessionPath = "/s/--p1--/a.jsonl";
+    const nowMs = Date.parse("2026-03-08T08:00:00Z");
     const dayMs = 86_400_000;
     const events = [30 * dayMs + 1, 30 * dayMs, 7 * dayMs + 1, 7 * dayMs].map((ageMs) =>
-      makeEvent(sessionPath, NOW_MS - ageMs, 1, 0, 1),
+      makeEvent(sessionPath, nowMs - ageMs, 1, 0, 1),
     );
 
     const { overview } = buildSummary(
       fakeSource(events, []),
-      makeOptions({ timeZone: "Asia/Kathmandu" }),
+      makeOptions({ nowMs, timeZone: "America/New_York" }),
     );
     assert.deepEqual(
       overview.map(({ totals }) => totals.requests),
@@ -139,6 +140,31 @@ describe("buildSummary", () => {
     assert.equal(data.daily[1]?.totals.input, 100);
     assert.equal(data.daily[2]?.totals.input, 200);
     assert.equal(data.daily[2]?.sessions, 1);
+  });
+
+  it.each([
+    ["2026-03-09T08:00:00Z", "2026-03-08T05:00:00Z", "2026-03-08", "2026-03-09"],
+    ["2026-11-02T08:00:00Z", "2026-11-01T04:00:00Z", "2026-11-01", "2026-11-02"],
+  ])("lists the last two local dates at %s", (now, firstMidnight, firstDate, today) => {
+    const firstMidnightMs = Date.parse(firstMidnight);
+    const before = makeSession("/s/before.jsonl", firstMidnightMs - 1);
+    const at = makeSession("/s/at.jsonl", firstMidnightMs);
+    const events = [
+      makeEvent(before.path, firstMidnightMs - 1, 1, 0, 1),
+      makeEvent(at.path, firstMidnightMs, 1, 0, 1),
+    ];
+
+    const { daily } = buildSummary(
+      fakeSource(events, [before, at]),
+      makeOptions({ nowMs: Date.parse(now), timeZone: "America/New_York", days: 2 }),
+    );
+    assert.deepEqual(
+      daily.map(({ dateKey, sessions, totals }) => [dateKey, sessions, totals.requests]),
+      [
+        [firstDate, 1, 1],
+        [today, 0, 0],
+      ],
+    );
   });
 
   it("aggregates per project by usage sessions", () => {
@@ -221,6 +247,7 @@ function fakeSource(events: UsageEventRecord[], sessions: SessionRecord[]): Summ
 }
 
 interface OptionsOverrides {
+  nowMs?: number;
   timeZone?: string;
   since?: string;
   until?: string;
@@ -232,7 +259,7 @@ interface OptionsOverrides {
 
 function makeOptions(overrides: OptionsOverrides = {}) {
   return {
-    nowMs: NOW_MS,
+    nowMs: overrides.nowMs ?? NOW_MS,
     timeZone: overrides.timeZone ?? "UTC",
     fromMs: parseLocalMidnight(overrides.since, overrides.timeZone ?? "UTC"),
     untilMs: parseLocalMidnight(overrides.until, overrides.timeZone ?? "UTC"),

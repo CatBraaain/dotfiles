@@ -463,6 +463,59 @@ it("prints separate mainagent and subagent start counts from the stats cache", (
   });
 });
 
+it.each([
+  ["2026-03-08T08:00:00Z", "2026-03-08T05:00:00Z", "2026-03-07", "2026-03-08"],
+  ["2026-11-01T08:00:00Z", "2026-11-01T04:00:00Z", "2026-10-31", "2026-11-01"],
+])("reports the correct local daily and today totals at %s", (now, midnight, yesterday, today) => {
+  withStatsHome(({ home, sessionsRoot, dbPath }) => {
+    const clockPreload = join(home, "clock.ts");
+    writeFileSync(clockPreload, `Date.now = () => ${Date.parse(now)};\n`);
+    const project = join(sessionsRoot, "project");
+    mkdirSync(project);
+    const midnightMs = Date.parse(midnight);
+    for (const [offsetMs, input] of [
+      [-1, 1],
+      [0, 10],
+      [1, 100],
+    ] as const) {
+      const timestamp = new Date(midnightMs + offsetMs).toISOString();
+      const entries = [
+        { type: "session", version: 3, id: `${offsetMs}`, timestamp },
+        {
+          type: "message",
+          id: "reply",
+          parentId: null,
+          timestamp,
+          message: {
+            role: "assistant",
+            provider: "provider",
+            model: "model",
+            usage: { input, totalTokens: input },
+          },
+        },
+      ];
+      writeFileSync(
+        join(project, `${offsetMs}.jsonl`),
+        entries.map((entry) => JSON.stringify(entry)).join("\n"),
+      );
+    }
+
+    const args = ["stats", "--days", "2", "--db", dbPath];
+    const result = spawnCli(home, args, "America/New_York", clockPreload);
+    assert.equal(result.exitCode, 0, result.stderr.toString());
+    const stdout = result.stdout.toString();
+    assert.match(stdout, /^today +2 +0 +2 +110 +/m);
+    const dailyRows = [...stdout.matchAll(/^(\d{4}-\d{2}-\d{2}) +(\d+) +(\d+) +(\d+) +/gm)];
+    assert.deepEqual(
+      dailyRows.map((row) => row.slice(1)),
+      [
+        [yesterday, "1", "1", "1"],
+        [today, "2", "2", "110"],
+      ],
+    );
+  });
+});
+
 it("removes and reports stale cache rows when the last session file is deleted", () => {
   withStatsHome(({ sessionsRoot, dbPath, runStats }) => {
     const projectDir = join(sessionsRoot, "--project--");
@@ -616,8 +669,9 @@ function writePublicFile(path: string, contents: string): void {
   chmodSync(path, 0o644);
 }
 
-function spawnCli(home: string, args: string[], timeZone = "America/New_York") {
-  return Bun.spawnSync([process.execPath, join(import.meta.dir, "main.ts"), ...args], {
+function spawnCli(home: string, args: string[], timeZone = "America/New_York", preload?: string) {
+  const bunArgs = preload === undefined ? [] : ["--preload", preload];
+  return Bun.spawnSync([process.execPath, ...bunArgs, join(import.meta.dir, "main.ts"), ...args], {
     env: {
       ...process.env,
       HOME: home,
