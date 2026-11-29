@@ -160,12 +160,12 @@ describe("send-delay", () => {
     await pending;
   });
 
-  it("animates the same spinner as Working and leaves a space before the label", async () => {
+  it("animates the spinner with a space before the label and a blank row below", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
-    assert.equal(harness.render(40)?.at(-1), " ⠋ Sending in 2.5s · Esc to cancel");
+    assert.deepEqual(harness.render(40)?.slice(-3), ["", " ⠋ Sending in 2.5s · Esc to cancel", ""]);
     jest.advanceTimersByTime(80);
-    assert.equal(harness.render(40)?.at(-1), " ⠙ Sending in 2.5s · Esc to cancel");
+    assert.deepEqual(harness.render(40)?.slice(-3), ["", " ⠙ Sending in 2.5s · Esc to cancel", ""]);
     harness.press(ESC);
     await pending;
   });
@@ -183,6 +183,7 @@ describe("send-delay", () => {
       "",
       "",
       "2.5s Esc",
+      "",
     ]);
     assert.deepEqual(harness.render(18), [
       "",
@@ -191,6 +192,7 @@ describe("send-delay", () => {
       "",
       "",
       " ⠋ 2.5s Esc",
+      "",
     ]);
     harness.press(ESC);
     await pending;
@@ -201,7 +203,7 @@ describe("send-delay", () => {
     const pending = harness.start("日本語");
     const blankRow = USER_MESSAGE_BG + " ".repeat(8) + RESET_BG;
     const textRow = USER_MESSAGE_BG + " 日本語 " + RESET_BG;
-    assert.deepEqual(harness.renderStyled(8), [blankRow, textRow, blankRow, "", "2.5s Esc"]);
+    assert.deepEqual(harness.renderStyled(8), [blankRow, textRow, blankRow, "", "2.5s Esc", ""]);
     harness.press(ESC);
     await pending;
   });
@@ -218,7 +220,7 @@ describe("send-delay", () => {
   it("shows an omission marker when a wide character cannot fit between the margins", async () => {
     const harness = createHarness();
     const pending = harness.start("日");
-    assert.equal(harness.renderStyled(3)?.at(-4), USER_MESSAGE_BG + " … " + RESET_BG);
+    assert.equal(harness.renderStyled(3)?.at(-5), USER_MESSAGE_BG + " … " + RESET_BG);
     harness.press(ESC);
     await pending;
   });
@@ -239,6 +241,7 @@ describe("send-delay", () => {
       "",
       "",
       "2.5s Esc",
+      "",
     ]);
     assert.equal(harness.renderStyled(10)?.[4], USER_MESSAGE_BG + " …" + " ".repeat(8) + RESET_BG);
     harness.press(ESC);
@@ -248,9 +251,9 @@ describe("send-delay", () => {
   it("prioritizes the remaining time and key in narrow previews", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
-    assert.equal(harness.render(8)?.at(-1), "2.5s Esc");
-    assert.equal(harness.render(7)?.at(-1), "2.5s");
-    assert.equal(harness.render(1)?.at(-1), "…");
+    assert.deepEqual(harness.render(8)?.slice(-2), ["2.5s Esc", ""]);
+    assert.deepEqual(harness.render(7)?.slice(-2), ["2.5s", ""]);
+    assert.deepEqual(harness.render(1)?.slice(-2), ["…", ""]);
     harness.press(ESC);
     await pending;
   });
@@ -262,7 +265,7 @@ describe("send-delay", () => {
 
     for (const [step, seconds] of secondsByStep.entries()) {
       const status = `Sending in ${seconds}s · Esc to cancel`;
-      const displayedStatus = () => harness.render(40)?.at(-1)?.slice(3);
+      const displayedStatus = () => harness.render(40)?.at(-2)?.slice(3);
       assert.equal(displayedStatus(), status, `start of step ${step}`);
 
       jest.advanceTimersByTime(499);
@@ -393,7 +396,7 @@ describe("send-delay", () => {
   it("does not render terminal control sequences in a pasted prompt", async () => {
     const harness = createHarness();
     const pending = harness.start("\x1b[31mred\x1b[0m\r\nbe\x07ll");
-    assert.deepEqual(harness.render(10), ["", " red", " be�ll", "", "", "2.5s Esc"]);
+    assert.deepEqual(harness.render(10), ["", " red", " be�ll", "", "", "2.5s Esc", ""]);
     harness.press(ESC);
     await pending;
   });

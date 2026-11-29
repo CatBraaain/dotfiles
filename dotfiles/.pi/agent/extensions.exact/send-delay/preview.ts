@@ -148,7 +148,7 @@ function createPendingPreview(
       const remainingSeconds = ((remainingSteps * COUNTDOWN_STEP_MS) / 1000).toFixed(1);
       const label = formatCountdown(remainingSeconds, width);
       const status = renderStatus(label, width);
-      return [padding, ...bodyLines, padding, ...status];
+      return [padding, ...bodyLines, padding, ...status, ""];
     },
     invalidate() {
       body.invalidate();
