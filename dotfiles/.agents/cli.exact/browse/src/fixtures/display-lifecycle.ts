@@ -73,9 +73,10 @@ mock.module("node:fs", () => ({
 }));
 mock.module("node:child_process", () => ({
   ...childProcess,
-  spawn: (command: string, args: string[], options: unknown) => {
+  spawn: (command: string, args: string[], options: childProcess.SpawnOptions) => {
     const name = basename(command);
-    events.push(["spawn", name, args, options]);
+    const { env = process.env, ...spawnOptions } = options;
+    events.push(["spawn", name, args, { ...spawnOptions, waylandDisplay: env.WAYLAND_DISPLAY }]);
     return {
       exitCode: scenario === "handoff-exited" ? 1 : null,
       signalCode: null,

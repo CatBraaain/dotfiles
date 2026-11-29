@@ -147,8 +147,15 @@ function sendVncRequest(request: string): void {
   runX11vnc([...sync, "-R", request]);
 }
 
+function x11vncEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.WAYLAND_DISPLAY;
+  return env;
+}
+
 function runX11vnc(args: string[]): string {
   const result = spawnSync("x11vnc", ["-display", `:${DISPLAY_NUMBER}`, ...args], {
+    env: x11vncEnv(),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     ...(process.platform === "linux" ? { timeout: VNC_REQUEST_TIMEOUT_MS } : {}),
@@ -162,7 +169,7 @@ function runX11vnc(args: string[]): string {
 async function startVncForHandoff(): Promise<string> {
   const executable = Bun.which("x11vnc", { PATH: process.env.PATH });
   if (!executable) throw new Error("x11vnc not on PATH");
-  const child = spawnDetachedLog(executable, x11vncArgs(), join(stateDir(), "x11vnc.log"));
+  const child = spawnX11vnc(executable);
   let launchError: Error | undefined;
   let controlError: unknown;
   child.once("error", (error) => {
@@ -187,11 +194,20 @@ async function startVncForHandoff(): Promise<string> {
   throw new Error("x11vnc did not start listening; see x11vnc.log");
 }
 
-function spawnDetachedLog(command: string, args: readonly string[], logPath: string): ChildProcess {
+function spawnX11vnc(executable: string): ChildProcess {
+  return spawnDetachedLog(executable, x11vncArgs(), join(stateDir(), "x11vnc.log"), x11vncEnv());
+}
+
+function spawnDetachedLog(
+  command: string,
+  args: readonly string[],
+  logPath: string,
+  env?: NodeJS.ProcessEnv,
+): ChildProcess {
   mkdirSync(dirname(logPath), { recursive: true });
   const logFd = openSync(logPath, "a");
   try {
-    const child = spawn(command, args, { detached: true, stdio: ["ignore", logFd, logFd] });
+    const child = spawn(command, args, { env, detached: true, stdio: ["ignore", logFd, logFd] });
     child.unref();
     return child;
   } finally {
@@ -263,5 +279,5 @@ export async function ensureX11vnc(): Promise<void> {
   }
   if (await portIsOpen(VNC_PORT)) return; // already serving; another instance would just die on the port
   console.log("[camoufox-server] starting x11vnc (connection denied until -R nodeny)");
-  spawnDetachedLog("x11vnc", x11vncArgs(), join(stateDir(), "x11vnc.log"));
+  spawnX11vnc("x11vnc");
 }

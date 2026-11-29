@@ -36,6 +36,10 @@ function createFakeX11vnc(root: string): void {
   writeFileSync(
     executable,
     `#!/bin/sh
+if [ "\${WAYLAND_DISPLAY+x}" = x ]; then
+  printf '%s\\n' 'Wayland display server detected.' >&2
+  exit 1
+fi
 request="$*"
 printf '%s\\n' "$request" >> "$X11VNC_LOG"
 if [ "$request" = "$X11VNC_FAIL_REQUEST" ]; then
@@ -325,6 +329,7 @@ describe("browse display", () => {
     try {
       createFakeX11vnc(root);
       const result = runBrowse(["display", "show"], root, logPath, {
+        WAYLAND_DISPLAY: "wayland-0",
         X11VNC_STATE: statePath,
         XDG_CACHE_HOME: root,
         XDG_RUNTIME_DIR: root,
@@ -349,6 +354,7 @@ describe("browse display", () => {
     try {
       createFakeX11vnc(root);
       const result = runBrowse(["display", "hide"], root, logPath, {
+        WAYLAND_DISPLAY: "wayland-0",
         X11VNC_STATE: statePath,
         XDG_CACHE_HOME: root,
         XDG_RUNTIME_DIR: root,
@@ -382,8 +388,7 @@ describe("browse display", () => {
           X11VNC_STATE: statePath,
         });
         assert.equal(result.status, 1);
-        assert.notEqual(result.stderr.trim(), "");
-        assert.equal(result.stderr.trim().split("\n").length, 1);
+        assert.equal(result.stderr, `display ${action} failed: first error second error\n`);
       }
     } finally {
       rmSync(root, { recursive: true, force: true });

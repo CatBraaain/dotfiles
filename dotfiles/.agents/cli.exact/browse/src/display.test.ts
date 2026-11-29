@@ -5,13 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveHeadless } from "./display";
 
-function runDisplay(scenario: string) {
+function runDisplay(scenario: string, env: NodeJS.ProcessEnv = {}) {
   const root = mkdtempSync(join(tmpdir(), "browse-display-contract-"));
   try {
     const child = Bun.spawnSync(
       [process.execPath, join(import.meta.dir, "fixtures/display-lifecycle.ts"), scenario],
       {
-        env: { ...process.env, XDG_CACHE_HOME: root },
+        env: { ...process.env, ...env, XDG_CACHE_HOME: root },
         timeout: 5000,
       },
     );
@@ -45,13 +45,15 @@ describe("server display mode", () => {
 
 describe("headed helper processes", () => {
   it("starts both detached helpers in order when VNC is requested at startup", () => {
-    const report = runDisplay("start");
+    const report = runDisplay("start", { WAYLAND_DISPLAY: "wayland-0" });
     assert.equal(report.error, undefined);
     const launches = report.events.filter(([name]) => name === "spawn");
     assert.deepEqual(
       launches.map((event) => event[1]),
       ["Xvfb", "x11vnc"],
     );
+    assert.equal(launches[0]?.[3].waylandDisplay, "wayland-0");
+    assert.equal(launches[1]?.[3].waylandDisplay, undefined);
     assert.deepEqual(launches[0]?.[2], [":99", "-screen", "0", "1920x1080x24"]);
     assert.deepEqual(launches[1]?.[2], [
       "-display",
@@ -118,7 +120,7 @@ describe("headed helper processes", () => {
 
 describe.skipIf(process.platform !== "linux")("Linux VNC handoff", () => {
   it("waits for a denied-by-default localhost server before opening VNC", () => {
-    const report = runDisplay("handoff-start");
+    const report = runDisplay("handoff-start", { WAYLAND_DISPLAY: "wayland-0" });
     assert.equal(report.error, undefined);
     const events = report.events.filter(([, command]) => command !== "pgrep");
     assert.deepEqual(
@@ -138,6 +140,7 @@ describe.skipIf(process.platform !== "linux")("Linux VNC handoff", () => {
       "-deny_all",
     ]);
     assert.equal(options.detached, true);
+    assert.equal(options.waylandDisplay, undefined);
     assert.deepEqual(events.at(-1), [
       "request",
       "x11vnc",
