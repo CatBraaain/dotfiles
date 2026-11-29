@@ -128,7 +128,7 @@ type WindowsReloadPublication = Omit<ReloadPublication, "deadlineMs"> & {
 
 type WindowsReloadProgress = Pick<ReloadProgress, "reloaded" | "failed" | "waiting"> & {
   inFlight: Map<string, WindowsReloadPublication>;
-  confirmed: Set<string>;
+  targetIds: ReadonlySet<string>;
   waitingForInputDrain: Set<string>;
   snapshotConflicts: Set<string>;
 };
@@ -309,33 +309,38 @@ export function planWindowsReload(
     reloaded: ReadonlySet<string>;
     failed: ReadonlySet<string>;
     inFlight: ReadonlyMap<string, unknown>;
-    confirmed: ReadonlySet<string>;
+    targetIds?: ReadonlySet<string>;
     initialPanes: readonly InitialPane[];
   },
   onlyId?: string,
 ): WindowsReloadPlan {
-  const inScope = (id: string) => onlyId === undefined || id === onlyId;
   const handled = new Set(
     [...progress.reloaded, ...progress.failed, ...progress.inFlight.keys()].map((id) =>
       id.toLowerCase(),
     ),
   );
-  const isPending = (id: string) => !handled.has(id.toLowerCase());
+  function isPending(id: string): boolean {
+    return (onlyId === undefined || id === onlyId) && !handled.has(id.toLowerCase());
+  }
+  function isTarget(id: string): boolean {
+    return progress.targetIds === undefined || progress.targetIds.has(id);
+  }
   const published = audit.entries.filter(
     (entry): entry is PublishedEntry => entry.pi !== undefined,
   );
-  const live = published.filter(({ pi }) => inScope(pi!.id) && isPending(pi!.id));
-  const starting = audit.entries.filter((entry) => {
+  const live = published.filter(({ pi }) => isPending(pi.id) && isTarget(pi.id));
+  const startupEntries = audit.entries.flatMap((entry) => {
     const id = startingConversationId(entry);
-    return id !== undefined && inScope(id) && isPending(id);
+    return id !== undefined && isPending(id) ? [{ id, entry }] : [];
   });
+  const startingTargets = startupEntries.filter(({ id }) => isTarget(id));
   const replaced: string[] = [];
   const confirmed = new Set([
-    ...live.map(({ pi }) => pi!.id),
-    ...starting.map((entry) => startingConversationId(entry)!),
+    ...live.map(({ pi }) => pi.id),
+    ...startingTargets.map(({ id }) => id),
   ]);
-  const vanished = [...progress.confirmed].filter(
-    (id) => inScope(id) && isPending(id) && !confirmed.has(id),
+  const vanished = [...(progress.targetIds ?? [])].filter(
+    (id) => isPending(id) && !confirmed.has(id),
   );
   const rejected = new Map<string, string>();
   const candidates: WindowsLifecycleEntry[] = [];
@@ -346,9 +351,7 @@ export function planWindowsReload(
     const sameId = published.filter(({ pi }) => pi.id.toLowerCase() === key);
     const owners = audit.ownership.filter(({ session }) => session.id.toLowerCase() === key);
     const hasOtherOwner = owners.some(({ peer }) => peer.identity !== entry.peer.identity);
-    const hasOtherStartup = starting.some(
-      (candidate) => startingConversationId(candidate)?.toLowerCase() === key,
-    );
+    const hasOtherStartup = startupEntries.some(({ id }) => id.toLowerCase() === key);
     const directories = new Set([
       ...sameId.map(({ pi }) => pi.cwd),
       ...owners.map(({ session }) => session.cwd),
@@ -398,7 +401,7 @@ export function planWindowsReload(
     running: live,
     candidates,
     rejected: [...rejected].map(([id, reason]) => ({ id, reason })),
-    starting,
+    starting: startingTargets.map(({ entry }) => entry),
     replaced,
     vanished,
     confirmed: [...confirmed],
@@ -427,7 +430,6 @@ export async function reloadWindowsPanes(config: Config, onlyId?: string): Promi
       reloaded: new Set(),
       failed: new Set(),
       inFlight: new Map(),
-      confirmed: new Set(),
       initialPanes: [],
     });
     const startingIds = new Set(plan.starting.map((entry) => startingConversationId(entry)));
@@ -459,7 +461,7 @@ export async function reloadWindowsPanes(config: Config, onlyId?: string): Promi
       initialPanes: audit.entries.flatMap(({ pi, peer }) =>
         pi ? [{ ...pi, peerIdentity: peer.identity }] : [],
       ),
-      confirmed: new Set(plan.confirmed),
+      targetIds: new Set(plan.confirmed),
     };
   });
   if (typeof initial === "number") return initial;
@@ -469,7 +471,7 @@ export async function reloadWindowsPanes(config: Config, onlyId?: string): Promi
     failed: new Set(),
     inFlight: new Map(),
     waiting: new ReloadWaiting(config, initial.original),
-    confirmed: initial.confirmed,
+    targetIds: initial.targetIds,
     waitingForInputDrain: new Set(),
     snapshotConflicts: new Set(),
   };
@@ -509,7 +511,6 @@ async function startNextWindowsReload(
     throw new Error("Dedicated psmux generation changed during reload");
 
   const plan = planWindowsReload(audit, { ...progress, initialPanes }, onlyId);
-  for (const id of plan.confirmed) progress.confirmed.add(id);
   for (const { id, reason } of plan.rejected) reportReloadFailure(progress, id, reason);
   for (const id of plan.vanished)
     reportReloadFailure(progress, id, "The managed pi is no longer running");

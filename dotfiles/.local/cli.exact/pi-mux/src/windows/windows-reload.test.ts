@@ -261,13 +261,13 @@ function entryOf(audit: WindowsLifecycleAudit, name: string) {
   return entry;
 }
 
-function progress(confirmed: string[] = [], initialPanes: ReturnType<typeof initialPane>[] = []) {
+function progress(targetIds?: string[], initialPanes: ReturnType<typeof initialPane>[] = []) {
   return {
     initialPanes,
     reloaded: new Set<string>(),
     failed: new Set<string>(),
     inFlight: new Map<string, never>(),
-    confirmed: new Set(confirmed),
+    targetIds: targetIds === undefined ? undefined : new Set(targetIds),
   };
 }
 
@@ -520,7 +520,7 @@ describe("Windows reload identification", () => {
     test.add("alpha", 11, [managed]);
     const plan = planWindowsReload(await test.audit(), progress([dispatched.metadata!.id]));
     assert.deepEqual(plan.vanished, [dispatched.metadata!.id]);
-    assert.deepEqual(plan.confirmed, [managed.managedId]);
+    assert.deepEqual(plan.confirmed, []);
   });
 
   it("treats a confirmed target whose pane process was replaced by a peer as reloaded, not vanished", async () => {
@@ -542,19 +542,30 @@ describe("Windows reload identification", () => {
     assert.deepEqual(plan.candidates, []);
   });
 
-  it("keeps a pi that started after the reload began in another session as a new candidate", async () => {
+  it("keeps an initial starting target but excludes conversations first seen after reload began", async () => {
+    const test = fixture();
+    const starting = { ...managed, metadata: undefined, state: undefined };
+    test.add("alpha", 11, [starting]);
+    const initial = planWindowsReload(await test.audit(), progress());
+    assert.deepEqual(initial.confirmed, [managed.managedId]);
+
+    test.add("alpha", 11, [managed]);
+    test.add("beta", 12, [dispatched]);
+    test.add("gamma", 13, [{ ...temporary, metadata: undefined, state: undefined }]);
+    const audit = await test.audit();
+    const plan = planWindowsReload(audit, progress(initial.confirmed));
+    assert.deepEqual(plan.running, [entryOf(audit, "alpha")]);
+    assert.deepEqual(plan.candidates, [entryOf(audit, "alpha")]);
+    assert.deepEqual(plan.starting, []);
+    assert.deepEqual(plan.vanished, []);
+  });
+
+  it("does not add a target when the initial reload scope was empty", async () => {
     const test = fixture();
     test.add("alpha", 11, [managed]);
-    const plan = planWindowsReload(await test.audit(), progress([], [initialPane(57, "$9")]));
-    assert.deepEqual(plan.replaced, []);
-    assert.deepEqual(
-      plan.running.map(({ pi }) => pi?.panePid),
-      [57],
-    );
-    assert.deepEqual(
-      plan.candidates.map(({ pi }) => pi?.id),
-      [managed.managedId],
-    );
+    const plan = planWindowsReload(await test.audit(), progress([]));
+    assert.deepEqual(plan.running, []);
+    assert.deepEqual(plan.candidates, []);
   });
 });
 
@@ -1010,7 +1021,10 @@ it("rejects a conflicting cwd before recognizing any replaced target", async () 
   test.add("alpha", 11, [{ ...managed, panePid: 58, launch: { id, pid: 58 } }]);
   test.add("beta", 12, [{ ...managed, cwd: "/tmp/elsewhere" }]);
   test.add("gamma", 13, [temporary]);
-  const plan = planWindowsReload(await test.audit(), progress([id], [initialPane(57)]));
+  const plan = planWindowsReload(
+    await test.audit(),
+    progress([id, temporary.managedId!], [initialPane(57)]),
+  );
   assert.deepEqual(plan.replaced, []);
   assert.deepEqual(plan.rejected, [
     { id, reason: `Conflicting working directories for conversation ${id}` },
@@ -1026,7 +1040,7 @@ it("does not mistake the same numeric pane in another peer for a completed repla
   test.add("alpha", 11, [managed]);
   const plan = planWindowsReload(
     await test.audit(),
-    progress([], [initialPane(58, "$1", "12:1200")]),
+    progress([managed.managedId!], [initialPane(58, "$1", "12:1200")]),
   );
   assert.deepEqual(plan.replaced, []);
   assert.equal(plan.candidates.length, 1);

@@ -6436,7 +6436,61 @@ spyOn(fs, "unlinkSync").mockImplementation((path) => {
     }
   }, 20000);
 
-  it("includes dynamically added empty rows and keeps overlapping reloads independent on interruption", async () => {
+  it("does not mark or replace a session created after reload all begins waiting", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startReload> | undefined;
+    try {
+      const id = addManagedSession(fixture, "target", "running");
+      const newMetadata = join(fixture.directory, "allow-new-metadata");
+      const newPhase = join(fixture.directory, "allow-new-phase");
+      prepareManagedPi(fixture, { metadata: newMetadata, state: newPhase });
+      writeFileSync(newMetadata, "");
+      child = startReload(fixture);
+      await waitUntil(() => waitingReloadIds(fixture).includes(id));
+
+      const created = fixture.run(["new", "--detached"]);
+      assert.equal(created.status, 0, created.stderr);
+      const newId = /^Pi session (\S+)\n/.exec(created.stdout)?.[1];
+      assert.ok(newId && newId !== id);
+      const targetPane = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_id}"]);
+      const newPane = fixture
+        .tmux(["list-panes", "-a", "-F", "#{pane_id}"])
+        .split("\n")
+        .find((pane) => pane !== targetPane);
+      assert.ok(newPane);
+      const newPanePidQuery = ["display-message", "-p", "-t", newPane, "#{pane_pid}"];
+      const originalNewPid = fixture.tmux(newPanePidQuery);
+      const empty = activeList(fixture)
+        .flatMap(({ empty }) => empty)
+        .find((row) => row.id === newId);
+      assert.ok(empty);
+      renameSync(conversationFile(fixture.agentDir, fixture.cwd, newId), empty.file);
+
+      const reloadMetadata = join(fixture.directory, "allow-reload-metadata");
+      prepareManagedPi(fixture, { metadata: reloadMetadata, state: reloadMetadata, id });
+      restartState(fixture, newPane, newId, "waiting-user");
+      restartState(fixture, "target", id, "waiting-user");
+      await waitUntil(() => reloadingIds(fixture).includes(id));
+      const saved = activeList(fixture)
+        .flatMap(({ sessions }) => sessions)
+        .find((row) => row.id === newId);
+      assert.ok(saved);
+      assert.equal(saved.reloadStatus, undefined);
+
+      writeFileSync(newPhase, "");
+      writeFileSync(reloadMetadata, "");
+      const result = await finishReload(child);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, `reloaded ${id}\n`);
+      assert.equal(fixture.tmux(newPanePidQuery), originalNewPid);
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("keeps overlapping reloads independent on interruption", async () => {
     const fixture = new SessionFixture();
     let selected: ReturnType<typeof startReload> | undefined;
     let all: ReturnType<typeof startReload> | undefined;
@@ -6447,21 +6501,13 @@ spyOn(fs, "unlinkSync").mockImplementation((path) => {
       await waitUntil(() => waitingReloadIds(fixture).includes(id));
 
       all = startReload(fixture);
-      const emptyId = randomUUID();
-      const emptyFile = join(fixture.directory, "unsaved.jsonl");
-      fixture.unmanagedPiSession("dynamic", {
-        id: emptyId,
-        file: emptyFile,
-        reloadReadiness: "pending",
-      });
-      await waitUntil(() => waitingReloadIds(fixture).includes(emptyId));
-      assert.deepEqual(activeList(fixture)[0]?.empty, [
-        { id: emptyId, file: emptyFile, reloadStatus: "waiting-reload" },
-      ]);
+      await waitUntil(
+        () => reloadRecordTargets(fixture).filter((target) => target.id === id).length === 2,
+      );
 
       selected.kill("SIGINT");
       await selected.exited;
-      assert.deepEqual(waitingReloadIds(fixture), [id, emptyId].sort());
+      assert.deepEqual(waitingReloadIds(fixture), [id]);
       all.kill("SIGKILL");
       await all.exited;
       const directory = reloadWaitingDirectory(fixture);

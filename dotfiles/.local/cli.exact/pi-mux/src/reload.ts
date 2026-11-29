@@ -63,7 +63,7 @@ import { reloadWindowsPanes } from "./windows/windows-reload";
 
 type ReloadTarget = { pane: Pane; temporary: boolean };
 
-type ReloadState = ReloadProgress & { confirmed: Set<string> };
+type ReloadState = ReloadProgress & { targetIds: ReadonlySet<string> };
 
 type ReloadInventory = {
   panes: Pane[];
@@ -99,20 +99,24 @@ export async function reloadPanes(config: Config, onlyId?: string): Promise<numb
     failed: new Set(),
     inFlight: new Map(),
     waiting: new ReloadWaiting(config, original),
-    confirmed: new Set([...initial.panes.map(({ id }) => id), ...initial.starting.keys()]),
+    targetIds: new Set(
+      onlyId === undefined
+        ? [...initial.panes.map(({ id }) => id), ...initial.starting.keys()]
+        : [onlyId],
+    ),
   };
   let schedulingFailure: { cause: unknown } | undefined;
   try {
     while (true) {
       const step = schedulingFailure
         ? "done"
-        : await withLock(config, () =>
-            startNextReload(config, original, initial, progress, onlyId),
-          ).catch((cause: unknown) => {
-            schedulingFailure = { cause };
-            publishWaitingTargets(progress);
-            return "done" as const;
-          });
+        : await withLock(config, () => startNextReload(config, original, initial, progress)).catch(
+            (cause: unknown) => {
+              schedulingFailure = { cause };
+              publishWaitingTargets(progress);
+              return "done" as const;
+            },
+          );
       await confirmReloadPublications(config, original, progress);
       if (step === "done" && progress.inFlight.size === 0) {
         if (schedulingFailure) throw schedulingFailure.cause;
@@ -131,10 +135,9 @@ async function startNextReload(
   original: ServerLifetime,
   initial: ReloadInventory,
   progress: ReloadState,
-  onlyId?: string,
 ): Promise<"started" | "wait" | "done"> {
   await verifyServerLifetime(config, original, "reload");
-  const scan = await scanReloadTargets(config, initial, progress, onlyId);
+  const scan = await scanReloadTargets(config, initial, progress);
   publishWaitingTargets(progress, scan?.queued);
   if (!scan) return "done";
   for (const target of scan.ready) {
@@ -171,16 +174,15 @@ async function scanReloadTargets(
   config: TmuxConfig,
   initial: ReloadInventory,
   progress: ReloadState,
-  onlyId?: string,
 ): Promise<{ ready: ReloadTarget[]; queued: ReloadWaitingIdentity[] } | undefined> {
-  const { reloaded, failed, inFlight, confirmed } = progress;
-  const isPending = (id: string) =>
-    (!onlyId || id === onlyId) && !reloaded.has(id) && !failed.has(id) && !inFlight.has(id);
+  const { reloaded, failed, inFlight, targetIds } = progress;
+  function isPending(id: string): boolean {
+    return targetIds.has(id) && !reloaded.has(id) && !failed.has(id) && !inFlight.has(id);
+  }
   const { panes, starting, replaced } = await readReloadInventory(config);
-  for (const { id } of panes) confirmed.add(id);
-  for (const id of starting.keys()) confirmed.add(id);
   const remaining: Pane[] = [];
-  for (const id of [...confirmed].filter(isPending)) {
+  for (const id of targetIds) {
+    if (!isPending(id)) continue;
     const observed = panes.filter((pane) => pane.id === id);
     const booting = starting.get(id)?.length ?? 0;
     const initialMatches = initial.panes.filter((pane) => pane.id === id);
