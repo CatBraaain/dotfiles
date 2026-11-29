@@ -113,6 +113,13 @@ export default function (pi) {
     if (args === "blocked") while (!existsSync(${JSON.stringify(join(root, "command-released"))})) await new Promise((resolve) => setTimeout(resolve, 25));
   }});
   pi.on("session_start", (_event, ctx) => {
+    const notify = ctx.ui.notify.bind(ctx.ui);
+    ctx.ui.notify = (message, level) => {
+      notify(message, level);
+      if (level === "error") {
+        appendFileSync(${JSON.stringify(join(root, "ui-errors.log"))}, message + "\\n");
+      }
+    };
     ctx.ui.onTerminalInput((data) => {
       if (data !== "\\x1d") return;
       appendFileSync(${JSON.stringify(join(root, "editor.jsonl"))}, JSON.stringify({ text: ctx.ui.getEditorText() }) + "\\n");
@@ -3979,8 +3986,9 @@ case "$*" in`,
           assert.match(failed.err, /pi exited before startup/);
           if (failure !== "factory") {
             assert.equal(existsSync(attempted), true);
+            const uiErrors = join(f.root, "ui-errors.log");
             assert.match(
-              readFileSync(join(f.root, "pi-stderr.log"), "utf8"),
+              existsSync(uiErrors) ? readFileSync(uiErrors, "utf8") : "",
               new RegExp("pi-mux startup failed: injected " + failure),
             );
           }
