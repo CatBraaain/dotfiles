@@ -137,13 +137,12 @@ async function startNextReload(
   progress: ReloadState,
 ): Promise<"started" | "wait" | "done"> {
   await verifyServerLifetime(config, original, "reload");
-  const scan = await scanReloadTargets(config, initial, progress);
+  const scan = await scanReloadTargets(config, original, initial, progress);
   publishWaitingTargets(progress, scan?.queued);
   if (!scan) return "done";
   for (const target of scan.ready) {
     const { id } = target.pane;
-    const scope = `\0reload\0${original.pid}\0${original.generation}\0${id}`;
-    const release = await tryAcquireLock(lockAddress(config, scope));
+    const release = await tryAcquireLock(reloadLockAddress(config, original, id));
     if (!release) continue;
     try {
       const publication = await respawnReloadTarget(config, original, target, progress);
@@ -172,6 +171,7 @@ async function validateReloadTarget(
 
 async function scanReloadTargets(
   config: TmuxConfig,
+  original: ServerLifetime,
   initial: ReloadInventory,
   progress: ReloadState,
 ): Promise<{ ready: ReloadTarget[]; queued: ReloadWaitingIdentity[] } | undefined> {
@@ -179,7 +179,10 @@ async function scanReloadTargets(
   function isPending(id: string): boolean {
     return targetIds.has(id) && !reloaded.has(id) && !failed.has(id) && !inFlight.has(id);
   }
-  const { panes, starting, replaced } = await readReloadInventory(config);
+  const { panes, starting, replaced } = await readReloadInventory(config, {
+    lifetime: original,
+    panes: initial.panes,
+  });
   const remaining: Pane[] = [];
   for (const id of targetIds) {
     if (!isPending(id)) continue;
@@ -279,7 +282,25 @@ async function scanReloadTargets(
   };
 }
 
-async function readReloadInventory(config: TmuxConfig): Promise<ReloadInventory> {
+function reloadLockAddress(config: TmuxConfig, original: ServerLifetime, id: string): string {
+  return lockAddress(config, `\0reload\0${original.pid}\0${original.generation}\0${id}`);
+}
+
+async function hasActiveReplacement(
+  config: TmuxConfig,
+  original: ServerLifetime,
+  id: string,
+): Promise<boolean> {
+  const release = await tryAcquireLock(reloadLockAddress(config, original, id));
+  if (!release) return true;
+  await release();
+  return false;
+}
+
+async function readReloadInventory(
+  config: TmuxConfig,
+  previous?: { lifetime: ServerLifetime; panes: readonly Pane[] },
+): Promise<ReloadInventory> {
   const format = `${PANE_FORMAT}\t#{@pi-mux-launch}\t#{${RELOAD_MANAGED_OPTION}}`;
   const result = await tmux(config, ["list-panes", "-a", "-F", format], true);
   const inventory: ReloadInventory = { panes: [], starting: new Map(), replaced: new Set() };
@@ -304,7 +325,24 @@ async function readReloadInventory(config: TmuxConfig): Promise<ReloadInventory>
       if (enrolled === pane.id && matchesReloadPane(pane, Number(pid), launch, metadata))
         inventory.replaced.add(pane.pane);
     } else if (!metadata && launch && /^[1-9]\d*$/.test(pid ?? "")) {
-      const id = verifiedStartingId(Number(pid), launch);
+      const panePid = Number(pid);
+      const wasReplaced = previous?.panes.some(
+        (pane) =>
+          pane.id === enrolled &&
+          pane.session === session &&
+          pane.pane === paneId &&
+          pane.panePid !== panePid,
+      );
+      const replacingBeforeEnvironmentRead =
+        previous &&
+        enrolled &&
+        wasReplaced &&
+        (await hasActiveReplacement(config, previous.lifetime, enrolled));
+      const id = verifiedStartingId(
+        panePid,
+        launch,
+        replacingBeforeEnvironmentRead ? enrolled : undefined,
+      );
       if (id) {
         const sessions = inventory.starting.get(id);
         if (sessions) sessions.push(session);
@@ -315,7 +353,7 @@ async function readReloadInventory(config: TmuxConfig): Promise<ReloadInventory>
   return inventory;
 }
 
-function verifiedStartingId(pid: number, launch: string): string | undefined {
+function verifiedStartingId(pid: number, launch: string, replacingId?: string): string | undefined {
   let record: unknown;
   try {
     record = JSON.parse(launch);
@@ -326,6 +364,7 @@ function verifiedStartingId(pid: number, launch: string): string | undefined {
     !isRecord(record) ||
     typeof record.id !== "string" ||
     !SESSION_ID_PATTERN.test(record.id) ||
+    typeof record.token !== "string" ||
     !matchesLaunch(launch, record.id, pid, record.token)
   )
     return;
@@ -335,6 +374,8 @@ function verifiedStartingId(pid: number, launch: string): string | undefined {
       environment?.includes(`PI_TMUX_SESSION_ID=${record.id}`) &&
       environment.includes(`PI_TMUX_LAUNCH_TOKEN=${record.token}`)
     )
+      return record.id;
+    if (record.id === replacingId && environment?.length === 1 && environment[0] === "")
       return record.id;
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;

@@ -6865,18 +6865,56 @@ exec `,
     }
   }, 20000);
 
-  it("replaces a conversation only once when concurrent reloads waited for it to become idle", async () => {
+  it.each(["normal startup", "an empty environment during startup"] as const)(
+    "replaces a conversation only once when concurrent reloads waited for it to become idle with %s",
+    assertConcurrentIdleReloads,
+    20000,
+  );
+
+  async function assertConcurrentIdleReloads(
+    startup: "normal startup" | "an empty environment during startup",
+  ) {
     const fixture = new SessionFixture();
+    const hideEnvironment = startup === "an empty environment during startup";
+    const allowPublication = join(fixture.directory, "allow-publication");
+    const replacementOwner = join(fixture.directory, "replacement-owner");
+    const environmentRead = join(fixture.directory, "empty-environment-read");
     let first: ReturnType<typeof startReload> | undefined;
     let second: ReturnType<typeof startReload> | undefined;
     try {
-      prepareManagedPi(fixture);
+      prepareManagedPi(
+        fixture,
+        hideEnvironment ? { metadata: allowPublication, state: allowPublication } : undefined,
+      );
       const id = addManagedSession(fixture, "target", "running");
       const pane = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_id}"]);
       function panePid() {
         return fixture.tmux(["display-message", "-p", "-t", pane, "#{pane_pid}"]);
       }
       const oldPid = panePid();
+      const preload = hideEnvironment
+        ? join(fixture.directory, "hide-replacement-environment.ts")
+        : undefined;
+      if (preload) {
+        writeFileSync(
+          preload,
+          `
+import { spyOn } from "bun:test";
+import * as fs from "node:fs";
+const readFile = fs.readFileSync;
+spyOn(fs, "readFileSync").mockImplementation((...args) => {
+  const path = String(args[0]);
+  if (/^\\/proc\\/\\d+\\/environ$/.test(path) && path !== ${JSON.stringify(`/proc/${oldPid}/environ`)}
+    && !fs.existsSync(${JSON.stringify(allowPublication)})
+    && readFile(${JSON.stringify(replacementOwner)}, "utf8") !== process.env.PI_MUX_FIXTURE_RELOAD_SCAN) {
+    fs.writeFileSync(${JSON.stringify(environmentRead)}, "");
+    return "";
+  }
+  return Reflect.apply(readFile, fs, args);
+});
+`,
+        );
+      }
       const firstScans = join(fixture.directory, "first-scans");
       const secondScans = join(fixture.directory, "second-scans");
       writeFileSync(firstScans, "");
@@ -6898,15 +6936,16 @@ exec `,
   input=$(cat)
   case "$input" in
     *${RELOAD_COMPLETION_OPTION}*) printf '%s\\n' "$input" >> ${JSON.stringify(completionWrites)} ;;
+    *respawn-pane*) printf '%s' "$PI_MUX_FIXTURE_RELOAD_SCAN" > ${JSON.stringify(replacementOwner)} ;;
   esac
   printf '%s\\n' "$input" | ${JSON.stringify(realTmux)} "$@"
   exit $?
 fi`);
       fixture.env.PI_MUX_FIXTURE_RELOAD_SCAN = "1";
-      first = startReload(fixture, [id]);
+      first = startReload(fixture, [id], preload);
       delete fixture.env.PI_MUX_FIXTURE_RELOAD_SCAN;
       fixture.env.PI_MUX_FIXTURE_RELOAD_SCAN = "2";
-      second = startReload(fixture, [id]);
+      second = startReload(fixture, [id], preload);
       delete fixture.env.PI_MUX_FIXTURE_RELOAD_SCAN;
       await waitUntil(
         () => readFileSync(firstScans).length > 0 && readFileSync(secondScans).length > 0,
@@ -6915,6 +6954,10 @@ fi`);
       restartState(fixture, "target", id, "waiting-user");
       await waitUntil(() => panePid() !== oldPid);
       const replacementPid = panePid();
+      if (hideEnvironment) {
+        await waitUntil(() => existsSync(environmentRead));
+        writeFileSync(allowPublication, "");
+      }
       const [firstResult, secondResult] = await Promise.all([
         finishReload(first),
         finishReload(second),
@@ -6938,7 +6981,7 @@ fi`);
       await Promise.all([first?.exited, second?.exited]);
       await fixture.cleanup();
     }
-  }, 20000);
+  }
 
   it("protects an unconfirmed replacement while another reload starts a different conversation", async () => {
     const fixture = new SessionFixture();
