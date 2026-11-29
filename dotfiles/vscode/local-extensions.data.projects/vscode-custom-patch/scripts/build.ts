@@ -36,6 +36,7 @@ export async function buildProject(
   const contentHash = new Bun.CryptoHasher("sha256")
     .update(JSON.stringify([packageJson, extensionText]))
     .digest("hex");
+  const extensionSha256 = new Bun.CryptoHasher("sha256").update(extensionText).digest("hex");
   await mkdir(outputDir, { recursive: true });
   const packageDir = await mkdtemp(join(outputDir, ".package-"));
   try {
@@ -46,6 +47,10 @@ export async function buildProject(
     await packageVsix(packageDir, join(outputDir, "extension.vsix"));
     await Promise.all([
       Bun.write(join(outputDir, "content.sha256"), `${contentHash}\n`),
+      Bun.write(
+        join(outputDir, "content.json"),
+        JSON.stringify({ manifest: extensionManifest, extensionSha256 }),
+      ),
       Bun.write(join(outputDir, "cli.js"), cli),
       Bun.write(join(outputDir, "inject.js"), inject),
     ]);

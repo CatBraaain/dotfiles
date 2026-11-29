@@ -26,6 +26,7 @@ it("restores all outputs for unchanged build inputs and keeps two cache generati
     const outputNames = [
       vsix,
       vsix + ".sha256",
+      vsix + ".content.json",
       "vscode-custom-patch/cli.js",
       "vscode-custom-patch/inject.data.js",
     ];
@@ -63,6 +64,14 @@ it("restores all outputs for unchanged build inputs and keeps two cache generati
     await copyBuildInputs();
     await buildCustomPatch(vscode, dist, buildWithStub);
     const firstOutputs = await readOutputs();
+    const verification = JSON.parse(await readFile(join(vscode, vsix + ".content.json"), "utf8"));
+    const extension = await readFile(join(vscode, vsix));
+    assert.equal(
+      verification.extensionSha256,
+      new Bun.CryptoHasher("sha256").update(extension).digest("hex"),
+    );
+    assert.equal(verification.manifest.version, "1.0.0");
+    assert.ok(!("scripts" in verification.manifest));
 
     await rm(dist, { recursive: true });
     await copyBuildInputs();

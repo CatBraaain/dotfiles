@@ -14,8 +14,10 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, sep, win32 } from "node:path";
 
 const extensionId = "catbraaain.vscode-custom-patch";
+const receiptDirectory = ".cache/dotfiles/vscode-extensions";
 const vsixPattern = /^vscode-custom-patch-(\d+\.\d+\.\d+)\.data\.vsix$/;
 const windowsCodeNotFound = "VS Code CLI not found; skipping";
+const windowsVsixRequired = "Windows VSIX staging required";
 const windowsPowerShellPath = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
 const shellIntegrationPathSuffix =
   "\\vs\\workbench\\contrib\\terminal\\common\\scripts\\shellIntegration.ps1";
@@ -109,58 +111,91 @@ export async function applyCustomPatch(
       `expected one vscode-custom-patch VSIX in ${vscodeDir}, found ${packages.length}`,
     );
   }
-  const version = vsixPattern.exec(fileName)?.[1];
+  const extensionVersion = `${extensionId}@${vsixPattern.exec(fileName)?.[1]}`;
   const vsixPath = join(vscodeDir, fileName);
-  const contentHash = (await readFile(`${vsixPath}.sha256`, "utf8")).trim();
-  if (!/^[a-f0-9]{64}$/.test(contentHash))
-    throw new Error(`invalid VSIX content hash: ${vsixPath}`);
-
-  const extensions = await listExtensions(target, run);
-  if (extensions.trim() === windowsCodeNotFound) {
-    console.warn(`[windows] ${windowsCodeNotFound}`);
-    return;
-  }
-  const receiptRoot =
-    target.platform === "windows" && target.fromWsl
-      ? await toWslPath((await runWindows(target, "$env:USERPROFILE", run)).trimEnd(), run)
-      : homeRoot;
-  const receipt = join(
-    receiptRoot,
-    ".cache/dotfiles/vscode-extensions",
-    target.platform,
-    `${extensionId}.sha256`,
-  );
-  const installed = extensions
-    .split(/\r?\n/)
-    .some((entry) => entry.trim().toLowerCase() === `${extensionId}@${version}`);
-  if (!installed || (await readReceipt(receipt)) !== contentHash) {
-    await installExtension(target, vsixPath, run);
-    await writeReceipt(receipt, contentHash);
+  if (target.platform === "windows") {
+    if (!(await syncWindowsExtension(target, vsixPath, extensionVersion, run))) return;
+  } else {
+    const contentHash = (await readFile(`${vsixPath}.sha256`, "utf8")).trim();
+    if (!/^[a-f0-9]{64}$/.test(contentHash)) {
+      throw new Error(`invalid VSIX content hash: ${vsixPath}`);
+    }
+    await syncLinuxExtension(
+      target,
+      homeRoot,
+      { path: vsixPath, extensionVersion, contentHash },
+      run,
+    );
   }
   await inject(target, vscodeDir, run);
 }
 
-function listExtensions(target: Target, run: Run): Promise<string> {
-  if (target.platform === "linux")
-    return run([...target.codeCommand, "--list-extensions", "--show-versions"]);
-  return runWindows(
-    target,
-    `if (!(Get-Command code -ErrorAction SilentlyContinue)) { '${windowsCodeNotFound}'; exit 0 }; code --list-extensions --show-versions`,
-    run,
-  );
+type Vsix = { path: string; extensionVersion: string; contentHash: string };
+
+async function syncLinuxExtension(
+  target: Extract<Target, { platform: "linux" }>,
+  homeRoot: string,
+  vsix: Vsix,
+  run: Run,
+): Promise<void> {
+  const extensions = await run([...target.codeCommand, "--list-extensions", "--show-versions"]);
+  const installed = extensions
+    .split(/\r?\n/)
+    .some((entry) => entry.trim().toLowerCase() === vsix.extensionVersion);
+  const receipt = join(homeRoot, receiptDirectory, "linux", `${extensionId}.sha256`);
+  if (installed && (await readReceipt(receipt)) === vsix.contentHash) return;
+
+  console.log(`[linux] install ${extensionId}`);
+  await run([...target.codeCommand, "--install-extension", vsix.path, "--force"]);
+  await writeReceipt(receipt, vsix.contentHash);
 }
 
-async function installExtension(target: Target, vsixPath: string, run: Run): Promise<void> {
-  console.log(`[${target.platform}] install ${extensionId}`);
-  if (target.platform === "linux") {
-    await run([...target.codeCommand, "--install-extension", vsixPath, "--force"]);
-    return;
+async function syncWindowsExtension(
+  target: WindowsTarget,
+  vsixPath: string,
+  extensionVersion: string,
+  run: Run,
+): Promise<boolean> {
+  const { manifest, extensionSha256 } =
+    JSON.parse(await readFile(`${vsixPath}.content.json`, "utf8")) ?? {};
+  if (
+    typeof manifest?.publisher !== "string" ||
+    typeof manifest?.name !== "string" ||
+    typeof manifest?.version !== "string" ||
+    `${manifest.publisher}.${manifest.name}@${manifest.version}` !== extensionVersion ||
+    typeof extensionSha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(extensionSha256)
+  ) {
+    throw new Error(`invalid VSIX content metadata: ${vsixPath}`);
   }
-  if (!target.fromWsl && !isWindowsUncPath(vsixPath)) {
-    await runWindows(target, windowsInstallCommand(powerShellLiteral(vsixPath)), run);
-    return;
+  const manifestBase64 = Buffer.from(JSON.stringify(manifest), "utf8").toString("base64");
+  function syncWithPackage(windowsVsix: string | null): Promise<string> {
+    return runWindows(
+      target,
+      windowsSyncCommand(manifestBase64, extensionSha256, windowsVsix),
+      run,
+    );
   }
 
+  const needsLocalPackage = target.fromWsl || isWindowsUncPath(vsixPath);
+  let output = await syncWithPackage(needsLocalPackage ? null : vsixPath);
+  if (output.trim() === windowsVsixRequired) {
+    output = await syncWithStagedWindowsVsix(target, vsixPath, syncWithPackage, run);
+  }
+  if (output.trim() === windowsCodeNotFound) {
+    console.warn(`[windows] ${windowsCodeNotFound}`);
+    return false;
+  }
+  if (output.length > 0) process.stdout.write(output);
+  return true;
+}
+
+async function syncWithStagedWindowsVsix(
+  target: WindowsTarget,
+  vsixPath: string,
+  syncWithPackage: (path: string) => Promise<string>,
+  run: Run,
+): Promise<string> {
   const windowsTempRoot = target.fromWsl
     ? (await runWindows(target, "[IO.Path]::GetTempPath()", run)).trimEnd()
     : await realpath(tmpdir());
@@ -178,7 +213,7 @@ async function installExtension(target: Target, vsixPath: string, run: Run): Pro
     if (!isWindowsDrivePath(windowsVsix)) {
       throw new Error(`Could not locate the staged VSIX on a Windows drive: ${windowsVsix}`);
     }
-    await runWindows(target, windowsInstallCommand(powerShellLiteral(windowsVsix)), run);
+    return await syncWithPackage(windowsVsix);
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
@@ -253,15 +288,80 @@ function powerShellLiteral(path: string): string {
   return `'${path.replace(/['‘’‚‛]/g, "$&$&")}'`;
 }
 
-function windowsInstallCommand(vsixPathLiteral: string): string {
-  return [
-    "$code = Get-Command code",
-    "$env:DOTFILES_VSCODE_CODE = $code.Source",
-    `$env:DOTFILES_VSCODE_VSIX = ${vsixPathLiteral}`,
-    "if ($code.Source -match '\\.(cmd|bat)$') {",
-    `& $env:ComSpec /d /v:off /s /c '""%DOTFILES_VSCODE_CODE%" --install-extension "%DOTFILES_VSCODE_VSIX%" --force"'`,
-    "} else { & $code --install-extension $env:DOTFILES_VSCODE_VSIX --force }",
-  ].join("\n");
+function windowsSyncCommand(
+  manifestBase64: string,
+  extensionSha256: string,
+  windowsVsix: string | null,
+): string {
+  const install =
+    windowsVsix === null
+      ? `'${windowsVsixRequired}'`
+      : `[Console]::WriteLine('[windows] install ${extensionId}')
+      Install-Extension $code ${powerShellLiteral(windowsVsix)}`;
+  return String.raw`
+function Sync-Extension {
+  $code = Get-Command code -ErrorAction SilentlyContinue
+  if (!$code) { '${windowsCodeNotFound}'; exit 0 }
+
+  $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  $mutex = [Threading.Mutex]::new($false, "Global\dotfiles.${extensionId}.$userSid")
+  try {
+    try { $null = $mutex.WaitOne() }
+    catch [Threading.AbandonedMutexException] { $mutex.ReleaseMutex(); throw }
+    try {
+      $paths = @(& $code --locate-extension '${extensionId}')
+      if ($LASTEXITCODE -ne 0) { $paths; exit $LASTEXITCODE }
+      if ($paths.Count -gt 1) { throw 'VS Code returned more than one extension path' }
+      if ($paths.Count -eq 1) {
+        $path = $paths[0].Trim()
+        if ($path -notmatch '^(?:[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+)' -or $path -match '[\x00\r\n]') {
+          throw 'VS Code returned an invalid extension path'
+        }
+        if (Test-ExtensionContent $path) { return }
+      }
+
+      ${install}
+    } finally { $mutex.ReleaseMutex() }
+  } finally { $mutex.Dispose() }
+}
+
+function Test-ExtensionContent($path) {
+  try {
+    $extension = [IO.File]::ReadAllBytes((Join-Path $path 'extension.js'))
+    $manifestJson = [IO.File]::ReadAllText((Join-Path $path 'package.json'))
+  } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $false }
+
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { $actualHash = [BitConverter]::ToString($sha.ComputeHash($extension)).Replace('-', '') }
+  finally { $sha.Dispose() }
+  if ($actualHash -ne '${extensionSha256}') { return $false }
+
+  try { $manifest = ConvertFrom-Json -InputObject $manifestJson }
+  catch { return $false }
+  if ($manifest -isnot [PSCustomObject]) { return $false }
+  if ($manifest.PSObject.Properties.Name -ccontains '__metadata') {
+    $manifest.PSObject.Properties.Remove('__metadata')
+  }
+  $expectedJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${manifestBase64}'))
+  $expected = ConvertFrom-Json -InputObject $expectedJson
+  $actualManifest = ConvertTo-Json -InputObject $manifest -Depth 100 -Compress
+  $expectedManifest = ConvertTo-Json -InputObject $expected -Depth 100 -Compress
+  return [string]::Equals($actualManifest, $expectedManifest, [StringComparison]::Ordinal)
+}
+
+function Install-Extension($code, $vsix) {
+  $env:DOTFILES_VSCODE_CODE = $code.Source
+  $env:DOTFILES_VSCODE_VSIX = $vsix
+  if ($code.Source -match '\.(cmd|bat)$') {
+    $output = & $env:ComSpec /d /v:off /s /c '""%DOTFILES_VSCODE_CODE%" --install-extension "%DOTFILES_VSCODE_VSIX%" --force"'
+  } else {
+    $output = & $code --install-extension $vsix --force
+  }
+  if ($LASTEXITCODE -ne 0) { $output; exit $LASTEXITCODE }
+}
+
+Sync-Extension
+exit 0`;
 }
 
 function runWindows(target: WindowsTarget, command: string, run: Run): Promise<string> {

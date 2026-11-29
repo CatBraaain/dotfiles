@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
-const artifactNames = ["extension.vsix", "content.sha256", "cli.js", "inject.js"];
+const artifactNames = ["extension.vsix", "content.sha256", "content.json", "cli.js", "inject.js"];
 
 export async function buildCustomPatch(
   vscodeDir: string,
@@ -110,6 +110,7 @@ async function restoreArtifacts(cache: string, vscodeDir: string, vsixPath: stri
     copyFile(join(cache, "inject.js"), join(cliDir, "inject.data.js")),
     copyFile(join(cache, "extension.vsix"), vsixPath),
     copyFile(join(cache, "content.sha256"), `${vsixPath}.sha256`),
+    copyFile(join(cache, "content.json"), `${vsixPath}.content.json`),
   ]);
 }
 
