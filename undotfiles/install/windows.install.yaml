@@ -28,10 +28,6 @@ dev:
   - custom: trafilatura
 
 work:
-  - winget:
-      id: AutoHotkey.AutoHotkey
-      args: [--silent, --version, "1.1.37.02", --no-upgrade]
-  - winget: AutoHotkey.AutoHotkey
   - winget: Microsoft.Sysinternals.Autologon
   - winget:
       id: Google.Chrome
@@ -57,6 +53,19 @@ work:
   - winget: CatBraaain.wintasks
   - winget: ZedIndustries.Zed
 
+  - github:
+      repo: AutoHotkey/AutoHotkey
+      tag: v1.1.37.02
+      asset: '^AutoHotkey_{{VERSION}}\.zip$'
+      extract: AutoHotkeyU64.exe
+      to: ~/.local/bin/AutoHotkey1.exe
+  - github:
+      repo: AutoHotkey/AutoHotkey
+      tag_regex: "^{{LATEST_MAJOR2_STABLE}}$"
+      asset: '^AutoHotkey_{{VERSION}}\.zip$'
+      extract: AutoHotkey64.exe
+      to: ~/.local/bin/AutoHotkey2.exe
+      alias: ~/.local/bin/AutoHotkey.exe
   - custom: rustdesk
 
 personal:

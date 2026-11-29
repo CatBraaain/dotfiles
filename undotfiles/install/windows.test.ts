@@ -21,6 +21,17 @@ import { PI_LAUNCHER_NAME } from "./windows-pi";
 
 const wingetSourceId = "Microsoft.Winget.Source_8wekyb3d8bbwe";
 const elevationCheck = ["gsudo", "status", "IsElevated"];
+function githubInstaller(pkg: Record<string, string>): string[] {
+  return [
+    "gsudo",
+    "-i",
+    "Medium",
+    "-d",
+    process.execPath,
+    join(import.meta.dir, "github-release-installer.ts"),
+    Buffer.from(JSON.stringify(pkg)).toString("base64url"),
+  ];
+}
 const refreshPath = [
   "powershell",
   "-NoProfile",
@@ -478,6 +489,38 @@ test("dev leaves WinGet links unchanged", async () => {
   }
 });
 
+test("runs a GitHub package with standard user privileges after WinGet", async () => {
+  const fixture = windowsFixture(String.raw`dev:
+  - github: { repo: example/tool, asset: '^tool-amd64\.exe$' }
+  - winget: Example.App
+work: []
+personal: []
+`);
+  try {
+    const { commands, errors } = await fixture.run("dev");
+    const packageConfig = { repo: "example/tool", asset: String.raw`^tool-amd64\.exe$` };
+    assert.deepEqual(commands, [
+      elevationCheck,
+      wingetInstall("Example.App"),
+      refreshPath,
+      githubInstaller(packageConfig),
+    ]);
+    assert.deepEqual(errors, []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("rejects GitHub definitions without an asset pattern before running any command", async () => {
+  const fixture = windowsFixture("dev: [{github: {repo: example/tool}}]\nwork: []\npersonal: []\n");
+  try {
+    await assert.rejects(() => fixture.run("dev"), /asset is required/);
+    assert.deepEqual(fixture.commands, []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
 test.each(["work", "personal"] as const)(
   "%s keeps the existing package options and performs cleanup",
   async (profile) => {
@@ -493,16 +536,9 @@ test.each(["work", "personal"] as const)(
 
       const { commands, lookups, errors } = await fixture.run(profile, "winget");
       const wingetCommands = [
-        wingetInstall(
-          "AutoHotkey.AutoHotkey",
-          "--silent",
-          "--version",
-          "1.1.37.02",
-          "--no-upgrade",
-        ),
         wingetInstall(devBeforeDocker),
         wingetInstall("Docker.DockerDesktop", "--no-upgrade"),
-        wingetInstall(`${devAfterDocker} AutoHotkey.AutoHotkey Microsoft.Sysinternals.Autologon`),
+        wingetInstall(`${devAfterDocker} Microsoft.Sysinternals.Autologon`),
         wingetInstall("Google.Chrome", "--no-upgrade"),
         wingetInstall(`BluePointLilac.ContextMenuManager sordum.EasyContextMenu
           w4po.ExplorerTabUtility AdrienAllard.FileConverter`),
@@ -533,6 +569,21 @@ test.each(["work", "personal"] as const)(
         markdownTableInstall,
         trafilaturaInstall,
         uvUpdateShell,
+        githubInstaller({
+          repo: "AutoHotkey/AutoHotkey",
+          tag: "v1.1.37.02",
+          asset: String.raw`^AutoHotkey_{{VERSION}}\.zip$`,
+          extract: "AutoHotkeyU64.exe",
+          to: "~/.local/bin/AutoHotkey1.exe",
+        }),
+        githubInstaller({
+          repo: "AutoHotkey/AutoHotkey",
+          tag_regex: "^{{LATEST_MAJOR2_STABLE}}$",
+          asset: String.raw`^AutoHotkey_{{VERSION}}\.zip$`,
+          extract: "AutoHotkey64.exe",
+          to: "~/.local/bin/AutoHotkey2.exe",
+          alias: "~/.local/bin/AutoHotkey.exe",
+        }),
       ];
       assert.deepEqual(commands.slice(0, installerCommands.length), installerCommands);
       assert.deepEqual(

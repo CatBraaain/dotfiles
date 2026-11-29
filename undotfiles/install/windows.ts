@@ -25,6 +25,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse } from "node:path";
+import { parseGitHubPackage } from "./github-release-installer.ts";
 import { markingPath, readInstallProfile, type InstallProfile } from "./marking.ts";
 import { PI_LAUNCHER_NAME, PI_PACKAGE } from "./windows-pi.ts";
 
@@ -33,6 +34,7 @@ type CustomInstaller = { install: () => void | Promise<void>; required?: true };
 type InstallEntry =
   | WingetPackage
   | { key: "npm"; name: string }
+  | { key: "github"; package: ReturnType<typeof parseGitHubPackage> }
   | ({ key: "custom"; name: string } & CustomInstaller);
 
 const configPath = join(import.meta.dir, "windows.install.yaml");
@@ -68,6 +70,13 @@ export async function installWindows(
   refreshProcessPath();
   for (const entry of entries) {
     if (entry.key === "npm") installNpmPackage(entry.name);
+    if (entry.key === "github") {
+      try {
+        installGitHubAsUser(entry.package);
+      } catch (error) {
+        console.error(`${entry.package.repo} install failed: ${message(error)}`);
+      }
+    }
     if (entry.key === "custom") {
       try {
         await entry.install();
@@ -126,6 +135,8 @@ function parseInstallEntry(rawEntry: unknown, label: string): InstallEntry {
       if (!isNpmPackageSpec(value))
         throw new Error(`${label} has an invalid npm package name or version`);
       return { key, name: value };
+    case "github":
+      return { key, package: parseGitHubPackage(value, `${label}.github`) };
     case "custom": {
       if (typeof value !== "string") throw new Error(`${label} custom name must be a string`);
       const installer = customInstallers.get(value);
@@ -461,6 +472,19 @@ async function installOpenSerp(): Promise<void> {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+}
+
+function installGitHubAsUser(packageConfig: ReturnType<typeof parseGitHubPackage>): void {
+  const payload = Buffer.from(JSON.stringify(packageConfig)).toString("base64url");
+  run([
+    "gsudo",
+    "-i",
+    "Medium",
+    "-d",
+    process.execPath,
+    join(import.meta.dir, "github-release-installer.ts"),
+    payload,
+  ]);
 }
 
 const rustDeskRepo = "rustdesk/rustdesk";
