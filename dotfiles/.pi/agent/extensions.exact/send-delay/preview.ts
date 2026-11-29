@@ -13,6 +13,8 @@ import {
 
 const WIDGET_KEY = "send-delay";
 const SEND_DELAY_MS = 2500;
+const PROGRESS_STEPS = 10;
+const PROGRESS_STEP_MS = SEND_DELAY_MS / PROGRESS_STEPS;
 const FRAME_INTERVAL_MS = 33;
 const PREVIEW_HEIGHT_FRACTION = 1 / 3;
 
@@ -67,8 +69,8 @@ async function waitForSubmission(
           render(width) {
             if (width < 1) return [];
             const elapsedMs = performance.now() - startedAtMs;
-            const fraction = Math.min(elapsedMs / SEND_DELAY_MS, 1);
-            const filledColumns = Math.floor(width * fraction);
+            const elapsedSteps = Math.min(Math.floor(elapsedMs / PROGRESS_STEP_MS), PROGRESS_STEPS);
+            const filledColumns = Math.floor((width * elapsedSteps) / PROGRESS_STEPS);
             const bar =
               theme.fg("accent", "█".repeat(filledColumns)) +
               theme.fg("muted", "█".repeat(width - filledColumns));

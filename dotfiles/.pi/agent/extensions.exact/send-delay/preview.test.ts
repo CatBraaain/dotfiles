@@ -132,6 +132,39 @@ describe("send-delay", () => {
     await pending;
   });
 
+  it("advances by one tenth every 250 ms without moving between steps", async () => {
+    const harness = createHarness();
+    const pending = harness.start("prompt");
+    const width = 25;
+    const stepMs = 250;
+    const filledColumnsByStep = [0, 2, 5, 7, 10, 12, 15, 17, 20, 22];
+
+    for (const [step, filledColumns] of filledColumnsByStep.entries()) {
+      const expectedBarColors = [
+        ["accent", "█".repeat(filledColumns)],
+        ["muted", "█".repeat(width - filledColumns)],
+      ];
+      harness.foregroundCalls.length = 0;
+      harness.render(width);
+      assert.deepEqual(
+        harness.foregroundCalls.slice(0, 2),
+        expectedBarColors,
+        `start of step ${step}`,
+      );
+
+      jest.advanceTimersByTime(stepMs - 1);
+      harness.foregroundCalls.length = 0;
+      harness.render(width);
+      assert.deepEqual(
+        harness.foregroundCalls.slice(0, 2),
+        expectedBarColors,
+        `end of step ${step}`,
+      );
+      jest.advanceTimersByTime(1);
+    }
+    assert.equal(await pending, "send");
+  });
+
   it("uses separate theme colors for elapsed progress, the remaining track, and the prompt", async () => {
     const harness = createHarness();
     const pending = harness.start("the prompt");
