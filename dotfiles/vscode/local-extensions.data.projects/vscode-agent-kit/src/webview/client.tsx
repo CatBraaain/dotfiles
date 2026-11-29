@@ -247,12 +247,15 @@ function visibilityIcon(mode: ViewMode): ElementDescriptor {
   };
 }
 
+type SessionPhaseDisplay = Pick<ClientSession, "isInactive" | "state" | "hasUnread">;
+
 function sessionDescriptor(
   session: ClientSession,
   displayedSessionId: string | undefined,
   isDeactivating = false,
   isActivating = false,
   isReloaded = false,
+  previousPhase?: SessionPhaseDisplay,
 ): ElementDescriptor {
   const rowClass = [
     "session-row",
@@ -263,14 +266,20 @@ function sessionDescriptor(
     .join(" ");
   const showsPhase = !session.isInactive && !session.reloading;
   const showsUnread = showsPhase && session.hasUnread === true;
+  const phaseDisplay = session.reloading ? previousPhase : session;
+  const reloadMarkKind = session.reloading
+    ? "reloading"
+    : session.reloadPending
+      ? "pending"
+      : isReloaded
+        ? "completed"
+        : undefined;
   const title = [
     session.displayName,
     session.sessionId,
     phaseLabel(showsPhase ? session.state : undefined),
     session.publishDelayed ? PUBLISH_DELAYED_HINT : undefined,
-    session.reloadPending ? "Reload pending" : undefined,
-    session.reloading ? RELOADING_HINT : undefined,
-    isReloaded ? "Reloaded" : undefined,
+    reloadMarkKind === undefined ? undefined : RELOAD_HINTS[reloadMarkKind],
     showsUnread && session.state === "waiting-user" ? "Unread" : undefined,
   ]
     .filter((line) => line !== undefined)
@@ -295,20 +304,16 @@ function sessionDescriptor(
               class: "session-status",
               "data-inactive": String(session.isInactive),
               "data-unread": String(showsUnread),
-              ...(session.state === undefined || session.reloading
-                ? {}
-                : { "data-state": session.state }),
+              ...(phaseDisplay?.state === undefined ? {} : { "data-state": phaseDisplay.state }),
               ...(session.publishDelayed ? { "data-delayed": "true" } : {}),
-              ...(session.reloading ? { "data-reloading": "true" } : {}),
-              ...(isReloaded ? { "data-reloaded": "true" } : {}),
+              ...(reloadMarkKind === "reloading" ? { "data-reloading": "true" } : {}),
+              ...(reloadMarkKind === "completed" ? { "data-reloaded": "true" } : {}),
               "aria-hidden": "true",
             },
             children: [
-              ...sessionStatusIcons(session),
+              ...sessionStatusIcons(phaseDisplay),
               ...(session.publishDelayed ? [publishDelayDot()] : []),
-              ...(isReloaded || session.reloadPending
-                ? [reloadMark(isReloaded ? "completed" : "pending")]
-                : []),
+              ...(reloadMarkKind === undefined ? [] : [reloadMark(reloadMarkKind)]),
             ],
           },
           { tag: "span", attrs: { class: "session-name" }, children: [session.displayName] },
@@ -326,9 +331,8 @@ function sessionDescriptor(
   };
 }
 
-function sessionStatusIcons(session: ClientSession): ElementDescriptor[] {
-  if (session.reloading) return [spinnerIcon()];
-  if (session.isInactive) return [];
+function sessionStatusIcons(session: SessionPhaseDisplay | undefined): ElementDescriptor[] {
+  if (session === undefined || session.isInactive) return [];
   if (session.state === "running") {
     return [spinnerIcon()];
   }
@@ -364,20 +368,28 @@ function phaseLabel(state: SessionPhase | undefined): string | undefined {
 /** Tooltip line for a session whose state publication is incomplete. */
 const PUBLISH_DELAYED_HINT = "State update delayed";
 
-const RELOADING_HINT = "Reloading";
+const RELOAD_HINTS = {
+  pending: "Reload pending",
+  reloading: "Reloading",
+  completed: "Reloaded",
+} as const;
 
 /** Warning dot in the status slot marking a session whose state publication is incomplete. */
 function publishDelayDot(): ElementDescriptor {
   return { tag: "span", attrs: { class: "session-delay-dot" } };
 }
 
-function reloadMark(kind: "pending" | "completed"): ElementDescriptor {
+function reloadMark(kind: keyof typeof RELOAD_HINTS): ElementDescriptor {
   const paths =
     kind === "completed" ? ["m5 12 4 4L19 6"] : ["M20 10a8 8 0 1 0-1.5 7", "M20 4v6h-6"];
   return {
     tag: "span",
     attrs: { class: "session-reload-mark" },
-    children: [strokeIcon(paths.map((d) => ({ tag: "path", attrs: { d } })))],
+    children: [
+      kind === "reloading"
+        ? spinnerIcon()
+        : strokeIcon(paths.map((d) => ({ tag: "path", attrs: { d } }))),
+    ],
   };
 }
 
@@ -611,15 +623,17 @@ function SessionStatus({
   descriptor: ElementDescriptor;
   actions: DescriptorActions;
 }): ReactElement {
+  const isReloading = descriptor.attrs?.["data-reloading"] === "true";
   const hasUnreadPhase =
     descriptor.attrs?.["data-state"] === "waiting-user" &&
     descriptor.attrs?.["data-inactive"] === "false";
-  const isUnread = hasUnreadPhase && descriptor.attrs?.["data-unread"] === "true";
+  const isUnread = !isReloading && hasUnreadPhase && descriptor.attrs?.["data-unread"] === "true";
   const [visibility, setVisibility] = useState({ unread: isUnread, fading: false });
   if (visibility.unread !== isUnread || (visibility.fading && !hasUnreadPhase)) {
     setVisibility({
       unread: isUnread,
       fading:
+        !isReloading &&
         visibility.unread &&
         !isUnread &&
         hasUnreadPhase &&
@@ -966,10 +980,24 @@ type SessionRowProps = ClientSession & {
 
 const SessionRow = memo(function SessionRow(props: SessionRowProps): ReactElement {
   const isReloaded = useReloadCheck(props, props.seenReloads);
-  return <SessionRowContent {...props} isReloaded={isReloaded} />;
+  const { isInactive, state, hasUnread, reloading } = props;
+  const [previousPhase, setPreviousPhase] = useState<SessionPhaseDisplay | undefined>(() =>
+    reloading ? undefined : { isInactive, state, hasUnread },
+  );
+  if (
+    !reloading &&
+    (previousPhase?.isInactive !== isInactive ||
+      previousPhase.state !== state ||
+      previousPhase.hasUnread !== hasUnread)
+  ) {
+    setPreviousPhase({ isInactive, state, hasUnread });
+  }
+  return <SessionRowContent {...props} isReloaded={isReloaded} previousPhase={previousPhase} />;
 });
 
-function SessionRowContent(props: SessionRowProps & { isReloaded: boolean }): ReactElement {
+function SessionRowContent(
+  props: SessionRowProps & { isReloaded: boolean; previousPhase?: SessionPhaseDisplay },
+): ReactElement {
   return descriptorToElement(
     sessionDescriptor(
       props,
@@ -977,6 +1005,7 @@ function SessionRowContent(props: SessionRowProps & { isReloaded: boolean }): Re
       props.isDeactivating,
       props.isActivating,
       props.isReloaded,
+      props.previousPhase,
     ),
     props.actions,
   );

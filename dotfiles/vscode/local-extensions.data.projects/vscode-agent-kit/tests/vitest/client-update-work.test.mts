@@ -232,8 +232,8 @@ describe("single-row display work", () => {
     expect(row?.description?.value).toMatch(/^Session 0-0\s+session-0-0\s+Reloading$/);
     expect(await status.getAttribute("data-reloading")).toBe("true");
     expect(await status.getAttribute("data-state")).toBeNull();
-    expect(await status.locator("svg").count()).toBe(1);
-    expect(await button.locator(".session-reload-mark").count()).toBe(0);
+    expect(await status.locator(":scope > svg").count()).toBe(0);
+    expect(await status.locator(".session-reload-mark > svg").count()).toBe(1);
 
     expect(await receiveListMessage({ type: "sessionsError" })).toEqual([]);
     expect(await status.getAttribute("data-reloading")).toBe("true");
@@ -284,7 +284,10 @@ describe("single-row display work", () => {
       expect(builtSessionIds).toEqual(isDisplayed ? [sessionId] : []);
       const reloadIndicator = {
         reloadPending: { selector: ".session-reload-mark", hint: "Reload pending" },
-        reloading: { selector: ".session-status[data-reloading='true'] > svg", hint: "Reloading" },
+        reloading: {
+          selector: ".session-status[data-reloading='true'] .session-reload-mark > svg",
+          hint: "Reloading",
+        },
         reloadedAt: {
           selector: ".session-status[data-reloaded='true'] .session-reload-mark > svg",
           hint: "Reloaded",

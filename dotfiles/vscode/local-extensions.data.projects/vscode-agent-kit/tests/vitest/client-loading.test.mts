@@ -234,29 +234,38 @@ describe("session list loading in the mounted client", () => {
     ]);
   });
 
-  it("spins the reloading spinner in the description color and keeps it static under reduced motion", async () => {
+  it("animates only the reload badge beside the retained bell and respects reduced motion", async () => {
+    await page.setViewportSize({ width: 320, height: 600 });
     await page.addStyleTag({
       content:
-        ":root { --vscode-descriptionForeground: rgb(1, 2, 3); --vscode-testing-iconPassed: rgb(4, 5, 6); }",
+        ":root { --vscode-descriptionForeground: rgb(1, 2, 3); --vscode-editorWarning-foreground: rgb(7, 8, 9); }",
     });
-    const [current, inactive] = state.groups[0].sessions;
-    await receive({
-      type: "sessions",
-      state: {
-        ...state,
-        groups: [
-          {
-            ...state.groups[0],
-            sessions: [{ ...current, state: "running", reloading: true }, inactive],
-          },
-        ],
-      },
-    });
+    await receiveCurrentSession({ state: "waiting-user", hasUnread: true, reloadPending: true });
     await expectLoaded();
-    const slot = page.locator(`[data-row-session="${sessionId}"] .session-status`);
-    expect(await slot.getAttribute("data-reloading")).toBe("true");
-    expect(await slot.getAttribute("data-state")).toBeNull();
-    const spinner = slot.locator("svg");
+    const row = page.locator(`[data-row-session="${sessionId}"]`);
+    const slot = row.locator(".session-status");
+    const bell = slot.locator(":scope > svg");
+    const badge = slot.locator(".session-reload-mark");
+    const title = row.locator(".session-button");
+    const name = row.locator(".session-name");
+    const layout = () => Promise.all([slot, bell, badge, name].map((item) => item.boundingBox()));
+    const bellMarkup = await bell.innerHTML();
+    const pendingLayout = await layout();
+
+    await receiveCurrentSession({ reloading: true });
+    await expect
+      .poll(() => title.getAttribute("title"))
+      .toBe(`Atlas current\n${sessionId}\nReloading`);
+    expect(await slot.getAttribute("data-unread")).toBe("false");
+    expect(await layout()).toEqual(pendingLayout);
+    expect(await bell.innerHTML()).toBe(bellMarkup);
+    expect(
+      await bell.evaluate((svg) => [
+        getComputedStyle(svg).color,
+        getComputedStyle(svg).animationName,
+      ]),
+    ).toEqual(["rgb(7, 8, 9)", "none"]);
+    const spinner = badge.locator("svg");
     expect(await spinner.locator("path").getAttribute("d")).toBe("M21 12a9 9 0 1 1-6.219-8.56");
     const animation = await spinner.evaluate((svg) => {
       const style = getComputedStyle(svg);
@@ -276,6 +285,13 @@ describe("session list loading in the mounted client", () => {
 
     await page.emulateMedia({ reducedMotion: "reduce" });
     expect(await spinner.evaluate((svg) => getComputedStyle(svg).animationName)).toBe("none");
+
+    await receiveCurrentSession({ state: "waiting-approval", reloadedAt: 100 });
+    await expect.poll(() => title.getAttribute("title")).toContain("Waiting for approval");
+    expect(await slot.getAttribute("data-reloading")).toBeNull();
+    expect(await slot.locator(":scope > svg path").first().getAttribute("d")).toBe("M9 4v16");
+    expect(await badge.boundingBox()).toEqual(pendingLayout[2]);
+    expect(await badge.locator("path").getAttribute("d")).toBe("m5 12 4 4L19 6");
   });
 
   async function receiveCurrentSession(
@@ -1436,6 +1452,24 @@ describe("session list loading in the mounted client", () => {
     await bell.evaluate((svg) => svg.getAnimations()[0].finish());
     await expect.poll(() => bell.count()).toBe(0);
     expect(await check.count()).toBe(1);
+  });
+
+  it("lets a bell already fading finish without removing the reload spinner", async () => {
+    await showUnread();
+    await startPausedFade();
+    const status = page.locator(".session-status");
+    const bell = status.locator(":scope > svg");
+    const opacity = () => bell.evaluate((svg) => getComputedStyle(svg).opacity);
+    const midway = await opacity();
+
+    await receiveCurrentSession({ reloading: true });
+    await expect.poll(() => status.getAttribute("data-reloading")).toBe("true");
+    expect(await opacity()).toBe(midway);
+    const spinner = status.locator(".session-reload-mark > svg");
+    expect(await animationCount(spinner)).toBe(1);
+    await bell.evaluate((svg) => svg.getAnimations()[0].finish());
+    await expect.poll(() => bell.count()).toBe(0);
+    expect(await animationCount(spinner)).toBe(1);
   });
 
   it("removes the acknowledged bell immediately with reduced motion", async () => {

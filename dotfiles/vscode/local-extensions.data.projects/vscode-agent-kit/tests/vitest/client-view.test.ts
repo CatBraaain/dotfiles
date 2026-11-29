@@ -603,7 +603,7 @@ describe("sessionListView", () => {
   });
 
   it.each([false, true])(
-    "shows the reloading spinner and hint without the phase or unread (inactive: %s)",
+    "shows the reloading badge and hint on first display (inactive: %s)",
     (isInactive) => {
       const session = {
         ...(isInactive ? atlasInactive : atlasActive),
@@ -615,13 +615,14 @@ describe("sessionListView", () => {
       const slot = byClass(elements, "session-status")[0];
       expect(slot.attrs).toMatchObject({ "data-reloading": "true", "data-unread": "false" });
       expect(slot.attrs).not.toHaveProperty("data-state");
-      expect(slot.children).toEqual([
+      const [mark] = byClass(elements, "session-reload-mark");
+      expect(slot.children).toEqual([mark]);
+      expect(mark.children).toEqual([
         expect.objectContaining({
           tag: "svg",
           attrs: expect.objectContaining({ focusable: "false" }),
         }),
       ]);
-      expect(byClass(elements, "session-reload-mark")).toHaveLength(0);
       expect(byClass(elements, "session-button")[0].attrs?.title).toBe(
         `${session.displayName}\n${session.sessionId}\nReloading`,
       );
