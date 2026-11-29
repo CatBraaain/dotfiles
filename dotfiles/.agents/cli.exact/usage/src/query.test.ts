@@ -150,20 +150,16 @@ describe("queryProviders", () => {
     );
   });
 
-  it("limits concurrent queries to two without imposing completion order", async () => {
-    const started = Promise.withResolvers<void>();
+  it("starts every provider query before any one finishes", async () => {
+    const allStarted = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const calls: string[] = [];
-    let active = 0;
-    let maxActive = 0;
-    const fixtures = ["first", "second", "third", "fourth", "fifth"].map((id) =>
+    const started = new Set<string>();
+    const ids = ["first", "second", "third", "fourth", "fifth"];
+    const fixtures = ids.map((id) =>
       adapter(id, async () => {
-        calls.push(id);
-        active += 1;
-        maxActive = Math.max(maxActive, active);
-        if (calls.length === 2) started.resolve();
+        started.add(id);
+        if (started.size === ids.length) allStarted.resolve();
         await release.promise;
-        active -= 1;
         return report(id);
       }),
     );
@@ -171,17 +167,16 @@ describe("queryProviders", () => {
       resolveAuth: () => RESOLVED,
       displayState: () => "configured",
     });
-    await started.promise;
-    assert.deepEqual(calls, ["first", "second"]);
-    release.resolve();
-    const states = await pending;
-    assert.equal(maxActive, 2);
-    assert.equal(active, 0);
-    assert.deepEqual(
-      states.map((state) => state.providerId),
-      fixtures.map((fixture) => fixture.id),
-    );
-    assert.ok(states.every((state) => state.status === "ready"));
+    const startDeadlineMs = 1_000;
+    const startDeadline = setTimeout(allStarted.resolve, startDeadlineMs);
+    try {
+      await allStarted.promise;
+      assert.equal(started.size, fixtures.length);
+    } finally {
+      clearTimeout(startDeadline);
+      release.resolve();
+      await pending;
+    }
   });
 
   it("returns an empty array without resolving authentication for empty input", async () => {

@@ -5,10 +5,9 @@ import type {
   UsageDisplayState,
   UsageProviderAdapter,
 } from "./types";
-import { errorMessage, redactUsageError, runWithConcurrency } from "./util";
+import { errorMessage, redactUsageError } from "./util";
 
 const QUERY_TIMEOUT_MS = 15_000;
-const QUERY_CONCURRENCY = 2;
 
 export interface QueryOptions {
   resolveAuth: (providerId: string) => AuthResolution | Promise<AuthResolution>;
@@ -20,11 +19,9 @@ export async function queryProviders(
   adapters: readonly UsageProviderAdapter[],
   options: QueryOptions,
 ): Promise<ProviderUsageState[]> {
-  const controller = new AbortController();
-  const results = await runWithConcurrency(
-    adapters,
-    QUERY_CONCURRENCY,
-    async (adapter, _index, signal): Promise<ProviderUsageState> => {
+  const { signal } = new AbortController();
+  const results = await Promise.allSettled(
+    adapters.map(async (adapter): Promise<ProviderUsageState> => {
       const base = {
         providerId: adapter.id,
         providerName: adapter.displayName,
@@ -51,8 +48,7 @@ export async function queryProviders(
           message: errorMessage(error, auth?.secrets),
         };
       }
-    },
-    controller.signal,
+    }),
   );
   const states = results.map((result, index): ProviderUsageState => {
     if (result.status === "fulfilled") return result.value;

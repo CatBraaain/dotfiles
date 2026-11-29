@@ -777,23 +777,22 @@ describe("shared batch admission", () => {
     });
   }
 
-  it("revalidates the supplied OAuth snapshot when the third provider is scheduled", async () => {
-    const resolution = (expiresAtMs: number): ProviderRequest["resolution"] => ({
-      status: "resolved",
-      type: "oauth",
-      expiresAtMs,
-      auth: { headers: { Authorization: "Bearer fixture" }, secrets: [] },
-    });
-    const requests = ADAPTERS.map(({ id }) => ({ providerId: id, resolution: resolution(10) }));
-    const haveTwo = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const started: string[] = [];
+  it("skips a provider whose supplied OAuth snapshot has expired at dispatch", async () => {
+    const nowMs = 10;
+    const requests = ADAPTERS.map(({ id }): ProviderRequest => ({
+      providerId: id,
+      resolution: {
+        status: "resolved",
+        type: "oauth",
+        expiresAtMs: id === "zai" ? nowMs : nowMs + 1,
+        auth: { headers: { Authorization: "Bearer fixture" }, secrets: [] },
+      },
+    }));
+    const started = new Set<string>();
     const adapters = ADAPTERS.map((adapter) => ({
       ...adapter,
       async query() {
-        started.push(adapter.id);
-        if (started.length === 2) haveTwo.resolve();
-        await release.promise;
+        started.add(adapter.id);
         return {
           providerId: adapter.id,
           providerName: adapter.displayName,
@@ -805,16 +804,12 @@ describe("shared batch admission", () => {
         };
       },
     }));
-    let nowMs = 9;
-    const query = queryRequestedProviders(requests, adapters, () => nowMs);
-    await haveTwo.promise;
-    nowMs = 10;
-    release.resolve();
+    const results = await queryRequestedProviders(requests, adapters, () => nowMs);
     assert.deepEqual(
-      (await query).map(({ status }) => status),
+      results.map(({ status }) => status),
       ["ready", "ready", "auth-unavailable"],
     );
-    assert.deepEqual(started, ["openai-codex", "commandcode"]);
+    assert.deepEqual(started, new Set(["openai-codex", "commandcode"]));
   });
 });
 

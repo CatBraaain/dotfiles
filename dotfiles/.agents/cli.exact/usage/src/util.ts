@@ -50,39 +50,6 @@ export function remainingTimeout(timeoutMs: number, startedAt: number): number {
   return Math.max(0, timeoutMs - (Date.now() - startedAt));
 }
 
-export async function runWithConcurrency<T, R>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T, index: number, signal: AbortSignal) => Promise<R>,
-  signal: AbortSignal,
-): Promise<PromiseSettledResult<R>[]> {
-  if (signal.aborted) throw abortError();
-  if (!Number.isSafeInteger(limit) || limit < 1)
-    throw new Error("Concurrency limit must be positive.");
-
-  const results: PromiseSettledResult<R>[] = [];
-  let nextIndex = 0;
-  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (nextIndex < items.length) {
-      if (signal.aborted) throw abortError();
-      const index = nextIndex;
-      nextIndex += 1;
-      try {
-        results[index] = {
-          status: "fulfilled",
-          value: await worker(items[index] as T, index, signal),
-        };
-      } catch (reason) {
-        results[index] = { status: "rejected", reason };
-      }
-    }
-  });
-
-  await Promise.all(runners);
-  if (signal.aborted) throw abortError();
-  return results;
-}
-
 function skipTerminalEscape(value: string, start: number, codePoint: number): number {
   let index = start + 1;
   const next = value.charCodeAt(index);

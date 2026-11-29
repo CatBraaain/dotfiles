@@ -130,7 +130,7 @@ JSON一覧の各行は `id`・`displayName`・`semantics`・`authenticated`・`a
 
 ## 通信・安全性・終了コード
 
-provider固有の公式endpointへだけ接続し、redirectを拒否する。照会は最大2 providerを同時に進め、1 providerの失敗が他の結果を失わせない。HTTP要求には残りの制限時間を渡し、基本の制限は15秒である。
+provider固有の公式endpointへだけ接続し、redirectを拒否する。認証できるすべての対象 provider の照会を並行して開始する。1 providerの失敗が他の結果を失わせない。HTTP要求には残りの制限時間を渡し、基本の制限は15秒である。
 
 成功bodyは基本64KiB、エラーbodyは4KiBまで読む。provider固有の応答サイズが必要な要求はその上限に従う。成功bodyの上限超過・不正JSON・object以外のJSONは取得失敗とする。
 
