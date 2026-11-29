@@ -17,7 +17,6 @@ import {
   buildSummary,
   renderSummary,
   startOfLocalDay,
-  projectOfSession,
   type SummaryOptions,
   type SummarySource,
 } from "./summary";
@@ -155,7 +154,9 @@ function runStats(
     }
     const projectByPath = new Map<string, string>();
     const sessions: SessionRecord[] = [];
+    const project = options.project;
     db.eachSession((record) => {
+      if (project !== undefined && !record.project.includes(project)) return;
       sessions.push(record);
       projectByPath.set(record.path, record.project);
     });
@@ -217,36 +218,23 @@ function buildFilteredSource(
   sessions: readonly SessionRecord[],
   summaryOptions: SummaryOptions,
 ): SummarySource {
-  const projectPattern = options.project;
+  const { fromMs, untilMs } = summaryOptions;
+  const filters = { fromMs, untilMs, project: options.project };
   const modelPattern = options.model?.toLowerCase();
-  function matchesProject(sessionPath: string): boolean {
-    return (
-      projectPattern === undefined ||
-      (summaryOptions.projectBySession.get(sessionPath) ?? projectOfSession(sessionPath)).includes(
-        projectPattern,
-      )
-    );
-  }
   return {
     eachEvent(callback) {
-      if (projectPattern === undefined && modelPattern === undefined) {
-        db.eachEvent(callback, summaryOptions);
+      if (modelPattern === undefined) {
+        db.eachEvent(callback, filters);
         return;
       }
       db.eachEvent((event) => {
-        if (!matchesProject(event.sessionPath)) return;
-        if (
-          modelPattern !== undefined &&
-          !`${event.provider}/${event.model}`.toLowerCase().includes(modelPattern)
-        )
-          return;
-        callback(event);
-      }, summaryOptions);
+        if (`${event.provider}/${event.model}`.toLowerCase().includes(modelPattern)) {
+          callback(event);
+        }
+      }, filters);
     },
     eachSession(callback) {
-      for (const record of sessions) {
-        if (matchesProject(record.path)) callback(record);
-      }
+      for (const record of sessions) callback(record);
     },
   };
 }

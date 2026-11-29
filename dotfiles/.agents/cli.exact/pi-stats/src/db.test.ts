@@ -75,6 +75,33 @@ describe("StatsDb", () => {
     }
   });
 
+  it("returns only case-sensitive literal project matches in timestamp and insertion order", () => {
+    const db = openMemoryDb();
+    const sessions = [
+      { path: "/sessions/z.jsonl", project: "--preA%_post--", times: [3_000, 2_000, 4_000] },
+      { path: "/sessions/a.jsonl", project: "--A%_other--", times: [3_000, 1_000] },
+      { path: "/sessions/b.jsonl", project: "--prea%_post--", times: [3_000] },
+      { path: "/sessions/c.jsonl", project: "--preAXYpost--", times: [3_000] },
+    ];
+    db.replaceSessions(
+      sessions.map(({ path, project, times }) => ({
+        record: { ...makeRecord(path, 1_000, 100), project },
+        events: times.map((tsMs) => makeEvent(path, tsMs, 10)),
+      })),
+    );
+
+    const events: SummaryEvent[] = [];
+    db.eachEvent((event) => events.push(event), { fromMs: 2_000, untilMs: 4_000, project: "A%_" });
+    assert.deepEqual(
+      events.map(({ sessionPath, tsMs }) => [sessionPath, tsMs]),
+      [
+        ["/sessions/z.jsonl", 2_000],
+        ["/sessions/z.jsonl", 3_000],
+        ["/sessions/a.jsonl", 3_000],
+      ],
+    );
+  });
+
   it("removes sessions and their events", () => {
     const db = openMemoryDb();
     const path = "/sessions/p/a.jsonl";
@@ -196,6 +223,8 @@ it("applies local date boundaries without losing the original start in the top s
       process.execPath,
       join(import.meta.dir, "main.ts"),
       "stats",
+      "-p",
+      "proj",
       "--since",
       "2025-03-09",
       "--until",

@@ -463,6 +463,41 @@ it("prints separate mainagent and subagent start counts from the stats cache", (
   });
 });
 
+it("filters cached stats by project and model without filtering session starts by model", () => {
+  withStatsHome(({ sessionsRoot, dbPath, runCli }) => {
+    const project = join(sessionsRoot, "--Team-project--");
+    const subagents = join(project, "subagents");
+    const otherProject = join(sessionsRoot, "--team-decoy--");
+    mkdirSync(subagents, { recursive: true });
+    mkdirSync(otherProject);
+    writeSession(join(project, "main.jsonl"));
+    writeSession(join(project, "different-model.jsonl"), "different");
+    writeSession(join(subagents, "worker.jsonl"));
+    writeSession(join(otherProject, "main.jsonl"));
+
+    const args = ["stats", "--db", dbPath, "-p", "Team", "-m", "PROVIDER/MODEL"];
+    const indexed = runCli(...args);
+    assert.equal(indexed.exitCode, 0, indexed.stderr.toString());
+    assert.match(
+      indexed.stderr.toString(),
+      /^pi-stats: indexed 4 new\/changed, removed 0, total 4 files$/m,
+    );
+
+    const cached = runCli(...args);
+    assert.equal(cached.exitCode, 0, cached.stderr.toString());
+    assert.match(
+      cached.stderr.toString(),
+      /^pi-stats: indexed 0 new\/changed, removed 0, total 4 files$/m,
+    );
+    assert.deepEqual(cached.stdout, indexed.stdout);
+
+    const stdout = cached.stdout.toString();
+    assert.match(stdout, /^events: 8,/);
+    assert.match(stdout, /^all +2 +1 +8 +/m);
+    assert.match(stdout, /^Team-project +2 +8 +/m);
+  });
+});
+
 it.each([
   ["2026-03-08T08:00:00Z", "2026-03-08T05:00:00Z", "2026-03-07", "2026-03-08"],
   ["2026-11-01T08:00:00Z", "2026-11-01T04:00:00Z", "2026-10-31", "2026-11-01"],

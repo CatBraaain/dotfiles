@@ -39,9 +39,10 @@ export interface IndexedSession {
   events: readonly UsageEventRecord[];
 }
 
-export interface EventTimeRange {
+interface EventFilters {
   fromMs: number | null;
   untilMs: number | null;
+  project?: string;
 }
 
 export function defaultDbPath(): string {
@@ -156,26 +157,30 @@ export class StatsDb {
 
   eachEvent(
     callback: (event: SummaryEvent) => void,
-    { fromMs, untilMs }: EventTimeRange = { fromMs: null, untilMs: null },
+    { fromMs, untilMs, project }: EventFilters = { fromMs: null, untilMs: null },
   ): void {
     const predicates: string[] = [];
-    const bounds: number[] = [];
+    const params: (number | string)[] = [];
     if (fromMs !== null) {
       predicates.push("ts_ms >= ?");
-      bounds.push(fromMs);
+      params.push(fromMs);
     }
     if (untilMs !== null) {
       predicates.push("ts_ms < ?");
-      bounds.push(untilMs);
+      params.push(untilMs);
+    }
+    if (project !== undefined) {
+      predicates.push("session_path IN (SELECT path FROM sessions WHERE instr(project, ?) > 0)");
+      params.push(project);
     }
     const where = predicates.length === 0 ? "" : ` WHERE ${predicates.join(" AND ")}`;
-    const rows = this.db.query<SummaryEvent, number[]>(
+    const rows = this.db.query<SummaryEvent, (number | string)[]>(
       `SELECT session_path AS sessionPath, ts_ms AS tsMs, provider, model,
               input, output, cache_read AS cacheRead, cache_write AS cacheWrite,
               total_tokens AS totalTokens, cost
-       FROM usage_events${where} ORDER BY ts_ms`,
+       FROM usage_events${where} ORDER BY ts_ms, rowid`,
     );
-    for (const event of rows.iterate(...bounds)) callback(event);
+    for (const event of rows.iterate(...params)) callback(event);
   }
 
   eachSession(callback: (record: SessionRecord) => void): void {
