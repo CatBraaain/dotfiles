@@ -290,6 +290,115 @@ describe("CLI output and failure contract", () => {
   });
 });
 
+describe.skipIf(process.platform !== "linux")("direct fetch and render locks", () => {
+  for (const { backend, url, title, requestCount, error } of [
+    {
+      backend: "GitHub",
+      url: "https://github.com/fixture/repo",
+      title: "fixture/repo",
+      requestCount: 2,
+      error: "GitHub API 503 Service Unavailable",
+    },
+    {
+      backend: "RSS",
+      url: "https://example.com/feed.xml",
+      title: "Fixture feed",
+      requestCount: 1,
+      error: "response is not a feed (no RSS/Atom entries)",
+    },
+  ]) {
+    it(`returns a direct ${backend} result without running a lock or a child CLI`, () => {
+      const result = runCli(["fetch", url, "--json"], {
+        BROWSE_FIXTURE_SCENARIO: "direct-fetch-success",
+      });
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(result.stderr, "");
+      const output = JSON.parse(result.stdout);
+      assert.equal(output.backend, backend);
+      assert.equal(output.title, title);
+      assert.equal(output.fallbacks, undefined);
+      assert.deepEqual(
+        result.events.map(({ event }) => event),
+        Array(requestCount).fill("fetch"),
+      );
+    });
+
+    it(`locks after ${backend} fails and renders without repeating the direct request`, () => {
+      const result = runCli(["fetch", url, "--json"]);
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(result.stderr, "");
+      const output = JSON.parse(result.stdout);
+      assert.equal(output.backend, "camoufox+trafilatura");
+      assert.equal(output.body, "# Article\n\nBody");
+      assert.deepEqual(output.fallbacks, [{ backend, error }]);
+      assert.deepEqual(
+        result.events.map(({ event }) => event),
+        ["fetch", "spawnSync", "spawnSync", "begin", "end", "convert"],
+      );
+      const [direct, slot, restartProbe, render] = result.events;
+      assert.equal(slot.command, withLockPath);
+      assert.equal(direct.pid, slot.pid);
+      assert.equal(restartProbe.command, withLockPath);
+      assert.equal(restartProbe.pid, render.pid);
+      assert.notEqual(render.pid, direct.pid);
+      assert.equal(render.session, "web-fetch-0");
+    });
+  }
+
+  it("tries the next slot when a busy lock exits without reading the direct error", () => {
+    const result = runCli(["fetch", "https://example.com/feed.xml", "--json"], {
+      BROWSE_FIXTURE_SCENARIO: "busy-slot-with-closed-input",
+    });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.equal(JSON.parse(result.stdout).backend, "camoufox+trafilatura");
+    assert.equal(result.events.filter(({ event }) => event === "fetch").length, 1);
+    const renders = result.events.filter(({ event }) => event === "begin");
+    assert.equal(renders.length, 1);
+    assert.equal(renders[0].session, "web-fetch-1");
+  });
+
+  it("does not render outside the lock when writing to an already spawned child fails", () => {
+    const result = runCli(["fetch", "https://example.com/feed.xml", "--json"], {
+      BROWSE_FIXTURE_SCENARIO: "failed-slot-with-closed-input",
+    });
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "write EPIPE\n");
+    assert.deepEqual(
+      result.events.map(({ event }) => event),
+      ["fetch", "spawnSync"],
+    );
+  });
+
+  it("preserves a GitHub GraphQL error across the fallback re-exec", () => {
+    const result = runCli(["fetch", "https://github.com/fixture/repo/discussions/1", "--json"], {
+      GITHUB_TOKEN: "fixture",
+    });
+    assert.equal(result.code, 0, result.stderr);
+    const output = JSON.parse(result.stdout);
+    assert.equal(output.backend, "camoufox+trafilatura");
+    assert.deepEqual(output.fallbacks, [
+      { backend: "GitHub", error: "GitHub GraphQL: Fixture error \ud800" },
+    ]);
+  });
+
+  it("keeps the direct error before render errors and the recovery hint", () => {
+    const result = runCli(["fetch", "https://example.com/feed.xml", "--json"], {
+      BROWSE_FIXTURE_SCENARIO: "abort",
+    });
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, "");
+    const [summary, hint] = result.stderr.trim().split("\n");
+    assert.equal(
+      summary,
+      String.raw`All web fetch backends failed: RSS: response is not a feed (no RSS/Atom entries); camoufox+trafilatura: render: aborted\ncall log; camoufox+trafilatura: render: aborted\ncall log`,
+    );
+    assert.match(hint ?? "", /^Hint: .*transient.*server restart/);
+    assert.equal(result.events.filter(({ event }) => event === "fetch").length, 1);
+  });
+});
+
 describe("Windows CLI contract", () => {
   for (const action of ["show", "hide"]) {
     it(`reports display ${action} as unsupported without touching VNC`, () => {

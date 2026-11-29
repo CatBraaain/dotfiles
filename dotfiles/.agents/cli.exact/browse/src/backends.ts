@@ -103,7 +103,7 @@ function renderAbortHint(attempts: readonly Attempt[]): string {
     : "";
 }
 
-class AllBackendsFailedError extends Error {
+export class AllBackendsFailedError extends Error {
   constructor(
     readonly operation: BackendOperation,
     readonly attempts: Attempt[],
@@ -131,8 +131,9 @@ export async function tryRecoveryBackends<T>(
   isEmpty: (payload: T) => boolean,
   shouldRetry?: (error: unknown) => boolean,
   beforeRetry?: RetryHook,
+  priorAttempts: readonly Attempt[] = [],
 ): Promise<{ payload: T; backend: string; attempts: Attempt[] }> {
-  const attempts: Attempt[] = [];
+  const attempts = [...priorAttempts];
   let recoverableRenderRetries = 0;
   for (const [name, run] of backends) {
     let challengeRetried = false;

@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { lockedBrowseArgs } from "./backends";
 import {
@@ -13,7 +14,7 @@ import {
   withLockCli,
 } from "./config";
 import { runX11vncRequest } from "./display";
-import { fetchOne, fetchRoute } from "./fetch";
+import { fetchCamoufoxFallback, fetchOne, type FetchOutcome } from "./fetch";
 import { loginTwitter } from "./twitter-auth";
 import { fetchJson, formatSearchMarkdown, searchJson } from "./output";
 import { searchOne } from "./search";
@@ -28,12 +29,14 @@ import {
 } from "./server";
 import { emitJson, fail, selfRunArgv, usageFail } from "./util";
 
-// Cross-process coordination protects the shared Camoufox server. Render
-// capacity is a 4-slot semaphore: a camoufox search/fetch re-executes itself
-// as a child of the with-lock CLI holding one slot lock, so the OS releases the
-// lock even when the holder crashes. Reddit / StackOverflow fetches and
-// `server start` need no slot;
-async function runInSlot(run: () => Promise<void>): Promise<void> {
+const FETCH_RENDER_SUBCOMMAND = "__fetch-render";
+
+interface SlotContinuation {
+  readonly args: readonly string[];
+  readonly input: string;
+}
+
+async function runInSlot<T>(run: () => Promise<T>, continuation?: SlotContinuation): Promise<T> {
   if (process.platform === "win32") return run();
   if (process.argv[2] === LOCKED_SUBCOMMAND) {
     // Spec: 獲得の直後にも restart ロックの保持を探知し、進行していれば让位する。
@@ -47,9 +50,8 @@ async function runInSlot(run: () => Promise<void>): Promise<void> {
   const stateDirPath = stateDir();
   while (true) {
     for (let slot = 0; slot < SLOT_COUNT; slot++) {
-      const outcome = runUnderSlotLock(lock, stateDirPath, slot, "probe");
+      const outcome = runUnderSlotLock(lock, stateDirPath, slot, "probe", continuation);
       if (outcome === "lock-unavailable") return run();
-      if (outcome === "busy") continue;
     }
     // All slots busy (or their winners just yielded): if a restart is in
     // flight, wait it out before retrying; otherwise wait for a slot briefly
@@ -59,18 +61,19 @@ async function runInSlot(run: () => Promise<void>): Promise<void> {
       waitForRestartToFinish();
       continue;
     }
-    const outcome = runUnderSlotLock(lock, stateDirPath, 0, "wait");
+    const outcome = runUnderSlotLock(lock, stateDirPath, 0, "wait", continuation);
     if (outcome === "lock-unavailable") return run();
   }
 }
 
-type LockOutcome = "ran" | "busy" | "lock-unavailable";
+type LockOutcome = "busy" | "lock-unavailable";
 
 function runUnderSlotLock(
   lock: string,
   stateDirPath: string,
   slot: number,
   mode: "probe" | "wait",
+  continuation?: SlotContinuation,
 ): LockOutcome {
   const options =
     mode === "probe"
@@ -82,15 +85,19 @@ function runUnderSlotLock(
       ...options,
       join(stateDirPath, slotLockFile(slot)),
       ...selfRunArgv,
-      ...lockedBrowseArgs(LOCKED_SUBCOMMAND, process.argv.slice(2)),
+      ...lockedBrowseArgs(LOCKED_SUBCOMMAND, continuation?.args ?? process.argv.slice(2)),
     ],
     {
-      stdio: "inherit",
+      stdio: continuation ? ["pipe", "inherit", "inherit"] : "inherit",
+      input: continuation?.input,
       env: { ...process.env, BROWSE_SLOT: String(slot) },
     },
   );
-  if (result.error) return "lock-unavailable";
   if (result.status === LOCK_CONFLICT_EXIT_CODE) return "busy";
+  if (result.error) {
+    if (continuation && result.pid) throw result.error;
+    return "lock-unavailable";
+  }
   process.exit(result.status ?? 1);
 }
 
@@ -149,7 +156,9 @@ function parseFetchArgs(argv: string[]): FetchArgs {
     else positional.push(arg);
   }
   if (positional.length !== 1) usageFail(FETCH_USAGE);
-  return { ...flags, url: positional[0]! };
+  const url = positional[0]!;
+  if (!isAbsoluteUrl(url)) fail(`not an absolute URL: ${url}`);
+  return { ...flags, url };
 }
 
 // Spec: 引数が絶対 URL でない → エラー 1 行を stderr へ出力し、終了コード 1。
@@ -178,6 +187,10 @@ async function main(): Promise<void> {
       break;
     case "fetch":
       await fetchCommand(rest);
+      break;
+    case FETCH_RENDER_SUBCOMMAND:
+      if (args[0] !== LOCKED_SUBCOMMAND) usageFail(USAGE);
+      await fetchRenderCommand(rest);
       break;
     case "login":
       await loginCommand(rest);
@@ -220,19 +233,28 @@ async function searchCommand(argv: string[]): Promise<void> {
 
 async function fetchCommand(argv: string[]): Promise<void> {
   const args = parseFetchArgs(argv);
-  if (!isAbsoluteUrl(args.url)) fail(`not an absolute URL: ${args.url}`);
-  const emit = async (): Promise<void> => {
-    const outcome = await fetchOne(args.url);
-    if (args.json) emitJson(fetchJson(args.url, outcome));
-    else console.log(outcome.markdown);
-  };
-  // Spec: Reddit / StackOverflow / YouTube / Twitter / Hacker News /
-  // Wikipedia / arXiv の専用経路は camoufox を使わないため render スロットを
-  // 取得せず待ち合わせない。GitHub は camoufox へのフォールバックを持つため
-  // 取得する。
-  const route = fetchRoute(args.url);
-  if (route === "camoufox" || route === "github") await runInSlot(emit);
-  else await emit();
+  const outcome = await fetchOne(args.url, (directError) =>
+    runInSlot(() => fetchCamoufoxFallback(args.url, directError), {
+      args: [FETCH_RENDER_SUBCOMMAND, ...argv],
+      input: JSON.stringify(directError),
+    }),
+  );
+  emitFetchOutcome(args, outcome);
+}
+
+async function fetchRenderCommand(argv: string[]): Promise<void> {
+  const args = parseFetchArgs(argv);
+  const outcome = await runInSlot(() => {
+    const directError: unknown = JSON.parse(readFileSync(0, "utf8"));
+    if (typeof directError !== "string") throw new Error("Invalid fetch fallback error");
+    return fetchCamoufoxFallback(args.url, directError);
+  });
+  emitFetchOutcome(args, outcome);
+}
+
+function emitFetchOutcome(args: FetchArgs, outcome: FetchOutcome): void {
+  if (args.json) emitJson(fetchJson(args.url, outcome));
+  else console.log(outcome.markdown);
 }
 
 function displayCommand(argv: string[]): void {

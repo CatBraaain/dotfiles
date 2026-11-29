@@ -2,6 +2,7 @@
 // News / Wikipedia / arXiv / Reddit / StackOverflow / RSS / camoufox +
 // trafilatura), fetch with retry and return the best Markdown payload.
 import {
+  AllBackendsFailedError,
   camoufoxFailureKind,
   recoveryAttemptDuration,
   tryRecoveryBackends,
@@ -64,10 +65,6 @@ type FetchRoute =
   | "arxiv"
   | "camoufox";
 
-// Single source of the fetch routing so main.ts can skip the render slot for
-// the camoufox-free dedicated paths (spec: Reddit / StackOverflow / YouTube /
-// Twitter / Hacker News / Wikipedia / arXiv は render スロットを取得しない。
-// GitHub は camoufox へのフォールバックを持つため取得する).
 export function fetchRoute(url: string): FetchRoute {
   if (parseRedditPostUrl(url)) return "reddit";
   if (parseStackOverflowQuestionUrl(url)) return "stackoverflow";
@@ -81,8 +78,11 @@ export function fetchRoute(url: string): FetchRoute {
   return "camoufox";
 }
 
-function defaultFetchBackends(url: string): BackendEntry<string>[] {
-  switch (fetchRoute(url)) {
+function directFetchBackends(
+  url: string,
+  route: FetchRoute,
+): [BackendEntry<string>, ...BackendEntry<string>[]] {
+  switch (route) {
     case "reddit":
       return [["Reddit", () => fetchRedditMarkdown(url)]];
     case "stackoverflow":
@@ -97,10 +97,7 @@ function defaultFetchBackends(url: string): BackendEntry<string>[] {
     case "twitter-list":
       return [["Twitter-twikit", () => fetchTwitterListViaTwikit(url)]];
     case "github":
-      return [
-        ["GitHub", () => fetchGitHubMarkdown(url)],
-        ["camoufox+trafilatura", () => camoufoxFetch(url)],
-      ];
+      return [["GitHub", () => fetchGitHubMarkdown(url)]];
     case "hackernews":
       return [["HackerNews", () => fetchHackerNewsMarkdown(url)]];
     case "wikipedia":
@@ -108,11 +105,7 @@ function defaultFetchBackends(url: string): BackendEntry<string>[] {
     case "arxiv":
       return [["arXiv", () => fetchArxivMarkdown(url)]];
     case "camoufox":
-      // Spec: 未知の URL は RSS → camoufox の順に試す。
-      return [
-        ["RSS", () => fetchFeedMarkdown(url)],
-        ["camoufox+trafilatura", () => camoufoxFetch(url)],
-      ];
+      return [["RSS", () => fetchFeedMarkdown(url)]];
   }
 }
 
@@ -128,16 +121,53 @@ export interface FetchOutcome {
   readonly fallbacks: readonly FetchFallback[];
 }
 
-export async function fetchOne(url: string): Promise<FetchOutcome> {
+type FailedAttempt = Extract<Attempt, { readonly ok: false }>;
+
+function canFallbackToCamoufox(route: FetchRoute): boolean {
+  return route === "github" || route === "camoufox";
+}
+
+export async function fetchOne(
+  url: string,
+  runFallback: (directError: string) => Promise<FetchOutcome> = (directError) =>
+    fetchCamoufoxFallback(url, directError),
+): Promise<FetchOutcome> {
+  const route = fetchRoute(url);
+  try {
+    return await runFetchBackends(directFetchBackends(url, route));
+  } catch (error) {
+    if (!canFallbackToCamoufox(route) || !(error instanceof AllBackendsFailedError)) throw error;
+    const [directFailure] = error.attempts;
+    if (!directFailure || directFailure.ok) throw error;
+    return runFallback(directFailure.error);
+  }
+}
+
+export function fetchCamoufoxFallback(url: string, directError: string): Promise<FetchOutcome> {
+  const route = fetchRoute(url);
+  if (!canFallbackToCamoufox(route)) throw new Error("This URL has no Camoufox fallback");
+  const [[backend]] = directFetchBackends(url, route);
+  return runFetchBackends([["camoufox+trafilatura", () => camoufoxFetch(url)]], {
+    backend,
+    ok: false,
+    error: directError,
+  });
+}
+
+async function runFetchBackends(
+  backends: readonly BackendEntry<string>[],
+  directFailure?: FailedAttempt,
+): Promise<FetchOutcome> {
   const { payload, backend, attempts } = await tryRecoveryBackends(
     "web fetch",
-    defaultFetchBackends(url),
+    backends,
     (markdown) => !markdown.trim(),
-    shouldRetryCamoufox,
-    recoverCamoufoxBeforeRetry,
+    directFailure ? shouldRetryCamoufox : undefined,
+    directFailure ? recoverCamoufoxBeforeRetry : undefined,
+    directFailure ? [directFailure] : undefined,
   );
   const fallbacks = attempts
-    .filter((attempt): attempt is Extract<Attempt, { readonly ok: false }> => !attempt.ok)
+    .filter((attempt): attempt is FailedAttempt => !attempt.ok)
     .map(({ backend: failedBackend, error }) => ({ backend: failedBackend, error }));
   return {
     backend,

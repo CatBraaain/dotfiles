@@ -36,6 +36,15 @@ mock.module("node:child_process", () => ({
     if (scenario === "restart-lock-held" && args.at(-1) === "true") {
       return { status: Number(args[2]) };
     }
+    if (options.input !== undefined && args[3]?.endsWith("/browse-slot-0.lock")) {
+      const error = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+      if (scenario === "busy-slot-with-closed-input") {
+        return { status: Number(args[2]), pid: 41001, error };
+      }
+      if (scenario === "failed-slot-with-closed-input") {
+        return { status: null, pid: 41001, error };
+      }
+    }
     const executableIndex = args.indexOf(process.execPath);
     const childArgs =
       executableIndex < 0
@@ -120,5 +129,19 @@ globalThis.fetch = (async (input: string | URL | Request) => {
     return scenario === "failure-fetch"
       ? new Response("", { status: 403 })
       : Response.json({ title: "Reddit fixture" });
+  if (url === "https://api.github.com/graphql") {
+    return Response.json({ errors: [{ message: "Fixture error \ud800" }] });
+  }
+  if (url.startsWith("https://api.github.com/repos/fixture/repo")) {
+    if (scenario !== "direct-fetch-success" || url.endsWith("/readme")) {
+      return new Response("", { status: 503, statusText: "Service Unavailable" });
+    }
+    return Response.json({ full_name: "fixture/repo" });
+  }
+  if (url === "https://example.com/feed.xml" && scenario === "direct-fetch-success") {
+    return new Response(
+      '<rss version="2.0"><channel><title>Fixture feed</title><item><title>Fixture item</title><link>https://example.com/story</link></item></channel></rss>',
+    );
+  }
   return new Response("<html>not a feed</html>");
 }) as typeof fetch;

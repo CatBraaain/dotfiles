@@ -38,7 +38,7 @@ usage: browse search "<query>" [--lang <code>] [--json]
 - `browse server stop` と `browse server restart` は Linux で `~/.agents/cli/with-lock` があるとき、restartロックと 4つすべての renderスロットを `~/.agents/cli/with-lock` で獲得してから実行する。実行中の render は完了まで、新規の render は停止・再起動操作の完了まで待つ
 - Linux で `~/.agents/cli/with-lock` があるとき、render復旧に伴うserver再起動は restartロックで仲裁する。restartロックを獲得した側は、自分の renderスロット以外を獲得してから再起動する（自身のスロットは呼び出し元が保持中のため、4スロットすべてが再起動中に排除される）。獲得できなかった側は再起動を申請せず、server の healthy を 15秒まで待つ
 - server が起動してから 30秒以内の render復旧による再起動申請は、再起動せずserver の healthy を 15秒まで待つ。起動時刻は OS が報告するプロセスの開始時刻とする。対象がいない、または時刻を取得できない場合はクールダウンを適用しない
-- Reddit / StackOverflow / YouTube / Twitter / Hacker News / Wikipedia / arXiv の専用経路と `server start` は renderスロットを取得しない。GitHub は camoufox へのフォールバックを持つため、排他が有効な環境では取得する
+- Reddit / StackOverflow / YouTube / Twitter / Hacker News / Wikipedia / arXiv の専用経路と `server start` は renderスロットを取得しない。
 
 ## 共通の振る舞い
 
@@ -88,7 +88,7 @@ Camoufox の render failure には自動復旧を適用する。Reddit / StackOv
 | `search` | Google → DuckDuckGo → Bing | 同じengine の再試行後、次の engine へ進む |
 | `fetch` の Reddit | 専用経路（RSS → embed → oEmbed） | Camoufox を使わない |
 | `fetch` の StackOverflow | 専用経路（StackExchange API → 質問フィード） | Camoufox を使わない |
-| `fetch` のその他URL | Camoufox → trafilatura | 次の図に従う |
+| `fetch` の Camoufox 経路 | Camoufox → trafilatura | 次の図に従う |
 
 ### Camoufox render failure
 
@@ -219,6 +219,8 @@ OpenSERP の各結果フィールドは省略できる。フィールドが存�
 
 ## `browse fetch <url>`
 
+GitHub と RSS のバックエンドは render スロットを取得せず、元の CLI プロセスで実行する。直接取得では `with-lock` の起動（restart ロックの確認・待機を含む）も CLI の再実行も行わない。成功したらその結果を出力して終了する。失敗した場合は、[前提と依存](#前提と依存) の排他規則に従って Camoufox 経路へ進む。スロットの待機・獲得や描画の再試行で、直接取得は繰り返さない。
+
 | 条件・状態 | 操作 | 結果 |
 | --- | --- | --- |
 | 引数が絶対URL でない | 実行 | エラー1行を stderr へ出力し、終了コード1 で終わる |
@@ -228,14 +230,14 @@ OpenSERP の各結果フィールドは省略できる。フィールドが存�
 | ツイートURL（`x.com/<user>/status/<id>` と twitter.com同等形） | フェッチ | fxtwitter API（`api.fxtwitter.com/status/<id>`、ログイン不要）で本文・統計・メディア・引用ツイートを markdown で出力する。失敗したらtwikit backend（cookie があればリプライも含む）を試す（renderスロットを取得しない） |
 | ツイートURL で fxtwitter が失敗し cookie がある | フェッチ | twikit backend が `scripts/twikit_client.py tweet <id>` を実行し、本文とリプライを markdown で出力する |
 | Twitterユーザーページ（`x.com/<user>`）・検索URL（`x.com/search?q=<query>`） | フェッチ | twikit backend が `scripts/twikit_client.py user` / `search` を実行し、ツイート一覧を markdown で出力する。cookie が無いときはエラーになり後続backend へ進む |
-| GitHubリポジトリ（`<owner>/<repo>`） | フェッチ | GitHub API でメタデータと README（base64デコード）を markdown で出力する（camoufox へのフォールバックを持つため、排他が有効な環境では renderスロットを取得する） |
+| GitHubリポジトリ（`<owner>/<repo>`） | フェッチ | GitHub API でメタデータと README（base64デコード）を markdown で出力する |
 | GitHub issues / pull request URL | フェッチ | GitHub API で本文（issue comments、PR は review comments も含む）を markdown で出力する |
 | GitHub discussions URL | フェッチ | `GITHUB_TOKEN` / `GH_TOKEN` があれば GraphQL で本文とコメントを markdown で出力する。token が無いときは GitHub backend が失敗する |
-| GitHub以外の GitHub URL（コード・リリース等） | フェッチ | GitHub backend は判別せず失敗し、camoufox経路へ進む |
+| 上記以外の GitHub URL（コード・リリース等） | フェッチ | その他の URL と同じ経路を使う |
 | Hacker NewsアイテムURL | フェッチ | Algolia API（`hn.algolia.com/api/v1/items/<id>`）でタイトル・ポイント・コメントツリーを markdown で出力する（camoufox を使わないためrenderスロットも取得しない） |
 | Wikipedia記事URL（`<lang>.wikipedia.org/wiki/<title>`） | フェッチ | MediaWiki action API で plain text の本文を markdown で出力する（camoufox を使わないためrenderスロットも取得しない） |
 | arXiv abs URL（`arxiv.org/abs/<id>`） | フェッチ | arXiv API でタイトル・著者・カテゴリ・abstract を markdown で出力する（camoufox を使わないためrenderスロットも取得しない） |
-| その他の URL | フェッチ | 排他が有効な環境では renderスロットを取得し、まずRSS backend が直接fetchしてRSS / Atom / RDF としてパースできるか試し、フィードとして成立すれば記事情報を markdown で出力する。成立しなければ camoufox で描画し、trafilatura で markdown化して出力する。renderがabort・timeout・切断した場合は、機能ヘルスチェックと必要なserver再起動を行った後、新しいsessionで同じURLを1回だけ再試行する |
+| その他の URL | フェッチ | RSS backend が直接取得し、RSS / Atom / RDF としてパースできれば記事情報を markdown で出力する。成立しなければ Camoufox 経路へ進む |
 | Reddit / StackOverflow で全取得経路が失敗した | フェッチ | 共通の全backend失敗の振る舞いに従う。`<error>` は Reddit では `Unable to fetch Reddit post <postId> (RSS <status>)`（`<status>` は RSS要求の HTTP status番号。要求自体が失敗したときはそのエラー文言）、StackOverflow では `Unable to fetch StackOverflow question <questionId>` |
 
 markdown出力の構造（Reddit）: `# <title>`、`- Author:`、`- Permalink:`、`- Updated:`（feed の更新日時を取得できたときのみ出力）、`- Comments:`（常に出力。feed を取得できたときは `<n> fetched` または `<n> fetched / <m> displayed`、取得できなかったときは `unavailable`（embed から表示コメント数が取れるときは `unavailable (Reddit displays <m>)`））、`## Post`、`## Comments (<n> retrieved)`（feed を取得できたときのみ）、コメントは `### <番号>. <author>`。コメントのスコアと返信階層は RSS に無い旨の注記を入れる。
