@@ -37,6 +37,10 @@ import {
 
 const MAX_PROJECT_LOOKUP_BYTES = 1_048_576;
 const MAX_CONCURRENT_TICKET_READS = 16;
+const INITIAL_TICKET_PREFIX_BYTES = 1024;
+const MAX_NEXT_READ_ATTEMPTS = 2;
+const FRONTMATTER_CLOSING = "\n---\n";
+const TICKET_TITLE = /^# (.+)$/m;
 const STATUSES = ["draft", "open", "blocked", "locked", "closed", "cancelled"] as const;
 type Status = (typeof STATUSES)[number];
 
@@ -56,16 +60,29 @@ interface Flags {
   statuses: string[];
 }
 
-interface Ticket {
+interface TicketLocation {
   id: string;
-  status: Status;
-  after: string | null;
-  title: string;
   path: string;
   project: string;
+}
+
+interface TicketState extends TicketLocation {
+  status: Status;
+  after: string | null;
+}
+
+interface TicketSummary extends TicketState {
+  title: string;
+}
+
+interface Ticket extends TicketSummary {
   body: string;
   content: string;
 }
+
+type SelectableTicket = TicketState & { content?: string };
+type TicketPrefix = "frontmatter" | "summary";
+type TicketReader<T> = (location: TicketLocation, isRegularFile: boolean) => Promise<T>;
 
 interface Issue {
   file: string;
@@ -182,7 +199,7 @@ function projectDir(project: string): string {
 
 function frontmatterIssue(content: string): string | null {
   if (!content.startsWith("---\n")) return "no frontmatter";
-  const closing = content.indexOf("\n---\n", 4);
+  const closing = content.indexOf(FRONTMATTER_CLOSING, 4);
   if (closing < 0) return "unclosed frontmatter";
   const seen = new Set<string>();
   for (const line of content.slice(4, closing).split("\n")) {
@@ -201,7 +218,7 @@ function splitFrontmatter(content: string): {
   fields: Map<string, string>;
   rest: string;
 } {
-  const closing = content.indexOf("\n---\n", 4);
+  const closing = content.indexOf(FRONTMATTER_CLOSING, 4);
   const frontmatter = content.slice(0, closing);
   const fields = new Map<string, string>();
   for (const line of frontmatter.slice(4).split("\n")) {
@@ -211,22 +228,69 @@ function splitFrontmatter(content: string): {
   return { frontmatter, fields, rest: content.slice(closing) };
 }
 
-function parseTicket(path: string, project: string, id: string, content: string): Ticket {
+function parseTicketFrontmatter(location: TicketLocation, content: string) {
   const broken = frontmatterIssue(content);
-  if (broken) fail(`${relative(storeRoot(), path)}: ${broken}`);
+  if (broken) fail(`${relative(storeRoot(), location.path)}: ${broken}`);
   const { fields, rest } = splitFrontmatter(content);
   const status = validateStatus(fields.get("status") ?? "");
-  const body = rest.slice("\n---\n".length);
-  return {
-    id,
-    status,
-    after: fields.get("after") || null,
-    title: body.match(/^# (.+)$/m)?.[1]?.trim() ?? id,
-    path,
-    project,
-    body,
-    content,
-  };
+  const state: TicketState = { ...location, status, after: fields.get("after") || null };
+  return { state, body: rest.slice(FRONTMATTER_CLOSING.length) };
+}
+
+function ticketTitle(body: string, id: string): string {
+  return TICKET_TITLE.exec(body)?.[1]?.trim() ?? id;
+}
+
+function parseTicket(location: TicketLocation, content: string): Ticket {
+  const { state, body } = parseTicketFrontmatter(location, content);
+  return { ...state, title: ticketTitle(body, state.id), body, content };
+}
+
+function hasCompleteTicketPrefix(content: string, prefix: TicketPrefix): boolean {
+  if (!content.startsWith("---\n")) return true;
+  const closing = content.indexOf(FRONTMATTER_CLOSING, 4);
+  if (closing < 0) return false;
+  if (prefix === "frontmatter") return true;
+  const body = content.slice(closing + FRONTMATTER_CLOSING.length);
+  const title = TICKET_TITLE.exec(body);
+  return title !== null && title.index + title[0].length < body.length;
+}
+
+async function readTicketPrefix(path: string, prefix: TicketPrefix): Promise<string> {
+  const file = Bun.file(path);
+  for (let prefixBytes = INITIAL_TICKET_PREFIX_BYTES; ; prefixBytes *= 2) {
+    const bytes = await file.slice(0, prefixBytes).arrayBuffer();
+    const content = Buffer.from(bytes).toString("utf8");
+    if (bytes.byteLength < prefixBytes || hasCompleteTicketPrefix(content, prefix)) return content;
+  }
+}
+
+async function readFullTicket(location: TicketLocation): Promise<Ticket> {
+  return parseTicket(location, await readFile(location.path, "utf8"));
+}
+
+async function readTicketSummary(
+  location: TicketLocation,
+  isRegularFile: boolean,
+): Promise<TicketSummary> {
+  const content = isRegularFile
+    ? await readTicketPrefix(location.path, "summary")
+    : await readFile(location.path, "utf8");
+  const { state, body } = parseTicketFrontmatter(location, content);
+  return { ...state, title: ticketTitle(body, state.id) };
+}
+
+async function readSelectableTicket(
+  location: TicketLocation,
+  isRegularFile: boolean,
+): Promise<SelectableTicket> {
+  if (!isRegularFile) {
+    const content = await readFile(location.path, "utf8");
+    const { state } = parseTicketFrontmatter(location, content);
+    return { ...state, content };
+  }
+  const content = await readTicketPrefix(location.path, "frontmatter");
+  return parseTicketFrontmatter(location, content).state;
 }
 
 const ticketReadLanes = Array.from({ length: MAX_CONCURRENT_TICKET_READS }, () =>
@@ -234,18 +298,26 @@ const ticketReadLanes = Array.from({ length: MAX_CONCURRENT_TICKET_READS }, () =
 );
 let nextTicketReadLane = 0;
 
-function readTicketContent(path: string): Promise<string> {
+function queueTicketRead<T>(read: () => Promise<T>): Promise<T> {
   const lane = nextTicketReadLane;
   nextTicketReadLane = (lane + 1) % ticketReadLanes.length;
-  const content = ticketReadLanes[lane]!.then(() => readFile(path, "utf8"));
-  ticketReadLanes[lane] = content.then(
+  const result = ticketReadLanes[lane]!.then(read);
+  ticketReadLanes[lane] = result.then(
     () => {},
     () => {},
   );
-  return content;
+  return result;
 }
 
-async function loadTickets(project: string, collect?: Issue[]): Promise<Ticket[]> {
+function loadTickets(project: string, collect?: Issue[]): Promise<Ticket[]> {
+  return scanTickets(project, readFullTicket, collect);
+}
+
+async function scanTickets<T>(
+  project: string,
+  readTicket: TicketReader<T>,
+  collect?: Issue[],
+): Promise<T[]> {
   const dir = projectDir(project);
   const directory = await readdir(dir, { withFileTypes: true }).catch(
     (error: NodeJS.ErrnoException) => {
@@ -256,7 +328,7 @@ async function loadTickets(project: string, collect?: Issue[]): Promise<Ticket[]
   const entries = directory
     .filter(({ name }) => name.endsWith(".md"))
     .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
-  const tickets: Ticket[] = [];
+  const tickets: T[] = [];
   for (let first = 0; first < entries.length;) {
     let nextBatchStart = first + 1;
     if (entries[first]!.isFile()) {
@@ -264,22 +336,28 @@ async function loadTickets(project: string, collect?: Issue[]): Promise<Ticket[]
       while (nextBatchStart < limit && entries[nextBatchStart]?.isFile()) nextBatchStart++;
     }
     const batch = entries.slice(first, nextBatchStart);
-    const paths = batch.map(({ name }) => join(dir, name));
-    const reads = await Promise.allSettled(paths.map(readTicketContent));
+    const locations = batch.map(({ name }) => ({
+      id: name.slice(0, -3),
+      path: join(dir, name),
+      project,
+    }));
+    const reads = await Promise.allSettled(
+      locations.map((location, index) =>
+        queueTicketRead(() => readTicket(location, batch[index]!.isFile())),
+      ),
+    );
     for (const [index, read] of reads.entries()) {
-      if (read.status === "rejected") throw read.reason;
-      const id = batch[index]!.name.slice(0, -3);
-      const path = paths[index]!;
-      try {
-        tickets.push(parseTicket(path, project, id, read.value));
-      } catch (error) {
-        if (!collect || !(error instanceof TicketError)) throw error;
-        collect.push({
-          file: relative(storeRoot(), path),
-          kind: error.message.includes("invalid status") ? "invalid-status" : "invalid-frontmatter",
-          detail: error.message.split(": ").at(-1)!,
-        });
+      if (read.status === "fulfilled") {
+        tickets.push(read.value);
+        continue;
       }
+      const error: unknown = read.reason;
+      if (!collect || !(error instanceof TicketError)) throw error;
+      collect.push({
+        file: relative(storeRoot(), locations[index]!.path),
+        kind: error.message.includes("invalid status") ? "invalid-status" : "invalid-frontmatter",
+        detail: error.message.split(": ").at(-1)!,
+      });
     }
     first = nextBatchStart;
   }
@@ -302,14 +380,14 @@ async function allProjects({ allowMissing = false } = {}): Promise<string[]> {
   }
 }
 
-function isActionable(ticket: Ticket, byId: Map<string, Ticket>): boolean {
+function isActionable(ticket: TicketState, byId: Map<string, TicketState>): boolean {
   return (
     ticket.status === "open" &&
     (ticket.after === null || byId.get(ticket.after)?.status === "closed")
   );
 }
 
-function resolveSelector(tickets: Ticket[], selector: string | undefined): Ticket {
+function resolveSelector<T extends TicketState>(tickets: T[], selector: string | undefined): T {
   if (selector === "") usageFail();
   if (selector === undefined || selector === "next") {
     const byId = new Map(tickets.map((ticket) => [ticket.id, ticket] as const));
@@ -331,7 +409,7 @@ function resolveAfter(tickets: Ticket[], after: string): Ticket {
   return resolveSelector(tickets, after);
 }
 
-function ticketJson(ticket: Ticket, withProject: boolean): Record<string, unknown> {
+function ticketJson(ticket: TicketSummary, withProject: boolean): Record<string, unknown> {
   const json: Record<string, unknown> = {
     id: ticket.id,
     status: ticket.status,
@@ -520,7 +598,9 @@ async function listCommand(positional: string[], flags: Flags): Promise<void> {
   if (positional.length > 0) usageFail();
   for (const status of flags.statuses) validateStatus(status);
   const projects = flags.all ? await allProjects() : [await resolveProject(flags)];
-  const tickets = (await Promise.all(projects.map((project) => loadTickets(project)))).flat();
+  const tickets = (
+    await Promise.all(projects.map((project) => scanTickets(project, readTicketSummary)))
+  ).flat();
   const filtered =
     flags.statuses.length > 0
       ? tickets.filter((ticket) => flags.statuses.includes(ticket.status))
@@ -576,10 +656,23 @@ async function statsCommand(positional: string[], flags: Flags): Promise<void> {
   }
 }
 
+async function readShownTicket(project: string, selector: string | undefined): Promise<Ticket> {
+  const selectsNext = selector === undefined || selector === "next";
+  for (let attempt = 0; attempt < MAX_NEXT_READ_ATTEMPTS; attempt++) {
+    const tickets = await scanTickets(project, readSelectableTicket);
+    const selected = resolveSelector(tickets, selector);
+    const content = selected.content ?? (await readFile(selected.path, "utf8"));
+    const ticket = parseTicket(selected, content);
+    const selectionChanged = selected.status !== ticket.status || selected.after !== ticket.after;
+    if (!selectsNext || !selectionChanged) return ticket;
+  }
+  fail("ticket changed while selecting next");
+}
+
 async function showCommand(positional: string[], flags: Flags): Promise<void> {
   if (positional.length > 1) usageFail();
   const project = await resolveProject(flags);
-  const ticket = resolveSelector(await loadTickets(project), positional[0]);
+  const ticket = await readShownTicket(project, positional[0]);
   if (flags.json) return output({ ...ticketJson(ticket, false), body: ticket.body });
   // write (not console.log) so the body keeps its exact trailing whitespace,
   // which ticket_edit's literal matching depends on.

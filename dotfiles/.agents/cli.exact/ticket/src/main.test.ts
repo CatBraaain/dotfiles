@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "bun:test";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -20,11 +21,14 @@ async function ticketHome(...projects: string[]): Promise<string> {
   return home;
 }
 
+function cliCommand(args: string[]): string[] {
+  return process.env.TICKET_DISPATCH_BIN
+    ? [process.env.TICKET_DISPATCH_BIN, ...args]
+    : [process.execPath, CLI_DIR, ...args];
+}
+
 function runAt(home: string, cwd: string, args: string[], extraEnv: Record<string, string> = {}) {
-  const command = process.env.TICKET_DISPATCH_BIN
-    ? [process.env.TICKET_DISPATCH_BIN]
-    : [process.execPath, CLI_DIR];
-  const result = Bun.spawnSync([...command, ...args], {
+  const result = Bun.spawnSync(cliCommand(args), {
     cwd,
     env: { ...process.env, HOME: home, USERPROFILE: home, ...extraEnv },
     stdout: "pipe",
@@ -701,6 +705,122 @@ describe("ticket CLI", () => {
     assert.equal(clean.stdout.trim(), "ok");
   });
 
+  it("lists the first complete title or the ID across ticket prefix boundaries", async () => {
+    const home = await ticketHome();
+    const project = "demo";
+    const header = "---\nstatus: open\n---\n";
+    const titlePreamble = "x".repeat(1023 - Buffer.byteLength(header + "\n# ")) + "\n# ";
+    const unicodeTitle = "境界をまたぐ見出し";
+    const tickets = [
+      {
+        id: "a",
+        content: `---\nnotes: ${"x".repeat(2048)}\nstatus: open\n---\n# First title\n# Later title\n`,
+        title: "First title",
+      },
+      {
+        id: "b",
+        content: `${header}${titlePreamble}${unicodeTitle}\n# Later title\n`,
+        title: unicodeTitle,
+      },
+      { id: "c", content: `${header}${"No heading\n".repeat(300)}\n`, title: "c" },
+      { id: "d", content: `${header}${"\n".repeat(2050)}# Title at EOF`, title: "Title at EOF" },
+    ];
+    await mkdir(join(home, ".agents", "tickets", project), { recursive: true });
+    for (const { id, content } of tickets.toReversed()) {
+      await writeFile(ticketPath(home, project, id), content);
+    }
+
+    const result = run(home, ["list", "--project", project, "--json"]);
+    assert.equal(result.code, 0, result.stderr);
+    const listed = JSON.parse(result.stdout) as Array<{ id: string; title: string }>;
+    assert.deepEqual(
+      listed.map(({ id, title }) => ({ id, title })),
+      tickets.map(({ id, title }) => ({ id, title })),
+    );
+  });
+
+  it("shows the full next actionable ticket after checking closed dependencies", async () => {
+    const home = await ticketHome();
+    const project = "demo";
+    const body = `\n# Selected\n${"長い本文\n".repeat(512)}\t  \n\n`;
+    const files = [
+      ["a", "---\nstatus: open\nafter: missing\n---\n# Unresolved\n"],
+      ["b", `---\nstatus: open\nafter: z\n---\n${body}`],
+      ["c", "---\nstatus: open\n---\n# Later\n"],
+      ["z", `---\nnotes: ${"x".repeat(2048)}\nstatus: closed\n---\n${"\n".repeat(3000)}`],
+    ] as const;
+    await mkdir(join(home, ".agents", "tickets", project), { recursive: true });
+    for (const [id, content] of files) await writeFile(ticketPath(home, project, id), content);
+
+    const result = run(home, ["show", "next", "--project", project, "--json"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), {
+      id: "b",
+      status: "open",
+      after: "z",
+      title: "Selected",
+      path: ticketPath(home, project, "b"),
+      body,
+    });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "selects again if the next ticket is closed between the scan and its full read",
+    async () => {
+      const home = await ticketHome();
+      const project = "demo";
+      const store = join(home, ".agents", "tickets", project);
+      await mkdir(store, { recursive: true });
+      const firstPath = ticketPath(home, project, "a");
+      const nextPath = ticketPath(home, project, "b");
+      const gatePath = ticketPath(home, project, "z");
+      const closedTicket = "---\nstatus: closed\n---\n# Closed\n";
+      await writeFile(firstPath, "---\nstatus: open\n---\n# First\n");
+      await writeFile(nextPath, "---\nstatus: open\n---\n# Second\n");
+      await writeFile(firstPath + ".new", closedTicket);
+      await writeFile(gatePath + ".new", closedTicket);
+      const fifo = Bun.spawnSync(["mkfifo", gatePath]);
+      assert.equal(fifo.exitCode, 0, fifo.stderr.toString());
+
+      const child = Bun.spawn(cliCommand(["show", "next", "--project", project, "--json"]), {
+        cwd: home,
+        env: { ...process.env, HOME: home, USERPROFILE: home },
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 3_000,
+      });
+      const timeoutAt = performance.now() + 2_000;
+      let gateWriter: Awaited<ReturnType<typeof open>> | undefined;
+      try {
+        while (!gateWriter && performance.now() < timeoutAt) {
+          try {
+            gateWriter = await open(gatePath, constants.O_WRONLY | constants.O_NONBLOCK);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENXIO") throw error;
+            await Bun.sleep(5);
+          }
+        }
+        assert.ok(gateWriter, "show did not reach the scan gate");
+        await rename(firstPath + ".new", firstPath);
+        await rename(gatePath + ".new", gatePath);
+        await gateWriter.writeFile(closedTicket);
+        await gateWriter.close();
+        gateWriter = undefined;
+
+        const [code, stdout, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+        assert.equal(code, 0, stderr);
+        assert.equal((JSON.parse(stdout) as { id: string }).id, "b");
+      } finally {
+        await gateWriter?.close();
+        if (child.exitCode === null) child.kill();
+      }
+    },
+  );
+
   it("validates unrelated tickets in filename order before filtering, selecting, or writing", async () => {
     const home = await ticketHome();
     const project = "demo";
@@ -719,7 +839,7 @@ describe("ticket CLI", () => {
     await writeFile(ticketPath(home, project, secondBroken), "---\nstatus: wrong\n---\n# Broken\n");
     await writeFile(
       ticketPath(home, project, firstBroken),
-      "---\nstatus: closed\nstatus: open\n---\n# Duplicate\n",
+      `---\nstatus: closed\nnotes: ${"x".repeat(2048)}\nstatus: open\n---\n# Duplicate\n`,
     );
     const before = (await readdir(store)).sort();
     const error = `demo/${firstBroken}.md: duplicate status field`;
