@@ -629,15 +629,18 @@ describe.skipIf(process.platform !== "linux")("CLI four-slot coordination", () =
       );
       await waitUntil(
         () =>
-          Bun.spawnSync([
-            process.execPath,
-            withLockMainPath,
-            "-n",
-            "-E",
-            "192",
-            join(root, "pi/web-search/browse-restart.lock"),
-            "true",
-          ]).exitCode === 192,
+          Bun.spawnSync(
+            [
+              process.execPath,
+              withLockMainPath,
+              "-n",
+              "-E",
+              "192",
+              join(root, "pi/web-search/browse-restart.lock"),
+              "true",
+            ],
+            { env: { ...process.env, XDG_CACHE_HOME: root } },
+          ).exitCode === 192,
       );
       await waitUntil(() =>
         events().some(

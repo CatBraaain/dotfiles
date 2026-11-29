@@ -416,7 +416,7 @@ describe("restart yield probing", () => {
     const holder = spawn(
       process.execPath,
       [withLockMainPath, join(stateDir, RESTART_LOCK_FILE), "sleep", "5"],
-      { stdio: "ignore" },
+      { env: { ...process.env, XDG_CACHE_HOME: root }, stdio: "ignore" },
     );
     const savedCacheHome = process.env.XDG_CACHE_HOME;
     process.env.XDG_CACHE_HOME = root;
@@ -456,7 +456,7 @@ describe("restart yield probing", () => {
     const holder = spawn(
       process.execPath,
       [withLockMainPath, join(stateDir, RESTART_LOCK_FILE), "sleep", "1.5"],
-      { stdio: "ignore" },
+      { env: { ...process.env, XDG_CACHE_HOME: root }, stdio: "ignore" },
     );
     const savedCacheHome = process.env.XDG_CACHE_HOME;
     process.env.XDG_CACHE_HOME = root;
