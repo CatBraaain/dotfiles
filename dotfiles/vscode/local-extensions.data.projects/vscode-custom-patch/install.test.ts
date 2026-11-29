@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, it, spyOn } from "bun:test";
-import { applyCustomPatch, selectPatchTarget } from "../../vscode-custom-patch.apply.ts";
+import { applyCustomPatch, selectPatchTargets } from "../../vscode-custom-patch.apply.ts";
 import { buildProject, buildScmSelection } from "./scripts/build.ts";
 import { ensurePatched } from "./src/patch.ts";
 
@@ -12,6 +12,7 @@ const second = "b".repeat(64);
 const installed = "catbraaain.vscode-custom-patch@1.0.0";
 const linux = { platform: "linux" as const, codeCommand: ["code"] };
 const windows = { platform: "windows", powershell: "powershell.exe" } as const;
+const windowsFromWsl = { ...windows, fromWsl: true } as const;
 const activeAppOut = "C:\\Program Files\\VS Code\\O’Brien\\8a14f0cc1b\\resources\\app\\out";
 const locateApp = "code --locate-shell-integration-path pwsh";
 const shellIntegrationPath = `${activeAppOut}\\vs\\workbench\\contrib\\terminal\\common\\scripts\\shellIntegration.ps1`;
@@ -114,7 +115,7 @@ it("skips injection on a failed same-version update, then retries it before inje
 });
 
 it.skipIf(process.platform !== "linux")(
-  "never selects the Windows launcher or remote CLI for a WSL patch",
+  "selects Windows through PowerShell and adds only a native Linux desktop CLI from WSL",
   async () => {
     const windowsBin = join(root, "windows", "bin");
     const remoteBin = join(root, "server", "bin", "remote-cli");
@@ -124,6 +125,8 @@ it.skipIf(process.platform !== "linux")(
       await mkdir(bin, { recursive: true });
     await writeFile(join(windowsBin, "code"), "#!/bin/sh\n", { mode: 0o755 });
     await writeFile(join(windowsBin, "..", "Code.exe"), "");
+    const powershell = join(windowsBin, "powershell.exe");
+    await writeFile(powershell, "", { mode: 0o755 });
     await symlink(join(windowsBin, "code"), join(aliases, "code"));
     await writeFile(join(remoteBin, "code"), "#!/bin/sh\n", { mode: 0o755 });
     await writeFile(
@@ -133,26 +136,21 @@ it.skipIf(process.platform !== "linux")(
     );
     const path = [aliases, windowsBin, remoteBin, wrappers].join(delimiter);
 
-    assert.equal(await selectPatchTarget("linux", true, path), undefined);
-    assert.deepEqual(await selectPatchTarget("win32", false, path), windows);
+    const windowsTarget = { ...windowsFromWsl, powershell };
+    assert.deepEqual(await selectPatchTargets("linux", true, path), [windowsTarget]);
+    assert.deepEqual(await selectPatchTargets("win32", false, path), [windows]);
 
     const desktopBin = join(root, "linux", "bin");
     await mkdir(desktopBin, { recursive: true });
     const desktopCode = join(desktopBin, "code");
     await writeFile(desktopCode, "#!/bin/sh\n", { mode: 0o755 });
     await writeFile(join(desktopBin, "..", "code"), "\x7fELF");
-    const target = await selectPatchTarget("linux", true, [path, desktopBin].join(delimiter));
-    assert.ok(target);
-    const calls: string[][] = [];
-    await applyCustomPatch(vscodeDir, root, target, async (argv) => {
-      calls.push(argv);
-      return "";
-    });
-    const command = ["env", "-u", "VSCODE_IPC_HOOK_CLI", desktopCode];
-    assert.deepEqual(calls, [
-      [...command, "--list-extensions", "--show-versions"],
-      [...command, "--install-extension", vsix, "--force"],
-      [process.execPath, linuxInjectPath()],
+    assert.deepEqual(await selectPatchTargets("linux", true, [path, desktopBin].join(delimiter)), [
+      { platform: "linux", codeCommand: ["env", "-u", "VSCODE_IPC_HOOK_CLI", desktopCode] },
+      windowsTarget,
+    ]);
+    assert.deepEqual(await selectPatchTargets("linux", false, [desktopBin, path].join(delimiter)), [
+      { platform: "linux", codeCommand: [desktopCode] },
     ]);
   },
 );
@@ -176,6 +174,110 @@ it("installs and injects from native Windows", async () => {
     "--app-out",
     activeAppOut,
   ]);
+});
+
+it("updates Windows from WSL with the shared receipt, a local Windows VSIX, and the active app", async () => {
+  const windowsHome = join(root, "windows-home");
+  const windowsTemp = join(windowsHome, "Temp");
+  const windowsReceipt = join(
+    windowsHome,
+    ".cache",
+    "dotfiles",
+    "vscode-extensions",
+    "windows",
+    "catbraaain.vscode-custom-patch.sha256",
+  );
+  const wslAppOut = join(root, "windows-app", "out");
+  await mkdir(windowsTemp, { recursive: true });
+  await mkdir(dirname(windowsReceipt), { recursive: true });
+  await mkdir(dirname(receipt("windows")), { recursive: true });
+  await writeFile(windowsReceipt, second);
+  await writeFile(receipt("windows"), first);
+  await writeFile(vsix, "VSIX from WSL build");
+  const calls: string[] = [];
+  const injections: { argv: string[]; receipt: string }[] = [];
+  let stagedVsix: string | undefined;
+  const run = async (argv: string[]) => {
+    if (argv[0] === "wslpath") {
+      if (argv[1] === "-w") {
+        stagedVsix = argv[2];
+        assert.ok(stagedVsix);
+        assert.ok(stagedVsix.startsWith(join(windowsTemp, "dotfiles-vsix-")));
+        assert.equal(await readFile(stagedVsix, "utf8"), "VSIX from WSL build");
+        return "C:\\Temp\\dotfiles-vsix-test\\vscode-custom-patch-1.0.0.data.vsix\r\n";
+      }
+      assert.equal(argv[1], "-u");
+      switch (argv[2]) {
+        case "C:\\Users\\Example":
+          return `${windowsHome}\n`;
+        case "C:\\Temp\\":
+          return `${windowsTemp}\n`;
+        case activeAppOut:
+          return `${wslAppOut}\n`;
+        default:
+          assert.fail(`Unexpected path: ${argv[2]}`);
+      }
+    }
+    if (argv[0] === process.execPath) {
+      injections.push({ argv, receipt: (await readFile(windowsReceipt, "utf8")).trim() });
+      calls.push("inject");
+      return "";
+    }
+    const script = Buffer.from(argv.at(-1)!, "base64").toString("utf16le");
+    assert.match(script, /Remove-Item Env:VSCODE_IPC_HOOK_CLI/);
+    const command = windowsCommand(argv);
+    if (command.endsWith("code --list-extensions --show-versions")) {
+      calls.push("list");
+      return installed;
+    }
+    if (command === "$env:USERPROFILE") return "C:\\Users\\Example\r\n";
+    if (command === "[IO.Path]::GetTempPath()") return "C:\\Temp\\\r\n";
+    if (command === locateApp) return shellIntegrationPath;
+    assert.match(command, /--install-extension/);
+    assert.ok(
+      command.includes(
+        "$env:DOTFILES_VSCODE_VSIX = 'C:\\Temp\\dotfiles-vsix-test\\vscode-custom-patch-1.0.0.data.vsix'",
+      ),
+    );
+    calls.push("install");
+    return "";
+  };
+
+  await applyCustomPatch(vscodeDir, root, windowsFromWsl, run);
+  assert.deepEqual(calls, ["list", "install", "inject"]);
+  assert.ok(stagedVsix);
+  await assert.rejects(readFile(stagedVsix), { code: "ENOENT" });
+
+  calls.length = 0;
+  await applyCustomPatch(vscodeDir, root, windowsFromWsl, run);
+  assert.deepEqual(calls, ["list", "inject"]);
+  const expectedInjection = {
+    argv: [
+      process.execPath,
+      join(vscodeDir, "vscode-custom-patch", "cli.js"),
+      "ensure",
+      "--app-out",
+      wslAppOut,
+    ],
+    receipt: first,
+  };
+  assert.deepEqual(injections, [expectedInjection, expectedInjection]);
+});
+
+it("skips the Windows target from WSL when Windows Code is unavailable", async () => {
+  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const calls: string[][] = [];
+    await applyCustomPatch(vscodeDir, root, windowsFromWsl, async (argv) => {
+      calls.push(argv);
+      return "VS Code CLI not found; skipping\r\n";
+    });
+    assert.equal(calls.length, 1);
+    assert.match(windowsCommand(calls[0]!), /code --list-extensions --show-versions$/);
+    assert.deepEqual(warning.mock.calls, [["[windows] VS Code CLI not found; skipping"]]);
+  } finally {
+    warning.mockRestore();
+  }
 });
 
 it("still injects on Windows when the installed VSIX already matches", async () => {

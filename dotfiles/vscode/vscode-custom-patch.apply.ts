@@ -16,9 +16,10 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, sep, win32 } 
 const extensionId = "catbraaain.vscode-custom-patch";
 const vsixPattern = /^vscode-custom-patch-(\d+\.\d+\.\d+)\.data\.vsix$/;
 const windowsCodeNotFound = "VS Code CLI not found; skipping";
+const windowsPowerShellPath = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
 const shellIntegrationPathSuffix =
   "\\vs\\workbench\\contrib\\terminal\\common\\scripts\\shellIntegration.ps1";
-type WindowsTarget = { platform: "windows"; powershell: string };
+type WindowsTarget = { platform: "windows"; powershell: string; fromWsl?: true };
 type Target = { platform: "linux"; codeCommand: string[] } | WindowsTarget;
 type Run = (argv: string[]) => Promise<string>;
 
@@ -40,21 +41,41 @@ async function main(): Promise<void> {
   const isWsl =
     process.platform === "linux" &&
     Boolean(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP || /microsoft/i.test(kernel));
-  const target = await selectPatchTarget(process.platform, isWsl);
-  if (target) await applyCustomPatch(join(distRoot, homeRelativeDir), homeRoot, target);
+  const targets = await selectPatchTargets(process.platform, isWsl);
+  if (isWsl && !targets.some(({ platform }) => platform === "windows")) {
+    console.warn("[windows] Windows PowerShell not found; skipping");
+  }
+  const vscodeDir = join(distRoot, homeRelativeDir);
+  const results = await Promise.allSettled(
+    targets.map((target) => applyCustomPatch(vscodeDir, homeRoot, target)),
+  );
+  const failures = results.flatMap((result) =>
+    result.status === "rejected" ? [result.reason] : [],
+  );
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 0)
+    throw new AggregateError(failures, "Could not apply VS Code custom patch");
 }
 
-export async function selectPatchTarget(
+export async function selectPatchTargets(
   platform: NodeJS.Platform,
   isWsl: boolean,
   path = process.env.PATH ?? "",
-): Promise<Target | undefined> {
-  if (platform === "win32") return { platform: "windows", powershell: "powershell.exe" };
-  if (platform !== "linux") return;
+): Promise<Target[]> {
+  if (platform === "win32") return [{ platform: "windows", powershell: "powershell.exe" }];
+  if (platform !== "linux") return [];
+  const targets: Target[] = [];
   const code = isWsl ? await findWslLinuxDesktopCli(path) : Bun.which("code", { PATH: path });
-  if (!code) return;
-  const codeCommand = isWsl ? ["env", "-u", "VSCODE_IPC_HOOK_CLI", code] : [code];
-  return { platform: "linux", codeCommand };
+  if (code) {
+    const codeCommand = isWsl ? ["env", "-u", "VSCODE_IPC_HOOK_CLI", code] : [code];
+    targets.push({ platform: "linux", codeCommand });
+  }
+  if (isWsl) {
+    const powershell =
+      Bun.which("powershell.exe", { PATH: path }) ?? Bun.which(windowsPowerShellPath);
+    if (powershell) targets.push({ platform: "windows", powershell, fromWsl: true });
+  }
+  return targets;
 }
 
 async function findWslLinuxDesktopCli(path: string): Promise<string | undefined> {
@@ -94,17 +115,21 @@ export async function applyCustomPatch(
   if (!/^[a-f0-9]{64}$/.test(contentHash))
     throw new Error(`invalid VSIX content hash: ${vsixPath}`);
 
-  const receipt = join(
-    homeRoot,
-    ".cache/dotfiles/vscode-extensions",
-    target.platform,
-    `${extensionId}.sha256`,
-  );
   const extensions = await listExtensions(target, run);
   if (extensions.trim() === windowsCodeNotFound) {
     console.warn(`[windows] ${windowsCodeNotFound}`);
     return;
   }
+  const receiptRoot =
+    target.platform === "windows" && target.fromWsl
+      ? await toWslPath((await runWindows(target, "$env:USERPROFILE", run)).trimEnd(), run)
+      : homeRoot;
+  const receipt = join(
+    receiptRoot,
+    ".cache/dotfiles/vscode-extensions",
+    target.platform,
+    `${extensionId}.sha256`,
+  );
   const installed = extensions
     .split(/\r?\n/)
     .some((entry) => entry.trim().toLowerCase() === `${extensionId}@${version}`);
@@ -131,23 +156,51 @@ async function installExtension(target: Target, vsixPath: string, run: Run): Pro
     await run([...target.codeCommand, "--install-extension", vsixPath, "--force"]);
     return;
   }
-  if (!isWindowsUncPath(vsixPath)) {
+  if (!target.fromWsl && !isWindowsUncPath(vsixPath)) {
     await runWindows(target, windowsInstallCommand(powerShellLiteral(vsixPath)), run);
     return;
   }
 
-  const tempRoot = await realpath(tmpdir());
-  if (!/^[a-z]:\\$/i.test(win32.parse(tempRoot).root)) {
-    throw new Error(`VSIX staging requires a local Windows temp directory: ${tempRoot}`);
+  const windowsTempRoot = target.fromWsl
+    ? (await runWindows(target, "[IO.Path]::GetTempPath()", run)).trimEnd()
+    : await realpath(tmpdir());
+  if (!isWindowsDrivePath(windowsTempRoot)) {
+    throw new Error(`VSIX staging requires a local Windows temp directory: ${windowsTempRoot}`);
   }
+  const tempRoot = target.fromWsl ? await toWslPath(windowsTempRoot, run) : windowsTempRoot;
   const stage = await mkdtemp(join(tempRoot, "dotfiles-vsix-"));
   try {
     const stagedVsix = join(stage, basename(vsixPath));
     await copyFile(vsixPath, stagedVsix);
-    await runWindows(target, windowsInstallCommand(powerShellLiteral(stagedVsix)), run);
+    const windowsVsix = target.fromWsl
+      ? (await run(["wslpath", "-w", stagedVsix])).trimEnd()
+      : stagedVsix;
+    if (!isWindowsDrivePath(windowsVsix)) {
+      throw new Error(`Could not locate the staged VSIX on a Windows drive: ${windowsVsix}`);
+    }
+    await runWindows(target, windowsInstallCommand(powerShellLiteral(windowsVsix)), run);
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
+}
+
+function isWindowsDrivePath(path: string): boolean {
+  return /^[a-z]:\\/i.test(path);
+}
+
+async function toWslPath(windowsPath: string, run: Run): Promise<string> {
+  if (
+    !win32.isAbsolute(windowsPath) ||
+    win32.parse(windowsPath).root.length < 3 ||
+    /[\r\n\0]/.test(windowsPath)
+  ) {
+    throw new Error(`Not an absolute Windows path: ${windowsPath}`);
+  }
+  const path = (await run(["wslpath", "-u", windowsPath])).trimEnd();
+  if (!isAbsolute(path) || /[\r\n\0]/.test(path)) {
+    throw new Error(`Could not translate Windows path into WSL: ${windowsPath}`);
+  }
+  return path;
 }
 
 function isWindowsUncPath(path: string): boolean {
@@ -168,7 +221,8 @@ async function inject(target: Target, vscodeDir: string, run: Run): Promise<void
 
   const cliPath = join(vscodeDir, "vscode-custom-patch", "cli.js");
   try {
-    const appOut = await locateWindowsAppOut(target, run);
+    const windowsAppOut = await locateWindowsAppOut(target, run);
+    const appOut = target.fromWsl ? await toWslPath(windowsAppOut, run) : windowsAppOut;
     const output = await run([process.execPath, cliPath, "ensure", "--app-out", appOut]);
     if (output.length > 0) process.stdout.write(output);
   } catch (error) {
@@ -211,7 +265,10 @@ function windowsInstallCommand(vsixPathLiteral: string): string {
 }
 
 function runWindows(target: WindowsTarget, command: string, run: Run): Promise<string> {
-  const script = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); Set-Location -LiteralPath $env:SystemRoot; ${command}; exit $LASTEXITCODE`;
+  const clearRemoteCli = target.fromWsl
+    ? " Remove-Item Env:VSCODE_IPC_HOOK_CLI -ErrorAction SilentlyContinue;"
+    : "";
+  const script = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new();${clearRemoteCli} Set-Location -LiteralPath $env:SystemRoot; ${command}; exit $LASTEXITCODE`;
   const encoded = Buffer.from(script, "utf16le").toString("base64");
   return run([target.powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]);
 }

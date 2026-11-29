@@ -22,7 +22,7 @@ Explorer で入口ファイルを見つけやすくする。擬似的なファ�
 | `src/` | 拡張とパッチエンジンのソース |
 | `bun run build` | VSIX、CLI、Linux 向けの適用スクリプトを組み立てる。プロジェクト内の `dist/` が既定の出力先 |
 | `vscode-custom-patch.build.ts` | 成果物をキャッシュから復元するか `build` を実行し、dotfiles 側の `dist/` に配置する |
-| `vscode-custom-patch.apply.ts` | `DOTFILES_DIST_DIR` の VSIX を同期し、Linux では `inject`、Windows では同梱 CLI を呼ぶ |
+| `vscode-custom-patch.apply.ts` | `DOTFILES_DIST_DIR` の VSIX を同期し、Linux デスクトップ版には `inject`、Windows 版には同梱 CLI を使う |
 | `vscode-custom-patch/cli.js` | パッチを適用・解除する CLI。同梱パッチを既定とし、引数で HTML 注入用の別フォルダも指定できる |
 
 ## 要件・制約
@@ -43,9 +43,10 @@ Explorer で入口ファイルを見つけやすくする。擬似的なファ�
 
 ## 受け入れ条件
 
-- Linux デスクトップ版と Windows 版は、それぞれの OS の apply で適用できた場合、最初の起動またはリロードで同梱パッチが有効になる
+- Linux デスクトップ版と Windows 版は、apply で適用できた場合、最初の起動またはリロードで同梱パッチが有効になる
 - 最新の同梱パッチを読み込んで起動し、ディスク上のパッチに変更がなければ、パッチによる再起動の通知が出ない
-- WSL の apply は Windows 版に対して VSIX の同期も注入も実行しない
+- WSL の apply は WSL でビルドした VSIX と CLI を使い、Windows 版にも `vscode-custom-patch` を適用する。WSL 内に Linux デスクトップ版があれば、そちらにも適用する。VS Code Server は対象にしない
+- Windows 版の VSIX は、前回の更新を Windows と WSL のどちらから行った場合でも、内容が変わっていれば同じバージョンでも更新する
 - ディスク上の SCM ブリッジの版が分かり、実行中の版がそれと異なるか取得できない場合は、ウィンドウを開き直す案内が出る。起動時にディスク上のファイルを書き換えたかどうかにかかわらず、同じ条件で判定する。実行中の版を取得できなかった場合は、未反映と断定しない
 - VS Code の更新後、起動時にディスク上の同梱パッチが復元された場合、ウィンドウを閉じて開き直すと復元されたパッチが有効になる
 - 変更なしの apply は再ビルド・再インストールなしで完了する。インストールに失敗した更新は次回再試行する
