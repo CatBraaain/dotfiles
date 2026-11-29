@@ -1051,7 +1051,7 @@ describe.skipIf(!staticBuildFresh)("storybook static catalog smoke", () => {
     async ({ width, theme, textSpacing, font }) => {
       const page = await browser!.newPage({ viewport: { width, height: 640 }, timezoneId: "UTC" });
       try {
-        await page.clock.setFixedTime(new Date("2026-09-19T12:00:00Z"));
+        await page.clock.setFixedTime(new Date("2026-09-19T11:41:00Z"));
         await page.goto(`${baseUrl}/iframe.html?path=/story/sessions-sidebar--all-mode`, {
           waitUntil: "networkidle",
         });
@@ -1125,7 +1125,7 @@ describe.skipIf(!staticBuildFresh)("storybook static catalog smoke", () => {
         );
         expect(rows).toHaveLength(5);
         expect(rows.map((row) => row.text)).toEqual(
-          expect.arrayContaining(["09:42", "08:16", "09/18", "09/17", "09/16"]),
+          expect.arrayContaining(["119m", "3h", "18h", "09/17", "09/16"]),
         );
         for (const row of rows) {
           expect(row.rowHeight).toBe(32);

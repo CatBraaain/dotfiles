@@ -92,51 +92,21 @@ describe("formatSessionTimestamp", () => {
     expect(formatSessionTimestamp(null)).toBe("");
   });
 
+  const updatedAtMs = new Date(2026, 0, 5, 23, 59).getTime();
+  const minuteMs = 60_000;
+  const hourMs = 60 * minuteMs;
+
   it.each([
-    {
-      name: "zero-pads hours and minutes on the same local day",
-      timestamp: new Date(2026, 0, 5, 9, 5),
-      now: new Date(2026, 0, 5, 18, 30),
-      expected: "09:05",
-    },
-    {
-      name: "uses 24-hour time throughout the same local day",
-      timestamp: new Date(2026, 0, 5, 23, 7),
-      now: new Date(2026, 0, 5, 0, 1),
-      expected: "23:07",
-    },
-    {
-      name: "zero-pads the month and day of a past date",
-      timestamp: new Date(2025, 0, 5, 9, 5),
-      now: new Date(2026, 4, 7, 18, 30),
-      expected: "01/05",
-    },
-    {
-      name: "shows yesterday at 23:59 as a date after midnight",
-      timestamp: new Date(2026, 0, 4, 23, 59),
-      now: new Date(2026, 0, 5, 0, 0),
-      expected: "01/04",
-    },
-    {
-      name: "shows today's midnight as zero-padded time",
-      timestamp: new Date(2026, 0, 5, 0, 0),
-      now: new Date(2026, 0, 5, 0, 1),
-      expected: "00:00",
-    },
-    {
-      name: "distinguishes the same day number in another month",
-      timestamp: new Date(2026, 0, 5, 9, 5),
-      now: new Date(2026, 1, 5, 18, 30),
-      expected: "01/05",
-    },
-    {
-      name: "distinguishes the same month and day in another year",
-      timestamp: new Date(2025, 0, 5, 9, 5),
-      now: new Date(2026, 0, 5, 18, 30),
-      expected: "01/05",
-    },
-  ])("$name", ({ timestamp, now, expected }) => {
-    expect(formatSessionTimestamp(timestamp.getTime(), now)).toBe(expected);
+    [minuteMs - 1, "now"],
+    [minuteMs, "1m"],
+    [hourMs - 1, "59m"],
+    [hourMs, "60m"],
+    [2 * hourMs - 1, "119m"],
+    [2 * hourMs, "2h"],
+    [24 * hourMs - 1, "23h"],
+    [24 * hourMs, "01/05"],
+  ])("formats %i ms of elapsed time as %s", (ageMs, expected) => {
+    expect(formatSessionTimestamp(updatedAtMs, new Date(updatedAtMs + ageMs))).toBe(expected);
   });
 });
 

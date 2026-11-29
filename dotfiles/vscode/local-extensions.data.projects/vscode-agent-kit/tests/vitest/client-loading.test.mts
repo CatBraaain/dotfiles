@@ -1599,16 +1599,28 @@ describe("session list loading in the mounted client", () => {
     });
   });
 
-  it("refreshes unchanged row timestamps when a snapshot arrives on a new day", async () => {
+  it("advances a row timestamp across midnight and up to 24 hours without new snapshots", async () => {
     const beforeMidnightMs = await page.evaluate(() => new Date(2026, 0, 1, 23, 59).getTime());
-    await page.clock.install({ time: beforeMidnightMs });
+    await page.clock.install({ time: beforeMidnightMs - 1_000 });
+    await page.clock.pauseAt(beforeMidnightMs);
     const dated = structuredClone(state);
     dated.groups[0].sessions[0].updatedAtMs = beforeMidnightMs;
     await receive({ type: "sessions", state: dated });
-    await expect.poll(() => page.locator(".session-timestamp").textContent()).toBe("23:59");
-    await page.clock.setSystemTime(beforeMidnightMs + 2 * 60_000);
-    await receive({ type: "sessions", state: structuredClone(dated) });
-    await expect.poll(() => page.locator(".session-timestamp").textContent()).toBe("01/01");
+
+    const timestamp = page.locator(".session-timestamp");
+    const minuteMs = 60_000;
+    const hourMs = 60 * minuteMs;
+    await expect.poll(() => timestamp.textContent()).toBe("now");
+    await page.clock.fastForward(minuteMs);
+    await expect.poll(() => timestamp.textContent()).toBe("1m");
+    await page.clock.fastForward(hourMs - minuteMs);
+    await expect.poll(() => timestamp.textContent()).toBe("60m");
+    await page.clock.fastForward(hourMs - minuteMs);
+    await expect.poll(() => timestamp.textContent()).toBe("119m");
+    await page.clock.fastForward(minuteMs);
+    await expect.poll(() => timestamp.textContent()).toBe("2h");
+    await page.clock.fastForward(22 * hourMs);
+    await expect.poll(() => timestamp.textContent()).toBe("01/01");
   });
 
   it("shows the retrieval guidance in the list area without a status error", async () => {

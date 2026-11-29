@@ -72,6 +72,7 @@ export interface ElementDescriptor {
   key?: string;
   attrs?: Record<string, string>;
   children?: (ElementDescriptor | string)[];
+  liveTimestampMs?: number | null;
 }
 
 /** Dynamic region of the view: per-workspace groups filtered by their mode. */
@@ -256,6 +257,7 @@ function sessionDescriptor(
   isActivating = false,
   isReloaded = false,
   previousPhase?: SessionPhaseDisplay,
+  timestamp = sessionTimestampDescriptor(session.updatedAtMs, "static"),
 ): ElementDescriptor {
   const rowClass = [
     "session-row",
@@ -319,11 +321,7 @@ function sessionDescriptor(
           { tag: "span", attrs: { class: "session-name" }, children: [session.displayName] },
         ],
       },
-      {
-        tag: "span",
-        attrs: { class: "session-timestamp" },
-        children: [formatSessionTimestamp(session.updatedAtMs)],
-      },
+      timestamp,
       session.isInactive
         ? activateDescriptor(session.sessionId, isActivating)
         : deactivateDescriptor(session.sessionId, isDeactivating),
@@ -393,17 +391,64 @@ function reloadMark(kind: keyof typeof RELOAD_HINTS): ElementDescriptor {
   };
 }
 
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const MINUTE_DISPLAY_LIMIT_MS = 2 * HOUR_MS;
+const DAY_MS = 24 * HOUR_MS;
+const SESSION_TIMESTAMP_CLASS = "session-timestamp";
+
+function sessionTimestampDescriptor(
+  updatedAtMs: number | null,
+  mode: "static" | "live",
+): ElementDescriptor {
+  return {
+    tag: "span",
+    attrs: { class: SESSION_TIMESTAMP_CLASS },
+    ...(mode === "live"
+      ? { liveTimestampMs: updatedAtMs }
+      : { children: [formatSessionTimestamp(updatedAtMs)] }),
+  };
+}
+
 export function formatSessionTimestamp(updatedAtMs: number | null, now = new Date()): string {
   if (updatedAtMs === null) return "";
+  const ageMs = now.getTime() - updatedAtMs;
+  if (ageMs < MINUTE_MS) return "now";
+  if (ageMs < MINUTE_DISPLAY_LIMIT_MS) return `${Math.floor(ageMs / MINUTE_MS)}m`;
+  if (ageMs < DAY_MS) return `${Math.floor(ageMs / HOUR_MS)}h`;
   const updatedAt = new Date(updatedAtMs);
-  const isToday =
-    updatedAt.getFullYear() === now.getFullYear() &&
-    updatedAt.getMonth() === now.getMonth() &&
-    updatedAt.getDate() === now.getDate();
-  const parts = isToday
-    ? [updatedAt.getHours(), updatedAt.getMinutes()]
-    : [updatedAt.getMonth() + 1, updatedAt.getDate()];
-  return parts.map((part) => String(part).padStart(2, "0")).join(isToday ? ":" : "/");
+  return [updatedAt.getMonth() + 1, updatedAt.getDate()]
+    .map((part) => String(part).padStart(2, "0"))
+    .join("/");
+}
+
+function SessionTimestamp({ updatedAtMs }: Pick<ClientSession, "updatedAtMs">): ReactElement {
+  const getSnapshot = useCallback(() => formatSessionTimestamp(updatedAtMs), [updatedAtMs]);
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      if (updatedAtMs === null) return () => {};
+      const timestampMs = updatedAtMs;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      function schedule(): void {
+        const ageMs = Date.now() - timestampMs;
+        if (ageMs >= DAY_MS) return;
+        const unitMs = ageMs < MINUTE_DISPLAY_LIMIT_MS ? MINUTE_MS : HOUR_MS;
+        const nextAgeMs = (Math.floor(Math.max(0, ageMs) / unitMs) + 1) * unitMs;
+        timer = setTimeout(
+          () => {
+            schedule();
+            onChange();
+          },
+          Math.min(DAY_MS, nextAgeMs - ageMs),
+        );
+      }
+      schedule();
+      return () => clearTimeout(timer);
+    },
+    [updatedAtMs],
+  );
+  const timestamp = useSyncExternalStore(subscribe, getSnapshot);
+  return <span className={SESSION_TIMESTAMP_CLASS}>{timestamp}</span>;
 }
 
 /** Overlay button at the row's right edge that deactivates the session. */
@@ -557,6 +602,9 @@ function descriptorToElement(
 ): ReactElement {
   if (descriptor.attrs?.class === "session-status") {
     return <SessionStatus key={descriptor.key} descriptor={descriptor} actions={actions} />;
+  }
+  if (descriptor.liveTimestampMs !== undefined) {
+    return <SessionTimestamp updatedAtMs={descriptor.liveTimestampMs} />;
   }
   const props: Record<string, unknown> = descriptorProps(descriptor);
   const onClick = descriptorOnClick(descriptor, actions);
@@ -973,7 +1021,6 @@ type SessionRowProps = ClientSession & {
   isDisplayed: boolean;
   isDeactivating: boolean;
   isActivating: boolean;
-  currentDay: string;
   seenReloads: Set<string>;
   actions: DescriptorActions;
 };
@@ -1006,6 +1053,7 @@ function SessionRowContent(
       props.isActivating,
       props.isReloaded,
       props.previousPhase,
+      sessionTimestampDescriptor(props.updatedAtMs, "live"),
     ),
     props.actions,
   );
@@ -1301,7 +1349,6 @@ function SessionsApp({
 
   const pendingNewSessionCwds = new Set(snapshot.pendingNewSessions.values());
   const pendingDeactivationIds = new Set(snapshot.pendingDeactivations.values());
-  const currentDay = new Date().toDateString();
   return (
     <SessionListMotion
       container={sessionsElement}
@@ -1350,7 +1397,6 @@ function SessionsApp({
               isDisplayed={session.sessionId === snapshot.state.displayedSessionId}
               isDeactivating={pendingDeactivationIds.has(session.sessionId)}
               isActivating={pendingActivationIds.has(session.sessionId)}
-              currentDay={currentDay}
               seenReloads={seenReloads}
               actions={actions}
             />

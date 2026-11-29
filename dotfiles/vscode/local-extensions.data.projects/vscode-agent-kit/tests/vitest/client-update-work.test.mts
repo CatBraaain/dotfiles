@@ -83,7 +83,7 @@ function changeField(session: WebviewSession, field: ChangedField): void {
       session.displayName = "Changed session name";
       return;
     case "updatedAtMs":
-      session.updatedAtMs = (session.updatedAtMs ?? 0) + 60_000;
+      session.updatedAtMs = (session.updatedAtMs ?? 0) + 60 * 60_000;
       return;
     case "state":
       session.state = "running";
@@ -238,6 +238,31 @@ describe("single-row display work", () => {
     expect(await receiveListMessage({ type: "sessionsError" })).toEqual([]);
     expect(await status.getAttribute("data-reloading")).toBe("true");
     expect(await button.getAttribute("title")).toContain("Reloading");
+  });
+
+  it("updates only the timestamp at the latest timestamp's minute boundary", async () => {
+    const nowMs = Date.UTC(2026, 0, 1, 12);
+    await page.clock.install({ time: nowMs - 1_000 });
+    await page.clock.pauseAt(nowMs);
+    const initial = createState(1);
+    const group = initial.groups[0];
+    group.sessions = group.sessions.slice(0, 1);
+    const session = group.sessions[0];
+    session.updatedAtMs = nowMs;
+    await receive(initial);
+
+    const timestamp = page.locator(".session-timestamp");
+    expect(await timestamp.textContent()).toBe("now");
+    await page.clock.fastForward(30_000);
+    session.updatedAtMs = nowMs + 30_000;
+    expect(await receive(initial)).toEqual([session.sessionId]);
+    await page.evaluate(() => Reflect.set(window, "__rowBuilds", []));
+
+    await page.clock.fastForward(30_000);
+    expect(await timestamp.textContent()).toBe("now");
+    await page.clock.fastForward(30_000);
+    await expect.poll(() => timestamp.textContent()).toBe("1m");
+    expect(await page.evaluate(() => Reflect.get(window, "__rowBuilds"))).toEqual([]);
   });
 
   it.each(updateCases)(
