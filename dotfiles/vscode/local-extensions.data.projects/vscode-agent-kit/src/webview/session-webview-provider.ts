@@ -58,6 +58,8 @@ export interface SessionWebviewDeps {
 /** Owns the WebviewView and translates its fixed message protocol into extension actions. */
 export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
   private view: vscode.WebviewView | undefined;
+  private hasDeliveredList = false;
+  private unconfirmedHiddenList: { state: WebviewState } | undefined;
   private listVisibleSinceMs = Number.POSITIVE_INFINITY;
   private registeredCwds = new Set<string>();
   private addedCwds = new Set<string>();
@@ -112,6 +114,8 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
     this.postedStateJson = undefined;
+    this.hasDeliveredList = false;
+    this.unconfirmedHiddenList = undefined;
     this.view = webviewView;
     this.listVisibleSinceMs = webviewView.visible ? Date.now() : Number.POSITIVE_INFINITY;
     const extensionUri = vscode.Uri.file(this.deps.extensionUri);
@@ -133,6 +137,13 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       if (this.view !== webviewView) return;
       this.listVisibleSinceMs = webviewView.visible ? Date.now() : Number.POSITIVE_INFINITY;
       if (webviewView.visible) {
+        const unconfirmedList = this.unconfirmedHiddenList;
+        if (unconfirmedList !== undefined) {
+          const latest = this.latestListMessage;
+          this.post(
+            latest?.state === undefined ? { type: "sessions", ...unconfirmedList } : latest,
+          );
+        }
         void this.requestRefresh("show");
         return;
       }
@@ -231,13 +242,19 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
         const isViewRefreshCurrent = this.hasPendingViewRefresh();
         this.showRefreshRequestedFor = undefined;
         if (!this.refreshRequested && !isViewRefreshCurrent) continue;
+        const keepEmptyList =
+          isViewRefreshCurrent &&
+          this.hasDeliveredList &&
+          !this.refreshRequested &&
+          this.latestListMessage?.type === "sessions" &&
+          this.latestListMessage.state.groups.length === 0;
         if (isViewRefreshCurrent) this.refreshVersion += 1;
         this.refreshRequested = false;
         const manual = this.manualLoadingRequested;
         this.manualLoadingRequested = false;
         const version = this.refreshVersion;
         this.isAwaitingListSnapshot = true;
-        if (this.view?.visible) {
+        if (this.view?.visible && !keepEmptyList) {
           this.post({
             type: "loading",
             manual,
@@ -441,10 +458,9 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       const workspaces = await this.readWorkspaces();
       if (workspaces === undefined || this.disposed || version !== this.refreshVersion) return;
       if (!(await this.acceptWorkspaces(workspaces, version))) return;
-      if (this.view?.visible) {
-        if (this.pendingHistoryRefresh !== undefined) await this.publishSessions();
-        else void this.refreshHistory();
-      }
+      if (!this.view?.visible) await this.publishSessions("retained");
+      else if (this.pendingHistoryRefresh !== undefined) await this.publishSessions();
+      else void this.refreshHistory();
     } catch (error) {
       this.reportListError(error, version);
     }
@@ -516,11 +532,13 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     ]);
   }
 
-  private async publishSessions(): Promise<void> {
+  private async publishSessions(target: "visible" | "retained" = "visible"): Promise<void> {
     const view = this.view;
+    const canPublishWhileHidden = target === "retained" && this.hasDeliveredList;
     if (
       this.disposed ||
-      !view?.visible ||
+      view === undefined ||
+      (!view.visible && !canPublishWhileHidden) ||
       this.hasPendingViewRefresh() ||
       this.isAwaitingListSnapshot ||
       this.listFailed ||
@@ -551,7 +569,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     if (
       this.disposed ||
       this.view !== view ||
-      !view.visible ||
+      (!view.visible && !canPublishWhileHidden) ||
       this.hasPendingViewRefresh() ||
       this.isAwaitingListSnapshot ||
       this.listFailed ||
@@ -651,7 +669,11 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     version: number,
   ): Promise<void> {
     try {
-      if (!(await this.acceptWorkspaces(workspaces, version)) || !this.view?.visible) return;
+      if (!(await this.acceptWorkspaces(workspaces, version))) return;
+      if (!this.view?.visible) {
+        await this.publishSessions("retained");
+        return;
+      }
       const pendingHistory = this.pendingHistoryRefresh;
       if (pendingHistory === undefined) {
         await this.refreshHistory();
@@ -1126,6 +1148,13 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     if (isListMessage && !isReplay) this.latestListMessage = message;
     const view = this.view;
     if (view === undefined) return;
+    const tracksHiddenList =
+      (!view.visible && message.type === "sessions") || this.unconfirmedHiddenList !== undefined;
+    const hiddenListDelivery =
+      tracksHiddenList && isListMessage && message.state !== undefined
+        ? { state: message.state }
+        : undefined;
+    if (hiddenListDelivery !== undefined) this.unconfirmedHiddenList = hiddenListDelivery;
     function reportDeliveryFailure(): void {
       if (!isListMessage)
         void vscode.window.showErrorMessage("Failed to update the Sessions view.");
@@ -1139,6 +1168,10 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
         if (!delivered) {
           if (this.view === view) this.postedStateJson = undefined;
           reportDeliveryFailure();
+        } else if (this.view === view) {
+          if (message.type === "sessions") this.hasDeliveredList = true;
+          if (hiddenListDelivery !== undefined && this.unconfirmedHiddenList === hiddenListDelivery)
+            this.unconfirmedHiddenList = undefined;
         }
       },
       () => {

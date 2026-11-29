@@ -125,6 +125,48 @@ test(
 );
 
 test(
+  "Updates the retained session status icon before the list is shown again",
+  { annotation: { type: "spec", description: "実行フェーズの表示・一覧の取得状態" } },
+  async ({ host }, testInfo) => {
+    await host.activateSession("A");
+    const frame = await host.sessionFrame();
+    const status = frame
+      .locator(`[data-session="${host.sessions.A.id}"] .session-status`)
+      .describe("Session A status icon");
+    const sessionsTab = host.page
+      .getByRole("tab", { name: "Agent Kit", exact: true })
+      .describe("Sessions sidebar");
+
+    await test.step("Show a running session", async () => {
+      host.setSessionPhase("A", "running");
+      await expect(status).toHaveAttribute("data-state", "running");
+    });
+    await test.step("Hide the list and wait for the retained icon to show that approval is needed", async () => {
+      await host.page
+        .getByRole("tab", { name: /Source Control/ })
+        .describe("SCM sidebar")
+        .click();
+      await expect(sessionsTab).not.toHaveAttribute("aria-selected", "true");
+      host.setSessionPhase("A", "waiting-approval");
+      await expect(status).toHaveAttribute("data-state", "waiting-approval");
+      await expect(status.locator("svg")).toHaveCount(1);
+    });
+    await test.step("Show the updated icon without a loading screen", async () => {
+      await sessionsTab.click();
+      await expect(status).toBeVisible();
+      await expect(status).toHaveAttribute("data-state", "waiting-approval");
+      await expect(frame.locator("#sessions").describe("Session list")).not.toHaveText(
+        "Loading sessions…",
+      );
+      const image = await host.page.screenshot({
+        path: testInfo.outputPath("reopened-status.png"),
+      });
+      await testInfo.attach("Reopened status", { body: image, contentType: "image/png" });
+    });
+  },
+);
+
+test(
   "Shows a terminal reload once in the visible session list",
   { annotation: { type: "spec", description: "実行フェーズの表示" } },
   async ({ host }, testInfo) => {

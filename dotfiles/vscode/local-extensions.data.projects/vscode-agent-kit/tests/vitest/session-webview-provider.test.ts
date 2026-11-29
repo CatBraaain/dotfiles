@@ -700,7 +700,7 @@ describe("SessionWebviewProvider", () => {
         if (historyStatus === "hidden") {
           webview.setVisible(false);
           await tick(provider, 1_000);
-          expect(lastRows().map(({ sessionId }) => sessionId)).toContain(activeSessionId);
+          expect(lastRows().map(({ sessionId }) => sessionId)).toEqual([inactiveSessionId]);
           webview.setVisible(true);
           await vi.advanceTimersByTimeAsync(0);
         } else {
@@ -1409,9 +1409,8 @@ describe("SessionWebviewProvider", () => {
       expect(await readFile(statePath, "utf8")).toBe(original);
     });
 
-    it("continues list acquisition while hidden without JSONL reads or UI delivery", async () => {
+    it("updates a retained list while hidden without fetching history or resending unchanged state", async () => {
       const { provider, webview, mocks, phases, markCompletion, row } = await unreadFixture();
-      const scan = vi.spyOn(sessionStore, "listSessionSnapshot");
       mocks.list.mockClear();
       mocks.history.mockClear();
       webview.postMessage.mockClear();
@@ -1420,14 +1419,47 @@ describe("SessionWebviewProvider", () => {
       await tick(provider, 2_000);
       expect(mocks.list).toHaveBeenCalledTimes(2);
       expect(mocks.history).not.toHaveBeenCalled();
-      expect(scan).not.toHaveBeenCalled();
-      expect(webview.postMessage).not.toHaveBeenCalled();
+      expect(webview.postMessage).toHaveBeenCalledOnce();
+      expect(row()).toMatchObject({ state: "running", hasUnread: false });
       markCompletion();
       webview.setVisible(true);
       expect(mocks.list).toHaveBeenCalledTimes(3);
-      await webview.receive({ type: "ready" });
+      await finishRefresh(provider);
       expect(row()).toMatchObject({ state: "waiting-user", hasUnread: true });
     });
+
+    it.each(["fails", "remains pending", "fails again on the first reopen"])(
+      "resends the cached list on show if hidden delivery %s",
+      async (delivery) => {
+        const { provider, webview, mocks, phases, row, holdRuntimeQuery } = await unreadFixture();
+        mocks.history.mockClear();
+        webview.setVisible(false);
+        const hiddenDelivery = deferred<boolean>();
+        webview.postMessage.mockReturnValueOnce(hiddenDelivery.promise);
+        phases.set(activeSessionId, "running");
+        if (delivery !== "remains pending") hiddenDelivery.resolve(false);
+        await tick(provider, 1_000);
+        expect(row()).toMatchObject({ state: "running" });
+        webview.postMessage.mockClear();
+
+        const held = holdRuntimeQuery();
+        if (delivery === "fails again on the first reopen")
+          webview.postMessage.mockResolvedValueOnce(false);
+        webview.setVisible(true);
+        await held.started;
+        expect(row()).toMatchObject({ state: "running" });
+        if (delivery === "fails again on the first reopen") {
+          webview.setVisible(false);
+          webview.postMessage.mockClear();
+          webview.setVisible(true);
+          expect(row()).toMatchObject({ state: "running" });
+        }
+        expect(mocks.history).not.toHaveBeenCalled();
+        hiddenDelivery.resolve(false);
+        held.finish();
+        await finishRefresh(provider);
+      },
+    );
 
     it("starts the visible list immediately without waiting for pending history", async () => {
       const { provider, webview, mocks, history } = await unreadFixture();
@@ -2651,6 +2683,33 @@ describe("SessionWebviewProvider", () => {
         state: { groups: [expect.objectContaining({ cwd: root })] },
       }),
     );
+  });
+
+  it("keeps a successfully loaded empty list on show while a new query is pending", async () => {
+    const runtimes = fakeRuntimes();
+    const { provider } = createProvider({
+      registry: new TerminalRegistry(editorTerminals(), runtimes.mux),
+    });
+    const webview = createView();
+    provider.resolveWebviewView(webview.view as never);
+    await finishRefresh(provider);
+    expect(webview.postMessage).toHaveBeenLastCalledWith({
+      type: "sessions",
+      state: { groups: [] },
+    });
+    webview.setVisible(false);
+    webview.postMessage.mockClear();
+
+    const held = deferred<PiMuxWorkspace[]>();
+    runtimes.mocks.list.mockReturnValueOnce(held.promise);
+    webview.setVisible(true);
+    expect(loadingMessages(webview)).toEqual([]);
+    held.resolve([{ cwd: root, sessions: [], empty: [] }]);
+    await finishRefresh(provider);
+    expect(webview.postMessage).toHaveBeenLastCalledWith({
+      type: "sessions",
+      state: { groups: [expect.objectContaining({ cwd: root })] },
+    });
   });
 
   it("reuses the in-flight initial acquisition when the client becomes ready", async () => {
@@ -5728,6 +5787,8 @@ describe("session status indicators", () => {
     webview.setVisible(false);
     activeReloadAt += 5_100;
     now.mockReturnValue(activeReloadAt + 100);
+    await tick(provider, 1_000);
+    expect(row(webview)).not.toHaveProperty("reloadedAt");
     webview.postMessage.mockClear();
     webview.setVisible(true);
     const showState = loadingMessages(webview)[0].state as WebviewState;
