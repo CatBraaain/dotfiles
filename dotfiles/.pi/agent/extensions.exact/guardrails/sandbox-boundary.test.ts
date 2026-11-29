@@ -9,7 +9,7 @@ import { Guardrail } from "./guardrail.ts";
 import { WorkerPool } from "./worker-pool.ts";
 import type { SandboxMode } from "./sandbox.ts";
 
-const WORKER = { entrypoint: WORKER_ENTRYPOINT, data: { supportsImages: false } };
+const WORKER = { entrypoint: WORKER_ENTRYPOINT };
 
 describe("real bwrap safety boundaries", () => {
   for (const mode of ["fs", "bash"] as const) {

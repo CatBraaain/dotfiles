@@ -45,9 +45,6 @@ modes:
       - model: <provider>/<model>
     low:
       - model: <provider>/<model>
-    vision:
-      # 画像入力をサポートするモデルだけを置く
-      - model: <provider>/<model>
 
   max:
     high:
@@ -56,30 +53,22 @@ modes:
       - model: openai-codex/gpt-<LATEST>-astra
     low:
       - model: openai-codex/gpt-<LATEST>-sol
-    vision:
-      - model: <provider>/<model>
 
 agents:
   main:
     class: middle
     tools: ["*"]
-    subagents: [senior, junior, vision]
+    subagents: [senior, junior]
     systemPrompt: ["...", "..."]
   senior:
     class: high
     tools: ["*", "!recontext"]
-    subagents: [junior, vision]
+    subagents: [junior]
     systemPrompt: ["...", "..."]
   junior:
     class: low
     tools: ["*", "!recontext"]
     subagents: []
-    systemPrompt: ["..."]
-  vision:
-    class: vision
-    tools: ["*", "!recontext"]
-    subagents: []
-    # tools と systemPrompt は junior と同じ内容。class: vision のみが異なる
     systemPrompt: ["..."]
 ```
 
@@ -138,9 +127,6 @@ agents:
 - ルールの `cron` が文字列でない、5フィールドの標準構文として不正（フィールド数が違う・値がフィールド範囲外・範囲の下限が上限より大きい・名前やマクロを含む）
 - `tools`・`subagents`・`systemPrompt` が配列でない、要素が文字列でない
 - `tools` の否定指定が `!` だけ、または `"*"` 以外の同じツール名を許可と否定の両方で指定する
-- `vision` がない、または `class` が `vision` でない
-- main または senior の `subagents` が `vision` を含まない
-- junior の `subagents` が `vision` を含む
 - `default` が未定義の agent を指している
 - `subagents` が未定義の agent を含む
 

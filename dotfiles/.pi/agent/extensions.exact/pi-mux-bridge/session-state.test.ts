@@ -134,7 +134,7 @@ interface ExtensionHarness {
 async function createExtensionHarness(
   options: {
     agent?: string;
-    mode?: "new" | "resume" | "fork" | "vision";
+    mode?: "new" | "resume" | "fork";
     customDir?: boolean;
     dedicated?: boolean;
     deferDiscovery?: boolean;
@@ -316,12 +316,9 @@ const lifecycleEvents = [
 ] as const;
 
 describe("sessionStateExtension in child sessions", () => {
-  for (const mode of ["new", "resume", "fork", "vision"] as const) {
+  for (const mode of ["new", "resume", "fork"] as const) {
     it(`leaves an absent restore record absent during the ${mode} child lifecycle`, async () => {
-      const h = await createExtensionHarness({
-        mode,
-        agent: mode === "vision" ? "vision" : "main",
-      });
+      const h = await createExtensionHarness({ mode });
       try {
         for (const event of lifecycleEvents) await h.emit(event);
         assert.equal(existsSync(h.restorePath), false);
@@ -333,11 +330,9 @@ describe("sessionStateExtension in child sessions", () => {
       }
     });
   }
-  for (const mode of ["new", "resume", "fork", "vision"] as const) {
-    const agent = mode === "vision" ? "vision" : "main";
-
+  for (const mode of ["new", "resume", "fork"] as const) {
     it(`does not update the restore record or publish during the ${mode} child lifecycle`, async () => {
-      const harness = await createExtensionHarness({ agent, mode });
+      const harness = await createExtensionHarness({ mode });
       try {
         const validRecord = JSON.stringify({
           version: 1,
@@ -390,9 +385,9 @@ describe("sessionStateExtension in top-level sessions", () => {
       await h.close();
     }
   });
-  for (const agent of ["main", "senior", "junior", "vision", "chat"]) {
+  for (const agent of ["main", "senior", "junior", "chat"]) {
     it(`publishes the state sequence for a top-level ${agent} session with a parent header`, async () => {
-      const harness = await createExtensionHarness({ agent, customDir: agent === "vision" });
+      const harness = await createExtensionHarness({ agent, customDir: agent === "chat" });
       try {
         const states = [
           ["session_start", "waiting-user"],

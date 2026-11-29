@@ -117,14 +117,14 @@ const config: AgentConfig = {
         { provider: "commandcode", model: "gpt-5.6-luna" },
       ],
       low: [{ provider: "commandcode", model: "gpt-5.6-luna" }],
-      vision: [{ provider: "zai", model: "glm-5.3-flash" }],
+      reviewer: [{ provider: "zai", model: "glm-5.3-flash" }],
     },
   },
   agents: {
     manager: {
       class: "middle",
       tools: ["*", "!recontext"],
-      subagents: ["worker", "vision"],
+      subagents: ["worker", "reviewer"],
       systemPrompt: ["ファイル操作は禁止"],
     },
     worker: { class: "low", tools: ["bash"], subagents: ["chat"], systemPrompt: ["worker prompt"] },
@@ -135,11 +135,11 @@ const config: AgentConfig = {
       systemPrompt: ["チャット用"],
     },
     locked: { class: "low", tools: [], subagents: [], systemPrompt: [] },
-    vision: {
-      class: "vision",
+    reviewer: {
+      class: "reviewer",
       tools: ["*"],
       subagents: [],
-      systemPrompt: ["visual prompt"],
+      systemPrompt: ["review prompt"],
     },
   },
 };
@@ -155,18 +155,18 @@ const modeConfig: AgentConfig = {
       high: [{ provider: "openai-codex", model: "astra" }],
       middle: [{ provider: "openai-codex", model: "astra" }],
       low: [{ provider: "openai-codex", model: "sol" }],
-      vision: [{ provider: "max-vision", model: "image" }],
+      reviewer: [{ provider: "max-reviewer", model: "image" }],
     },
     batch: {
       high: [{ provider: "batch", model: "high" }],
       middle: [{ provider: "batch", model: "middle" }],
       low: [{ provider: "batch", model: "low" }],
-      vision: [{ provider: "batch", model: "image" }],
+      reviewer: [{ provider: "batch", model: "image" }],
     },
   },
   agents: {
     ...config.agents,
-    main: { ...config.agents.manager!, tools: ["*"], subagents: ["worker", "vision"] },
+    main: { ...config.agents.manager!, tools: ["*"], subagents: ["worker", "reviewer"] },
   },
 };
 
@@ -1107,15 +1107,15 @@ modes:
   standard:
       middle:
         - model: zai/glm-5.2
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
   manager:
     class: middle
     tools: [read]
     subagents: []
     systemPrompt: [hello]
-  vision:
-    class: vision
+  reviewer:
+    class: reviewer
     tools: ["*"]
     subagents: []
     systemPrompt: []`);
@@ -1134,7 +1134,7 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 _common: &common shared
 agents:
   manager:
@@ -1142,8 +1142,8 @@ agents:
     tools: []
     subagents: []
     systemPrompt: [*common]
-  vision:
-    class: vision
+  reviewer:
+    class: reviewer
     tools: ["*"]
     subagents: []
     systemPrompt: []`);
@@ -1164,15 +1164,15 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: []
-      vision: []
+      reviewer: []
 agents:
   manager:
     class: middle
     tools: ["!recontext"]
-    subagents: [vision]
+    subagents: [reviewer]
     systemPrompt: []
-  vision:
-    class: vision
+  reviewer:
+    class: reviewer
     tools: ["*"]
     subagents: []
     systemPrompt: []
@@ -1291,7 +1291,7 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 _common: &common shared
 agents:
   manager:
@@ -1304,8 +1304,8 @@ agents:
     tools: []
     subagents: []
     systemPrompt: [*common, worker-only]
-  vision:
-    class: vision
+  reviewer:
+    class: reviewer
     tools: ["*"]
     subagents: []
     systemPrompt: []`);
@@ -1454,7 +1454,7 @@ profiles:
     assert.match(result.error ?? "", /default and agents are required/);
   });
 
-  it("vision がない設定を拒否する", () => {
+  it("accepts a configuration without a dedicated image role or class", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
 fallbackModel: ${unavailableFallbackReference}
@@ -1463,81 +1463,8 @@ modes:
       middle: [{model: zai/glm-5.2}]
 agents:
   manager: {class: middle, tools: [], subagents: [], systemPrompt: []}`);
-    assert.match(result.error ?? "", /vision agent is required/);
-  });
-
-  it("vision が vision class を参照しない設定を拒否する", () => {
-    const result = parseAgentConfig(`default: manager
-defaultMode: standard
-fallbackModel: ${unavailableFallbackReference}
-modes:
-  standard:
-      middle: [{model: zai/glm-5.2}]
-agents:
-  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  vision: {class: middle, tools: ["*"], subagents: [], systemPrompt: []}`);
-    assert.match(result.error ?? "", /must use the vision class/);
-  });
-
-  it("main と senior の subagents に vision がない設定を拒否する", () => {
-    const result = parseAgentConfig(`default: main
-defaultMode: standard
-fallbackModel: ${unavailableFallbackReference}
-modes:
-  standard:
-      middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
-agents:
-  main: {class: middle, tools: ["*", "!recontext"], subagents: [], systemPrompt: []}
-  senior: {class: middle, tools: ["*", "!recontext"], subagents: [vision], systemPrompt: []}
-  junior: {class: middle, tools: ["*", "!recontext"], subagents: [], systemPrompt: []}
-  vision: {class: vision, tools: ["*"], subagents: [], systemPrompt: []}`);
-    assert.match(result.error ?? "", /must delegate to vision/);
-  });
-
-  it("junior が vision を委譲先に持つ設定を拒否する", () => {
-    const result = parseAgentConfig(`default: manager
-defaultMode: standard
-fallbackModel: ${unavailableFallbackReference}
-modes:
-  standard:
-      middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
-agents:
-  manager: {class: middle, tools: ["*", "!recontext"], subagents: [vision], systemPrompt: []}
-  senior: {class: middle, tools: ["*", "!recontext"], subagents: [vision], systemPrompt: []}
-  junior: {class: middle, tools: ["*", "!recontext"], subagents: [vision], systemPrompt: []}
-  vision: {class: vision, tools: ["*"], subagents: [], systemPrompt: []}`);
-    assert.match(result.error ?? "", /junior must not delegate to vision/);
-  });
-
-  it("vision が vision class で受け入れられる", () => {
-    const result = parseAgentConfig(`default: manager
-defaultMode: standard
-fallbackModel: ${unavailableFallbackReference}
-modes:
-  standard:
-      middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
-agents:
-  manager: {class: middle, tools: ["*"], subagents: [vision], systemPrompt: []}
-  vision: {class: vision, tools: ["*"], subagents: [], systemPrompt: []}`);
     assert.equal(result.error, undefined);
-  });
-
-  it("vision と junior の tools・systemPrompt が異なっても設定検証を通す", () => {
-    const result = parseAgentConfig(`default: manager
-defaultMode: standard
-fallbackModel: ${unavailableFallbackReference}
-modes:
-  standard:
-      middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
-agents:
-  manager: {class: middle, tools: ["*"], subagents: [vision], systemPrompt: []}
-  junior: {class: middle, tools: [bash], subagents: [], systemPrompt: [junior prompt]}
-  vision: {class: vision, tools: ["*", "!recontext"], subagents: [], systemPrompt: [vision prompt]}`);
-    assert.equal(result.error, undefined);
+    assert.deepEqual(Object.keys(result.config?.agents ?? {}), ["manager"]);
   });
 
   it("否定指定が ! 単体の設定を拒否する", () => {
@@ -1547,10 +1474,10 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
-  manager: {class: middle, tools: ["!"], subagents: [vision], systemPrompt: []}
-  vision: {class: vision, tools: ["*"], subagents: [], systemPrompt: []}`);
+  manager: {class: middle, tools: ["!"], subagents: [reviewer], systemPrompt: []}
+  reviewer: {class: reviewer, tools: ["*"], subagents: [], systemPrompt: []}`);
     assert.match(result.error ?? "", /bare "!" negation/);
   });
 
@@ -1561,10 +1488,10 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
-  manager: {class: middle, tools: [read, "!read", "*"], subagents: [vision], systemPrompt: []}
-  vision: {class: vision, tools: ["*"], subagents: [], systemPrompt: []}`);
+  manager: {class: middle, tools: [read, "!read", "*"], subagents: [reviewer], systemPrompt: []}
+  reviewer: {class: reviewer, tools: ["*"], subagents: [], systemPrompt: []}`);
     assert.match(result.error ?? "", /both allows and negates tool read/);
   });
 
@@ -1572,10 +1499,10 @@ agents:
     const document = {
       default: "manager",
       defaultMode: "standard",
-      modes: { standard: { middle: [], vision: [] } },
+      modes: { standard: { middle: [], reviewer: [] } },
       agents: {
         manager: { class: "middle", tools: [], subagents: [], systemPrompt: [] },
-        vision: { class: "vision", tools: [], subagents: [], systemPrompt: [] },
+        reviewer: { class: "reviewer", tools: [], subagents: [], systemPrompt: [] },
       },
     };
     const expectedError = "fallbackModel is required and must be <provider>/<model>";
@@ -1617,10 +1544,10 @@ agents:
       default: "manager",
       defaultMode: "standard",
       fallbackModel: unavailableFallbackReference,
-      modes: { standard: { middle: [], vision: [] } },
+      modes: { standard: { middle: [], reviewer: [] } },
       agents: {
         manager: { class: "middle", tools: [], subagents: [], systemPrompt: [] },
-        vision: { class: "vision", tools: [], subagents: [], systemPrompt: [] },
+        reviewer: { class: "reviewer", tools: [], subagents: [], systemPrompt: [] },
       },
     };
 
@@ -1717,15 +1644,15 @@ agents:
 });
 
 describe("mode configuration", () => {
-  const table = { analysis: [{ model: "test/reasoner", weight: 2, settings: [] }], vision: [] };
+  const table = { analysis: [{ model: "test/reasoner", weight: 2, settings: [] }], reviewer: [] };
   const document = {
     default: "manager",
     defaultMode: "custom",
     fallbackModel: unavailableFallbackReference,
-    modes: { custom: table, max: { analysis: [], vision: [{ model: "test/image" }] } },
+    modes: { custom: table, max: { analysis: [], reviewer: [{ model: "test/image" }] } },
     agents: {
       manager: { class: "analysis", tools: [], subagents: [], systemPrompt: [] },
-      vision: { class: "vision", tools: [], subagents: [], systemPrompt: [] },
+      reviewer: { class: "reviewer", tools: [], subagents: [], systemPrompt: [] },
     },
   };
 
@@ -1737,7 +1664,7 @@ describe("mode configuration", () => {
       { provider: "test", model: "reasoner", weight: 2, settings: [] },
     ]);
     assert.deepEqual(result.config?.modes.max?.analysis, []);
-    assert.deepEqual(result.config?.modes.max?.vision, [{ provider: "test", model: "image" }]);
+    assert.deepEqual(result.config?.modes.max?.reviewer, [{ provider: "test", model: "image" }]);
   });
 
   it.each([
@@ -1766,7 +1693,7 @@ describe("mode configuration", () => {
     },
     {
       name: "missing class",
-      patch: { modes: { custom: table, max: { vision: [] } } },
+      patch: { modes: { custom: table, max: { reviewer: [] } } },
       expected: /mode max must define the same classes as mode custom/,
     },
     {
@@ -1776,12 +1703,12 @@ describe("mode configuration", () => {
     },
     {
       name: "non-array class",
-      patch: { modes: { custom: table, max: { analysis: {}, vision: [] } } },
+      patch: { modes: { custom: table, max: { analysis: {}, reviewer: [] } } },
       expected: /mode max class analysis must be an array/,
     },
     {
       name: "invalid candidate in another mode",
-      patch: { modes: { custom: table, max: { analysis: [{ model: 123 }], vision: [] } } },
+      patch: { modes: { custom: table, max: { analysis: [{ model: 123 }], reviewer: [] } } },
       expected: /mode max class analysis candidate needs a model string/,
     },
   ])("rejects $name", ({ patch, expected }) => {
@@ -1808,8 +1735,8 @@ describe("mode configuration", () => {
         ...document,
         defaultMode: "constructor",
         modes: {
-          constructor: { constructor: [], vision: [] },
-          custom: { constructor: [], vision: [] },
+          constructor: { constructor: [], reviewer: [] },
+          custom: { constructor: [], reviewer: [] },
         },
         agents: {
           ...document.agents,
@@ -2433,7 +2360,7 @@ describe("class によるモデルルーティング", () => {
             main: {
               class: "middle",
               tools: ["*", "!recontext"],
-              subagents: ["worker", "vision"],
+              subagents: ["worker", "reviewer"],
               systemPrompt: [],
             },
           },
@@ -2453,24 +2380,6 @@ describe("class によるモデルルーティング", () => {
       assert.deepEqual(extension.selectedModels, [
         { provider: "zai", id: "glm-5.2", input: ["text", "image"] },
       ]);
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("vision への切り替えでは vision class の画像非対応候補を除外しない", async () => {
-    const extension = captureAgentsExtension(
-      { config },
-      { findModel: (provider, id) => ({ provider, id, input: ["text"] }) },
-    );
-    try {
-      await extension.sessionStart();
-      await extension.runCommand("vision");
-      assert.deepEqual(extension.selectedModels, [
-        { provider: "zai", id: "glm-5.2", input: ["text"] },
-        { provider: "zai", id: "glm-5.3-flash", input: ["text"] },
-      ]);
-      assert.ok(!extension.notifications.some((message) => message.includes("no available model")));
     } finally {
       extension.restore();
     }
@@ -2553,7 +2462,7 @@ describe("final conversation model fallback", () => {
     }
   });
 
-  it.each(["low", "vision"])(
+  it.each(["low", "reviewer"])(
     "applies the fallback on /class:%s without sending",
     async (className) => {
       const registry = [normalModel, imageFinalModel];
@@ -2638,8 +2547,8 @@ describe("final conversation model fallback", () => {
   it.each([
     { agent: "manager", className: "middle", auth: "missing" },
     { agent: "manager", className: "middle", auth: "invalid" },
-    { agent: "vision", className: "vision", auth: "missing" },
-    { agent: "vision", className: "vision", auth: "invalid" },
+    { agent: "reviewer", className: "reviewer", auth: "missing" },
+    { agent: "reviewer", className: "reviewer", auth: "invalid" },
   ])(
     "$agent keeps its current model and blocks the prompt when final auth is $auth",
     async ({ agent, className, auth }) => {
@@ -2665,7 +2574,7 @@ describe("final conversation model fallback", () => {
         assert.deepEqual(extension.notificationEvents, [{ message, level: "warning" }]);
 
         assert.deepEqual(
-          await extension.input("hello", "interactive", agent === "vision" ? images : undefined),
+          await extension.input("hello", "interactive", agent === "reviewer" ? images : undefined),
           { action: "handled" },
         );
         assert.deepEqual(extension.selectedModels, [imageFinalModel, imageFinalModel]);
@@ -2681,38 +2590,6 @@ describe("final conversation model fallback", () => {
       }
     },
   );
-
-  it("blocks vision prompts before applying a text-only fallback", async () => {
-    const extension = captureAgentsExtension(
-      { config: { ...config, fallbackModel } },
-      {
-        flags: { agent: "vision" },
-        findModel: (provider, id) =>
-          provider === finalModel.provider && id === finalModel.id
-            ? { ...finalModel, input: ["text"] }
-            : undefined,
-      },
-    );
-    try {
-      extension.context.model = previousModel;
-      await extension.sessionStart("startup");
-      assert.deepEqual(await extension.input("describe the image", "interactive", images), {
-        action: "handled",
-      });
-      const message =
-        "no available model for agent vision: class vision; final fallback zai/backup does not support images";
-      assert.deepEqual(extension.notificationEvents, [
-        { message, level: "warning" },
-        { message, level: "error" },
-      ]);
-      assert.deepEqual(extension.selectedModels, []);
-      assert.deepEqual(extension.context.model, previousModel);
-      assert.deepEqual(extension.sentMessages, []);
-      assert.deepEqual(extension.spawnCalls, []);
-    } finally {
-      extension.restore();
-    }
-  });
 });
 
 describe("provider ごとの同時実行枠", () => {
@@ -2740,7 +2617,7 @@ describe("provider ごとの同時実行枠", () => {
               { model: "zai/glm-5.1", settings: [{ multiply: 1 }] },
             ],
             low: [{ model: "commandcode/gpt-5.6-luna" }],
-            vision: [{ model: "zai/glm-5.3-flash" }],
+            reviewer: [{ model: "zai/glm-5.3-flash" }],
           },
         },
         agents: config.agents,
@@ -3087,7 +2964,7 @@ describe("provider ごとの同時実行枠", () => {
       pause();
       const routing = extension.beforeAgentStart(undefined, "agent-message");
       await started.promise;
-      const classChange = extension.runClassCommand("vision");
+      const classChange = extension.runClassCommand("reviewer");
       await new Promise<void>((resolve) => setImmediate(resolve));
       release.resolve();
       await Promise.all([routing, classChange]);
@@ -3400,12 +3277,12 @@ describe("configured slash commands", () => {
       ...config,
       defaultMode: "custom",
       modes: {
-        custom: { analysis: [], vision: [] },
-        nightly: { analysis: [], vision: [] },
+        custom: { analysis: [], reviewer: [] },
+        nightly: { analysis: [], reviewer: [] },
       },
       agents: {
-        manager: { ...config.agents.manager!, class: "analysis", subagents: ["vision"] },
-        vision: config.agents.vision!,
+        manager: { ...config.agents.manager!, class: "analysis", subagents: ["reviewer"] },
+        reviewer: config.agents.reviewer!,
       },
     };
     const extension = captureAgentsExtension({ config: customConfig });
@@ -3413,9 +3290,9 @@ describe("configured slash commands", () => {
       const registeredNames = [...extension.commands.keys()].sort();
       assert.deepEqual(registeredNames, [
         "agent:manager",
-        "agent:vision",
+        "agent:reviewer",
         "class:analysis",
-        "class:vision",
+        "class:reviewer",
         "mode:custom",
         "mode:nightly",
         "retitle",
@@ -3434,8 +3311,8 @@ describe("configured slash commands", () => {
   it.each([
     { input: "/mode", names: ["mode:standard", "mode:max", "mode:batch"] },
     { input: "/max", names: ["mode:max"] },
-    { input: "/class", names: ["class:high", "class:middle", "class:low", "class:vision"] },
-    { input: "/agent", names: ["agent:manager", "agent:worker", "agent:vision"] },
+    { input: "/class", names: ["class:high", "class:middle", "class:low", "class:reviewer"] },
+    { input: "/agent", names: ["agent:manager", "agent:worker", "agent:reviewer"] },
   ])(
     "discovers registered names through native completion for $input",
     async ({ input, names }) => {
@@ -3476,7 +3353,7 @@ describe("configured slash commands", () => {
   it.each([
     { name: "high", model: { provider: "openai-codex", id: "astra" } },
     { name: "low", model: { provider: "openai-codex", id: "sol" } },
-    { name: "vision", model: { provider: "max-vision", id: "image" } },
+    { name: "reviewer", model: { provider: "max-reviewer", id: "image" } },
   ])("applies /class:$name while retaining the agent and mode", async ({ name, model }) => {
     const extension = captureAgentsExtension(
       { config: modeConfig },
@@ -3848,8 +3725,8 @@ describe("mode selection", () => {
       assert.deepEqual(extension.sentMessages, [{ content: "continue work" }]);
       await extension.runCommand("manager");
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "astra" });
-      await extension.runClassCommand("vision");
-      assert.deepEqual(extension.context.model, { provider: "max-vision", id: "image" });
+      await extension.runClassCommand("reviewer");
+      assert.deepEqual(extension.context.model, { provider: "max-reviewer", id: "image" });
     } finally {
       extension.restore();
     }
@@ -4305,29 +4182,33 @@ describe("mode inheritance", () => {
     }
   });
 
-  it("passes the effective mode to automatic vision delegation", async () => {
+  it("passes the effective mode to an explicit reviewer subagent call", async () => {
     const extension = captureAgentsExtension({ config: modeConfig });
     extension.respondToChild(succeedChild);
     try {
       await extension.sessionStart("startup");
       await extension.runModeCommand("max");
-      const result = await extension.input("inspect the attachment", "interactive", [
-        { type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
-      ]);
-      assert.deepEqual(result, { action: "handled" });
+      const result = await extension.executeSubagent({
+        agent: "reviewer",
+        task: "Review the test output.",
+      });
+      assert.notEqual(result.isError, true);
       assert.equal(extension.spawnCalls[0]?.env?.PI_AGENT_MODE, "max");
-      assert.equal(extension.spawnCalls[0]?.env?.PI_AGENT_NAME, "vision");
+      assert.equal(extension.spawnCalls[0]?.env?.PI_AGENT_NAME, "reviewer");
       await new Promise((resolve) => setImmediate(resolve));
-      const vision = captureAgentsExtension(
+      const reviewer = captureAgentsExtension(
         { config: modeConfig },
-        { flags: { agent: "vision" }, inheritedMode: extension.spawnCalls[0]?.env?.PI_AGENT_MODE },
+        {
+          flags: { agent: "reviewer" },
+          inheritedMode: extension.spawnCalls[0]?.env?.PI_AGENT_MODE,
+        },
       );
       try {
-        await vision.sessionStart("startup");
-        await vision.input("inspect");
-        assert.deepEqual(vision.context.model, { provider: "max-vision", id: "image" });
+        await reviewer.sessionStart("startup");
+        await reviewer.input("inspect");
+        assert.deepEqual(reviewer.context.model, { provider: "max-reviewer", id: "image" });
       } finally {
-        vision.restore();
+        reviewer.restore();
       }
     } finally {
       extension.restore();
@@ -4381,7 +4262,7 @@ describe("class 選択", () => {
       const classCommands = [...extension.commands.keys()].filter((name) =>
         name.startsWith("class:"),
       );
-      assert.deepEqual(classCommands, ["class:middle", "class:low", "class:vision"]);
+      assert.deepEqual(classCommands, ["class:middle", "class:low", "class:reviewer"]);
     } finally {
       extension.restore();
     }
@@ -4540,7 +4421,7 @@ describe("class 選択", () => {
         modes: {
           standard: {
             middle: config.modes.standard!.middle!,
-            vision: config.modes.standard!.vision!,
+            reviewer: config.modes.standard!.reviewer!,
           },
         },
         agents: { manager: config.agents.manager! },
@@ -4680,7 +4561,7 @@ describe("手動モデル選択", () => {
             main: {
               class: "middle",
               tools: ["*", "!recontext"],
-              subagents: ["worker", "vision"],
+              subagents: ["worker", "reviewer"],
               systemPrompt: [],
             },
           },
@@ -4708,198 +4589,18 @@ describe("手動モデル選択", () => {
     }
   });
 
-  it("vision の model_select は vision class 外の画像非対応モデルも受け入れて手動状態にする", async () => {
-    const extension = captureAgentsExtension(
-      { config },
-      {
-        findModel: (provider, id) => ({
-          provider,
-          id,
-          input: id.includes("flash") ? ["text", "image"] : ["text"],
-        }),
-      },
-    );
-    try {
-      await extension.sessionStart();
-      await extension.runCommand("vision");
-      await extension.modelSelect("set", { provider: "zai", id: "glm-5.2", input: ["text"] });
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: vision", "💎 class: vision (manual)"]);
-      assert.ok(!extension.notifications.some((message) => message.includes("not allowed")));
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("画像添付の input は画像対応モデルでは親モデルへそのまま送る", async () => {
-    const imageCapable = (provider: string, id: string) => ({
-      provider,
-      id,
-      input: ["text", "image"],
-    });
-    const extension = captureAgentsExtension({ config }, { findModel: imageCapable });
-    try {
-      await extension.sessionStart();
-      const result = await extension.input("see this", "interactive", [
-        { type: "image", data: "aGk=", mimeType: "image/png" },
-      ]);
-      assert.deepEqual(result, { action: "continue" });
-      assert.equal(extension.spawnCalls.length, 0);
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("画像添付の input は画像非対応モデルでは vision 子セッションへ委譲する", async () => {
-    const extension = captureAgentsExtension();
-    extension.respondToChild((child) => {
-      child.stdout.emit(
-        "data",
-        Buffer.from(
-          `${JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "looked at image" }] } })}\n`,
-        ),
-      );
-      child.emit("close", 0);
-    });
-    try {
-      await extension.sessionStart();
-      const result = await extension.input("check this diagram", "interactive", [
-        { type: "image", data: "aGk=", mimeType: "image/png" },
-      ]);
-      assert.deepEqual(result, { action: "handled" });
-      assert.equal(extension.spawnCalls.length, 1);
-      assert.equal(extension.spawnCalls[0]?.args.includes("--agent"), true);
-      const agentFlagIndex = extension.spawnCalls[0]!.args.indexOf("--agent");
-      assert.equal(extension.spawnCalls[0]!.args[agentFlagIndex + 1], "vision");
-      const taskArg = extension.spawnCalls[0]!.args.at(-1)!;
-      assert.match(taskArg, /Read each image with read/);
-      assert.match(taskArg, /check this diagram/);
-      // 子セッションへ active agent を伝える（子セッション上の拡張が active agent を参照する）。
-      assert.equal(extension.spawnCalls[0]?.env?.PI_AGENT_NAME, "vision");
-      // 子の完了を待ち、最終テキストが親へ報告される。
-      await Bun.sleep(20);
-      assert.ok(extension.notifications.some((message) => message === "vision: looked at image"));
-    } finally {
-      extension.restore();
-    }
-  });
-
-  it("画像委譲の子が失敗したら親へエラーを報告する", async () => {
-    const extension = captureAgentsExtension();
-    extension.respondToChild((child) => {
-      child.stderr.emit("data", Buffer.from("boom\n"));
-      child.emit("close", 2);
-    });
-    try {
-      await extension.sessionStart();
-      await extension.input("see this", "interactive", [
-        { type: "image", data: "aGk=", mimeType: "image/png" },
-      ]);
-      await Bun.sleep(20);
-      assert.ok(
-        extension.notifications.some((message) => message.startsWith("vision delegation failed:")),
-      );
-    } finally {
-      extension.restore();
-    }
-  });
-
   it("agent 切り替えで PI_AGENT_NAME を切り替える", async () => {
     const extension = captureAgentsExtension();
     const previousAgentName = process.env.PI_AGENT_NAME;
     try {
       await extension.sessionStart();
       assert.equal(process.env.PI_AGENT_NAME, "manager");
-      await extension.runCommand("vision");
-      assert.equal(process.env.PI_AGENT_NAME, "vision");
+      await extension.runCommand("reviewer");
+      assert.equal(process.env.PI_AGENT_NAME, "reviewer");
     } finally {
       if (previousAgentName === undefined) delete process.env.PI_AGENT_NAME;
       else process.env.PI_AGENT_NAME = previousAgentName;
       extension.restore();
-    }
-  });
-
-  it("画像添付の input は画像非対応モデルで委譲できない agent（vision）では案内する", async () => {
-    const imageCapableFind = (provider: string, id: string) => ({
-      provider,
-      id,
-      input: id.includes("flash") ? ["text", "image"] : ["text"],
-    });
-    // 画像対応モデル: そのまま送る（handled にしない）
-    const extension = captureAgentsExtension({ config }, { findModel: imageCapableFind });
-    try {
-      await extension.sessionStart();
-      await extension.runCommand("vision");
-      const result = await extension.input("see this", "interactive", [
-        { type: "image", data: "aGk=", mimeType: "image/png" },
-      ]);
-      assert.deepEqual(result, { action: "continue" });
-    } finally {
-      extension.restore();
-    }
-    // 画像非対応モデル: handled で止めてエラー
-    const textOnlyExtension = captureAgentsExtension(
-      { config },
-      { findModel: (provider, id) => ({ provider, id, input: ["text"] }) },
-    );
-    try {
-      await textOnlyExtension.sessionStart();
-      await textOnlyExtension.runCommand("vision");
-      const blocked = await textOnlyExtension.input("see this", "interactive", [
-        { type: "image", data: "aGk=", mimeType: "image/png" },
-      ]);
-      assert.deepEqual(blocked, { action: "handled" });
-      assert.ok(
-        textOnlyExtension.notifications.some((message) =>
-          message.includes("does not support images"),
-        ),
-      );
-      assert.equal(textOnlyExtension.spawnCalls.length, 0);
-    } finally {
-      textOnlyExtension.restore();
-    }
-  });
-
-  it("junior とその他 agent の画像添付は委譲せず案内する", async () => {
-    const juniorConfig: AgentConfig = {
-      ...config,
-      agents: {
-        ...config.agents,
-        junior: { class: "low", tools: ["*", "!recontext"], subagents: [], systemPrompt: [] },
-      },
-    };
-    const junior = captureAgentsExtension({ config: juniorConfig });
-    try {
-      await junior.sessionStart();
-      await junior.runCommand("junior");
-      const result = await junior.input("see this", "interactive", [
-        { type: "image", data: "aGk=", mimeType: "image/png" },
-      ]);
-      assert.deepEqual(result, { action: "handled" });
-      assert.equal(junior.spawnCalls.length, 0);
-      assert.ok(
-        junior.notifications.some((message) =>
-          message.includes("Report to the caller that visual confirmation by vision"),
-        ),
-      );
-    } finally {
-      junior.restore();
-    }
-    const other = captureAgentsExtension({ config });
-    try {
-      await other.sessionStart();
-      await other.runCommand("chat");
-      const result = await other.input("see this", "interactive", [
-        { type: "image", data: "aGk=", mimeType: "image/png" },
-      ]);
-      assert.deepEqual(result, { action: "handled" });
-      assert.equal(other.spawnCalls.length, 0);
-      assert.ok(
-        other.notifications.some((message) =>
-          message.includes("image input is not available for agent chat"),
-        ),
-      );
-    } finally {
-      other.restore();
     }
   });
 
@@ -7243,56 +6944,6 @@ describe("independent child session storage", () => {
     }
   });
 
-  it("records automatic vision references and preserves image cleanup and reports", async () => {
-    const extension = captureAgentsExtension();
-    extension.respondToChild((child) => {
-      emitHeader(child);
-      succeedChild(child);
-    });
-    try {
-      await extension.sessionStart();
-      for (let invocation = 0; invocation < 2; invocation++) {
-        assert.deepEqual(
-          await extension.input("inspect image", "interactive", [
-            { type: "image", data: "aGk=", mimeType: "image/png" },
-          ]),
-          { action: "handled" },
-        );
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-      const starts = extension.appendedEntries.filter((entry) => entry.data.phase === "start");
-      const ends = extension.appendedEntries.filter((entry) => entry.data.phase === "end");
-      assert.equal(starts.length, 2);
-      assert.equal(ends.length, 2);
-      assert.notEqual(starts[0]!.data.invocationId, starts[1]!.data.invocationId);
-      for (const start of starts) {
-        assert.equal(start.data.source, "image");
-        assert.equal(start.data.agent, "vision");
-        assert.equal(start.data.sessionDir, subagentSessionDir("/parent"));
-        assert.match(start.data.invocationId as string, /^[0-9a-f-]{36}$/);
-        const end = ends.find((entry) => entry.data.invocationId === start.data.invocationId)!;
-        assert.equal(end.data.sessionId, start.data.sessionId);
-        assert.equal(end.data.sessionFile, start.data.sessionFile);
-        assert.equal(end.data.exitCode, 0);
-        const imagePath = (start.data.task as string).split("\n").at(-1)!;
-        assert.equal(existsSync(imagePath), false);
-      }
-      for (const call of extension.spawnCalls) {
-        assert.equal(call.args.includes("--no-session"), false);
-        assert.equal(
-          call.args[call.args.indexOf("--session-dir") + 1],
-          subagentSessionDir("/parent"),
-        );
-      }
-      assert.equal(
-        extension.notifications.filter((message) => message === "vision: done").length,
-        2,
-      );
-    } finally {
-      extension.restore();
-    }
-  });
-
   it("uses native pi persistence for parallel runs and new extension instances", async () => {
     const temporaryRoot = mkdtempSync(join(tmpdir(), "agents-native-sessions-"));
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -7572,7 +7223,7 @@ describe("recontext によるクラス指定", () => {
       main: {
         class: "middle",
         tools: ["*", "!handoff_session"],
-        subagents: ["worker", "vision"],
+        subagents: ["worker", "reviewer"],
         systemPrompt: ["main prompt"],
       },
     },
@@ -7874,15 +7525,15 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
   manager:
     class: middle
     tools: []
     subagents: []
     systemPrompt: []
-  vision:
-    class: vision
+  reviewer:
+    class: reviewer
     tools: []
     subagents: []
     systemPrompt: []`);
@@ -7904,10 +7555,10 @@ modes:
       middle:
         - {model: zai/glm-5.2, weight: 2}
         - {model: commandcode/flash}
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
   manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`);
+  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
     assert.equal(result.error, undefined);
     assert.ok(result.config);
     assert.deepEqual(result.config.modes.standard!.middle, [
@@ -7924,10 +7575,10 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2, weight: ${weight}}]
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
   manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`);
+  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
       assert.match(result.error ?? "", /invalid weight/, `weight: ${weight}`);
     }
   });
@@ -7948,10 +7599,10 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
   manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`);
+  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
     assert.equal(result.error, undefined);
     assert.ok(result.config);
     assert.equal(result.config.settings?.zai?.length, 2);
@@ -7975,10 +7626,10 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
   manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`);
+  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
     assert.equal(result.error, undefined);
     assert.ok(result.config);
     assert.equal(result.config.settings?.deepseek?.length, 1);
@@ -7998,10 +7649,10 @@ modes:
         - model: zai/glm-5.2
           settings:
             - multiply: zai.urgency
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
   manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`);
+  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
     assert.equal(result.error, undefined);
     assert.ok(result.config);
     assert.deepEqual(result.config.modes.standard!.middle?.[0]?.settings, [
@@ -8015,7 +7666,7 @@ agents:
       `settings:\n  zai:\n    scoreRules:\n      - multiply: 1\n        unknownKey: 1`,
     ]) {
       const result = parseAgentConfig(
-        `default: manager\n${source}\ndefaultMode: standard\nfallbackModel: ${unavailableFallbackReference}\nmodes:\n  standard:\n      middle: [{model: zai/glm-5.2}]\n      vision: [{model: zai/glm-5.3-flash}]\nagents:\n  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}\n  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`,
+        `default: manager\n${source}\ndefaultMode: standard\nfallbackModel: ${unavailableFallbackReference}\nmodes:\n  standard:\n      middle: [{model: zai/glm-5.2}]\n      reviewer: [{model: zai/glm-5.3-flash}]\nagents:\n  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}\n  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`,
       );
       assert.match(result.error ?? "", /rule has an unknown key/);
     }
@@ -8033,10 +7684,10 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
   manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`);
+  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
       assert.match(result.error ?? "", /rule has an invalid multiply/, `multiply: ${multiply}`);
     }
   });
@@ -8052,10 +7703,10 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: a.b/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
   manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`);
+  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
     assert.equal(result.error, undefined);
     assert.deepEqual(result.config?.settings, {
       "a.b": [{ multiply: { provider: "a.b" } }],
@@ -8085,12 +7736,12 @@ agents:
           modes: {
             standard: {
               middle: [{ model: "zai/glm-5.2", settings: candidateSettings }],
-              vision: [],
+              reviewer: [],
             },
           },
           agents: {
             manager: { class: "middle", tools: [], subagents: [], systemPrompt: [] },
-            vision: { class: "vision", tools: [], subagents: [], systemPrompt: [] },
+            reviewer: { class: "reviewer", tools: [], subagents: [], systemPrompt: [] },
           },
         }),
       );
@@ -8111,10 +7762,10 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
   manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`);
+  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
       assert.match(result.error ?? "", /rule has an invalid cron expression/, `cron: ${cron}`);
     }
   });
@@ -8131,10 +7782,10 @@ fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle: [{model: zai/glm-5.2}]
-      vision: [{model: zai/glm-5.3-flash}]
+      reviewer: [{model: zai/glm-5.3-flash}]
 agents:
   manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  vision: {class: vision, tools: [], subagents: [], systemPrompt: []}`);
+  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
     assert.match(result.error ?? "", /rule has an invalid cron expression/);
   });
 });
@@ -9664,13 +9315,11 @@ describe("shipped agents.yaml through the shared usage entry", () => {
       high: [flagship, sol, commandcode, flash],
       middle: [flagship, sol, commandcode],
       low: [luna, flash, commandcode],
-      vision: [luna, flash, commandcode],
     });
     assert.deepEqual(shipped.modes.max, {
       high: [astra, flagship],
       middle: [astra, flagship],
       low: [sol, flagship],
-      vision: [sol, flash],
     });
     assert.deepEqual(
       Object.fromEntries(
@@ -9680,12 +9329,11 @@ describe("shipped agents.yaml through the shared usage entry", () => {
         main: "middle",
         senior: "high",
         junior: "low",
-        vision: "vision",
         chat: "middle",
       },
     );
-    assert.deepEqual(shipped.agents.vision?.tools, shipped.agents.junior?.tools);
-    assert.deepEqual(shipped.agents.vision?.systemPrompt, shipped.agents.junior?.systemPrompt);
+    assert.deepEqual(shipped.agents.main?.subagents, ["senior", "junior"]);
+    assert.deepEqual(shipped.agents.senior?.subagents, ["junior"]);
   });
 
   it.each([

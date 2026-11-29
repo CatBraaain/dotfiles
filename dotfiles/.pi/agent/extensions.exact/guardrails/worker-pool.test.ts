@@ -242,7 +242,7 @@ describe("WorkerPool reuse", () => {
         { path: "/tmp/x" },
         {
           mode: "fs",
-          executor: { entrypoint, data: { supportsImages: false } },
+          executor: { entrypoint, data: { marker: "executor-fixture" } },
           session,
           toolCallId: "call-7",
           cwd: "/tmp",
@@ -252,7 +252,7 @@ describe("WorkerPool reuse", () => {
         toolCallId: "call-7",
         params: { path: "/tmp/x" },
         session,
-        executorData: { supportsImages: false },
+        executorData: { marker: "executor-fixture" },
         cwd: "/tmp",
       });
     }),

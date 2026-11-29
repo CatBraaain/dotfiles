@@ -10,7 +10,7 @@ Windows、Linux、macOS の `read` は WASMagic でファイルの内容を調�
 
 MIME タイプが `image/*` であれば画像として扱う。ただし `image/svg+xml` はテキストとして扱う。MIME タイプが不明な場合のみ、拡張子 `.png`、`.jpg`、`.jpeg`、`.webp`、`.gif`、`.bmp`、`.tiff`、`.tif` で画像と判定する。
 
-現在のモデルが画像入力に対応する場合、`offset` / `limit` を適用せず、元のバイト列と MIME タイプを Vision 入力として返す。モデルが画像非対応または不明の場合、判定後は画像本体を追加で読み取らず、`vision` 子 agent への委譲を促すエラーを返す。エラーには子 agent が `read` で観察し、結果をテキストで報告することと、起動できない場合に依頼元へ読み取りの必要性を伝えることを含める。画像は `read` を実行した agent のツール結果とセッション記録にだけ含める。
+画像ファイルは、`offset` / `limit` を適用せず、元のバイト列と MIME タイプをツール結果の画像ブロックとして返す。モデルへの送信時に画像をどう扱うかは pi 本体に従う。
 
 ## テキストread
 
@@ -28,7 +28,7 @@ MIME タイプが `image/*` であれば画像として扱う。ただし `image
 
 ## 実行境界
 
-Tools は全ツールで、Tools の worker（下記「worker」）の entrypoint を Guardrails の内部 executor descriptor で渡す。`read` では現在のモデルの画像対応情報も descriptor の `data` として渡す。モデルのツール引数から executor・entrypoint・画像対応情報を採用しない。
+Tools は全ツールで、Tools の worker（下記「worker」）の entrypoint を Guardrails の内部 executor descriptor で渡す。モデルのツール引数から executor・entrypoint を採用しない。
 
 認可・sandbox・キャンセルは [Guardrails 仕様](../guardrails/SPEC.md) に従う。画像判定はテキスト処理より先に行う。`references/` の兄弟にある `SKILL.md` は認可後に確認する。全文読みの対象でないテキストは標準 `read` で処理する。worker が失敗した場合は、別の実行経路で読み直さない。
 
@@ -42,7 +42,7 @@ worker は `bun` で起動されるため Bun 固有の API を使える。拡�
 
 ## ツール登録
 
-Tools は pi の標準tool factory からツール定義（schema・説明文）を取り込み、既存ツールの execute を差し替える。取り込んだ説明文にはサンドボックスの挙動ガイドを追記する: `read` には画像ファイルを Vision入力として読める旨と、画像入力非対応モデルでは `vision` への委譲を促すエラーを返す旨を、`bash` には書き込み失敗（read-only file system）時、対象の最終アクションが `ask` または未設定の場合だけ `ask_permission` で許可要求できること、明示 `deny` と credentials は要求不可であること、承認により Guardrails の共通書込許可が更新され、その許可を利用するすべてのツールに適用されることを、理由必須ゲート（`ask_with_reason`）で差し戻されたときは元のコマンドと理由で `ask_permission` に要求することを追記する。`write` / `edit` には、最終アクションが `ask` または未設定のパスは許可確認の対象になり、承認により Guardrails の共通書込許可が選択したスコープに対してセッション内で有効になること、明示 `deny` と credentials は許可ダイアログを出さず拒否すること（承認スコープ内でも拒否は維持する。[Guardrails仕様](../guardrails/SPEC.md) のbind契約に従う）を追記する。
+Tools は pi の標準tool factory からツール定義（schema・説明文）を取り込み、既存ツールの execute を差し替える。取り込んだ説明文にはサンドボックスの挙動ガイドを追記する: `read` には画像ファイルを画像ブロックとして返す旨を、`bash` には書き込み失敗（read-only file system）時、対象の最終アクションが `ask` または未設定の場合だけ `ask_permission` で許可要求できること、明示 `deny` と credentials は要求不可であること、承認により Guardrails の共通書込許可が更新され、その許可を利用するすべてのツールに適用されることを、理由必須ゲート（`ask_with_reason`）で差し戻されたときは元のコマンドと理由で `ask_permission` に要求することを追記する。`write` / `edit` には、最終アクションが `ask` または未設定のパスは許可確認の対象になり、承認により Guardrails の共通書込許可が選択したスコープに対してセッション内で有効になること、明示 `deny` と credentials は許可ダイアログを出さず拒否すること（承認スコープ内でも拒否は維持する。[Guardrails仕様](../guardrails/SPEC.md) のbind契約に従う）を追記する。
 
 対話 TUI の初回起動では、入力欄を表示してから Guardrails の準備を始める。準備中に入力した文字は、準備の結果が確定する前に入力欄へ反映される。通常メッセージをモデルに送る前に、有効な拡張世代の Guardrails の成功または失敗を確定する。SDK で Tools を使うホストは `bindExtensions()` で拡張セッションを開始する。再読み込みで拡張の開始イベントが発火しない SDK では、再読み込み直後にツールを直接使う場合、先に `bindExtensions()` を呼ぶ。
 

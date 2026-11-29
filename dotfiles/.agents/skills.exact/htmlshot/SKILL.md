@@ -43,8 +43,6 @@ usage: htmlshot shot <input.html> [-o <output.png>] [--width <n>] [--height <n>]
 3. キャンバス外へのはみ出し・文字切れがないこと
 4. 線の接続先・端点が明瞭であること
 
-画像読み取り非対応モデルは、`.html.png` を vision agent に読ませてこの観点の観察を報告させる。
-
 ## 編集と再shot
 
 1. `htmlshot extract NAME.html.png` で正本を `NAME.html` に取り出す。checksum検証つきでバイト一致する

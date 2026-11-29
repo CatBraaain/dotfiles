@@ -1,18 +1,8 @@
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import {
-  existsSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, resolve, sep, win32 } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, ImageContent, Message, Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
 import {
   getAgentDir,
   type ExtensionAPI,
@@ -28,7 +18,6 @@ import {
   DEFAULT_COOLDOWN_MS,
   isManualSelect,
   modelKey,
-  modelSupportsImages,
   parseRetryAfter,
   pickCandidates,
   recordCooldown,
@@ -347,11 +336,6 @@ export function parseAgentConfig(source: string): ConfigLoadResult {
         return { error: `agent ${name} delegates to undefined agent ${unknownSubagent}` };
     }
 
-    const visionAgent = agents.vision;
-    if (!visionAgent) return { error: "vision agent is required" };
-    if (visionAgent.class !== "vision") {
-      return { error: "agent vision must use the vision class" };
-    }
     for (const [name, definition] of Object.entries(agents)) {
       for (const entry of definition.tools) {
         if (!entry.startsWith("!")) continue;
@@ -362,14 +346,6 @@ export function parseAgentConfig(source: string): ConfigLoadResult {
         if (negatedTool !== "*" && definition.tools.includes(negatedTool)) {
           return { error: `agent ${name} both allows and negates tool ${negatedTool}` };
         }
-      }
-      if (name === "main" || name === "senior") {
-        if (!definition.subagents.includes("vision")) {
-          return { error: `agent ${name} must delegate to vision` };
-        }
-      }
-      if (name === "junior" && definition.subagents.includes("vision")) {
-        return { error: "agent junior must not delegate to vision" };
       }
     }
 
@@ -512,35 +488,6 @@ const UPDATE_THROTTLE_MS = 150;
 // 判定して kill する。tool 実行中は bash timeout 等ツール側の時間管理に任せ、
 // このタイマーを止める（静かな長時間コマンドの誤発火を防ぐ）。
 const STALL_TIMEOUT_MS = 15 * 60_000;
-
-// 添付画像を vision 子セッションへ渡すための一時ファイル。親セッションのモデルへ
-// 画像を送らず、子が read で読める形にする。子の起動が終わったら削除する。
-function saveAttachedImages(images: ImageContent[]): Array<{ path: string; cleanup: () => void }> {
-  const saved: Array<{ path: string; cleanup: () => void }> = [];
-  try {
-    const directory = mkdtempSync(join(tmpdir(), "pi-attached-images-"));
-    images.forEach((image, index) => {
-      const extension = image.mimeType.startsWith("image/")
-        ? `.${image.mimeType.slice("image/".length).split(";")[0] || "png"}`
-        : ".png";
-      const imagePath = join(directory, `image-${index + 1}${extension}`);
-      writeFileSync(imagePath, Buffer.from(image.data, "base64"), { mode: 0o600 });
-      saved.push({
-        path: imagePath,
-        cleanup: () => {
-          try {
-            unlinkSync(imagePath);
-          } catch {
-            // 削除できないファイルは放置する
-          }
-        },
-      });
-    });
-  } catch {
-    // 一時ディレクトリを作れない場合は空を返し、子セッションを起動しない
-  }
-  return saved;
-}
 
 // pi-ai の isRetryableAssistantError (utils/retry.js) が再試行可能と判定する文言にする。quota・課金系の
 // 元の文言が残ったまま再試行されると、pi 本体はそのメッセージを再試行不可と判定してターンがエラー終了する。
@@ -794,7 +741,6 @@ const CHILD_SESSION_CUSTOM_TYPE = "agents.subagent-session";
 
 interface ChildSessionRecorder {
   invocationId: string;
-  source: "subagent" | "image";
   appendEntry: ExtensionAPI["appendEntry"];
 }
 
@@ -901,7 +847,7 @@ async function runChild(
   function recordSession(phase: "start" | "end", completion?: Record<string, unknown>): void {
     recorder.appendEntry(CHILD_SESSION_CUSTOM_TYPE, {
       invocationId: recorder.invocationId,
-      source: recorder.source,
+      source: "subagent",
       agent,
       task,
       cwd: childCwd,
@@ -1333,7 +1279,6 @@ export default function agentsExtension(
             onUpdate,
             {
               invocationId: toolCallId,
-              source: "subagent",
               appendEntry: pi.appendEntry.bind(pi),
             },
           );
@@ -1369,8 +1314,6 @@ export default function agentsExtension(
 
   // ── model routing state ─────────────────────────────────────────────
   let manual = false; // user picked a model manually -> suspend auto-routing
-  let pendingAgentMessageRouting: Promise<ConversationModelResult> | undefined;
-  let requestHasImages = false;
   let manualSelectionVersion = 0;
   let selectionSource: SelectionSource = "auto";
   let pendingModelSwitch: { targetKey: string; manualOverride?: Model<Api> } | undefined;
@@ -1557,12 +1500,9 @@ export default function agentsExtension(
 
   async function applyConversationModel(
     ctx: ExtensionContext,
-    options: ClassModelOptions & {
-      requireImageFallback?: boolean;
-      propagateApplyError?: boolean;
-    } = {},
+    options: ClassModelOptions & { propagateApplyError?: boolean } = {},
   ): Promise<ConversationModelResult> {
-    const { requireImageFallback, propagateApplyError, ...applyOptions } = options;
+    const { propagateApplyError, ...applyOptions } = options;
     let firstApplyFailure: { error: unknown } | undefined;
     function unavailable(reason: string): ConversationModelResult {
       if (propagateApplyError && firstApplyFailure) throw firstApplyFailure.error;
@@ -1592,13 +1532,6 @@ export default function agentsExtension(
       return unavailable(`final fallback ${reference} is not registered`);
     }
     const key = modelKey(model);
-    if (
-      (requireImageFallback || (options.className ?? effectiveClass(currentAgent)) === "vision") &&
-      !modelSupportsImages(model)
-    ) {
-      return unavailable(`final fallback ${key} does not support images`);
-    }
-
     const previousKey = ctx.model && modelKey(ctx.model);
     let applied: boolean | null;
     try {
@@ -1683,7 +1616,6 @@ export default function agentsExtension(
 
   pi.on("session_start", async (event, ctx) => {
     providerSlots.activate(ctx);
-    requestHasImages = false;
     if (event.reason === "reload") {
       // 設定を読み込み直す。手動選択状態・実効 class・cooldown は維持し、モデルは変更しない。
       const saved = takeSavedRoutingState();
@@ -1762,107 +1694,16 @@ export default function agentsExtension(
       }
       if (ctx.signal?.aborted) return { action: "handled" };
     }
-    if (event.images?.length) {
-      if (pendingAgentMessageRouting) await pendingAgentMessageRouting;
-      return routeImageInput(event, ctx);
-    }
   });
-
-  // SPEC「画像入力を使う agent」: チャット貼り付けと CLI @file の画像の振り分け。
-  // 現在のモデルが画像入力対応ならそのまま送る。画像非対応なら、vision へ委譲
-  // できる agent は子セッションへ委譲し、できない agent は画像を送らず案内する。
-  function routeImageInput(
-    event: { text?: string; images?: ImageContent[]; source?: string },
-    ctx: ExtensionContext,
-  ): { action: "continue" } | { action: "handled" } {
-    if (ctx.model && modelSupportsImages(ctx.model as { input?: readonly string[] })) {
-      return { action: "continue" };
-    }
-    if (canDelegate(currentAgent, "vision", config)) {
-      void delegateImageToVisionAgent(event, ctx).catch(() => {});
-      return { action: "handled" };
-    }
-    notifyImageUnavailable(ctx);
-    return { action: "handled" };
-  }
-
-  function notifyImageUnavailable(ctx: ExtensionContext): void {
-    // SPEC「画像入力を使う agent」: 委譲できない agent（junior、vision 自身など）で
-    // 画像入力非対応モデルが選択されている場合、画像をモデルへ送らず案内する。
-    const guidance =
-      currentAgent === "vision"
-        ? " The current model does not support images; switch to an image-capable model."
-        : currentAgent === "junior"
-          ? " Report to the caller that visual confirmation by vision is needed."
-          : " Delegate to vision to handle the image.";
-    const message = `image input is not available for agent ${currentAgent}.${guidance}`;
-    if (!ctx.hasUI) {
-      process.stderr.write(`${message}\n`);
-      process.exitCode = 1;
-      return;
-    }
-    ctx.ui.notify(message, "warning");
-  }
-
-  async function delegateImageToVisionAgent(
-    event: { text?: string; images?: ImageContent[] },
-    ctx: ExtensionContext,
-  ): Promise<void> {
-    const agentMode = currentMode;
-    const saved = saveAttachedImages(event.images ?? []);
-    const paths = saved.map((file) => file.path);
-    const request = (event.text ?? "").trim();
-    const task =
-      `The owner attached ${paths.length} image(s) with the following request. Read each image with read and complete it.` +
-      `\n\nRequest:\n${request || "(none)"}\n\nImages:\n${paths.join("\n")}`;
-    try {
-      const child = await runChild(
-        ctx.cwd,
-        task,
-        "vision",
-        agentMode,
-        undefined,
-        undefined,
-        ctx.signal,
-        undefined,
-        {
-          invocationId: randomUUID(),
-          source: "image",
-          appendEntry: pi.appendEntry.bind(pi),
-        },
-      );
-      if (isFailedResult(child)) {
-        const reason = getResultOutput(child);
-        const message = `vision delegation failed: ${reason}`;
-        if (ctx.hasUI) ctx.ui.notify(message, "error");
-        else process.stderr.write(`${message}\n`);
-      } else {
-        const report = getFinalOutput(child.messages).trim() || "finished without output.";
-        if (ctx.hasUI) ctx.ui.notify(`vision: ${report}`, "info");
-        else process.stderr.write(`vision: ${report}\n`);
-      }
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      if (ctx.hasUI) ctx.ui.notify(`vision delegation failed: ${reason}`, "error");
-      else process.stderr.write(`vision delegation failed: ${reason}\n`);
-    } finally {
-      for (const file of saved) file.cleanup();
-    }
-  }
 
   pi.on("before_agent_start", async (event, ctx) => {
     if (!manual && event.messageType === "custom" && event.message.customType === "agent-message") {
-      pendingAgentMessageRouting = applyPromptModel(ctx).catch(() => {
+      const applied = await applyPromptModel(ctx).catch((): ConversationModelResult => {
         if (ctx.hasUI)
           ctx.ui.notify("Could not select a model for the incoming agent message.", "warning");
         return { kind: "interrupted" };
       });
-      try {
-        const applied = await pendingAgentMessageRouting;
-        if (applied.kind === "unavailable") notifyNoModel(ctx, "warning", applied.reason);
-      } finally {
-        pendingAgentMessageRouting = undefined;
-      }
+      if (applied.kind === "unavailable") notifyNoModel(ctx, "warning", applied.reason);
     }
     const { systemPromptOptions } = event;
     providerSlots.ensure();
@@ -1921,7 +1762,6 @@ export default function agentsExtension(
       const result = await applyConversationModel(ctx, {
         signal: ctx.signal,
         notifySwitch: false,
-        requireImageFallback: requestHasImages,
       });
       const switchedTo = "key" in result ? result.key : null;
       recordRateLimitEvent({
@@ -1980,21 +1820,8 @@ export default function agentsExtension(
     http429RetryAfterMs.set(modelKey(ctx.model), parseRetryAfter(event.headers["retry-after"]));
   });
 
-  function hasImageContent(message: object): boolean {
-    return (
-      "content" in message &&
-      Array.isArray(message.content) &&
-      message.content.some((item) => item?.type === "image")
-    );
-  }
-
-  pi.on("context", (event) => {
-    requestHasImages = event.messages.some(hasImageContent);
-  });
-
   pi.on("turn_end", async () => {
     http429RetryAfterMs.clear();
-    requestHasImages = false;
   });
 
   pi.on("message_end", async (event, ctx) => {

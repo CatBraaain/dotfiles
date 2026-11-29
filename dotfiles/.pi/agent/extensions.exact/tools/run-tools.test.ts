@@ -15,7 +15,7 @@ const png =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1cAAAAASUVORK5CYII=";
 
 type Tool = "read" | "write" | "edit" | "grep" | "find" | "ls" | "bash";
-type RunOptions = { data?: Record<string, unknown>; session?: Record<string, string> };
+type RunOptions = { session?: Record<string, string> };
 type Run = (
   tool: Tool,
   params: Record<string, unknown>,
@@ -35,7 +35,7 @@ function withWorker(
     const run: Run = (tool, params, options = {}) =>
       pool.runTool(tool, params, {
         mode: tool === "bash" ? "bash" : "fs",
-        executor: { entrypoint, data: options.data },
+        executor: { entrypoint },
         session: options.session,
       });
     try {
@@ -59,11 +59,7 @@ describe("Tools read worker", () => {
       withWorker(async ({ directory, run }) => {
         const path = join(directory, "SKILL.md");
         writeFileSync(path, body);
-        const result = await run(
-          "read",
-          { path, offset: 99999, limit: 0 },
-          { data: { supportsImages: false } },
-        );
+        const result = await run("read", { path, offset: 99999, limit: 0 });
         assert.deepEqual(result, {
           content: [{ type: "text", text: body }],
           structuredContent: body,
@@ -77,27 +73,8 @@ describe("Tools read worker", () => {
     withWorker(async ({ directory, run }) => {
       const path = join(directory, "photo");
       writeFileSync(path, Buffer.from(png, "base64"));
-      const result = await run(
-        "read",
-        { path, offset: 999, limit: 1 },
-        { data: { supportsImages: true } },
-      );
+      const result = await run("read", { path, offset: 999, limit: 1 });
       assert.deepEqual(result.content, [{ type: "image", data: png, mimeType: "image/png" }]);
-    }),
-  );
-
-  it(
-    "returns the delegation error instead of an image for a text-only model",
-    withWorker(async ({ directory, run }) => {
-      const path = join(directory, "photo");
-      writeFileSync(path, Buffer.from(png, "base64"));
-      const result = await run(
-        "read",
-        { path },
-        { data: { supportsImages: false, provider: "fixture", modelId: "text" } },
-      );
-      assert.equal(result.isError, true);
-      assert.match((result.content[0] as { text: string }).text, /fixture\/text.*vision agent/);
     }),
   );
 
@@ -107,7 +84,7 @@ describe("Tools read worker", () => {
       const svg = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="1"/></svg>';
       const path = join(directory, "icon.svg");
       writeFileSync(path, svg);
-      const result = await run("read", { path }, { data: { supportsImages: true } });
+      const result = await run("read", { path });
       assert.deepEqual(result.content, [{ type: "text", text: svg }]);
     }),
   );
@@ -115,10 +92,7 @@ describe("Tools read worker", () => {
   it(
     "fails a read of a missing file with the error message",
     withWorker(async ({ directory, run }) => {
-      await assert.rejects(
-        run("read", { path: join(directory, "SKILL.md") }, { data: { supportsImages: true } }),
-        /ENOENT/,
-      );
+      await assert.rejects(run("read", { path: join(directory, "SKILL.md") }), /ENOENT/);
     }),
   );
 });

@@ -17,7 +17,6 @@ const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1cAAAAASUVORK5CYII=",
   "base64",
 );
-const visionModel = { provider: "fixture", id: "vision", input: ["text", "image"] };
 const entrypoint = fileURLToPath(new URL("./run-tools.ts", import.meta.url));
 
 function withFixture(test: (fixture: ReturnType<typeof createFixture>) => Promise<void>) {
@@ -57,7 +56,7 @@ function createFixture(commandRules = "") {
     mountArguments.push(args);
     return args;
   });
-  const context = { hasUI: false, model: visionModel } as GuardedToolContext;
+  const context = { hasUI: false } as GuardedToolContext;
   function read(path: string, overrides: Partial<GuardedToolRequest> = {}) {
     return executeGuardedTool(guardrail, pool, root, {
       id: "read-fixture",
@@ -65,13 +64,10 @@ function createFixture(commandRules = "") {
       params: { path },
       context,
       ...overrides,
-      executor: {
-        entrypoint,
-        data: { supportsImages: overrides.context ? false : true },
-      },
+      executor: { entrypoint },
     });
   }
-  return { root, allowed, pool, context, read, mountArguments };
+  return { root, allowed, pool, read, mountArguments };
 }
 
 describe("sandboxed image read", () => {
@@ -103,7 +99,7 @@ describe("sandboxed image read", () => {
         { path: join(allowed, "fixture.png") },
         {
           mode: "fs",
-          executor: { entrypoint, data: { supportsImages: true } },
+          executor: { entrypoint },
         },
       );
       assert.equal(result.content[0]?.type, "image");
@@ -206,20 +202,6 @@ describe("sandboxed image read", () => {
       assert.deepEqual(result.content, [{ type: "text", text: svg }]);
     }),
   );
-
-  for (const model of [{ provider: "fixture", id: "text", input: ["text"] }, undefined]) {
-    realBwrapTest(
-      `does not read additional bytes for ${model?.id ?? "unknown"} models`,
-      withFixture(async (fixture) => {
-        const result = await fixture.read(join(fixture.allowed, "fixture.png"), {
-          context: { ...fixture.context, model } as GuardedToolContext,
-        });
-        assert.equal(result.isError, true);
-        assert.match((result.content[0] as { text: string }).text, /vision agent/);
-        assert.ok(result.content.every((part) => part.type !== "image"));
-      }),
-    );
-  }
 
   it("excludes SVG and uses extension fallback only when MIME is unknown", () => {
     assert.equal(isVisionImageFile("icon.svg", "image/svg+xml"), false);

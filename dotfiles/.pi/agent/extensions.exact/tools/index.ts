@@ -1,6 +1,5 @@
 import { fileURLToPath } from "node:url";
 import type {
-  AgentToolResult,
   ExtensionAPI,
   ExtensionContext,
   ToolDefinition,
@@ -17,13 +16,8 @@ import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
 } from "@earendil-works/pi-coding-agent";
-import {
-  installGuardrailsAPI,
-  type GuardedToolRequest,
-  type GuardrailsAPI,
-} from "../guardrails/api.ts";
+import { installGuardrailsAPI, type GuardrailsAPI } from "../guardrails/api.ts";
 import { rewriteBashCommand } from "./rtk.ts";
-import { modelSupportsImages } from "../shared/image-input.ts";
 
 const WORKER_ENTRYPOINT = fileURLToPath(new URL("./run-tools.ts", import.meta.url));
 
@@ -68,29 +62,6 @@ function renderStartupEditor(ui: ExtensionContext["ui"]): void {
   render?.();
 }
 
-function executeGuardedRequest(
-  definition: ToolDefinition,
-  guardrails: GuardrailsAPI,
-  request: Omit<GuardedToolRequest, "toolName" | "executor">,
-): Promise<AgentToolResult<unknown>> {
-  const model = request.context?.model;
-  const readData =
-    definition.name === "read"
-      ? {
-          data: {
-            supportsImages: modelSupportsImages(model ?? {}),
-            provider: model?.provider,
-            modelId: model?.id,
-          },
-        }
-      : {};
-  return guardrails.execute({
-    ...request,
-    executor: { entrypoint: WORKER_ENTRYPOINT, ...readData },
-    toolName: definition.name,
-  });
-}
-
 function registerGuardedTool(
   pi: ExtensionAPI,
   definition: ToolDefinition,
@@ -107,12 +78,14 @@ function registerGuardedTool(
         definition.name === "bash" && typeof input.command === "string"
           ? { ...input, command: await rewriteBashCommand(input.command, context, signal) }
           : input;
-      return executeGuardedRequest(definition, guardrails, {
+      return guardrails.execute({
         id,
+        toolName: definition.name,
         params: guardedParams,
         signal,
         onUpdate,
         context,
+        executor: { entrypoint: WORKER_ENTRYPOINT },
       });
     },
   });
@@ -126,8 +99,7 @@ const writePermissionGuidance =
 const TOOL_DESCRIPTIONS: Partial<Record<string, string>> = {
   read:
     "ファイルの内容を読み取る。テキストと画像（jpg、png、gif、webp、bmp）に対応し、画像は添付で返す。" +
-    ` テキストは ${DEFAULT_MAX_LINES} 行と ${maxOutputKb}KB のうち先に達した上限で切り詰める。大きなファイルには \`offset\` と \`limit\` を使う。全文が必要なら \`offset\` を進めて最後まで読む。` +
-    " 現在のモデルが画像入力に対応する場合、画像を Vision 入力として返す。非対応の場合は `vision` エージェントへの委譲を案内するエラーを返す。",
+    ` テキストは ${DEFAULT_MAX_LINES} 行と ${maxOutputKb}KB のうち先に達した上限で切り詰める。大きなファイルには \`offset\` と \`limit\` を使う。全文が必要なら \`offset\` を進めて最後まで読む。`,
   write:
     "ファイルに内容を書き込む。ファイルがなければ作成し、既存のファイルは上書きする。親ディレクトリは自動で作成する。" +
     writePermissionGuidance,

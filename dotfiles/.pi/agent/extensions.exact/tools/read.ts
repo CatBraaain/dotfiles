@@ -40,19 +40,6 @@ export function isVisionImageFile(imagePath: string, detectedMimeType: string | 
     : detectedMimeType.startsWith("image/");
 }
 
-function imageReadErrorMessage(
-  imagePath: string,
-  model?: { provider?: string; id?: string },
-): string {
-  const modelName = model?.provider && model?.id ? ` (${model.provider}/${model.id})` : "";
-  return (
-    `The current model${modelName} does not support image input; the image was not sent to the model. ` +
-    `Delegate image reading to the vision agent via subagent: have the child read the image ` +
-    `with read and report its observation as text. If you cannot spawn subagents, report ` +
-    `that image reading is needed to the requester. Path: ${imagePath}`
-  );
-}
-
 function readPath(request: ToolRequest): string {
   const path = (request.params as { path?: unknown } | null)?.path;
   if (typeof path !== "string" || !isAbsolute(path) || path.includes("\0"))
@@ -88,16 +75,6 @@ async function readOpenedFile(
   const path = readPath(request);
   const mimeType = await detectOpenFileMimeType(file, size);
   if (isVisionImageFile(path, mimeType)) {
-    const model = request.executorData;
-    if (model?.supportsImages !== true) {
-      const provider = typeof model?.provider === "string" ? model.provider : undefined;
-      const id = typeof model?.modelId === "string" ? model.modelId : undefined;
-      return {
-        content: [{ type: "text", text: imageReadErrorMessage(path, { provider, id }) }],
-        details: {},
-        isError: true,
-      };
-    }
     const bytes = await file.readFile();
     return {
       content: [

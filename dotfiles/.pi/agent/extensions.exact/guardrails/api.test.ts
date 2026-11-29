@@ -587,10 +587,9 @@ describe("registered Tools image read", () => {
     return imagePath;
   }
 
-  it("read の説明文は画像の Vision 入力と非対応時の vision 委譲を示す", async () => {
+  it("describes images as attachments in the read tool", async () => {
     const description = (await captureRegisteredTools()).get("read").description;
-    assert.match(description, /画像を Vision 入力として返す/);
-    assert.match(description, /vision.*エージェントへの委譲/);
+    assert.match(description, /画像は添付で返す/);
   });
 
   it(
@@ -709,68 +708,24 @@ describe("registered Tools image read", () => {
     }),
   );
 
-  it(
-    "画像入力非対応モデルの read は Vision 入力を作らず vision 委譲を促すエラーを返す",
-    withTempDirectory(async (directory) => {
-      const imagePath = writeImage(join(directory, "images"));
+  for (const model of [{ provider: "zai", id: "text-only", input: ["text"] }, undefined]) {
+    it(
+      `returns the image from read for a ${model ? "text-only" : "missing"} model`,
+      withTempDirectory(async (directory) => {
+        const path = writeImage(directory);
+        const result = await (
+          await captureRegisteredTools()
+        )
+          .get("read")
+          .execute("t", { path }, undefined, undefined, { hasUI: false, model });
 
-      const result = await (
-        await captureRegisteredTools()
-      )
-        .get("read")
-        .execute("t", { path: imagePath }, undefined, undefined, {
-          hasUI: false,
-          model: { provider: "zai", id: "glm-5.3", input: ["text"] },
-        });
-
-      assert.equal(result.isError, true);
-      assert.match(result.content[0].text, /does not support image input/);
-      assert.match(result.content[0].text, /zai\/glm-5\.3/);
-      assert.match(result.content[0].text, /vision agent/);
-      assert.equal(
-        Array.isArray(result.content) &&
-          result.content.some((part: { type: string }) => part.type === "image"),
-        false,
-      );
-    }),
-  );
-
-  it(
-    "does not take image support from the model's tool arguments",
-    withTempDirectory(async (directory) => {
-      const path = writeImage(directory);
-      const result = await (
-        await captureRegisteredTools()
-      )
-        .get("read")
-        .execute(
-          "t",
-          { path, supportsImages: true, executorData: { supportsImages: true } },
-          undefined,
-          undefined,
-          { hasUI: false, model: { input: ["text"] } },
-        );
-      assert.equal(result.isError, true);
-      assert.equal(result.content[0]?.type, "text");
-      assert.match(result.content[0]?.text, /vision agent/);
-    }),
-  );
-
-  it(
-    "モデル情報がない context の画像 read も委譲を促すエラーを返す",
-    withTempDirectory(async (directory) => {
-      const imagePath = writeImage(join(directory, "images"));
-
-      const result = await (
-        await captureRegisteredTools()
-      )
-        .get("read")
-        .execute("t", { path: imagePath }, undefined, undefined, { hasUI: false });
-
-      assert.equal(result.isError, true);
-      assert.match(result.content[0].text, /does not support image input/);
-    }),
-  );
+        assert.equal(result.isError, undefined);
+        assert.deepEqual(result.content, [
+          { type: "image", mimeType: "image/png", data: pngBytes.toString("base64") },
+        ]);
+      }),
+    );
+  }
 });
 
 describe("§2.2 credentials の例外", () => {
@@ -4760,7 +4715,7 @@ describe("tool path environment expansion", () => {
             return originalRun.call(pool, toolName, params, options);
           };
           const context = { hasUI: false } as ExtensionToolContext;
-          const executor = { entrypoint: WORKER_ENTRYPOINT, data: { supportsImages: false } };
+          const executor = { entrypoint: WORKER_ENTRYPOINT };
           try {
             const result = await executeGuardedTool(guardrail, pool, cwd, {
               id: "literal-read",

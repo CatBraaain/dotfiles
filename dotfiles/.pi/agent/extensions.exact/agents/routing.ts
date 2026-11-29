@@ -147,10 +147,6 @@ export async function pickCandidates<M extends { provider: string; id: string }>
     .filter((model): model is M => model !== undefined);
 }
 
-// pi-ai models declare their input modalities as ("text" | "image")[]. A
-// model supports image input exactly when "image" is present.
-export { modelSupportsImages } from "../shared/image-input.ts";
-
 // A model_select event suspends auto-routing only when it is a genuine user
 // pick — not our own setModel in flight (switching), nor a session restore.
 export function isManualSelect(source: string | undefined, switching: boolean): boolean {

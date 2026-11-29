@@ -18,6 +18,7 @@ import agents, { parseAgentConfig } from "./index.ts";
 
 const PROVIDER = "memory-final-fallback";
 const NORMAL = "normal";
+const TEXT_ONLY = "text-only";
 const FINAL = "final";
 const PROMPT = "Describe final fallback.";
 const QUOTA = "insufficient_quota: normal allowance exhausted";
@@ -28,7 +29,10 @@ const IMAGE: ImageContent = {
   data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL0IAAAAABJRU5ErkJggg==",
 };
 
-function routingConfig(fallback: string) {
+function routingConfig(fallback: string, normalCandidates: readonly string[]) {
+  const candidates = normalCandidates
+    .map((id) => `          - model: ${PROVIDER}/${id}`)
+    .join("\n");
   return parseAgentConfig(`
     default: main
     defaultMode: integration
@@ -36,17 +40,10 @@ function routingConfig(fallback: string) {
     modes:
       integration:
         low:
-          - model: ${PROVIDER}/${NORMAL}
-        vision:
-          - model: ${PROVIDER}/${NORMAL}
+${candidates}
     agents:
       main:
         class: low
-        tools: []
-        subagents: [vision]
-        systemPrompt: []
-      vision:
-        class: vision
         tools: []
         subagents: []
         systemPrompt: []
@@ -55,9 +52,16 @@ function routingConfig(fallback: string) {
 
 async function promptAfterQuota(
   retry: RetrySettings,
-  { fallback = FINAL, finalConcurrency = false, image = false, finalSupportsImages = true } = {},
+  {
+    fallback = FINAL,
+    finalConcurrency = false,
+    image = false,
+    normalSupportsImages = true,
+    finalSupportsImages = true,
+    normalCandidates = [NORMAL],
+  } = {},
 ) {
-  const config = routingConfig(fallback);
+  const config = routingConfig(fallback, normalCandidates);
   assert.ok(config.config, config.error ?? "Invalid routing fixture");
   const root = join(tmpdir(), "work", "dotfiles");
   mkdirSync(root, { recursive: true });
@@ -71,7 +75,12 @@ async function promptAfterQuota(
     }
     const fake = fakeProvider(PROVIDER);
     fake.state.models = [
-      fakeModel({ id: NORMAL, provider: PROVIDER }),
+      fakeModel({
+        id: NORMAL,
+        provider: PROVIDER,
+        input: normalSupportsImages ? ["text", "image"] : ["text"],
+      }),
+      fakeModel({ id: TEXT_ONLY, provider: PROVIDER, input: ["text"] }),
       fakeModel({
         id: FINAL,
         provider: PROVIDER,
@@ -250,22 +259,49 @@ describe("SDK final model selection after quota exhaustion", () => {
     ]);
   });
 
-  it("does not select a text-only final model after an image request fails", async () => {
-    const { requests, model, messages } = await promptAfterQuota(
+  it("keeps the text-only ordinary candidate ahead of the image-capable final model on an image retry", async () => {
+    const { requests } = await promptAfterQuota(
+      { enabled: true, maxRetries: 1 },
+      { image: true, normalCandidates: [NORMAL, TEXT_ONLY] },
+    );
+    assert.deepEqual(
+      requests.map(({ model }) => model.id),
+      [NORMAL, TEXT_ONLY],
+    );
+    assert.deepEqual(userMessages(requests[1]!.context.messages)[0]?.content, [
+      { type: "text", text: PROMPT },
+      IMAGE,
+    ]);
+  });
+
+  it("lets the SDK handle images on a retry with a text-only final model", async () => {
+    const { requests, model } = await promptAfterQuota(
       { enabled: true, maxRetries: 1 },
       { image: true, finalSupportsImages: false },
     );
-    assert.equal(model, NORMAL);
+    assert.equal(model, FINAL);
     assert.deepEqual(
       requests.map((request) => request.model.id),
+      [NORMAL, FINAL],
+    );
+    assert.deepEqual(userMessages(requests[1]!.context.messages)[0]?.content, [
+      { type: "text", text: PROMPT },
+      IMAGE,
+    ]);
+  });
+
+  it("lets the SDK handle an image prompt on the selected text-only model", async () => {
+    const { requests } = await promptAfterQuota(
+      { enabled: false },
+      { image: true, normalSupportsImages: false },
+    );
+    assert.deepEqual(
+      requests.map(({ model }) => model.id),
       [NORMAL],
     );
     assert.deepEqual(userMessages(requests[0]!.context.messages)[0]?.content, [
       { type: "text", text: PROMPT },
       IMAGE,
     ]);
-    const last = messages.at(-1);
-    assert.ok(last?.role === "assistant");
-    assert.equal(last.errorMessage, `Error: ${QUOTA}`);
   });
 });
