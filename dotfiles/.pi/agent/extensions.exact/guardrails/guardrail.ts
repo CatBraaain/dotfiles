@@ -8,6 +8,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { quote } from "shell-quote";
 import {
@@ -16,6 +17,7 @@ import {
   commandPatternApprovalKey,
   compileCommandRuleEntries,
   defaultGuardrailConfigPath,
+  defaultGuardrailConfigPathAsync,
   expandBraces,
   expandPathSection,
   expandRuntimeVariables,
@@ -24,8 +26,10 @@ import {
   normalizeLiteralPathPattern,
   repositoryName,
   resolveGitMainWorktreePath,
+  resolveGitMainWorktreePathAsync,
   resolvePattern,
   restoreRepositoryName,
+  type AsyncPathConfigOptions,
   type CommandActionMatch,
   type CompiledCommandRuleEntry,
   type GlobCache,
@@ -33,10 +37,12 @@ import {
   type PathConfigOptions,
   type MatchSpan,
   parseGuardrailConfig,
+  parseGuardrailConfigAsync,
   pathCovers,
   pathsMatchCandidate,
   resolveCommandActionMatch,
   resolvePathActionMatch,
+  warmGlobCacheInWorker,
 } from "./config.ts";
 import {
   type DynamicPaths,
@@ -44,6 +50,7 @@ import {
   buildSandboxArgs,
   credentialSnapshot,
   prepareWriteDirectories,
+  prepareWriteDirectoriesAsync,
   readActionMatch,
   readAllPaths,
   resolvePolicyWorktreePath,
@@ -52,7 +59,7 @@ import {
   writePathsByFinalAction,
 } from "./sandbox.ts";
 import { normalizeToolPath } from "./normalize-path.ts";
-import { cachedWindowsPaths } from "./windows-environment.ts";
+import { cachedWindowsPaths, cachedWindowsPathsAsync } from "./windows-environment.ts";
 import { detectPathPlatform, type PathPlatform } from "./path-variables.ts";
 
 export type PathApproval = {
@@ -324,6 +331,40 @@ function highlightCommandMatch(raw: string, span: MatchSpan, accentStart: string
   return highlighted;
 }
 
+const startup = Symbol("Guardrails startup");
+type PreparedStartup = {
+  [startup]: {
+    platform: PathPlatform;
+    config: GuardrailConfig;
+    compiledCommands: ReturnType<typeof compileCommandRuleEntries>;
+    globCache: GlobCache;
+    mainWorktree: string;
+  };
+};
+
+function configError(configPath: string, error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error);
+  return new Error(`guardrails.yaml (${configPath}): ${message}`, { cause: error });
+}
+
+function prepareStartupSync(
+  cwd: string,
+  configPath: string,
+  { platform = detectPathPlatform(), windowsCache = cachedWindowsPaths }: PathConfigOptions = {},
+): PreparedStartup[typeof startup] {
+  let config: GuardrailConfig;
+  try {
+    config = parseGuardrailConfig(readFileSync(configPath, "utf8"), { platform, windowsCache });
+  } catch (error) {
+    throw configError(configPath, error);
+  }
+  const compiledCommands = compileCommandRuleEntries(config.commands);
+  const mainWorktree = resolvePolicyWorktreePath(cwd);
+  const globCache = warmGlobCache(config, cwd, mainWorktree);
+  prepareWriteDirectories(config, cwd, globCache, mainWorktree);
+  return { platform, config, compiledCommands, globCache, mainWorktree };
+}
+
 export class Guardrail {
   private readonly dynamicPaths = new Map<string, Set<"read" | "write">>();
   private readonly directoryGrants = new Map<symbol, { path: string; isCurrent: () => boolean }>();
@@ -354,26 +395,48 @@ export class Guardrail {
 
   constructor(
     private readonly cwd: string,
-    configPath = defaultGuardrailConfigPath(),
-    { platform = detectPathPlatform(), windowsCache = cachedWindowsPaths }: PathConfigOptions = {},
+    configPath?: string | PreparedStartup,
+    options?: PathConfigOptions,
   ) {
+    const { platform, config, compiledCommands, globCache, mainWorktree } =
+      typeof configPath === "object"
+        ? configPath[startup]
+        : prepareStartupSync(cwd, configPath ?? defaultGuardrailConfigPath(), options);
     this.pathPlatform = platform;
-    try {
-      this.config = parseGuardrailConfig(readFileSync(configPath, "utf8"), {
-        platform,
-        windowsCache,
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`guardrails.yaml (${configPath}): ${message}`);
-    }
-    const compiledCommands = compileCommandRuleEntries(this.config.commands);
+    this.config = config;
     this.commandEntries = compiledCommands.entries;
     this.invalidCommandPatterns = [...new Set(compiledCommands.invalidPatterns)];
-    const mainWorktree = resolvePolicyWorktreePath(this.cwd);
-    this.globCache = warmGlobCache(this.config, this.cwd, mainWorktree);
-    prepareWriteDirectories(this.config, this.cwd, this.globCache, mainWorktree);
+    this.globCache = globCache;
     this.startupWritePaths = this.summarizeStartupWritePaths(mainWorktree);
+  }
+
+  static async prepare(
+    cwd: string,
+    configPath?: string,
+    {
+      platform = detectPathPlatform(),
+      windowsCache = cachedWindowsPathsAsync,
+      signal,
+    }: AsyncPathConfigOptions = {},
+  ): Promise<Guardrail> {
+    signal?.throwIfAborted();
+    configPath ??= await defaultGuardrailConfigPathAsync(undefined, signal);
+    try {
+      const source = await readFile(configPath, { encoding: "utf8", signal });
+      const config = await parseGuardrailConfigAsync(source, { platform, windowsCache, signal });
+      signal?.throwIfAborted();
+      const compiledCommands = compileCommandRuleEntries(config.commands);
+      const mainWorktree = (await resolveGitMainWorktreePathAsync(cwd, signal)) ?? resolve(cwd);
+      const globCache = await warmGlobCacheInWorker(config, cwd, mainWorktree, signal);
+      await prepareWriteDirectoriesAsync(config, cwd, globCache, mainWorktree, signal);
+      signal?.throwIfAborted();
+      return new Guardrail(cwd, {
+        [startup]: { platform, config, compiledCommands, globCache, mainWorktree },
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw configError(configPath, error);
+    }
   }
 
   resolveToolPath(path: string, cwd = this.cwd): string {

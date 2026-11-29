@@ -6,22 +6,69 @@ import { SandboxRunner, type ScopedExecution } from "./sandbox-runner.ts";
 
 export type { ScopedExecution } from "./sandbox-runner.ts";
 import { executeGuardedTool, type GuardedToolRequest } from "./execute.ts";
-import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentToolResult,
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { pathCovers } from "./config.ts";
 import { Guardrail, writeApprovalNote } from "./guardrail.ts";
 import { WorkerPool } from "./worker-pool.ts";
 
 export function createGuardrailsAPI(pi: ExtensionAPI, configPath?: string): GuardrailsAPI {
-  let active = true;
-  function assertActive(): void {
-    if (!active) throw new Error("guardrails API is no longer active");
-  }
   const cwd = process.cwd();
-  const guardrail = new Guardrail(cwd, configPath);
-  const buildArgs = guardrail.buildArgs.bind(guardrail);
-  const pool = new WorkerPool(cwd, buildArgs);
-  const runner = new SandboxRunner(cwd, buildArgs, pool);
+  return bindGuardrailsAPI(pi, cwd, new Guardrail(cwd, configPath)).api;
+}
+
+export function installGuardrailsAPI(pi: ExtensionAPI, cwd: string, configPath?: string) {
+  const { api, requireReady } = bindGuardrailsAPI(pi, cwd, undefined, configPath);
+  return {
+    requireReady(): GuardrailsAPI {
+      requireReady();
+      return api;
+    },
+  };
+}
+
+type ReadyGuardrails = {
+  status: "ready";
+  guardrail: Guardrail;
+  pool: WorkerPool;
+  runner: SandboxRunner;
+};
+
+type GuardrailsStartup =
+  | { status: "pending" }
+  | ReadyGuardrails
+  | { status: "failed"; error: unknown };
+
+function bindGuardrailsAPI(
+  pi: ExtensionAPI,
+  cwd: string,
+  initialGuardrail?: Guardrail,
+  configPath?: string,
+) {
+  let active = true;
+  let startup: GuardrailsStartup = initialGuardrail
+    ? createReadyState(initialGuardrail)
+    : { status: "pending" };
+  const startupController = new AbortController();
+  let preparation: Promise<void> | undefined;
+  let sessionId: string | undefined;
+
+  function requireReady(): ReadyGuardrails {
+    if (!active) throw new Error("guardrails API is no longer active");
+    if (startup.status === "failed") throw startup.error;
+    if (startup.status === "pending") throw new Error("Guardrails is still initializing");
+    return startup;
+  }
+
+  function createReadyState(guardrail: Guardrail): ReadyGuardrails {
+    const buildArgs = guardrail.buildArgs.bind(guardrail);
+    const pool = new WorkerPool(cwd, buildArgs);
+    return { status: "ready", guardrail, pool, runner: new SandboxRunner(cwd, buildArgs, pool) };
+  }
 
   const scopedExecution = new AsyncLocalStorage<ScopedExecutionState>();
 
@@ -30,145 +77,200 @@ export function createGuardrailsAPI(pi: ExtensionAPI, configPath?: string): Guar
     return scope?.id === id ? scope : undefined;
   }
 
-  pi.registerTool({
-    name: "ask_permission",
-    label: "ask_permission",
-    description:
-      "ディレクトリとその配下への書き込み許可、または理由が必要として拒否されたコマンドの実行承認をユーザーに求める。" +
-      " パスの場合は、実効書き込みルールが `ask` または未設定で、認証情報のパスでない場合に限って申請できる。明示的な `deny` と認証情報のパスは許可できない。" +
-      " 対象パスで編集作業が多い場合は、着手前に使う。承認すると、対象ディレクトリとその配下に対する Guardrails の書き込み権限がセッション終了まで更新され、その権限を使うすべてのツールで共有される。明示的な `deny` と認証情報のパスは保護されたまま。" +
-      " コマンドの場合は、拒否されたコマンドをそのまま渡す。ユーザーは1回限りで承認するか、一致した設定パターンをこのターン中またはセッション終了まで承認できる。" +
-      " 1回限りの承認後は、同じ `bash` 呼び出しを再送すると確認なしで実行される。ターン承認は次のユーザーメッセージで失効する。",
-    promptSnippet: "Ask the user for write access to a directory subtree or command approval",
-    promptGuidelines: [
-      writePermissionGuideline(guardrail.startupWritePaths),
+  function askPermissionGuidelines(): string[] {
+    if (startup.status !== "ready") return [];
+    return [
+      writePermissionGuideline(startup.guardrail.startupWritePaths),
       'When bash rejects a command with "Command requires a reason", call ask_permission with that exact command and a reason instead of rewriting the command.',
-    ],
-    // No Type.Union/anyOf here: some models (e.g. GLM-5.3-Flash) fail to generate
-    // arguments for union schemas. See SPEC §3.
-    parameters: Type.Object({
-      path: Type.Optional(
-        Type.String({
+    ];
+  }
+
+  function registerAskPermission(): void {
+    pi.registerTool({
+      name: "ask_permission",
+      label: "ask_permission",
+      ...(startup.status === "failed" ? { exposure: "hidden" as const } : {}),
+      description:
+        "ディレクトリとその配下への書き込み許可、または理由が必要として拒否されたコマンドの実行承認をユーザーに求める。" +
+        " パスの場合は、実効書き込みルールが `ask` または未設定で、認証情報のパスでない場合に限って申請できる。明示的な `deny` と認証情報のパスは許可できない。" +
+        " 対象パスで編集作業が多い場合は、着手前に使う。承認すると、対象ディレクトリとその配下に対する Guardrails の書き込み権限がセッション終了まで更新され、その権限を使うすべてのツールで共有される。明示的な `deny` と認証情報のパスは保護されたまま。" +
+        " コマンドの場合は、拒否されたコマンドをそのまま渡す。ユーザーは1回限りで承認するか、一致した設定パターンをこのターン中またはセッション終了まで承認できる。" +
+        " 1回限りの承認後は、同じ `bash` 呼び出しを再送すると確認なしで実行される。ターン承認は次のユーザーメッセージで失効する。",
+      promptSnippet: "Ask the user for write access to a directory subtree or command approval",
+      promptGuidelines: askPermissionGuidelines(),
+      // No Type.Union/anyOf here: some models (e.g. GLM-5.3-Flash) fail to generate
+      // arguments for union schemas. See SPEC §3.
+      parameters: Type.Object({
+        path: Type.Optional(
+          Type.String({
+            description:
+              "Directory to request write access for. Absolute path (~ allowed); relative paths resolve against the current cwd. A file path requests its parent directory subtree.",
+          }),
+        ),
+        command: Type.Optional(
+          Type.String({
+            description:
+              'Exact command string that bash rejected with "Command requires a reason". Pass it verbatim; the user can approve it once, or approve its matched config pattern for this turn or the rest of the session. Turn approval expires at the next user message.',
+          }),
+        ),
+        reason: Type.String({
           description:
-            "Directory to request write access for. Absolute path (~ allowed); relative paths resolve against the current cwd. A file path requests its parent directory subtree.",
+            "Why write access or command execution is needed. Shown to the user in the confirmation dialog as a decision hint; keep it to one or two sentences.",
         }),
-      ),
-      command: Type.Optional(
-        Type.String({
-          description:
-            'Exact command string that bash rejected with "Command requires a reason". Pass it verbatim; the user can approve it once, or approve its matched config pattern for this turn or the rest of the session. Turn approval expires at the next user message.',
-        }),
-      ),
-      reason: Type.String({
-        description:
-          "Why write access or command execution is needed. Shown to the user in the confirmation dialog as a decision hint; keep it to one or two sentences.",
       }),
-    }),
-    async execute(_id, params, _signal, _onUpdate, context) {
-      assertActive();
-      const hasPath = typeof params.path === "string";
-      const hasCommand = typeof params.command === "string";
-      if (hasPath === hasCommand) {
-        throw new Error(
-          'ask_permission requires exactly one of "path" or "command", plus "reason". ' +
-            'Example: {"path": "/some/dir", "reason": "..."} or {"command": "git push", "reason": "..."}',
-        );
-      }
-      if (typeof params.command === "string") {
-        const outcome = await guardrail.requestCommandPermission(
-          params.command,
-          params.reason.trim(),
-          context,
-        );
+      async execute(_id, params, _signal, _onUpdate, context) {
+        const { guardrail } = requireReady();
+        const hasPath = typeof params.path === "string";
+        const hasCommand = typeof params.command === "string";
+        if (hasPath === hasCommand) {
+          throw new Error(
+            'ask_permission requires exactly one of "path" or "command", plus "reason". ' +
+              'Example: {"path": "/some/dir", "reason": "..."} or {"command": "git push", "reason": "..."}',
+          );
+        }
+        if (typeof params.command === "string") {
+          const outcome = await guardrail.requestCommandPermission(
+            params.command,
+            params.reason.trim(),
+            context,
+          );
+          const text =
+            outcome.status === "granted"
+              ? outcome.grant === "session"
+                ? `User approved this command via ask_permission (in this session). Every command matching the pattern ${outcome.approvedPattern} now runs via bash without further confirmation for the rest of the session.`
+                : outcome.grant === "turn"
+                  ? `User approved this command via ask_permission (in this turn). Every command matching the pattern ${outcome.approvedPattern} now runs via bash without further confirmation until the next user message.`
+                  : "User approved this command via ask_permission; re-send the same bash call to run it (one-shot)."
+              : outcome.status === "already granted"
+                ? outcome.approvedPattern !== undefined
+                  ? outcome.grant === "turn"
+                    ? `No approval needed: every command matching the turn-approved pattern ${outcome.approvedPattern} runs via bash without confirmation until the next user message.`
+                    : `No approval needed: every command matching the session-approved pattern ${outcome.approvedPattern} runs via bash without confirmation.`
+                  : `No approval needed: ${outcome.command} is allowed by config.`
+                : `User denied this command.` +
+                  (outcome.reason === undefined ? "" : `\nUser reason: ${outcome.reason}`);
+          return {
+            content: [{ type: "text" as const, text }],
+            details: {
+              status: outcome.status,
+              command: outcome.command,
+              ...(outcome.status === "granted"
+                ? {
+                    grant: outcome.grant,
+                    ...(outcome.approvedPattern !== undefined
+                      ? { approvedPattern: outcome.approvedPattern }
+                      : {}),
+                  }
+                : {}),
+              ...(outcome.status === "already granted" && outcome.approvedPattern !== undefined
+                ? {
+                    approvedPattern: outcome.approvedPattern,
+                    ...(outcome.grant === "turn" ? { grant: "turn" } : {}),
+                  }
+                : {}),
+              ...(outcome.status === "denied" && outcome.reason !== undefined
+                ? { reason: outcome.reason }
+                : {}),
+            },
+          };
+        }
+        const path = guardrail.resolveToolPath(params.path!);
+        const outcome = await guardrail.requestWritePermission(path, params.reason.trim(), context);
         const text =
           outcome.status === "granted"
-            ? outcome.grant === "session"
-              ? `User approved this command via ask_permission (in this session). Every command matching the pattern ${outcome.approvedPattern} now runs via bash without further confirmation for the rest of the session.`
-              : outcome.grant === "turn"
-                ? `User approved this command via ask_permission (in this turn). Every command matching the pattern ${outcome.approvedPattern} now runs via bash without further confirmation until the next user message.`
-                : "User approved this command via ask_permission; re-send the same bash call to run it (one-shot)."
+            ? writeApprovalNote({
+                operation: "write",
+                scope: "directory",
+                grantedPath: outcome.grantedPath,
+              })
             : outcome.status === "already granted"
-              ? outcome.approvedPattern !== undefined
-                ? outcome.grant === "turn"
-                  ? `No approval needed: every command matching the turn-approved pattern ${outcome.approvedPattern} runs via bash without confirmation until the next user message.`
-                  : `No approval needed: every command matching the session-approved pattern ${outcome.approvedPattern} runs via bash without confirmation.`
-                : `No approval needed: ${outcome.command} is allowed by config.`
-              : `User denied this command.` +
+              ? `Already granted: Guardrails permits writes to the requested path ${path}. All tools using Guardrails write permissions share this permission. No new permission was added.`
+              : `User denied write access to ${outcome.grantedPath}.` +
                 (outcome.reason === undefined ? "" : `\nUser reason: ${outcome.reason}`);
         return {
           content: [{ type: "text" as const, text }],
           details: {
             status: outcome.status,
-            command: outcome.command,
-            ...(outcome.status === "granted"
-              ? {
-                  grant: outcome.grant,
-                  ...(outcome.approvedPattern !== undefined
-                    ? { approvedPattern: outcome.approvedPattern }
-                    : {}),
-                }
-              : {}),
-            ...(outcome.status === "already granted" && outcome.approvedPattern !== undefined
-              ? {
-                  approvedPattern: outcome.approvedPattern,
-                  ...(outcome.grant === "turn" ? { grant: "turn" } : {}),
-                }
-              : {}),
+            grantedPath: outcome.grantedPath,
             ...(outcome.status === "denied" && outcome.reason !== undefined
               ? { reason: outcome.reason }
               : {}),
           },
         };
-      }
-      const path = guardrail.resolveToolPath(params.path!);
-      const outcome = await guardrail.requestWritePermission(path, params.reason.trim(), context);
-      const text =
-        outcome.status === "granted"
-          ? writeApprovalNote({
-              operation: "write",
-              scope: "directory",
-              grantedPath: outcome.grantedPath,
-            })
-          : outcome.status === "already granted"
-            ? `Already granted: Guardrails permits writes to the requested path ${path}. All tools using Guardrails write permissions share this permission. No new permission was added.`
-            : `User denied write access to ${outcome.grantedPath}.` +
-              (outcome.reason === undefined ? "" : `\nUser reason: ${outcome.reason}`);
-      return {
-        content: [{ type: "text" as const, text }],
-        details: {
-          status: outcome.status,
-          grantedPath: outcome.grantedPath,
-          ...(outcome.status === "denied" && outcome.reason !== undefined
-            ? { reason: outcome.reason }
-            : {}),
-        },
-      };
-    },
-  });
+      },
+    });
+  }
 
-  pi.on("input", () => {
-    guardrail.expireTurnCommandApprovals();
+  function notifyInvalidPatterns(ctx: ExtensionContext, guardrail: Guardrail): void {
+    if (guardrail.invalidCommandPatterns.length === 0) return;
+    const patterns = guardrail.invalidCommandPatterns.map((p) => JSON.stringify(p)).join(", ");
+    ctx.ui.notify(`guardrails: ignoring invalid command regex patterns: ${patterns}`, "warning");
+  }
+
+  async function prepare(ctx: ExtensionContext): Promise<void> {
+    if (!active || startup.status !== "pending") return;
+    preparation ??= Guardrail.prepare(cwd, configPath, { signal: startupController.signal })
+      .then((guardrail) => {
+        if (!active) return;
+        startup = createReadyState(guardrail);
+        registerAskPermission();
+        sessionId = ctx.sessionManager.getSessionId();
+        notifyInvalidPatterns(ctx, guardrail);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        startup = { status: "failed", error };
+        registerAskPermission();
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      });
+    await preparation;
+  }
+
+  registerAskPermission();
+  pi.on("input", async (_event, ctx) => {
+    if (startup.status === "pending") await prepare(ctx);
+    if (!active) return { action: "handled" };
+    if (startup.status === "ready") startup.guardrail.expireTurnCommandApprovals();
     return { action: "continue" };
   });
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (startup.status === "pending") await prepare(ctx);
+    else if (active) return;
+    if (!active) {
+      ctx.abort();
+      return;
+    }
+    const guidelines = askPermissionGuidelines();
+    if (guidelines.length > 0) event.systemPromptOptions.toolGuidelines.ask_permission = guidelines;
+  });
   pi.on("message_start", (event) => {
-    if (event.message.role === "user") guardrail.expireTurnCommandApprovals();
+    if (event.message.role === "user" && startup.status === "ready")
+      startup.guardrail.expireTurnCommandApprovals();
   });
   pi.on("session_shutdown", () => {
     active = false;
+    startupController.abort();
+    if (startup.status !== "ready") return;
+    const { guardrail, pool } = startup;
     pool.shutdown();
     guardrail.clearDirectoryGrants();
     guardrail.expireTurnCommandApprovals();
   });
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
+    if (startup.status === "pending") {
+      await prepare(ctx);
+      return;
+    }
+    if (!active || startup.status !== "ready") return;
+    const { guardrail } = startup;
     guardrail.clearDirectoryGrants();
     guardrail.expireTurnCommandApprovals();
-    if (guardrail.invalidCommandPatterns.length === 0) return;
-    const patterns = guardrail.invalidCommandPatterns.map((p) => JSON.stringify(p)).join(", ");
-    ctx.ui.notify(`guardrails: ignoring invalid command regex patterns: ${patterns}`, "warning");
+    if (initialGuardrail) notifyInvalidPatterns(ctx, guardrail);
+    else sessionId = ctx.sessionManager.getSessionId();
   });
-  return {
+  const api: GuardrailsAPI = {
     async execute(request) {
-      assertActive();
+      const { guardrail, pool, runner } = requireReady();
       const scope = request.toolName === "bash" ? getScopedExecutionState(request.id) : undefined;
       if (!scope) return executeGuardedTool(guardrail, pool, cwd, request);
       const { call, command, sessionId } = scope;
@@ -201,7 +303,7 @@ export function createGuardrailsAPI(pi: ExtensionAPI, configPath?: string): Guar
       return result;
     },
     grantScopedExecution(call, id, sessionId, signal) {
-      assertActive();
+      const { pool } = requireReady();
       signal.throwIfAborted();
       call = validateScopedExecution(call, pool.sandboxed());
       const command = `/bin/false scoped-execution-${randomUUID()}`;
@@ -230,20 +332,26 @@ export function createGuardrailsAPI(pi: ExtensionAPI, configPath?: string): Guar
       };
     },
     assertDirectoryGrantAllowed(path) {
-      assertActive();
+      const { guardrail } = requireReady();
       guardrail.assertDirectoryGrantAllowed(path);
     },
     assertScopedWriteAllowed(paths, directories, unlinkSymlinks) {
-      assertActive();
+      const { guardrail, pool } = requireReady();
       if (directories === undefined) guardrail.assertScopedWriteAllowed(paths);
       else
         guardrail.planScopedWriteProtection(paths, directories, pool.sandboxed(), unlinkSymlinks);
     },
     grantExistingDirectory(path, validate) {
-      assertActive();
+      const { guardrail } = requireReady();
       return guardrail.grantExistingDirectory(path, validate);
     },
   };
+  if (!initialGuardrail) {
+    publishDirectoryWriteAccess(pi, (requestedId) =>
+      active && startup.status === "ready" && requestedId === sessionId ? api : undefined,
+    );
+  }
+  return { api, requireReady };
 }
 
 function validateScopedExecution(call: ScopedExecution, sandboxed: boolean): ScopedExecution {
@@ -414,22 +522,15 @@ type DirectoryAccessRequest = {
   receive(access: DirectoryWriteAccess): void;
 };
 
-export function publishDirectoryWriteAccess(pi: ExtensionAPI, access: DirectoryWriteAccess): void {
-  let sessionId: string | undefined;
-  pi.on("session_start", (_event, ctx) => {
-    sessionId = ctx.sessionManager.getSessionId();
-  });
-  pi.on("session_shutdown", () => {
-    sessionId = undefined;
-  });
+function publishDirectoryWriteAccess(
+  pi: ExtensionAPI,
+  getAccess: (sessionId: string) => DirectoryWriteAccess | undefined,
+): void {
   pi.events.on(DIRECTORY_ACCESS_CHANNEL, (data) => {
     const request = data as DirectoryAccessRequest;
-    if (
-      sessionId !== undefined &&
-      request?.sessionId === sessionId &&
-      typeof request.receive === "function"
-    )
-      request.receive(access);
+    if (typeof request?.sessionId !== "string" || typeof request.receive !== "function") return;
+    const access = getAccess(request.sessionId);
+    if (access) request.receive(access);
   });
 }
 

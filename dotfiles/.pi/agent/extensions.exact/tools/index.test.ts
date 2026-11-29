@@ -26,7 +26,7 @@ import { WorkerPool } from "../guardrails/worker-pool.ts";
 
 describe("tools with the guardrails public API", () => {
   it(
-    "registers all tools and permission handling once with the direct API",
+    "replaces all standard tools and refreshes only the permission tool after preparation",
     withFixture(async ({ tools, registered }) => {
       assert.deepEqual([...tools.keys()].sort(), [
         "ask_permission",
@@ -39,7 +39,7 @@ describe("tools with the guardrails public API", () => {
         "read",
         "write",
       ]);
-      assert.equal(registered.length, new Set(registered).size);
+      assert.deepEqual(registered, [...tools.keys(), "ask_permission"]);
       if (process.platform === "win32") assert.equal(tools.get("powershell")?.exposure, "hidden");
     }),
   );
@@ -486,47 +486,128 @@ describe("tools with the guardrails public API", () => {
     }),
   );
 
+  it("refuses tools before preparation and updates permissions after startup", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "guardrails-pending-"));
+    const prepare = Guardrail.prepare;
+    const rtkDisabled = process.env.RTK_DISABLED;
+    delete process.env.RTK_DISABLED;
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    Guardrail.prepare = async (...args) => {
+      started.resolve();
+      await resume.promise;
+      return prepare(...args);
+    };
+    try {
+      let rtkCalls = 0;
+      const config = join(directory, "guardrails.yaml");
+      const { api, tools, emit } = createToolRegistry();
+      const context = {
+        mode: "tui",
+        sessionManager: { getSessionId: () => "fixture" },
+        executeTool() {
+          rtkCalls++;
+          throw new Error("Unexpected RTK call");
+        },
+        ui: {
+          setWidget(_key: string, factory?: (tui: unknown) => unknown) {
+            factory?.({
+              renderNow() {
+                writeFileSync(config, `write:\n  - allow: ${JSON.stringify(directory)}\n`);
+              },
+            });
+          },
+        },
+      } as unknown as ExtensionToolContext;
+      toolsExtension(api, config);
+
+      async function assertPendingToolsRefuse(): Promise<void> {
+        for (const toolName of [...guardedToolNames, "ask_permission"]) {
+          const input = toolName === "bash" ? { command: "echo hello" } : {};
+          await assert.rejects(
+            tools.get(toolName)!.execute("pending", input, undefined, undefined, context),
+            /Guardrails is still initializing/,
+          );
+        }
+        assert.equal(rtkCalls, 0);
+      }
+
+      await assertPendingToolsRefuse();
+      const sessionStart = emit("session_start", context);
+      try {
+        await started.promise;
+        await assertPendingToolsRefuse();
+      } finally {
+        resume.resolve();
+        await sessionStart;
+      }
+      assert.ok(
+        tools.get("ask_permission")!.promptGuidelines?.some((line) => line.includes(directory)),
+      );
+      await emit("session_shutdown", context);
+    } finally {
+      Guardrail.prepare = prepare;
+      if (rtkDisabled === undefined) delete process.env.RTK_DISABLED;
+      else process.env.RTK_DISABLED = rtkDisabled;
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("does not pass input through a Guardrails generation stopped during preparation", async () => {
+    const { api, emit, handlers } = createToolRegistry();
+    const prepare = Guardrail.prepare;
+    const started = Promise.withResolvers<void>();
+    Guardrail.prepare = async (_cwd, _config, options) => {
+      const signal = options!.signal!;
+      const stopped = new Promise<void>((resolve) => {
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      started.resolve();
+      await stopped;
+      signal.throwIfAborted();
+      throw new Error("The fixture must stop during preparation");
+    };
+    const context = { mode: "tui" } as ExtensionToolContext;
+    try {
+      toolsExtension(api, "not-read-by-fixture");
+      const [handleInput] = handlers.get("input")!;
+      const input = handleInput!({ type: "input", text: "Local fixture message" }, context);
+      await started.promise;
+      await emit("session_shutdown", context);
+      assert.deepEqual(await input, { action: "handled" });
+    } finally {
+      Guardrail.prepare = prepare;
+    }
+  });
+
   it("keeps every overridden tool unavailable when configuration initialization fails", async () => {
     const directory = mkdtempSync(join(tmpdir(), "guardrails-invalid-"));
     try {
       const config = join(directory, "invalid.yaml");
       writeFileSync(config, "read: invalid\n");
-      const tools = new Map<string, ToolDefinition>();
-      const handlers = new Map<string, ((event: unknown, context: unknown) => unknown)[]>();
-      const events = createEventBus();
-      const api = {
-        events,
-        getThinkingLevel() {
-          return "off";
-        },
-        registerTool(tool: ToolDefinition) {
-          tools.set(tool.name, tool);
-        },
-        on(event: string, handler: (event: unknown, context: unknown) => unknown) {
-          handlers.set(event, [...(handlers.get(event) ?? []), handler]);
-        },
-      } as unknown as ExtensionAPI;
-      toolsExtension(api, config);
-      for (const toolName of ["read", "write", "edit", "grep", "find", "ls", "bash"]) {
-        await assert.rejects(
-          tools
-            .get(toolName)!
-            .execute("invalid", {}, undefined, undefined, {} as ExtensionToolContext),
-          /guardrails.yaml.*schema violation/,
-        );
-      }
-      const notifications: unknown[] = [];
+      const { api, tools, emit } = createToolRegistry();
+      const notifications: string[] = [];
       const context = {
-        modelRegistry: {},
+        mode: "print",
+        sessionManager: { getSessionId: () => "fixture" },
         ui: {
           notify(message: string) {
             notifications.push(message);
           },
         },
       } as unknown as ExtensionToolContext;
-      for (const handler of handlers.get("session_start") ?? []) await handler({}, context);
+      toolsExtension(api, config);
+      await emit("session_start", context);
       assert.equal(notifications.length, 1);
-      for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, context);
+      assert.match(notifications[0]!, /guardrails.yaml.*schema violation/);
+      for (const toolName of [...guardedToolNames, "ask_permission"]) {
+        await assert.rejects(
+          tools.get(toolName)!.execute("invalid", {}, undefined, undefined, context),
+          { message: notifications[0] },
+        );
+      }
+      assert.equal(tools.get("ask_permission")?.exposure, "hidden");
+      await emit("session_shutdown", context);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -764,6 +845,37 @@ describe("registered Bash RTK authorization", () => {
   );
 });
 
+const guardedToolNames = ["read", "write", "edit", "grep", "find", "ls", "bash"];
+
+function createToolRegistry() {
+  const tools = new Map<string, ToolDefinition>();
+  const registered: string[] = [];
+  const handlers = new Map<string, ((event: unknown, context: unknown) => unknown)[]>();
+  const api = {
+    events: createEventBus(),
+    getThinkingLevel() {
+      return "off";
+    },
+    registerTool(tool: ToolDefinition) {
+      registered.push(tool.name);
+      tools.set(tool.name, tool);
+    },
+    on(event: string, handler: (event: unknown, context: unknown) => unknown) {
+      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+    },
+  } as unknown as ExtensionAPI;
+  return {
+    api,
+    tools,
+    registered,
+    handlers,
+    async emit(type: "session_start" | "session_shutdown", context: ExtensionToolContext) {
+      for (const handler of handlers.get(type) ?? [])
+        await handler({ type, reason: "startup" }, context);
+    },
+  };
+}
+
 function withFixture(
   test: (fixture: Fixture) => Promise<void>,
   rtkMode: "stub" | "registered" = "stub",
@@ -776,10 +888,11 @@ function withFixture(
         config,
         `read:\n  - allow: "*"\n  - deny: "${directory}/denied"\ncredentials:\n  - "${directory}/credential"\ncommands:\n  - .*:\n      - allow: []\n`,
       );
-      const tools = new Map<string, ToolDefinition>();
-      const registered: string[] = [];
+      const { api, tools, registered, emit } = createToolRegistry();
       const context = {
+        mode: "print",
         hasUI: false,
+        sessionManager: { getSessionId: () => "fixture" },
         async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
           assert.equal(name, "bash");
           const toolCall = {
@@ -826,16 +939,13 @@ function withFixture(
           }
         },
       } as ExtensionToolContext;
-      const api = {
-        events: createEventBus(),
-        registerTool(tool: ToolDefinition) {
-          registered.push(tool.name);
-          tools.set(tool.name, tool);
-        },
-        on() {},
-      } as unknown as ExtensionAPI;
       toolsExtension(api, config);
-      await test({ tools, registered, directory, context });
+      await emit("session_start", context);
+      try {
+        await test({ tools, registered, directory, context });
+      } finally {
+        await emit("session_shutdown", context);
+      }
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

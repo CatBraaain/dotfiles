@@ -1,15 +1,23 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { addAbortListener } from "node:events";
+import { existsSync } from "node:fs";
+import { access } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { Worker } from "node:worker_threads";
 import { parse as parseYaml } from "yaml";
 import { parseCommandSegments, type CommandSegment, type TokenRange } from "./command-parser.ts";
 import { type Static, Type } from "typebox";
 import { Compile } from "typebox/compile";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { isDrivePath, WindowsPathLookup, type PathCoverage } from "./windows-path-identity.ts";
-import type { WindowsPath, WindowsPathCache } from "./windows-environment.ts";
+import type {
+  AsyncWindowsPathCache,
+  WindowsPath,
+  WindowsPathCache,
+} from "./windows-environment.ts";
 import {
   detectPathPlatform,
   expandPathVariables,
@@ -18,6 +26,35 @@ import {
   type PathPlatform,
   type PathVariableReference,
 } from "./path-variables.ts";
+import {
+  drivePathDepth,
+  expandBraces,
+  expandGlobPattern,
+  globCacheKey,
+  globToRegExp,
+  hasGlob,
+  isAscii,
+  relativeToGlobPrefix,
+  restoreRepositoryName,
+  scanStartupGlobs,
+  windowsDriveGlob,
+  type GlobCache,
+  type PathSnapshot,
+  type StartupGlobPlan,
+  type UncertainGlobBranch,
+} from "./startup-glob-scan.ts";
+
+export {
+  expandBraces,
+  expandWindowsDriveGlob,
+  globToRegExp,
+  hasGlob,
+  restoreRepositoryName,
+  scanStartupGlobs,
+  type GlobCache,
+  type PathSnapshot,
+  type StartupGlobPlan,
+} from "./startup-glob-scan.ts";
 
 export type PathAction = "allow" | "deny" | "ask";
 
@@ -155,15 +192,35 @@ function toCommandEntries(family: Static<typeof CommandFamilySchema>): CommandRu
   });
 }
 
-export type PathConfigOptions = {
+export type PathConfigOptions<Cache = WindowsPathCache> = {
   platform?: PathPlatform;
-  windowsCache?: WindowsPathCache;
+  windowsCache?: Cache;
+};
+
+export type AsyncPathConfigOptions = PathConfigOptions<WindowsPathCache | AsyncWindowsPathCache> & {
+  signal?: AbortSignal;
 };
 
 export function parseGuardrailConfig(
   source: string,
   { platform = detectPathPlatform(), windowsCache }: PathConfigOptions = {},
 ): GuardrailConfig {
+  const { windowsNames, expand } = parseUnexpandedConfig(source, platform);
+  return expand(platform === "wsl" ? windowsCache?.(windowsNames) : undefined);
+}
+
+export async function parseGuardrailConfigAsync(
+  source: string,
+  { platform = detectPathPlatform(), windowsCache, signal }: AsyncPathConfigOptions = {},
+): Promise<GuardrailConfig> {
+  signal?.throwIfAborted();
+  const { windowsNames, expand } = parseUnexpandedConfig(source, platform);
+  const windowsPaths = platform === "wsl" ? await windowsCache?.(windowsNames) : undefined;
+  signal?.throwIfAborted();
+  return expand(windowsPaths);
+}
+
+function parseUnexpandedConfig(source: string, platform: PathPlatform) {
   const parsed = parseYaml(source) as unknown;
   if (!validateConfig.Check(parsed)) {
     const details = [...validateConfig.Errors(parsed)]
@@ -187,118 +244,87 @@ export function parseGuardrailConfig(
       if (source === "windows") windowsNames.add(name);
     }
   }
-  const windowsPaths = platform === "wsl" ? windowsCache?.([...windowsNames]) : undefined;
 
-  function expandPattern(pattern: string, action: PathAction | "credentials"): string[] {
-    const references = applicable.get(pattern);
-    if (!references) return [];
-    const expanded = expandPathVariables(pattern, references, (reference) => {
-      const value = resolvePathVariable(reference, windowsPaths);
-      if (typeof value === "string") return maskPathValue(value);
-      if (action !== "allow") {
-        throw new Error(
-          `Cannot expand ${action} path: environment variable ${reference.name} ${value.reason}`,
-        );
-      }
-    });
-    return expanded === undefined ? [] : [expanded];
-  }
+  return { windowsNames: [...windowsNames], expand };
 
-  function expandRules(rules: PathRuleEntry[] | undefined): PathRuleEntry[] | undefined {
-    return rules?.flatMap((rule) => {
-      if (rule.patterns.length === 0) return [rule];
-      const patterns = rule.patterns.flatMap((pattern) => expandPattern(pattern, rule.action));
-      return patterns.length === 0 ? [] : [{ action: rule.action, patterns }];
-    });
-  }
-
-  return {
-    read: expandRules(read),
-    write: expandRules(write),
-    credentials: config.credentials?.flatMap((pattern) => expandPattern(pattern, "credentials")),
-    commands: config.commands?.flatMap(toCommandEntries),
-    windowsPaths,
-  };
-}
-
-export function expandBraces(pattern: string): string[] {
-  const braceStart = pattern.indexOf("{");
-  if (braceStart === -1) return [pattern];
-  const braceEnd = pattern.indexOf("}", braceStart);
-  if (braceEnd === -1) return [pattern];
-  const choices = pattern.slice(braceStart + 1, braceEnd).split(",");
-  return choices.flatMap((choice) =>
-    expandBraces(`${pattern.slice(0, braceStart)}${choice}${pattern.slice(braceEnd + 1)}`),
-  );
-}
-
-export function globToRegExp(pattern: string, name: string): RegExp {
-  let source = "^";
-  for (let index = 0; index < pattern.length; index++) {
-    const character = pattern.charAt(index);
-    const literalToken = /^\0(?:repo|[0-9a-f]+);/.exec(pattern.slice(index));
-    if (literalToken) {
-      source += restoreRepositoryName(literalToken[0], name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      index += literalToken[0].length - 1;
-    } else if (character === "*") {
-      if (pattern[index + 1] === "*") {
-        const hasFollowingSlash = pattern[index + 2] === "/";
-        source += hasFollowingSlash ? "(?:.*/)?" : ".*";
-        index += hasFollowingSlash ? 2 : 1;
-      } else {
-        source += "[^/]*";
-      }
-    } else if (character === "?") {
-      source += "[^/]";
-    } else if (character === "[") {
-      const end = pattern.indexOf("]", index + 1);
-      if (end === -1) source += "\\[";
-      else {
-        const characterClass = pattern.slice(index, end + 1);
-        source += characterClass.replace(
-          /(\\*)\0(?:repo|[0-9a-f]+);/g,
-          (token, backslashes: string) => {
-            const literal = restoreRepositoryName(token.slice(backslashes.length), name);
-            const escaped = literal
-              .split("")
-              .map((character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`)
-              .join("");
-            return backslashes.slice(0, backslashes.length - (backslashes.length % 2)) + escaped;
-          },
-        );
-        index = end;
-      }
-    } else {
-      source += character.replace(/[\\^$+.()|{}]/g, "\\$&");
+  function expand(windowsPaths: ReadonlyMap<string, WindowsPath> | undefined): GuardrailConfig {
+    function expandPattern(pattern: string, action: PathAction | "credentials"): string[] {
+      const references = applicable.get(pattern);
+      if (!references) return [];
+      const expanded = expandPathVariables(pattern, references, (reference) => {
+        const value = resolvePathVariable(reference, windowsPaths);
+        if (typeof value === "string") return maskPathValue(value);
+        if (action !== "allow") {
+          throw new Error(
+            `Cannot expand ${action} path: environment variable ${reference.name} ${value.reason}`,
+          );
+        }
+      });
+      return expanded === undefined ? [] : [expanded];
     }
+
+    function expandRules(rules: PathRuleEntry[] | undefined): PathRuleEntry[] | undefined {
+      return rules?.flatMap((rule) => {
+        if (rule.patterns.length === 0) return [rule];
+        const patterns = rule.patterns.flatMap((pattern) => expandPattern(pattern, rule.action));
+        return patterns.length === 0 ? [] : [{ action: rule.action, patterns }];
+      });
+    }
+
+    return {
+      read: expandRules(read),
+      write: expandRules(write),
+      credentials: config.credentials?.flatMap((pattern) => expandPattern(pattern, "credentials")),
+      commands: config.commands?.flatMap(toCommandEntries),
+      windowsPaths,
+    };
   }
-  return new RegExp(`${source}$`);
 }
 
 export const GIT_MAIN_WORKTREE_PATH = "${GIT_MAIN_WORKTREE_PATH}";
 export const REPOSITORY_NAME = "${REPOSITORY_NAME}";
-
-export function hasGlob(pattern: string): boolean {
-  return /[*?[]/.test(pattern);
-}
 
 /**
  * Absolute path of the main worktree of the repository containing cwd.
  * `undefined` outside a Git repository. The main worktree is always the
  * first entry in `git worktree list --porcelain` output.
  */
+const GIT_WORKTREE_ARGS = ["worktree", "list", "--porcelain"];
+const execFileAsync = promisify(execFile);
+
 export function resolveGitMainWorktreePath(cwd: string): string | undefined {
   try {
-    const worktrees = execFileSync("git", ["worktree", "list", "--porcelain"], {
+    const worktrees = execFileSync("git", GIT_WORKTREE_ARGS, {
       cwd,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     });
-    const mainLine = worktrees.split("\n").find((line) => line.startsWith("worktree "));
-    return mainLine === undefined ? undefined : resolve(mainLine.slice("worktree ".length));
+    return mainWorktreeFromList(worktrees);
   } catch {
     return undefined;
   }
+}
+
+export async function resolveGitMainWorktreePathAsync(
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  signal?.throwIfAborted();
+  try {
+    const child = execFileAsync("git", GIT_WORKTREE_ARGS, { cwd, encoding: "utf8", signal });
+    child.child.stdin?.end();
+    const { stdout } = await child;
+    signal?.throwIfAborted();
+    return mainWorktreeFromList(stdout);
+  } catch {
+    signal?.throwIfAborted();
+    return undefined;
+  }
+}
+
+function mainWorktreeFromList(worktrees: string): string | undefined {
+  const mainLine = worktrees.split("\n").find((line) => line.startsWith("worktree "));
+  return mainLine === undefined ? undefined : resolve(mainLine.slice("worktree ".length));
 }
 
 const LITERAL_REPOSITORY_NAME = "\0repo;";
@@ -329,12 +355,6 @@ function maskPatternCharacter(character: string): string {
 
 export function repositoryName(cwd: string, mainWorktree: string | undefined): string {
   return basename(mainWorktree ?? resolve(cwd));
-}
-
-export function restoreRepositoryName(pattern: string, name: string): string {
-  return pattern.replace(/\0(repo|[0-9a-f]+);/g, (_, token: string) =>
-    token === "repo" ? name : String.fromCodePoint(Number.parseInt(token, 16)),
-  );
 }
 
 export function normalizeLiteralPathPattern(
@@ -511,164 +531,6 @@ export function actionPatterns(entries: PathRuleEntry[] | undefined, action: Pat
     .flatMap((entry) => entry.patterns);
 }
 
-function isWindowsDriveGlob(absolutePattern: string): boolean {
-  return process.platform === "win32" && isDrivePath(absolutePattern);
-}
-
-function expandGlobPattern(absolutePattern: string, name: string): PathSnapshot {
-  if (isWindowsDriveGlob(absolutePattern)) return expandWindowsDriveGlob(absolutePattern, name);
-  const match = createLegacyGlobMatch(absolutePattern, name);
-  scanGlob(legacyGlobPrefix(absolutePattern, name), [match]);
-  return { paths: match.paths };
-}
-
-type GlobMatch = { matchesPath(path: string): boolean; paths: string[] };
-type GlobEntry = { name: string; isDirectory(): boolean; isSymbolicLink(): boolean };
-
-function createLegacyGlobMatch(absolutePattern: string, name: string): GlobMatch {
-  const regexes = expandBraces(absolutePattern).map((pattern) => globToRegExp(pattern, name));
-  return { matchesPath: (path) => regexes.some((regex) => regex.test(path)), paths: [] };
-}
-
-export function expandWindowsDriveGlob(
-  pattern: string,
-  name: string,
-  lookup = new WindowsPathLookup(),
-  listDirectory?: (path: string) => GlobEntry[],
-): PathSnapshot {
-  const glob = windowsDriveGlob(pattern, name);
-  const prefix = lookup.inspect(glob.prefix);
-  const suffix = globToRegExp(glob.suffixPattern, name);
-  const maxDepth = maxGlobDepth(glob.suffixPattern, name);
-  const uncertainty = {
-    prefixDepth: drivePathDepth(prefix.spelling),
-    maxDepth,
-    asciiCaseMatcher:
-      !glob.suffixPattern.includes("[^") && isAscii(restoreRepositoryName(glob.suffixPattern, name))
-        ? new RegExp(suffix.source, "i")
-        : undefined,
-  };
-  if (prefix.state === "unverified")
-    return { paths: [], uncertainSubtrees: [{ ...uncertainty, directory: prefix.spelling }] };
-  if (prefix.state === "missing" || !prefix.directory) return { paths: [] };
-  const paths: string[] = [];
-  const { uncertainSubtrees } = scanGlob(
-    prefix.spelling,
-    [
-      {
-        paths,
-        matchesPath: (path) =>
-          suffix.test(relativeToGlobPrefix(path.replaceAll("\\", "/"), prefix.spelling)),
-      },
-    ],
-    { uncertainty, listDirectory },
-  );
-  return uncertainSubtrees.length === 0 ? { paths } : { paths, uncertainSubtrees };
-}
-
-function scanGlob(
-  root: string,
-  matches: GlobMatch[],
-  windows?: {
-    uncertainty: Omit<UncertainGlobBranch, "directory">;
-    listDirectory?: (path: string) => GlobEntry[];
-  },
-) {
-  const uncertainSubtrees: UncertainGlobBranch[] = [];
-  let hadReadError = false;
-  walk(root, 0);
-  return { uncertainSubtrees, hadReadError };
-
-  function walk(directory: string, depth: number): void {
-    if (windows && depth >= windows.uncertainty.maxDepth) return;
-    let entries: GlobEntry[];
-    try {
-      entries = windows?.listDirectory
-        ? windows.listDirectory(directory)
-        : readdirSync(directory, { withFileTypes: true });
-    } catch {
-      hadReadError = true;
-      if (windows) uncertainSubtrees.push({ ...windows.uncertainty, directory });
-      return;
-    }
-    for (const entry of entries) {
-      if (windows && entry.isSymbolicLink()) continue;
-      const path = windows ? win32.join(directory, entry.name) : join(directory, entry.name);
-      for (const match of matches) {
-        if (match.matchesPath(path)) match.paths.push(path);
-      }
-      if (entry.isDirectory()) walk(path, depth + 1);
-    }
-  }
-}
-
-function legacyGlobPrefix(absolutePattern: string, name: string): string {
-  let staticPrefix = "";
-  for (const segment of absolutePattern.split("/")) {
-    if (hasGlob(segment) || segment.includes("{")) break;
-    staticPrefix = staticPrefix ? join(staticPrefix, segment) : segment || "/";
-  }
-  return restoreRepositoryName(staticPrefix, name);
-}
-
-function windowsDriveGlob(absolutePattern: string, name: string) {
-  const pattern = absolutePattern.replaceAll("\\", "/");
-  const segments = pattern.split("/");
-  const firstGlob = segments.findIndex(hasGlob);
-  const prefix = restoreRepositoryName(`${segments.slice(0, firstGlob).join("/")}/`, name);
-  const suffixPattern = segments.slice(firstGlob).join("/");
-  return { prefix, suffixPattern };
-}
-
-function maxGlobDepth(pattern: string, name: string): number {
-  let depth = 1;
-  for (let index = 0; index < pattern.length; index++) {
-    const character = pattern[index];
-    if (character === "*" && pattern[index + 1] === "*") return Infinity;
-    if (character === "/") depth++;
-    if (character !== "[") continue;
-    const end = pattern.indexOf("]", index + 1);
-    if (end === -1) continue;
-    if (globToRegExp(pattern.slice(index, end + 1), name).test("/")) depth++;
-    index = end;
-  }
-  return depth;
-}
-
-function drivePathDepth(path: string): number {
-  return path.split(/[/\\]/).filter(Boolean).length;
-}
-
-function isAscii(value: string): boolean {
-  return /^[ -~]*$/.test(value);
-}
-
-function relativeToGlobPrefix(path: string, prefix: string): string {
-  return path.slice(prefix.length + (prefix.endsWith("/") ? 0 : 1));
-}
-
-/**
- * Expand config path patterns into absolute paths. `gitMainWorktreePath` is
- * re-resolved by the caller on every access, so Git-variable entries track
- * the repository state during the session. Globs, in contrast,
- * keep the startup-expansion semantics (§3): pass a `globCache` to reuse the
- * first expansion per resolved pattern instead of picking up paths created
- * later in the session.
- */
-type UncertainGlobBranch = {
-  directory: string;
-  prefixDepth: number;
-  maxDepth: number;
-  asciiCaseMatcher?: RegExp;
-};
-
-export type PathSnapshot = { paths: string[]; uncertainSubtrees?: UncertainGlobBranch[] };
-export type GlobCache = Map<string, PathSnapshot>;
-
-function globCacheKey(resolvedPattern: string, name: string): string {
-  return JSON.stringify([resolvedPattern, name]);
-}
-
 function* resolvePathPatterns(
   patterns: string[] | undefined,
   cwd: string,
@@ -698,40 +560,152 @@ function* resolveStartupPatterns(
   yield* resolvePathPatterns(config.credentials, cwd, mainWorktree, false);
 }
 
+function planStartupGlobs(
+  config: GuardrailConfig,
+  cwd: string,
+  mainWorktree: string,
+): StartupGlobPlan {
+  const patterns = new Set<string>();
+  for (const pattern of resolveStartupPatterns(config, cwd, mainWorktree))
+    if (hasGlob(pattern)) patterns.add(pattern);
+  return { name: repositoryName(cwd, mainWorktree), patterns: [...patterns] };
+}
+
 export function warmGlobCache(
   config: GuardrailConfig,
   cwd: string,
   mainWorktree: string,
 ): GlobCache {
-  const name = repositoryName(cwd, mainWorktree);
-  const globCache: GlobCache = new Map();
-  const matchesByRoot = new Map<string, GlobMatch[]>();
-  for (const pattern of resolveStartupPatterns(config, cwd, mainWorktree)) {
-    if (!hasGlob(pattern)) continue;
-    const key = globCacheKey(pattern, name);
-    if (globCache.has(key)) continue;
-    if (process.platform === "win32") {
-      globCache.set(key, expandGlobPattern(pattern, name));
-      continue;
-    }
-    const root = legacyGlobPrefix(pattern, name);
-    const match = createLegacyGlobMatch(pattern, name);
-    globCache.set(key, { paths: match.paths });
-    const matches = matchesByRoot.get(root);
-    if (matches) matches.push(match);
-    else matchesByRoot.set(root, [match]);
-  }
-  for (const [root, matches] of matchesByRoot) {
-    const { hadReadError } = scanGlob(root, matches);
-    if (!hadReadError) continue;
-    for (const match of matches.slice(1)) {
-      match.paths.length = 0;
-      scanGlob(root, [match]);
-    }
-  }
-  return globCache;
+  return scanStartupGlobs(planStartupGlobs(config, cwd, mainWorktree));
 }
 
+export async function warmGlobCacheInWorker(
+  config: GuardrailConfig,
+  cwd: string,
+  mainWorktree: string,
+  signal?: AbortSignal,
+): Promise<GlobCache> {
+  signal?.throwIfAborted();
+  const plan = planStartupGlobs(config, cwd, mainWorktree);
+  if (plan.patterns.length === 0) return new Map();
+
+  // Node permits --input-type only for eval or stdin, not the worker file: https://nodejs.org/api/cli.html#--input-typetype
+  const fileExecArgv = process.execArgv.filter(
+    (arg, index, args) =>
+      arg !== "--input-type" &&
+      !arg.startsWith("--input-type=") &&
+      args[index - 1] !== "--input-type",
+  );
+  const needsTypeStripping = !process.versions.bun && process.features.typescript === false;
+  if (needsTypeStripping) fileExecArgv.push("--experimental-strip-types");
+  const execArgv =
+    needsTypeStripping || fileExecArgv.length !== process.execArgv.length
+      ? fileExecArgv
+      : undefined;
+  return new Promise((resolveCache, rejectCache) => {
+    const worker = new Worker(new URL("./startup-glob-worker.ts", import.meta.url), {
+      workerData: plan,
+      execArgv,
+    });
+    let cache: GlobCache | undefined;
+    let settled = false;
+    const abortSubscription = signal && addAbortListener(signal, () => stop(signal.reason));
+
+    function stop(reason: unknown): void {
+      if (settled) return;
+      settled = true;
+      abortSubscription?.[Symbol.dispose]();
+      void worker.terminate().catch(() => undefined);
+      rejectCache(reason);
+    }
+
+    worker.on("message", (message: unknown) => {
+      if (settled) return;
+      if (cache || !isStartupGlobCache(message, plan)) {
+        stop(new Error("Guardrails startup glob worker returned an invalid result"));
+      } else {
+        cache = message;
+      }
+    });
+    function stopWithCause(prefix: string, cause: unknown): void {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      stop(new Error(`${prefix}: ${message}`, { cause }));
+    }
+
+    worker.on("error", (cause) => stopWithCause("Guardrails startup glob worker failed", cause));
+    worker.on("messageerror", (cause) =>
+      stopWithCause("Guardrails startup glob worker response could not be read", cause),
+    );
+    worker.once("exit", (code) => {
+      if (settled) return;
+      settled = true;
+      abortSubscription?.[Symbol.dispose]();
+      if (code !== 0)
+        rejectCache(new Error(`Guardrails startup glob worker exited with code ${code}`));
+      else if (!cache)
+        rejectCache(new Error("Guardrails startup glob worker exited without a result"));
+      else resolveCache(cache);
+    });
+    if (signal?.aborted) stop(signal.reason);
+  });
+}
+
+function isStartupGlobCache(
+  message: unknown,
+  { patterns, name }: StartupGlobPlan,
+): message is GlobCache {
+  if (!(message instanceof Map) || message.size !== patterns.length) return false;
+  let index = 0;
+  for (const [key, snapshot] of message) {
+    if (key !== globCacheKey(patterns[index++]!, name) || !isPathSnapshot(snapshot)) return false;
+  }
+  return true;
+}
+
+function isPathSnapshot(snapshot: unknown): snapshot is PathSnapshot {
+  if (
+    !snapshot ||
+    typeof snapshot !== "object" ||
+    !("paths" in snapshot) ||
+    !Array.isArray(snapshot.paths)
+  )
+    return false;
+  for (const path of snapshot.paths) {
+    if (typeof path !== "string" || !isAbsolute(path)) return false;
+  }
+  if (!("uncertainSubtrees" in snapshot) || snapshot.uncertainSubtrees === undefined) return true;
+  if (!Array.isArray(snapshot.uncertainSubtrees)) return false;
+  for (const branch of snapshot.uncertainSubtrees) {
+    if (!isUncertainGlobBranch(branch)) return false;
+  }
+  return true;
+}
+
+function isUncertainGlobBranch(branch: unknown): branch is UncertainGlobBranch {
+  if (!branch || typeof branch !== "object") return false;
+  const { directory, prefixDepth, maxDepth, asciiCaseMatcher } =
+    branch as Partial<UncertainGlobBranch>;
+  return (
+    typeof directory === "string" &&
+    isAbsolute(directory) &&
+    typeof prefixDepth === "number" &&
+    Number.isSafeInteger(prefixDepth) &&
+    prefixDepth > 0 &&
+    typeof maxDepth === "number" &&
+    (maxDepth === Infinity || (Number.isSafeInteger(maxDepth) && maxDepth > 0)) &&
+    (asciiCaseMatcher === undefined ||
+      (asciiCaseMatcher instanceof RegExp && asciiCaseMatcher.flags === "i"))
+  );
+}
+
+/**
+ * Expand config path patterns into absolute paths. `gitMainWorktreePath` is
+ * re-resolved by the caller on every access, so Git-variable entries track
+ * the repository state during the session. Globs, in contrast,
+ * keep the startup-expansion semantics (§3): pass a `globCache` to reuse the
+ * first expansion per resolved pattern instead of picking up paths created
+ * later in the session.
+ */
 export function expandPathPatterns(
   patterns: string[] | undefined,
   cwd: string,
@@ -804,12 +778,11 @@ export function pathsMatchCandidate(paths: string[], candidatePath: string): boo
 }
 
 export class AuthorizationPath {
+  readonly absolutePath: string;
   readonly windows;
 
-  constructor(
-    readonly absolutePath: string,
-    lookup?: WindowsPathLookup,
-  ) {
+  constructor(absolutePath: string, lookup?: WindowsPathLookup) {
+    this.absolutePath = absolutePath;
     if ((lookup || process.platform === "win32") && isDrivePath(absolutePath)) {
       lookup ??= new WindowsPathLookup();
       this.windows = { lookup, candidate: lookup.inspect(absolutePath) };
@@ -910,14 +883,34 @@ export function resolvePathAction(
 ): PathAction {
   return resolvePathActionMatch(section, candidatePath).action;
 }
-export function defaultGuardrailConfigPath(
-  agentDir = join(dirname(fileURLToPath(import.meta.url)), "..", ".."),
-): string {
-  const deployedPath = join(agentDir, "config", "guardrails.yaml");
-  if (existsSync(deployedPath)) return deployedPath;
+function configPaths(agentDir: string): [string, string, string] {
+  return [
+    join(agentDir, "config", "guardrails.yaml"),
+    join(agentDir, "config.exact", "guardrails.yaml"),
+    join(agentDir, "..", "..", ".agents", "config.exact", "guardrails.yaml"),
+  ];
+}
 
-  const sourcePath = join(agentDir, "config.exact", "guardrails.yaml");
-  if (existsSync(sourcePath)) return sourcePath;
+const guardrailAgentDir = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
-  return join(agentDir, "..", "..", ".agents", "config.exact", "guardrails.yaml");
+export function defaultGuardrailConfigPath(agentDir = guardrailAgentDir): string {
+  const [deployed, source, fallback] = configPaths(agentDir);
+  return [deployed, source].find((path) => existsSync(path)) ?? fallback;
+}
+
+export async function defaultGuardrailConfigPathAsync(
+  agentDir = guardrailAgentDir,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  const [deployed, source, fallback] = configPaths(agentDir);
+  for (const path of [deployed, source]) {
+    const exists = await access(path).then(
+      () => true,
+      () => false,
+    );
+    signal?.throwIfAborted();
+    if (exists) return path;
+  }
+  return fallback;
 }

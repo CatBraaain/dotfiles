@@ -7,7 +7,7 @@ import {
   type ExtensionToolContext,
   type SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 import {
@@ -49,6 +49,7 @@ import {
   resolvePathActionMatch,
   splitCommandSegments,
 } from "./config.ts";
+import * as guardrailConfig from "./config.ts";
 import { startStderrTeeReceiver } from "../tools/run-tools.ts";
 import { realBwrapTest, WORKER_ENTRYPOINT } from "./bwrap-test-support.ts";
 import { warmGlobCache, writePaths } from "./sandbox.ts";
@@ -141,18 +142,20 @@ const compiled = (
 ) => compileCommandRuleEntries(entries).entries;
 
 // 拡張 factory を stub API で読み込み、registerTool されたツールとイベントハンドラを取り出す
-function captureRegisteredTools(
+async function captureRegisteredTools(
   configPath?: string,
-  handlers?: Map<string, (event: any, context?: any) => unknown>,
-): Map<string, any> {
+  handlers = new Map<string, (event: any, context?: any) => unknown>(),
+): Promise<Map<string, any>> {
   const registered = new Map<string, any>();
   const sessionStartContext = {
+    mode: "print",
     modelRegistry: {},
     sessionManager: { getSessionId: () => "test-session" },
+    ui: { notify() {} },
   };
   function on(event: string, handler: (event: any, context?: any) => unknown): void {
-    const previous = handlers?.get(event);
-    handlers?.set(event, async (payload, context) => {
+    const previous = handlers.get(event);
+    handlers.set(event, async (payload, context) => {
       await previous?.(payload, context);
       return handler(
         payload,
@@ -166,6 +169,7 @@ function captureRegisteredTools(
     on,
   } as any;
   toolsExtension(api, configPath);
+  await handlers.get("session_start")?.({ type: "session_start", reason: "startup" });
   return registered;
 }
 
@@ -245,8 +249,8 @@ function renderToolCall(toolName: string, args: Record<string, unknown>): string
 }
 
 describe("§1 ツールごとの扱い", () => {
-  it("全 built-in fs ツールを置き換える", () => {
-    const toolNames = [...captureRegisteredTools().keys()].sort();
+  it("全 built-in fs ツールを置き換える", async () => {
+    const toolNames = [...(await captureRegisteredTools()).keys()].sort();
     assert.deepEqual(toolNames, [
       "ask_permission",
       "bash",
@@ -500,7 +504,7 @@ read:
 
   it("edit は read.deny パスを read チェックで拒否する", async () => {
     const handlers = new Map();
-    const editTool = captureRegisteredTools(undefined, handlers).get("edit");
+    const editTool = (await captureRegisteredTools(undefined, handlers)).get("edit");
     const deniedFilePath = join(homedir(), ".pi/agent/auth.json");
     const outcome = await runGuardedCall(
       new Map([["edit", editTool]]),
@@ -515,7 +519,7 @@ read:
 
   it("edit は read 許可後も write チェックで止まる", async () => {
     const handlers = new Map();
-    const editTool = captureRegisteredTools(undefined, handlers).get("edit");
+    const editTool = (await captureRegisteredTools(undefined, handlers)).get("edit");
     const homeNotePath = join(homedir(), "guardrail-edit-write-gate.txt");
     const outcome = await runGuardedCall(
       new Map([["edit", editTool]]),
@@ -583,8 +587,8 @@ describe("registered Tools image read", () => {
     return imagePath;
   }
 
-  it("read の説明文は画像の Vision 入力と非対応時の vision 委譲を示す", () => {
-    const description = captureRegisteredTools().get("read").description;
+  it("read の説明文は画像の Vision 入力と非対応時の vision 委譲を示す", async () => {
+    const description = (await captureRegisteredTools()).get("read").description;
     assert.match(description, /画像を Vision 入力として返す/);
     assert.match(description, /vision.*エージェントへの委譲/);
   });
@@ -603,7 +607,9 @@ describe("registered Tools image read", () => {
       }) as WorkerPool["runTool"];
 
       try {
-        const result = await captureRegisteredTools()
+        const result = await (
+          await captureRegisteredTools()
+        )
           .get("read")
           .execute("t", { path: svgPath }, undefined, undefined, {
             hasUI: false,
@@ -627,7 +633,7 @@ describe("registered Tools image read", () => {
     "許可されない画像パスへの read は §2 どおり拒否する",
     withTempDirectory(async () => {
       const handlers = new Map();
-      const readTool = captureRegisteredTools(undefined, handlers).get("read");
+      const readTool = (await captureRegisteredTools(undefined, handlers)).get("read");
       const outcome = await runGuardedCall(
         new Map([["read", readTool]]),
         handlers,
@@ -644,7 +650,7 @@ describe("registered Tools image read", () => {
     "画像入力対応モデルの read も許可されないパスは §2 どおり拒否する",
     withTempDirectory(async () => {
       const handlers = new Map();
-      const readTool = captureRegisteredTools(undefined, handlers).get("read");
+      const readTool = (await captureRegisteredTools(undefined, handlers)).get("read");
       const outcome = await runGuardedCall(
         new Map([["read", readTool]]),
         handlers,
@@ -665,7 +671,9 @@ describe("registered Tools image read", () => {
     withTempDirectory(async (directory) => {
       const imagePath = writeImage(join(directory, "images"));
 
-      const result = await captureRegisteredTools()
+      const result = await (
+        await captureRegisteredTools()
+      )
         .get("read")
         .execute("t", { path: imagePath }, undefined, undefined, {
           hasUI: false,
@@ -685,7 +693,9 @@ describe("registered Tools image read", () => {
     withTempDirectory(async (directory) => {
       const imagePath = writeImage(join(directory, "images"));
 
-      const result = await captureRegisteredTools()
+      const result = await (
+        await captureRegisteredTools()
+      )
         .get("read")
         .execute("t", { path: imagePath, offset: 1, limit: 2 }, undefined, undefined, {
           hasUI: false,
@@ -704,7 +714,9 @@ describe("registered Tools image read", () => {
     withTempDirectory(async (directory) => {
       const imagePath = writeImage(join(directory, "images"));
 
-      const result = await captureRegisteredTools()
+      const result = await (
+        await captureRegisteredTools()
+      )
         .get("read")
         .execute("t", { path: imagePath }, undefined, undefined, {
           hasUI: false,
@@ -727,7 +739,9 @@ describe("registered Tools image read", () => {
     "does not take image support from the model's tool arguments",
     withTempDirectory(async (directory) => {
       const path = writeImage(directory);
-      const result = await captureRegisteredTools()
+      const result = await (
+        await captureRegisteredTools()
+      )
         .get("read")
         .execute(
           "t",
@@ -747,7 +761,9 @@ describe("registered Tools image read", () => {
     withTempDirectory(async (directory) => {
       const imagePath = writeImage(join(directory, "images"));
 
-      const result = await captureRegisteredTools()
+      const result = await (
+        await captureRegisteredTools()
+      )
         .get("read")
         .execute("t", { path: imagePath }, undefined, undefined, { hasUI: false });
 
@@ -875,24 +891,25 @@ describe("§3.a パス文字列の解決", () => {
 
   it(
     "resolves the main worktree once while initializing Guardrails",
-    withLinkedWorktree((mainWorktreePath, linkedWorktreePath, workspacePath) => {
+    withLinkedWorktree(async (mainWorktreePath, linkedWorktreePath, workspacePath) => {
       const configPath = join(workspacePath, "config.yaml");
       writeFileSync(configPath, 'write:\n  - {allow: "${GIT_MAIN_WORKTREE_PATH}/cache"}\n');
       const cwd = spyOn(process, "cwd").mockReturnValue(linkedWorktreePath);
-      const gitCalls = spyOn(childProcess, "execFileSync");
+      const gitQueries = spyOn(guardrailConfig, "resolveGitMainWorktreePathAsync");
+      const syncGitCalls = spyOn(childProcess, "execFileSync");
       try {
-        const tools = captureRegisteredTools(configPath);
+        const tools = await captureRegisteredTools(configPath);
         const cachePath = join(mainWorktreePath, "cache");
         assert.equal(existsSync(cachePath), true);
         assert.ok(
           tools.get("ask_permission").promptGuidelines[0].includes(JSON.stringify(cachePath)),
         );
-        assert.deepEqual(
-          gitCalls.mock.calls.map(([command, args]) => [command, args]),
-          [["git", ["worktree", "list", "--porcelain"]]],
-        );
+        assert.equal(gitQueries.mock.calls.length, 1);
+        assert.equal(gitQueries.mock.calls[0]?.[0], linkedWorktreePath);
+        assert.equal(syncGitCalls.mock.calls.length, 0);
       } finally {
-        gitCalls.mockRestore();
+        gitQueries.mockRestore();
+        syncGitCalls.mockRestore();
         cwd.mockRestore();
       }
     }),
@@ -2041,12 +2058,13 @@ describe("REPOSITORY_NAME work folder", () => {
 
   it(
     "lists repository work folders in the final allow guideline",
-    withTempDirectory((directory) => {
+    withTempDirectory(async (directory) => {
       const configPath = join(directory, "config.yaml");
       const workPattern = join(directory, "work", "${REPOSITORY_NAME}");
       writeFileSync(configPath, JSON.stringify({ write: [{ allow: [workPattern] }] }));
 
-      const guidance = captureRegisteredTools(configPath).get("ask_permission").promptGuidelines[0];
+      const guidance = (await captureRegisteredTools(configPath)).get("ask_permission")
+        .promptGuidelines[0];
       const mainWorktreePath = resolveGitMainWorktreePath(process.cwd());
       const expectedWorkPath = join(directory, "work", basename(mainWorktreePath ?? process.cwd()));
       assert.ok(guidance.includes(JSON.stringify(expectedWorkPath)));
@@ -2927,8 +2945,8 @@ describe("§2.3 承認ノート", () => {
     );
   });
 
-  it("describes Guardrails write grants without a closed list of consuming tools", () => {
-    const tools = captureRegisteredTools();
+  it("describes Guardrails write grants without a closed list of consuming tools", async () => {
+    const tools = await captureRegisteredTools();
     const descriptions = ["ask_permission", "write", "edit", "bash"].map(
       (name) => tools.get(name).description,
     );
@@ -2951,7 +2969,7 @@ describe("§2.3 承認ノート", () => {
     const restore = stubWorkerRun(`Successfully wrote 10 bytes to ${filePath}`);
     try {
       const handlers = new Map();
-      const writeTool = captureRegisteredTools(undefined, handlers).get("write");
+      const writeTool = (await captureRegisteredTools(undefined, handlers)).get("write");
       const first = await runGuardedCall(
         new Map([["write", writeTool]]),
         handlers,
@@ -2993,7 +3011,7 @@ describe("§2.3 承認ノート", () => {
     const restore = stubWorkerRun(`Successfully wrote 10 bytes to ${filePath}`);
     try {
       const handlers = new Map();
-      const writeTool = captureRegisteredTools(undefined, handlers).get("write");
+      const writeTool = (await captureRegisteredTools(undefined, handlers)).get("write");
       const result = await runGuardedCall(
         new Map([["write", writeTool]]),
         handlers,
@@ -3022,7 +3040,7 @@ describe("§2.3 承認ノート", () => {
     const restore = stubWorkerRun(`Successfully replaced 1 block(s) in ${filePath}.`);
     try {
       const handlers = new Map();
-      const editTool = captureRegisteredTools(undefined, handlers).get("edit");
+      const editTool = (await captureRegisteredTools(undefined, handlers)).get("edit");
       const result = await runGuardedCall(
         new Map([["edit", editTool]]),
         handlers,
@@ -3050,7 +3068,7 @@ describe("§2.3 承認ノート", () => {
     const restore = stubWorkerRun("1 file changed, 2 insertions(+)");
     try {
       const handlers = new Map();
-      const bashTool = captureRegisteredTools(undefined, handlers).get("bash");
+      const bashTool = (await captureRegisteredTools(undefined, handlers)).get("bash");
       const result = await runGuardedCall(
         new Map([["bash", bashTool]]),
         handlers,
@@ -3078,7 +3096,7 @@ describe("§2.3 承認ノート", () => {
     const restore = stubWorkerRun("touch: cannot touch '/outside/x': Read-only file system");
     try {
       const handlers = new Map();
-      const bashTool = captureRegisteredTools(undefined, handlers).get("bash");
+      const bashTool = (await captureRegisteredTools(undefined, handlers)).get("bash");
       const result = await runGuardedCall(
         new Map([["bash", bashTool]]),
         handlers,
@@ -3108,7 +3126,7 @@ describe("§2.3 承認ノート", () => {
     const restore = stubWorkerRun("file body");
     try {
       const handlers = new Map();
-      const readTool = captureRegisteredTools(undefined, handlers).get("read");
+      const readTool = (await captureRegisteredTools(undefined, handlers)).get("read");
       const result = await runGuardedCall(
         new Map([["read", readTool]]),
         handlers,
@@ -3789,7 +3807,7 @@ describe("§3 許可要求ツール", () => {
           configPath,
           `read:\n  - {allow: "*"}\nwrite:\n  - {allow: "${dir}"}\n  - {ask: "${filePath}"}\n`,
         );
-        const tools = captureRegisteredTools(configPath);
+        const tools = await captureRegisteredTools(configPath);
         const context = {
           hasUI: true,
           ui: {
@@ -3845,7 +3863,9 @@ describe("§3 許可要求ツール", () => {
       createdGrants.push({ grantPath, scope });
     };
     try {
-      const result = await captureRegisteredTools()
+      const result = await (
+        await captureRegisteredTools()
+      )
         .get("ask_permission")
         .execute(
           "t",
@@ -3876,7 +3896,9 @@ describe("§3 許可要求ツール", () => {
 
   it("ask_permission ツールの拒否は拒否と理由を結果として返す", async () => {
     const deniedDirectory = join(homedir(), "projects", "guardrail-ask-perm-denied");
-    const result = await captureRegisteredTools()
+    const result = await (
+      await captureRegisteredTools()
+    )
       .get("ask_permission")
       .execute(
         "t",
@@ -3904,7 +3926,9 @@ describe("§3 許可要求ツール", () => {
 
   it("ask_permission ツールの拒否で理由が空欄のときは理由行を付けない", async () => {
     const deniedDirectory = join(homedir(), "projects", "guardrail-ask-perm-denied-empty");
-    const result = await captureRegisteredTools()
+    const result = await (
+      await captureRegisteredTools()
+    )
       .get("ask_permission")
       .execute(
         "t",
@@ -3924,7 +3948,9 @@ describe("§3 許可要求ツール", () => {
   });
 
   it("ask_permission ツールは許可済みパスに許可済みを返す", async () => {
-    const result = await captureRegisteredTools()
+    const result = await (
+      await captureRegisteredTools()
+    )
       .get("ask_permission")
       .execute(
         "t",
@@ -3952,7 +3978,7 @@ describe("§3 許可要求ツール", () => {
       requested.push(path);
       return { status: "denied", grantedPath: path };
     };
-    const tool = captureRegisteredTools().get("ask_permission");
+    const tool = (await captureRegisteredTools()).get("ask_permission");
     const context = {
       cwd: process.cwd(),
       hasUI: true,
@@ -4186,7 +4212,9 @@ commands:
   );
 
   it("ask_permission ツールのコマンド承認は1回限りの実行承認を返す", async () => {
-    const result = await captureRegisteredTools()
+    const result = await (
+      await captureRegisteredTools()
+    )
       .get("ask_permission")
       .execute(
         "t",
@@ -4213,7 +4241,9 @@ commands:
   });
 
   it("ask_permission ツールのコマンド拒否は拒否と理由を結果として返す", async () => {
-    const result = await captureRegisteredTools()
+    const result = await (
+      await captureRegisteredTools()
+    )
       .get("ask_permission")
       .execute(
         "t",
@@ -4237,7 +4267,9 @@ commands:
   });
 
   it("ask_permission ツールのセッション承認はパターン単位の許可テキストを返す", async () => {
-    const result = await captureRegisteredTools()
+    const result = await (
+      await captureRegisteredTools()
+    )
       .get("ask_permission")
       .execute(
         "t",
@@ -4269,7 +4301,7 @@ commands:
   });
 
   it("ask_permission ツールはセッション承認済みパターンの再リクエストを許可済みで返す", async () => {
-    const execute = captureRegisteredTools().get("ask_permission").execute;
+    const execute = (await captureRegisteredTools()).get("ask_permission").execute;
     const sessionUi = {
       confirm: async () => false,
       select: async (_title: string, options: string[]) => options[2],
@@ -4302,8 +4334,8 @@ commands:
     });
   });
 
-  it("ask_permission のパラメータは単一オブジェクトで reason を必須とする", () => {
-    const tool = captureRegisteredTools().get("ask_permission");
+  it("ask_permission のパラメータは単一オブジェクトで reason を必須とする", async () => {
+    const tool = (await captureRegisteredTools()).get("ask_permission");
     const schema = tool.parameters as {
       type?: string;
       anyOf?: unknown;
@@ -4318,7 +4350,7 @@ commands:
   });
 
   it("ask_permission は path と command の両方指定では排他エラーを返す", async () => {
-    const tool = captureRegisteredTools().get("ask_permission");
+    const tool = (await captureRegisteredTools()).get("ask_permission");
     await assert.rejects(
       tool.execute(
         "t",
@@ -4332,7 +4364,7 @@ commands:
   });
 
   it("ask_permission は path も command も無い呼び出しで排他エラーを返す", async () => {
-    const tool = captureRegisteredTools().get("ask_permission");
+    const tool = (await captureRegisteredTools()).get("ask_permission");
     await assert.rejects(
       tool.execute("t", { reason: "probe" }, undefined, undefined, {
         cwd: process.cwd(),
@@ -4343,8 +4375,8 @@ commands:
     );
   });
 
-  it("ツール説明と promptGuidelines は書き込み許可の境界を示す", () => {
-    const tools = captureRegisteredTools();
+  it("ツール説明と promptGuidelines は書き込み許可の境界を示す", async () => {
+    const tools = await captureRegisteredTools();
     const permissionTool = tools.get("ask_permission");
     assert.match(permissionTool.description, /実効書き込みルールが `ask` または未設定/);
     assert.match(permissionTool.description, /明示的な `deny` と認証情報のパスは許可できない/);
@@ -4375,7 +4407,7 @@ commands:
 
   it(
     "promptGuidelines は write の実効 allow/ask/deny を示し credentials と commands を除く",
-    withTempDirectory((directory) => {
+    withTempDirectory(async (directory) => {
       const allowedPath = join(directory, "allowed");
       const secondAllowedPath = join(directory, "second-allowed");
       const overriddenPath = join(directory, "overridden");
@@ -4417,7 +4449,8 @@ commands:
         ].join("\n"),
       );
 
-      const guidance = captureRegisteredTools(configPath).get("ask_permission").promptGuidelines[0];
+      const guidance = (await captureRegisteredTools(configPath)).get("ask_permission")
+        .promptGuidelines[0];
       const allowSection = guidance.split("\nask:\n")[0] ?? "";
       const askSection = guidance.split("\nask:\n")[1]?.split("\ndeny:\n")[0] ?? "";
       const denySection = guidance.split("\ndeny:\n")[1] ?? "";
@@ -4506,7 +4539,7 @@ describe("§3 ツール引数パスの正規化", () => {
     };
     try {
       const handlers = new Map();
-      const tools = captureRegisteredTools(undefined, handlers);
+      const tools = await captureRegisteredTools(undefined, handlers);
       const cases: {
         toolName: string;
         params: Record<string, unknown>;
@@ -4579,7 +4612,7 @@ describe("§3 ツール引数パスの正規化", () => {
   it("正規化により ~ 付き引数は deny エントリに照合されブロックされる", async () => {
     for (const deniedPath of ["@~/.pi/agent/auth.json", "~/.pi/agent/auth.json"]) {
       const handlers = new Map();
-      const readTool = captureRegisteredTools(undefined, handlers).get("read");
+      const readTool = (await captureRegisteredTools(undefined, handlers)).get("read");
       const outcome = await runGuardedCall(
         new Map([["read", readTool]]),
         handlers,
@@ -4613,7 +4646,8 @@ describe("tool path environment expansion", () => {
   let tools: Map<string, any>;
   const handlers = new Map<string, (event: any, context?: any) => unknown>();
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    handlers.clear();
     previousPath = process.env[variableName];
     const tempRoot = "/tmp/work/dotfiles";
     mkdirSync(tempRoot, { recursive: true });
@@ -4631,7 +4665,7 @@ describe("tool path environment expansion", () => {
         commands: [{ ".*": [{ allow: [] }] }],
       }),
     );
-    tools = captureRegisteredTools(config, handlers);
+    tools = await captureRegisteredTools(config, handlers);
   });
 
   afterEach(() => {
@@ -5406,8 +5440,8 @@ matched: {"command":"git","args":["push"]}`,
     ),
   );
 
-  it("bash の説明文は許可要求の境界と理由必須ゲートを示す", () => {
-    const tool = captureRegisteredTools().get("bash");
+  it("bash の説明文は許可要求の境界と理由必須ゲートを示す", async () => {
+    const tool = (await captureRegisteredTools()).get("bash");
     assert.match(tool.description, /実効書き込みルールが `ask` または未設定/);
     assert.match(tool.description, /明示的な `deny` と認証情報のパスは許可できない/);
     assert.match(tool.description, /Command requires a reason/);
@@ -6142,7 +6176,9 @@ describe("§7 bash の stderr 逐次表示", () => {
     const restore = stubWorkerLaunch(() => ({ command: "bash", args: ["-c", script] }));
     try {
       const updates: { text: string; at: number }[] = [];
-      const result = await captureRegisteredTools()
+      const result = await (
+        await captureRegisteredTools()
+      )
         .get("bash")
         .execute(
           "t",
@@ -6189,18 +6225,16 @@ describe("§7 bash の stderr 逐次表示", () => {
       // Delayed stderr with a multibyte line split across two chunks, an empty
       // line, and a trailing partial line without a newline.
       const updates: { text: string; at: number }[] = [];
-      const result = await captureRegisteredTools()
-        .get("bash")
-        .execute(
-          "t",
-          {
-            command:
-              "echo first >&2; sleep 0.3; printf '進' >&2; sleep 0.15; printf '行中\\n' >&2; printf '\\n' >&2; echo done; printf 'tail' >&2",
-          },
-          undefined,
-          (partial: any) => updates.push({ text: partial.content[0]?.text ?? "", at: Date.now() }),
-          { hasUI: false },
-        );
+      const result = await (await captureRegisteredTools()).get("bash").execute(
+        "t",
+        {
+          command:
+            "echo first >&2; sleep 0.3; printf '進' >&2; sleep 0.15; printf '行中\\n' >&2; printf '\\n' >&2; echo done; printf 'tail' >&2",
+        },
+        undefined,
+        (partial: any) => updates.push({ text: partial.content[0]?.text ?? "", at: Date.now() }),
+        { hasUI: false },
+      );
       assert.deepEqual(
         updates.map((update) => update.text),
         ["first", "進行中"],
@@ -6720,7 +6754,9 @@ describe("turn command approvals", () => {
         const configPath = join(directory, "guardrails.yaml");
         writeFileSync(configPath, turnConfig);
         const handlers = new Map<string, (event: any, context?: any) => unknown>();
-        const execute = captureRegisteredTools(configPath, handlers).get("ask_permission").execute;
+        const execute = (await captureRegisteredTools(configPath, handlers)).get(
+          "ask_permission",
+        ).execute;
         const params = { command: "sudo reboot", reason: "restart" };
         const granted = await execute("t", params, undefined, undefined, {
           cwd: directory,
@@ -6752,7 +6788,9 @@ describe("turn command approvals", () => {
       const configPath = join(directory, "guardrails.yaml");
       writeFileSync(configPath, turnConfig);
       const handlers = new Map<string, (event: any, context?: any) => unknown>();
-      const execute = captureRegisteredTools(configPath, handlers).get("ask_permission").execute;
+      const execute = (await captureRegisteredTools(configPath, handlers)).get(
+        "ask_permission",
+      ).execute;
       const params = { command: "sudo reboot", reason: "restart" };
       await handlers.get("input")!({ source: "rpc", streamingBehavior: "followUp" });
       await execute("t", params, undefined, undefined, { cwd: directory, hasUI: true, ui: turnUi });

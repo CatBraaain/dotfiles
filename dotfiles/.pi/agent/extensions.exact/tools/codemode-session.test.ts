@@ -333,6 +333,37 @@ describe("codemode nested AgentSession pipeline without a model request", () => 
     }),
   );
 
+  for (const entry of ["rebind", "input"] as const) {
+    it(
+      `prepares the new Guardrails policy on ${entry} after a minimal SDK reload`,
+      withTemporarySession(async (directory, sessions) => {
+        const config = join(directory, "guardrails.yaml");
+        const nextPath = join(directory, "reloaded");
+        writeFileSync(config, "write: []");
+        const settings = SettingsManager.inMemory();
+        const loader = resourceLoader(directory, settings, [
+          { name: "tools", factory: (pi) => toolsExtension(pi, config) },
+          {
+            name: "accept-input",
+            factory: (pi) => {
+              pi.on("input", () => ({ action: "handled" }));
+            },
+          },
+        ]);
+        const session = await createSession(directory, settings, loader, sessions);
+        assert.ok(session.getToolDefinition("ask_permission")?.promptGuidelines?.length);
+        writeFileSync(config, `write:\n  - allow: ${JSON.stringify(nextPath)}\n`);
+
+        await session.reload();
+        if (entry === "rebind") await session.bindExtensions({});
+        else await session.prompt("Local fixture message");
+        const guidelines = session.getToolDefinition("ask_permission")?.promptGuidelines;
+        assert.ok(guidelines?.some((line) => line.includes(nextPath)));
+        assert.equal(existsSync(nextPath), true);
+      }),
+    );
+  }
+
   it(
     "recreates one authorization state on each SDK reload",
     withTemporarySession(async (directory, sessions) => {

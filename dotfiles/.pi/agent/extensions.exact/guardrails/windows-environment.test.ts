@@ -225,6 +225,59 @@ describe("Guardrails Windows path acquisition", () => {
   );
 
   it.skipIf(process.platform !== "linux")(
+    "shares the first asynchronous probe across concurrent calls and module reloads",
+    () => {
+      const modulePath = fileURLToPath(new URL("./windows-environment.ts", import.meta.url));
+      const script = `
+      import assert from "node:assert/strict";
+      import { spyOn } from "bun:test";
+      import * as childProcess from "node:child_process";
+      import { Writable } from "node:stream";
+      import { setImmediate } from "node:timers/promises";
+      const powershell = ${JSON.stringify(powershell)};
+      const wslpath = ${JSON.stringify(wslpath)};
+      let requested;
+      let finishPowerShell;
+      const exec = spyOn(childProcess, "execFile").mockImplementation((file, args, options, done) => {
+        const stdin = new Writable({ write(chunk, encoding, callback) {
+          requested = JSON.parse(String(chunk));
+          callback();
+        }});
+        if (file === powershell) {
+          assert.equal(options.env.WSLENV, "");
+          assert.deepEqual(args.slice(0, 3), ["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+          finishPowerShell = () => done(null, JSON.stringify({ FIRST: String.raw\`C:\\First\` }));
+        } else {
+          assert.equal(file, wslpath);
+          assert.deepEqual(args.slice(0, 2), ["-a", "-u"]);
+          const output = args[2].endsWith("powershell.exe") ? powershell : "/mnt/c/First";
+          queueMicrotask(() => done(null, output + "\\n"));
+        }
+        return { stdin };
+      });
+      const original = await import(${JSON.stringify(modulePath)});
+      const reloaded = await import(${JSON.stringify(`${modulePath}?reload`)});
+      const first = original.cachedWindowsPathsAsync(["First", "FIRST"]);
+      const second = reloaded.cachedWindowsPathsAsync(["FIRST", "ADDED"]);
+      await setImmediate();
+      assert.deepEqual(requested, ["FIRST"]);
+      assert.equal(exec.mock.calls.length, 2);
+      finishPowerShell();
+      const [originalPaths, reloadedPaths] = await Promise.all([first, second]);
+      assert.deepEqual(reloadedPaths.get("FIRST"), originalPaths.get("FIRST"));
+      assert.equal(originalPaths.get("FIRST").path, "/mnt/c/First");
+      assert.match(reloadedPaths.get("ADDED").reason, /not requested at startup/);
+      assert.deepEqual(reloaded.cachedWindowsPaths(["FIRST", "ADDED"]), reloadedPaths);
+      assert.equal(exec.mock.calls.length, 3);
+    `;
+      childProcess.execFileSync(process.execPath, ["-e", script], {
+        env: { ...process.env, WSL_DISTRO_NAME: "GuardrailsTest" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
     "applies the same cached path and credentials checks to ask_permission",
     () => {
       const root = mkdtempSync(join(tmpdir(), "guardrails-windows-permission-"));

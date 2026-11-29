@@ -21,10 +21,11 @@ export function isDrivePath(path: string): boolean {
 
 export class WindowsPathLookup {
   private readonly prefixes = new Map<string, DrivePath>();
+  private readonly fs: PathLookupFs;
 
-  constructor(
-    private readonly fs: PathLookupFs = { lstat: lstatSync, realpath: realpathSync.native },
-  ) {}
+  constructor(fs: PathLookupFs = { lstat: lstatSync, realpath: realpathSync.native }) {
+    this.fs = fs;
+  }
 
   inspect(path: string): DrivePath {
     const spelling = portableDrivePath(path);

@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import type {
   AgentToolResult,
   ExtensionAPI,
+  ExtensionContext,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -17,8 +18,7 @@ import {
   DEFAULT_MAX_LINES,
 } from "@earendil-works/pi-coding-agent";
 import {
-  createGuardrailsAPI,
-  publishDirectoryWriteAccess,
+  installGuardrailsAPI,
   type GuardedToolRequest,
   type GuardrailsAPI,
 } from "../guardrails/api.ts";
@@ -28,8 +28,11 @@ import { modelSupportsImages } from "../shared/image-input.ts";
 const WORKER_ENTRYPOINT = fileURLToPath(new URL("./run-tools.ts", import.meta.url));
 
 export default function toolsExtension(pi: ExtensionAPI, configPath?: string): void {
-  const guardrails = initializeGuardrails(pi, configPath);
   const cwd = process.cwd();
+  pi.on("session_start", (event, ctx) => {
+    if (ctx.mode === "tui" && event.reason === "startup") renderStartupEditor(ctx.ui);
+  });
+  const { requireReady } = installGuardrailsAPI(pi, cwd, configPath);
   const bash = createBashTool(cwd);
   const definitions = [
     createReadTool(cwd),
@@ -41,8 +44,7 @@ export default function toolsExtension(pi: ExtensionAPI, configPath?: string): v
     bash,
   ];
   for (const definition of definitions) {
-    const execute = createGuardedExecutor(definition, guardrails);
-    registerGuardedTool(pi, definition, execute);
+    registerGuardedTool(pi, definition, requireReady);
   }
   if (process.platform === "win32") {
     pi.registerTool({
@@ -55,73 +57,65 @@ export default function toolsExtension(pi: ExtensionAPI, configPath?: string): v
   }
 }
 
-type GuardedExecutor = (
-  request: Omit<GuardedToolRequest, "toolName" | "executor">,
-) => Promise<AgentToolResult<unknown>>;
+function renderStartupEditor(ui: ExtensionContext["ui"]): void {
+  const key = "tools.guardrails.startup-frame";
+  let render: (() => void) | undefined;
+  ui.setWidget(key, (tui) => {
+    render = () => tui.renderNow();
+    return { render: () => [], invalidate() {} };
+  });
+  ui.setWidget(key, undefined);
+  render?.();
+}
 
-function createGuardedExecutor(
+function executeGuardedRequest(
   definition: ToolDefinition,
-  guardrails: Pick<GuardrailsAPI, "execute">,
-): GuardedExecutor {
-  return async function execute(request) {
-    const model = request.context?.model;
-    const readData =
-      definition.name === "read"
-        ? {
-            data: {
-              supportsImages: modelSupportsImages(model ?? {}),
-              provider: model?.provider,
-              modelId: model?.id,
-            },
-          }
-        : {};
-    return guardrails.execute({
-      ...request,
-      executor: { entrypoint: WORKER_ENTRYPOINT, ...readData },
-      toolName: definition.name,
-    });
-  };
+  guardrails: GuardrailsAPI,
+  request: Omit<GuardedToolRequest, "toolName" | "executor">,
+): Promise<AgentToolResult<unknown>> {
+  const model = request.context?.model;
+  const readData =
+    definition.name === "read"
+      ? {
+          data: {
+            supportsImages: modelSupportsImages(model ?? {}),
+            provider: model?.provider,
+            modelId: model?.id,
+          },
+        }
+      : {};
+  return guardrails.execute({
+    ...request,
+    executor: { entrypoint: WORKER_ENTRYPOINT, ...readData },
+    toolName: definition.name,
+  });
 }
 
 function registerGuardedTool(
   pi: ExtensionAPI,
   definition: ToolDefinition,
-  execute: GuardedExecutor,
+  requireReady: () => GuardrailsAPI,
 ): void {
   pi.registerTool({
     ...definition,
     description: TOOL_DESCRIPTIONS[definition.name] ?? definition.description,
     ...(definition.name === "edit" ? { renderShell: "default" as const } : {}),
     async execute(id, params, signal, onUpdate, context) {
+      const guardrails = requireReady();
       const input = params as Record<string, unknown>;
       const guardedParams =
         definition.name === "bash" && typeof input.command === "string"
           ? { ...input, command: await rewriteBashCommand(input.command, context, signal) }
           : input;
-      return execute({ id, params: guardedParams, signal, onUpdate, context });
+      return executeGuardedRequest(definition, guardrails, {
+        id,
+        params: guardedParams,
+        signal,
+        onUpdate,
+        context,
+      });
     },
   });
-}
-
-function initializeGuardrails(
-  pi: ExtensionAPI,
-  configPath?: string,
-): Pick<GuardrailsAPI, "execute"> {
-  try {
-    const guardrails = createGuardrailsAPI(pi, configPath);
-    publishDirectoryWriteAccess(pi, guardrails);
-    return guardrails;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    pi.on("session_start", (_event, context) => {
-      context.ui.notify(message, "error");
-    });
-    return {
-      async execute() {
-        throw error;
-      },
-    };
-  }
 }
 
 const maxOutputKb = DEFAULT_MAX_BYTES / 1024;

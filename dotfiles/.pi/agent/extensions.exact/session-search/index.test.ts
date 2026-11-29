@@ -484,6 +484,13 @@ describe("session_search sandbox fixture integration", () => {
   it("runs all registered actions through the existing sandboxed bash into a compiled fixture CLI", async () => {
     const temp = mkdtempSync(join(tmpdir(), "session-search-integration-"));
     const events = createEventBus();
+    const handlers = new Map<string, ((event: unknown, context: unknown) => unknown)[]>();
+    const context = {
+      mode: "print",
+      hasUI: false,
+      cwd: process.cwd(),
+      sessionManager: { getSessionId: () => "session-search-fixture" },
+    } as unknown as ExtensionToolContext;
     try {
       const cwd = join(temp, "project 'space'");
       mkdirSync(cwd);
@@ -537,18 +544,25 @@ describe("session_search sandbox fixture integration", () => {
         registerTool(tool: ToolDefinition) {
           tools.set(tool.name, tool);
         },
-        on() {},
+        on(event: string, handler: (event: unknown, context: unknown) => unknown) {
+          handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+        },
       } as unknown as ExtensionAPI;
       toolsExtension(api, config);
+      for (const start of handlers.get("session_start") ?? [])
+        await start({ type: "session_start", reason: "startup" }, context);
       const bash = tools.get("bash")!;
       let nestedCalls = 0;
       const executeTool: ExecuteTool = async (name, args, options) => {
         nestedCalls++;
         assert.equal(name, "bash");
-        return (await bash.execute("integration/bash", args, options?.signal, undefined, {
-          cwd: process.cwd(),
-          hasUI: false,
-        } as ExtensionToolContext)) as Outcome;
+        return (await bash.execute(
+          "integration/bash",
+          args,
+          options?.signal,
+          undefined,
+          context,
+        )) as Outcome;
       };
       const run = (input: Record<string, unknown>) =>
         execute(input, bashOutput(""), { cwd, executeTool, deps: { cliPath: fixtureCli } });
@@ -593,6 +607,8 @@ describe("session_search sandbox fixture integration", () => {
       assert.doesNotMatch(missingText, /denied/);
       assert.equal(nestedCalls, 6);
     } finally {
+      for (const stop of handlers.get("session_shutdown") ?? [])
+        await stop({ type: "session_shutdown", reason: "quit" }, context);
       events.clear();
       rmSync(temp, { recursive: true, force: true });
     }

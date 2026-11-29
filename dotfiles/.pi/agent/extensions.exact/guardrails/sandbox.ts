@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, statSync } from "node:fs";
+import { access, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import {
@@ -172,6 +173,47 @@ export function prepareWriteDirectories(
   globCache: GlobCache,
   mainWorktree: string,
 ): void {
+  for (const path of startupWritableDirectories(config, cwd, globCache, mainWorktree)) {
+    if (existsSync(path)) continue;
+    try {
+      mkdirSync(path, { recursive: true });
+    } catch (error) {
+      warnWriteDirectory(path, error);
+    }
+  }
+}
+
+export async function prepareWriteDirectoriesAsync(
+  config: GuardrailConfig,
+  cwd: string,
+  globCache: GlobCache,
+  mainWorktree: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  signal?.throwIfAborted();
+  for (const path of startupWritableDirectories(config, cwd, globCache, mainWorktree)) {
+    const exists = await access(path).then(
+      () => true,
+      () => false,
+    );
+    signal?.throwIfAborted();
+    if (exists) continue;
+    try {
+      await mkdir(path, { recursive: true });
+    } catch (error) {
+      signal?.throwIfAborted();
+      warnWriteDirectory(path, error);
+    }
+    signal?.throwIfAborted();
+  }
+}
+
+function* startupWritableDirectories(
+  config: GuardrailConfig,
+  cwd: string,
+  globCache: GlobCache,
+  mainWorktree: string,
+): IterableIterator<string> {
   const uncertainCredentials =
     process.platform === "win32"
       ? credentialSnapshot(config, cwd, globCache, mainWorktree).uncertainSubtrees
@@ -186,17 +228,13 @@ export function prepareWriteDirectories(
       })
     )
       continue;
-    if (existsSync(path)) continue;
-    try {
-      mkdirSync(path, { recursive: true });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn(
-        `guardrails: could not create write directory ${JSON.stringify(path)}:`,
-        message,
-      );
-    }
+    yield path;
   }
+}
+
+function warnWriteDirectory(path: string, error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  console.warn(`guardrails: could not create write directory ${JSON.stringify(path)}:`, message);
 }
 
 function addParentDirectories(args: string[], targetPath: string): void {
