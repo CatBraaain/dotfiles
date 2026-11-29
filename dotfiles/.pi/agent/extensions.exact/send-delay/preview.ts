@@ -2,12 +2,15 @@ import type {
   ExtensionContext,
   ExtensionUIContext,
   InputEvent,
+  Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
   isKeyRelease,
+  Loader,
   matchesKey,
   stripTerminalSequences,
   Text,
+  type TUI,
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
@@ -17,7 +20,43 @@ const SEND_DELAY_MS = 2500;
 const COUNTDOWN_STEP_MS = 500;
 const PREVIEW_HEIGHT_FRACTION = 1 / 3;
 
+const LOADER_STATUS_OVERHEAD = 4;
+
 type SubmissionDecision = "send" | "discard";
+type StartPreview = (text: string) => Promise<SubmissionDecision>;
+
+const PREVIEW_REGISTRY_KEY = Symbol.for("dotfiles.send-delay.previews.v1");
+const shared = globalThis as typeof globalThis & {
+  [PREVIEW_REGISTRY_KEY]?: WeakMap<ExtensionUIContext, StartPreview>;
+};
+const previews = (shared[PREVIEW_REGISTRY_KEY] ??= new WeakMap());
+
+export function registerPromptPreview(ui: ExtensionUIContext): void {
+  if (previews.has(ui)) return;
+  ui.setWidget(
+    WIDGET_KEY,
+    (tui, theme) => {
+      let active: ReturnType<typeof createPendingPreview> | undefined;
+      previews.set(ui, (text) => {
+        active?.finish("discard");
+        active = createPendingPreview(text, ui, tui, theme, () => {
+          active = undefined;
+          tui.requestRender();
+        });
+        return active.promise;
+      });
+      return {
+        render: (width) => active?.render(width) ?? [],
+        invalidate: () => active?.invalidate(),
+        dispose() {
+          previews.delete(ui);
+          active?.finish("discard");
+        },
+      };
+    },
+    { placement: "aboveEditor" },
+  );
+}
 
 export function previewPromptSubmission(
   event: Pick<InputEvent, "source" | "streamingBehavior" | "text">,
@@ -31,84 +70,101 @@ export function previewPromptSubmission(
   ) {
     return;
   }
-  return waitForSubmission(event.text, ctx.ui);
+  return previews.get(ctx.ui)?.(event.text);
 }
 
-async function waitForSubmission(
+function createPendingPreview(
   text: string,
   ui: ExtensionUIContext,
-): Promise<SubmissionDecision> {
+  tui: TUI,
+  theme: Theme,
+  onFinish: () => void,
+) {
   const startedAtMs = performance.now();
   const { promise, resolve } = Promise.withResolvers<SubmissionDecision>();
-  const deadline = setTimeout(resolve, SEND_DELAY_MS, "send");
-  let isWidgetMounted = false;
-  let isCanceled = false;
-  let unsubscribe: (() => void) | undefined;
+  const body = new Text(terminalSafeText(stripTerminalSequences(text)), 0, 0);
+  const loader = new Loader(
+    tui,
+    (frame) => theme.fg("accent", frame),
+    (label) => theme.fg("muted", label),
+    "",
+  );
+  let loaderLabel = "";
+  let finished = false;
 
+  let unsubscribe: () => void;
   try {
-    unsubscribe = ui.onTerminalInput((data) => {
-      const isWaiting = performance.now() - startedAtMs < SEND_DELAY_MS;
-      if (!isWaiting || !isWidgetMounted || isKeyRelease(data)) return;
-      if (matchesKey(data, "enter")) return { consume: true };
-      if (!matchesKey(data, "escape")) return;
-      if (!isCanceled) {
-        isCanceled = true;
-        resolve("discard");
-        restorePrompt(ui, text);
-      }
-      return { consume: true };
-    });
-    ui.setWidget(
-      WIDGET_KEY,
-      (tui, theme) => {
-        const body = new Text(terminalSafeText(stripTerminalSequences(text)), 0, 0);
-        const countdownTimer = setInterval(() => tui.requestRender(), COUNTDOWN_STEP_MS);
-        isWidgetMounted = true;
-        return {
-          render(width) {
-            if (width < 1) return [];
-            const elapsedMs = performance.now() - startedAtMs;
-            const bodyRows = Math.max(
-              1,
-              Math.floor(tui.terminal.rows * PREVIEW_HEIGHT_FRACTION) - 1,
-            );
-            const padding = theme.bg("userMessageBg", " ".repeat(width));
-            const defaultSidePadding = " ";
-            const sidePadding = width > 2 * defaultSidePadding.length ? defaultSidePadding : "";
-            const bodyWidth = width - 2 * sidePadding.length;
-            const bodyLines = fitBody(body.render(bodyWidth), bodyWidth, bodyRows).map((line) => {
-              const trailingSpace = " ".repeat(bodyWidth - visibleWidth(line));
-              const styledText = theme.fg("userMessageText", line);
-              return theme.bg(
-                "userMessageBg",
-                sidePadding + styledText + trailingSpace + sidePadding,
-              );
-            });
-            const remainingSteps = Math.max(
-              1,
-              Math.ceil((SEND_DELAY_MS - elapsedMs) / COUNTDOWN_STEP_MS),
-            );
-            const remainingSeconds = ((remainingSteps * COUNTDOWN_STEP_MS) / 1000).toFixed(1);
-            const status = formatCountdown(remainingSeconds, width);
-            return [padding, ...bodyLines, padding, theme.fg("muted", status)];
-          },
-          invalidate() {
-            body.invalidate();
-          },
-          dispose() {
-            clearInterval(countdownTimer);
-            isWidgetMounted = false;
-            resolve("discard");
-          },
-        };
-      },
-      { placement: "aboveEditor" },
-    );
-    return await promise;
-  } finally {
+    unsubscribe = ui.onTerminalInput(handleKey);
+  } catch (error) {
+    loader.stop();
+    throw error;
+  }
+  const deadline = setTimeout(finish, SEND_DELAY_MS, "send");
+  const countdown = setInterval(() => tui.requestRender(), COUNTDOWN_STEP_MS);
+
+  function handleKey(data: string) {
+    const isWaiting = performance.now() - startedAtMs < SEND_DELAY_MS;
+    if (!isWaiting || isKeyRelease(data)) return;
+    if (matchesKey(data, "enter")) return { consume: true };
+    if (!matchesKey(data, "escape")) return;
+    try {
+      finish("discard");
+    } finally {
+      restorePrompt(ui, text);
+    }
+    return { consume: true };
+  }
+
+  function finish(decision: SubmissionDecision) {
+    if (finished) return;
+    finished = true;
+    resolve(decision);
     clearTimeout(deadline);
-    unsubscribe?.();
-    if (isWidgetMounted) ui.setWidget(WIDGET_KEY, undefined);
+    clearInterval(countdown);
+    loader.stop();
+    try {
+      unsubscribe();
+    } finally {
+      onFinish();
+    }
+  }
+
+  return {
+    promise,
+    finish,
+    render(width: number) {
+      if (width < 1) return [];
+      const bodyRows = Math.max(1, Math.floor(tui.terminal.rows * PREVIEW_HEIGHT_FRACTION) - 1);
+      const padding = theme.bg("userMessageBg", " ".repeat(width));
+      const sidePadding = width > 2 ? " " : "";
+      const bodyWidth = width - 2 * sidePadding.length;
+      const bodyLines = fitBody(body.render(bodyWidth), bodyWidth, bodyRows).map((line) => {
+        const trailingSpace = " ".repeat(bodyWidth - visibleWidth(line));
+        const styledText = theme.fg("userMessageText", line);
+        return theme.bg("userMessageBg", sidePadding + styledText + trailingSpace + sidePadding);
+      });
+      const remainingMs = SEND_DELAY_MS - (performance.now() - startedAtMs);
+      const remainingSteps = Math.max(1, Math.ceil(remainingMs / COUNTDOWN_STEP_MS));
+      const remainingSeconds = ((remainingSteps * COUNTDOWN_STEP_MS) / 1000).toFixed(1);
+      const label = formatCountdown(remainingSeconds, width);
+      const status = renderStatus(label, width);
+      return [padding, ...bodyLines, padding, ...status];
+    },
+    invalidate() {
+      body.invalidate();
+      loader.invalidate();
+    },
+  };
+
+  function renderStatus(label: string, width: number): string[] {
+    if (visibleWidth(label) + LOADER_STATUS_OVERHEAD > width) {
+      return ["", theme.fg("muted", label)];
+    }
+    if (loaderLabel !== label) {
+      loaderLabel = label;
+      loader.setMessage(label);
+    }
+    return loader.render(width);
   }
 }
 

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, jest } from "bun:test";
-import type { ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionUIContext,
+  SessionStartEvent,
+} from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
+import sendDelayExtension from "./index.ts";
 import { previewPromptSubmission } from "./preview.ts";
 
 const ESC = "\x1b";
@@ -14,7 +20,8 @@ type TerminalListener = Parameters<ExtensionUIContext["onTerminalInput"]>[0];
 type WidgetFactory = NonNullable<Parameters<ExtensionUIContext["setWidget"]>[1]>;
 
 function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
-  let widget: (Component & { dispose?(): void }) | undefined;
+  const widgets = new Map<string, Component & { dispose?(): void }>();
+  let registrationCount = 0;
   let listener: TerminalListener | undefined;
   let placement: string | undefined;
   let redrawCount = 0;
@@ -35,9 +42,11 @@ function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
         listener = undefined;
       };
     },
-    setWidget(_key: string, factory?: WidgetFactory, options?: { placement?: string }) {
-      widget?.dispose?.();
-      widget = factory?.(
+    setWidget(key: string, factory?: WidgetFactory, options?: { placement?: string }) {
+      widgets.get(key)?.dispose?.();
+      widgets.delete(key);
+      if (!factory) return;
+      const widget = factory(
         {
           terminal: { rows: 24 },
           requestRender: () => {
@@ -54,11 +63,38 @@ function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
           },
         } as Parameters<WidgetFactory>[1],
       );
-      placement = options?.placement;
+      widgets.set(key, widget);
+      if (key === "send-delay") {
+        placement = options?.placement;
+        registrationCount++;
+      }
     },
   } as unknown as ExtensionUIContext;
   const ctx = { mode, isIdle: () => isIdle, ui };
+  let onSessionStart:
+    | ((event: Pick<SessionStartEvent, "reason">, context: typeof ctx) => void)
+    | undefined;
+  sendDelayExtension({
+    on(_name: string, handler: NonNullable<typeof onSessionStart>) {
+      onSessionStart = handler;
+    },
+  } as unknown as ExtensionAPI);
+  const startSession = (reason: SessionStartEvent["reason"]) => {
+    assert.ok(onSessionStart);
+    onSessionStart({ reason }, ctx);
+  };
+  startSession("startup");
   return {
+    startSession,
+    registrationCount: () => registrationCount,
+    addAnotherWidget() {
+      ui.setWidget("another-widget", () => ({ render: () => ["another widget"], invalidate() {} }));
+    },
+    visibleWidgets(width: number) {
+      return [...widgets.entries()]
+        .filter(([, widget]) => widget.render(width).length > 0)
+        .map(([key]) => key);
+    },
     start(text: string, source = "interactive" as const) {
       return previewPromptSubmission({ source, text }, ctx);
     },
@@ -66,12 +102,13 @@ function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
     foregroundCalls,
     notifications,
     render(width: number) {
-      return widget
+      return widgets
+        .get("send-delay")
         ?.render(width)
         .map((line) => line.replace(USER_MESSAGE_BG, "").replace(RESET_BG, "").trimEnd());
     },
     renderStyled(width: number) {
-      return widget?.render(width);
+      return widgets.get("send-delay")?.render(width);
     },
     press(key: string) {
       return listener?.(key);
@@ -92,6 +129,47 @@ describe("send-delay", () => {
     jest.useRealTimers();
   });
 
+  it("keeps its initial position and renders no rows outside the wait", async () => {
+    const harness = createHarness();
+    harness.addAnotherWidget();
+    assert.deepEqual(harness.render(40), []);
+    assert.deepEqual(harness.visibleWidgets(40), ["another-widget"]);
+    assert.equal(harness.redrawCount(), 0);
+
+    const pending = harness.start("prompt");
+    assert.deepEqual(harness.visibleWidgets(40), ["send-delay", "another-widget"]);
+    assert.equal(harness.registrationCount(), 1);
+
+    harness.press(ESC);
+    assert.equal(await pending, "discard");
+    assert.deepEqual(harness.visibleWidgets(40), ["another-widget"]);
+    assert.equal(harness.registrationCount(), 1);
+  });
+
+  it("reserves the first position again when the host rebuilds widgets on reload", async () => {
+    const harness = createHarness();
+    harness.removeWidget();
+    harness.startSession("reload");
+    harness.addAnotherWidget();
+    assert.deepEqual(harness.render(40), []);
+
+    const pending = harness.start("prompt");
+    assert.deepEqual(harness.visibleWidgets(40), ["send-delay", "another-widget"]);
+    assert.equal(harness.registrationCount(), 2);
+    harness.press(ESC);
+    await pending;
+  });
+
+  it("animates the same spinner as Working and leaves a space before the label", async () => {
+    const harness = createHarness();
+    const pending = harness.start("prompt");
+    assert.equal(harness.render(40)?.at(-1), " ⠋ Sending in 2.5s · Esc to cancel");
+    jest.advanceTimersByTime(80);
+    assert.equal(harness.render(40)?.at(-1), " ⠙ Sending in 2.5s · Esc to cancel");
+    harness.press(ESC);
+    await pending;
+  });
+
   it("immediately previews the submitted text above the editor and wraps it", async () => {
     const harness = createHarness();
     const pending = harness.start("日本語\nalpha beta gamma");
@@ -103,9 +181,17 @@ describe("send-delay", () => {
       " beta",
       " gamma",
       "",
+      "",
       "2.5s Esc",
     ]);
-    assert.deepEqual(harness.render(18), ["", " 日本語", " alpha beta gamma", "", "2.5s Esc"]);
+    assert.deepEqual(harness.render(18), [
+      "",
+      " 日本語",
+      " alpha beta gamma",
+      "",
+      "",
+      " ⠋ 2.5s Esc",
+    ]);
     harness.press(ESC);
     await pending;
   });
@@ -115,7 +201,7 @@ describe("send-delay", () => {
     const pending = harness.start("日本語");
     const blankRow = USER_MESSAGE_BG + " ".repeat(8) + RESET_BG;
     const textRow = USER_MESSAGE_BG + " 日本語 " + RESET_BG;
-    assert.deepEqual(harness.renderStyled(8), [blankRow, textRow, blankRow, "2.5s Esc"]);
+    assert.deepEqual(harness.renderStyled(8), [blankRow, textRow, blankRow, "", "2.5s Esc"]);
     harness.press(ESC);
     await pending;
   });
@@ -132,7 +218,7 @@ describe("send-delay", () => {
   it("shows an omission marker when a wide character cannot fit between the margins", async () => {
     const harness = createHarness();
     const pending = harness.start("日");
-    assert.equal(harness.renderStyled(3)?.at(-3), USER_MESSAGE_BG + " … " + RESET_BG);
+    assert.equal(harness.renderStyled(3)?.at(-4), USER_MESSAGE_BG + " … " + RESET_BG);
     harness.press(ESC);
     await pending;
   });
@@ -151,6 +237,7 @@ describe("send-delay", () => {
       " Line 9",
       " Line 10",
       "",
+      "",
       "2.5s Esc",
     ]);
     assert.equal(harness.renderStyled(10)?.[4], USER_MESSAGE_BG + " …" + " ".repeat(8) + RESET_BG);
@@ -168,36 +255,42 @@ describe("send-delay", () => {
     await pending;
   });
 
-  it("redraws the countdown once every half second until sending", async () => {
+  it("counts down in half-second steps until sending", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
     const secondsByStep = ["2.5", "2.0", "1.5", "1.0", "0.5"];
 
     for (const [step, seconds] of secondsByStep.entries()) {
       const status = `Sending in ${seconds}s · Esc to cancel`;
-      assert.equal(harness.redrawCount(), step);
-      assert.equal(harness.render(40)?.at(-1), status, `start of step ${step}`);
+      const displayedStatus = () => harness.render(40)?.at(-1)?.slice(3);
+      assert.equal(displayedStatus(), status, `start of step ${step}`);
 
       jest.advanceTimersByTime(499);
-      assert.equal(harness.redrawCount(), step);
-      assert.equal(harness.render(40)?.at(-1), status, `end of step ${step}`);
+      assert.equal(displayedStatus(), status, `end of step ${step}`);
       jest.advanceTimersByTime(1);
     }
     assert.equal(await pending, "send");
-    assert.equal(harness.render(40), undefined);
+    assert.deepEqual(harness.render(40), []);
   });
 
-  it("uses the user message text color for the prompt and muted text for the countdown", async () => {
+  it("uses the user message text color, accent spinner color, and muted countdown color", async () => {
     const harness = createHarness();
     const pending = harness.start("the prompt");
     jest.advanceTimersByTime(1000);
     harness.render(40);
     harness.press(ESC);
     await pending;
-    assert.deepEqual(harness.foregroundCalls, [
-      ["userMessageText", "the prompt" + " ".repeat(28)],
-      ["muted", "Sending in 1.5s · Esc to cancel"],
-    ]);
+    assert.ok(
+      harness.foregroundCalls.some(
+        ([color, text]) => color === "userMessageText" && text === "the prompt" + " ".repeat(28),
+      ),
+    );
+    assert.ok(harness.foregroundCalls.some(([color, text]) => color === "accent" && text === "⠋"));
+    assert.ok(
+      harness.foregroundCalls.some(
+        ([color, text]) => color === "muted" && text === "Sending in 1.5s · Esc to cancel",
+      ),
+    );
   });
 
   it("sends after 2.5 seconds without changing the next draft", async () => {
@@ -210,7 +303,7 @@ describe("send-delay", () => {
     jest.advanceTimersByTime(1);
     assert.equal(await pending, "send");
     assert.equal(harness.ctx.ui.getEditorText(), "next draft");
-    assert.equal(harness.render(10), undefined);
+    assert.deepEqual(harness.render(10), []);
     assert.equal(harness.press(ESC), undefined);
   });
 
@@ -222,7 +315,7 @@ describe("send-delay", () => {
     assert.deepEqual(harness.press(ESC), { consume: true });
     assert.equal(await pending, "discard");
     assert.equal(harness.ctx.ui.getEditorText(), text);
-    assert.equal(harness.render(10), undefined);
+    assert.deepEqual(harness.render(10), []);
     assert.equal(harness.press(ESC), undefined);
     const redrawCount = harness.redrawCount();
     jest.advanceTimersByTime(DELAY_MS);
@@ -252,6 +345,19 @@ describe("send-delay", () => {
     assert.deepEqual(harness.notifications, [
       "Prompt canceled, but the editor could not restore it.",
     ]);
+  });
+
+  it("stops animating if the terminal input listener cannot be installed", () => {
+    const harness = createHarness();
+    harness.ctx.ui.onTerminalInput = () => {
+      throw new Error("Terminal unavailable");
+    };
+
+    assert.throws(() => harness.start("prompt"), /Terminal unavailable/);
+    assert.deepEqual(harness.render(40), []);
+    const redrawCount = harness.redrawCount();
+    jest.advanceTimersByTime(DELAY_MS);
+    assert.equal(harness.redrawCount(), redrawCount);
   });
 
   it("does not consume other keys or the Escape release event", async () => {
@@ -287,7 +393,7 @@ describe("send-delay", () => {
   it("does not render terminal control sequences in a pasted prompt", async () => {
     const harness = createHarness();
     const pending = harness.start("\x1b[31mred\x1b[0m\r\nbe\x07ll");
-    assert.deepEqual(harness.render(10), ["", " red", " be�ll", "", "2.5s Esc"]);
+    assert.deepEqual(harness.render(10), ["", " red", " be�ll", "", "", "2.5s Esc"]);
     harness.press(ESC);
     await pending;
   });

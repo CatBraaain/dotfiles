@@ -37,6 +37,10 @@
     "commandcode/**",
     "openrouter/**/*:free"
   ],
-  "extensions": ["extensions/pi-mux-bridge"],
+  "extensions": [
+    // Register the send-delay widget before auto-discovered widgets.
+    "extensions/send-delay",
+    "extensions/pi-mux-bridge"
+  ],
   "packages": ["npm:pi-commandcode-provider@0.7.12"]
 }
