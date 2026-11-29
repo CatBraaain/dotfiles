@@ -37,6 +37,7 @@ it("restores all outputs for unchanged build inputs and keeps two cache generati
         "scripts/build.ts",
         "src/extension.ts",
         "src/inject.ts",
+        "src/integrity-warning.ts",
         "src/patch.ts",
         "src/scm-bridge.ts",
         "src/scm-selection.ts",

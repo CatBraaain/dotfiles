@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { appendIntegrityWarningPatch } from "./integrity-warning.ts";
 import {
   prepareAgentWorktreeVisibility,
   prepareScmBridge,
@@ -24,11 +25,13 @@ const bundleRelativePath = join("vs", "workbench", "workbench.desktop.main.js");
 const scmBridge = sectionMarkers("SCM bridge");
 const explorerSort = sectionMarkers("sort-explorer");
 const agentWorktrees = sectionMarkers("agent worktree visibility");
+const integrityWarning = sectionMarkers("integrity warning");
 
 export function readInstalledScmBridgeRevision(appOut: string): string | undefined {
   const bundlePath = join(appOut, bundleRelativePath);
   if (!lstatSync(bundlePath, { throwIfNoEntry: false })?.isFile()) return undefined;
-  const current = readFileSync(bundlePath, "utf8");
+  const current = stripSection(readFileSync(bundlePath, "utf8"), integrityWarning);
+  if (current === null) return undefined;
   const withoutBridge = stripSection(current, scmBridge);
   if (withoutBridge === null || withoutBridge === current) return undefined;
   const bridge = current.slice(
@@ -46,7 +49,7 @@ export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {
     const bytes = readFileSync(bundlePath);
     const current = bytes.toString("utf8");
     let original = current;
-    for (const markers of [scmBridge, explorerSort, agentWorktrees]) {
+    for (const markers of [integrityWarning, scmBridge, explorerSort, agentWorktrees]) {
       const unpatched = stripSection(original, markers);
       if (unpatched === null) return "bundle-invalid";
       original = unpatched;
@@ -59,11 +62,12 @@ export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {
     const visibility = options.scmSelectionSource
       ? prepareAgentWorktreeVisibility(original)
       : undefined;
-    const updated =
+    const patched =
       original +
       wrapSection(agentWorktrees, visibility) +
       wrapSection(explorerSort, sort) +
       wrapSection(scmBridge, bridge);
+    const updated = appendIntegrityWarningPatch(original, patched, integrityWarning);
     if (updated === current) return "fresh";
     if (!bytes.equals(Buffer.from(current))) return "bundle-invalid";
 
