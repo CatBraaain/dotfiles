@@ -4,8 +4,10 @@ import { afterEach, beforeEach, describe, it, spyOn } from "bun:test";
 import {
   createEventBus,
   type ExtensionAPI,
+  type ExtensionContext,
   type ExtensionToolContext,
   type SessionStartEvent,
+  type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
 import * as childProcess from "node:child_process";
@@ -21,10 +23,11 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import toolsExtension from "../tools/index";
 import { executeGuardedTool } from "./execute.ts";
 import { WorkerPool } from "./worker-pool.ts";
-import { createGuardrailsAPI } from "./api.ts";
+import { createGuardrailsAPI, getDirectoryWriteAccess } from "./api.ts";
 import { Guardrail, writeApprovalNote } from "./guardrail.ts";
 
 import {
@@ -73,6 +76,71 @@ function withGuardrail(
       await test(new Guardrail(cwd, configPath));
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  };
+}
+
+function createStartupFixture(mode: ExtensionContext["mode"]) {
+  const tools = new Map<string, ToolDefinition>();
+  const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
+  const notifications: { message: string; level: string }[] = [];
+  const runAbort = new AbortController();
+  const ctx = {
+    mode,
+    sessionManager: { getSessionId: () => "startup-fixture" },
+    ui: {
+      setWidget() {},
+      notify(message: string, level: string) {
+        notifications.push({ message, level });
+      },
+    },
+    abort: () => runAbort.abort(),
+  } as unknown as ExtensionToolContext;
+  const api = {
+    events: createEventBus(),
+    registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
+    on(type: string, handler: (event: unknown, ctx: unknown) => unknown) {
+      handlers.set(type, [...(handlers.get(type) ?? []), handler]);
+    },
+  } as unknown as ExtensionAPI;
+  toolsExtension(api);
+  const preparation = Promise.withResolvers<Guardrail>();
+  const prepare = spyOn(Guardrail, "prepare").mockReturnValue(preparation.promise);
+
+  return {
+    api,
+    ctx,
+    tools,
+    notifications,
+    runSignal: runAbort.signal,
+    prepare,
+    preparation,
+    async emit(event: { type: string; [key: string]: unknown }) {
+      let result: unknown;
+      for (const handler of handlers.get(event.type) ?? []) result = await handler(event, ctx);
+      return result;
+    },
+  };
+}
+
+function withStartupFixture(
+  test: (fixture: ReturnType<typeof createStartupFixture>) => Promise<void>,
+  mode: ExtensionContext["mode"] = "tui",
+  startupMode = "warm",
+): () => Promise<void> {
+  return async () => {
+    const fixture = createStartupFixture(mode);
+    const previousStartupMode = process.env.PI_TMUX_STARTUP_MODE;
+    process.env.PI_TMUX_STARTUP_MODE = startupMode;
+    try {
+      await test(fixture);
+    } finally {
+      await fixture.emit({ type: "session_shutdown" });
+      if (fixture.prepare.mock.calls.length > 0)
+        fixture.preparation.reject(new Error("Startup fixture closed"));
+      fixture.prepare.mockRestore();
+      if (previousStartupMode === undefined) delete process.env.PI_TMUX_STARTUP_MODE;
+      else process.env.PI_TMUX_STARTUP_MODE = previousStartupMode;
     }
   };
 }
@@ -247,6 +315,195 @@ function renderToolCall(toolName: string, args: Record<string, unknown>): string
     .join("\n")
     .trimEnd();
 }
+
+describe("Guardrails warm startup", () => {
+  const startup = { type: "session_start", reason: "startup" } satisfies SessionStartEvent;
+  const input = { type: "input", source: "interactive", text: "first message" };
+  const guardedTools = ["read", "write", "edit", "grep", "find", "ls", "bash", "ask_permission"];
+
+  function promptEvent() {
+    const toolGuidelines: Record<string, string[]> = {};
+    return { type: "before_agent_start", systemPromptOptions: { toolGuidelines } };
+  }
+
+  function settlesBeforeNextTick(promise: Promise<unknown>) {
+    return Promise.race([promise.then(() => true), setImmediate(false)]);
+  }
+
+  it(
+    "starts preparing without input and releases session start while protected calls still fail closed",
+    withStartupFixture(async ({ api, ctx, emit, prepare, tools }) => {
+      assert.equal(await settlesBeforeNextTick(emit(startup)), true);
+      assert.equal(prepare.mock.calls.length, 1);
+
+      for (const name of guardedTools) {
+        await assert.rejects(
+          tools.get(name)!.execute("pending", {}, undefined, undefined, ctx),
+          /Guardrails is still initializing/,
+          name,
+        );
+      }
+      assert.throws(
+        () => getDirectoryWriteAccess(api, "startup-fixture"),
+        /Guardrails directory write access is unavailable/,
+      );
+    }),
+  );
+
+  for (const waitEvent of ["input", "before_agent_start"] as const) {
+    it(
+      `waits at ${waitEvent} for the same preparation and includes permissions on success`,
+      withStartupFixture(async ({ api, emit, prepare, preparation, tools }) => {
+        await withGuardrail("{}", process.cwd(), async (guardrail) => {
+          const sessionStart = emit(startup);
+          await setImmediate();
+          const firstPrompt = promptEvent();
+          const send = emit(waitEvent === "input" ? input : firstPrompt);
+          assert.equal(await settlesBeforeNextTick(send), false);
+          assert.equal(prepare.mock.calls.length, 1);
+
+          preparation.resolve(guardrail);
+          const result = await send;
+          if (waitEvent === "input") {
+            assert.deepEqual(result, { action: "continue" });
+            await emit(firstPrompt);
+          }
+          await sessionStart;
+          const guidelines = tools.get("ask_permission")?.promptGuidelines;
+          assert.ok(guidelines?.length);
+          assert.deepEqual(
+            firstPrompt.systemPromptOptions.toolGuidelines.ask_permission,
+            guidelines,
+          );
+          assert.ok(getDirectoryWriteAccess(api, "startup-fixture"));
+        })();
+      }),
+    );
+  }
+
+  it(
+    "adds permission guidance when preparation finishes after the prompt snapshot but before the Guardrails handler",
+    withStartupFixture(async ({ emit, notifications, preparation, tools }) => {
+      await withGuardrail(
+        'commands:\n  - "*":\n      - allow: []\n',
+        process.cwd(),
+        async (guardrail) => {
+          const sessionStart = emit(startup);
+          await setImmediate();
+          const firstPrompt = promptEvent();
+          preparation.resolve(guardrail);
+          await setImmediate();
+          const guidelines = tools.get("ask_permission")?.promptGuidelines;
+          assert.ok(guidelines?.length);
+          assert.equal(notifications.length, 1);
+          assert.equal(notifications[0]?.level, "warning");
+          assert.match(notifications[0]!.message, /ignoring invalid command regex patterns/);
+
+          await emit(firstPrompt);
+          assert.deepEqual(
+            firstPrompt.systemPromptOptions.toolGuidelines.ask_permission,
+            guidelines,
+          );
+          const laterPrompt = promptEvent();
+          await emit(laterPrompt);
+          assert.deepEqual(laterPrompt.systemPromptOptions.toolGuidelines, {});
+          await sessionStart;
+        },
+      )();
+    }),
+  );
+
+  it(
+    "releases the first send after reporting failure while all protected calls remain rejected",
+    withStartupFixture(async ({ api, ctx, emit, notifications, preparation, tools }) => {
+      const sessionStart = emit(startup);
+      await setImmediate();
+      const send = emit(input);
+      assert.equal(await settlesBeforeNextTick(send), false);
+
+      const error = new Error("Startup fixture configuration failed");
+      preparation.reject(error);
+      assert.deepEqual(await send, { action: "continue" });
+      await sessionStart;
+      const firstPrompt = promptEvent();
+      await emit(firstPrompt);
+      assert.deepEqual(firstPrompt.systemPromptOptions.toolGuidelines, {});
+      assert.deepEqual(notifications, [{ message: error.message, level: "error" }]);
+      assert.equal(tools.get("ask_permission")?.exposure, "hidden");
+      for (const name of guardedTools) {
+        await assert.rejects(
+          tools.get(name)!.execute("failed", {}, undefined, undefined, ctx),
+          (cause) => cause === error,
+          name,
+        );
+      }
+      assert.throws(
+        () => getDirectoryWriteAccess(api, "startup-fixture"),
+        /Guardrails directory write access is unavailable/,
+      );
+    }),
+  );
+
+  it(
+    "aborts a stopped generation and ignores its late preparation result",
+    withStartupFixture(async (fixture) => {
+      const { api, ctx, emit, notifications, preparation, prepare, runSignal, tools } = fixture;
+      await withGuardrail("{}", process.cwd(), async (guardrail) => {
+        const permissionTool = tools.get("ask_permission")!;
+        const sessionStart = emit(startup);
+        await setImmediate();
+        const send = emit(input);
+        const firstPrompt = promptEvent();
+        const beforeAgentStart = emit(firstPrompt);
+        const signal = prepare.mock.calls[0]?.[2]?.signal;
+        assert.equal(signal?.aborted, false);
+
+        await emit({ type: "session_shutdown" });
+        assert.equal(signal?.aborted, true);
+        preparation.resolve(guardrail);
+        assert.deepEqual(await send, { action: "handled" });
+        await beforeAgentStart;
+        assert.equal(runSignal.aborted, true);
+        await sessionStart;
+        assert.equal(tools.get("ask_permission"), permissionTool);
+        assert.deepEqual(notifications, []);
+        assert.deepEqual(firstPrompt.systemPromptOptions.toolGuidelines, {});
+        await assert.rejects(
+          permissionTool.execute("stale", {}, undefined, undefined, ctx),
+          /guardrails API is no longer active/,
+        );
+        assert.throws(
+          () => getDirectoryWriteAccess(api, "startup-fixture"),
+          /Guardrails directory write access is unavailable/,
+        );
+      })();
+    }),
+  );
+
+  for (const [mode, startupMode, reason] of [
+    ["print", "warm", "startup"],
+    ["tui", "cold", "startup"],
+    ["tui", "warm", "new"],
+    ["tui", "warm", "reload"],
+    ["tui", "warm", "resume"],
+    ["tui", "warm", "fork"],
+  ] as const) {
+    it(
+      `keeps ${mode} ${startupMode} ${reason} startup blocking`,
+      withStartupFixture(
+        async ({ emit, prepare, preparation }) => {
+          const sessionStart = emit({ ...startup, reason });
+          assert.equal(await settlesBeforeNextTick(sessionStart), false);
+          assert.equal(prepare.mock.calls.length, 1);
+          preparation.reject(new Error("End of blocking startup fixture"));
+          await sessionStart;
+        },
+        mode,
+        startupMode,
+      ),
+    );
+  }
+});
 
 describe("§1 ツールごとの扱い", () => {
   it("全 built-in fs ツールを置き換える", async () => {

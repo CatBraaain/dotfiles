@@ -39,6 +39,7 @@ import {
   type SelectionSource,
 } from "./class-change.ts";
 import { MAX_HANDOFF_EVENT, type MaxHandoffRequest } from "./max-handoff.ts";
+import { STARTUP_MODEL_EVENT, type StartupModelUpdate } from "./startup-model.ts";
 import { truncateErrorOutput } from "../shared/tool-text.ts";
 import { isQuotaExhaustedError } from "../shared/quota-exhaustion.ts";
 import { isZaiProvider } from "../shared/zai-concurrency.ts";
@@ -1321,6 +1322,12 @@ export default function agentsExtension(
   // /class で切り替えた class。undefined は currentAgent の既定 class を使う（SPEC「class によるモデル選択」）。
   let currentClass: string | undefined;
   let routingChangeQueue: Promise<unknown> = Promise.resolve();
+  interface StartupModelLookup {
+    sessionId: string;
+    controller: AbortController;
+    published: boolean;
+  }
+  let startupModelLookup: StartupModelLookup | undefined;
   const http429RetryAfterMs = new Map<string, number | null>();
   let routingUsageDisabled = false;
 
@@ -1328,15 +1335,17 @@ export default function agentsExtension(
     candidates: readonly ModelCandidate[],
     cwd: string,
     signal?: AbortSignal,
+    { recordUsageFailure = true } = {},
   ): Promise<readonly ModelCandidate[]> {
     let usageStdout: string | undefined;
     if (!routingUsageDisabled) {
       try {
         const { exitCode, stdout } = await executeUsage(pi, signal, { cwd });
-        if (exitCode === 127) routingUsageDisabled = true;
+        if (exitCode === 127 && recordUsageFailure && !signal?.aborted) routingUsageDisabled = true;
         if (exitCode === 0) usageStdout = stdout;
       } catch (error) {
         if (
+          recordUsageFailure &&
           !signal?.aborted &&
           error instanceof Error &&
           "code" in error &&
@@ -1348,7 +1357,7 @@ export default function agentsExtension(
     }
     const nowMs = Date.now();
     const usage = usageStdout === undefined ? undefined : parseRoutingUsage(usageStdout, nowMs);
-    if (usage === null) routingUsageDisabled = true;
+    if (usage === null && recordUsageFailure && !signal?.aborted) routingUsageDisabled = true;
     const eligible = usage
       ? candidates.filter(({ provider }) => !usage.shortExhaustedProviders.has(provider))
       : candidates;
@@ -1400,13 +1409,14 @@ export default function agentsExtension(
     candidates: readonly ModelCandidate[],
     ctx: ExtensionContext,
     signal?: AbortSignal,
+    usageOptions?: { recordUsageFailure?: boolean },
   ): Promise<Model<Api>[]> {
     return pickCandidates(
       candidates,
       cooldowns,
       (provider, id) => ctx.modelRegistry.find(provider, id),
       Date.now(),
-      (survivors) => routeCandidates(survivors, ctx.cwd, signal),
+      (survivors) => routeCandidates(survivors, ctx.cwd, signal, usageOptions),
     );
   }
 
@@ -1493,6 +1503,11 @@ export default function agentsExtension(
     return applyModels(models, ctx, applyOptions);
   }
 
+  function findFinalFallbackModel(ctx: ExtensionContext): Model<Api> | undefined {
+    const [resolved] = resolveCandidates([config.fallbackModel], listChatModelIds(ctx));
+    return resolved && ctx.modelRegistry.find(resolved.provider, resolved.model);
+  }
+
   type ConversationModelResult =
     | { kind: "applied"; key: string }
     | { kind: "unavailable"; reason: string }
@@ -1524,12 +1539,10 @@ export default function agentsExtension(
     if (!isCurrent()) return { kind: "interrupted" };
     if (normal) return { kind: "applied", key: normal };
 
-    const configured = config.fallbackModel;
-    const reference = modelKey({ provider: configured.provider, id: configured.model });
-    const [resolved] = resolveCandidates([configured], listChatModelIds(ctx));
-    const model = resolved && ctx.modelRegistry.find(resolved.provider, resolved.model);
+    const model = findFinalFallbackModel(ctx);
     if (!model) {
-      return unavailable(`final fallback ${reference} is not registered`);
+      const { provider, model: id } = config.fallbackModel;
+      return unavailable(`final fallback ${modelKey({ provider, id })} is not registered`);
     }
     const key = modelKey(model);
     const previousKey = ctx.model && modelKey(ctx.model);
@@ -1614,6 +1627,87 @@ export default function agentsExtension(
       : config.defaultMode;
   }
 
+  async function resolveStartupModel(
+    ctx: ExtensionContext,
+    signal: AbortSignal,
+  ): Promise<Model<Api> | undefined> {
+    if (signal.aborted) return;
+    const className = effectiveClass(currentAgent);
+    const scored = className
+      ? await scoreResolvedCandidates(resolveClassCandidates(className, ctx), ctx, signal, {
+          recordUsageFailure: false,
+        })
+      : [];
+    if (signal.aborted) return;
+    const candidates = await providersWithFreeSlotFirst(scored, config.providerConcurrencyLimits);
+    const authenticatedIdsByProvider = new Map<string, Set<string>>();
+
+    async function hasAuthentication({ provider, id }: Model<Api>): Promise<boolean> {
+      if (signal.aborted) return false;
+      let authenticatedIds = authenticatedIdsByProvider.get(provider);
+      if (authenticatedIds === undefined) {
+        try {
+          const available = await ctx.modelRegistry.getAvailableOfType("chat", provider, {
+            signal,
+          });
+          authenticatedIds = new Set(available.map(({ id }) => id));
+        } catch {
+          authenticatedIds = new Set();
+        }
+        authenticatedIdsByProvider.set(provider, authenticatedIds);
+      }
+      return !signal.aborted && authenticatedIds.has(id);
+    }
+
+    for (const candidate of candidates) {
+      if (signal.aborted) return;
+      if (await hasAuthentication(candidate)) return candidate;
+    }
+    if (signal.aborted) return;
+    const fallback = findFinalFallbackModel(ctx);
+    if (fallback && (await hasAuthentication(fallback))) return fallback;
+  }
+
+  function emitStartupModel(update: StartupModelUpdate): void {
+    pi.events.emit(STARTUP_MODEL_EVENT, update);
+  }
+
+  function startStartupModelLookup(ctx: ExtensionContext): void {
+    const lookup = {
+      sessionId: ctx.sessionManager.getSessionId(),
+      controller: new AbortController(),
+      published: false,
+    };
+    startupModelLookup = lookup;
+    const sessionSignal = ctx.signal;
+    const signal = sessionSignal
+      ? AbortSignal.any([sessionSignal, lookup.controller.signal])
+      : lookup.controller.signal;
+    setImmediate(() => void publish());
+
+    async function publish(): Promise<void> {
+      const model = await resolveStartupModel(ctx, signal).catch(() => undefined);
+      if (startupModelLookup !== lookup) return;
+      if (!model || signal.aborted) {
+        startupModelLookup = undefined;
+        return;
+      }
+      lookup.published = true;
+      emitStartupModel({
+        sessionId: lookup.sessionId,
+        model: { provider: model.provider, id: model.id },
+      });
+    }
+  }
+
+  function clearStartupModel(): void {
+    const lookup = startupModelLookup;
+    if (!lookup) return;
+    startupModelLookup = undefined;
+    lookup.controller.abort();
+    if (lookup.published) emitStartupModel({ sessionId: lookup.sessionId });
+  }
+
   pi.on("session_start", async (event, ctx) => {
     providerSlots.activate(ctx);
     if (event.reason === "reload") {
@@ -1649,11 +1743,20 @@ export default function agentsExtension(
         : (takeSavedRoutingState()?.cooldowns ?? new Map());
     currentAgent = initialAgent(config, pi.getFlag("agent") as string | undefined);
     applyAgentTools(ctx, currentAgent);
+    const isWarmTuiStartup =
+      event.reason === "startup" &&
+      ctx.mode === "tui" &&
+      process.env.PI_TMUX_STARTUP_MODE === "warm";
+    if (isWarmTuiStartup) {
+      startStartupModelLookup(ctx);
+      return;
+    }
     const applied = await applyConversationModel(ctx, { signal: ctx.signal, freeSlotFirst: true });
     if (applied.kind === "unavailable") notifyNoModel(ctx, "warning", applied.reason);
   });
 
   pi.on("session_shutdown", async () => {
+    clearStartupModel();
     providerSlots.deactivate();
     saveRoutingState({
       agent: currentAgent,
@@ -1671,6 +1774,7 @@ export default function agentsExtension(
     ctx: ExtensionContext,
     canSelect: () => boolean = () => true,
   ): Promise<ConversationModelResult> {
+    clearStartupModel();
     const isCurrent = () => !manual && canSelect();
     return enqueueRoutingChange(async () => {
       if (!isCurrent()) return { kind: "interrupted" };
@@ -1731,6 +1835,7 @@ export default function agentsExtension(
     manualSelectionVersion += 1;
     manual = true;
     selectionSource = "manual";
+    clearStartupModel();
     tuiHandle?.requestRender();
   });
 
@@ -1883,14 +1988,25 @@ export default function agentsExtension(
     if (applied.kind === "unavailable") notifyNoModel(ctx, "warning", applied.reason);
   }
 
+  function classChangeBlock(
+    request: ClassChangeOptions,
+  ): "ignored" | "manual" | "unchanged" | undefined {
+    const { class: className, context: ctx, preserveManualSelection, requiredAgent } = request;
+    if (ctx.signal?.aborted) return "ignored";
+    if (requiredAgent !== undefined && currentAgent !== requiredAgent) return "ignored";
+    if (preserveManualSelection && manual) return "manual";
+    if (className !== undefined && !Object.hasOwn(config.modes[currentMode]!, className))
+      return "ignored";
+    if (preserveManualSelection && effectiveClass(currentAgent) === className) return "unchanged";
+  }
+
   async function handleClassChange(
     request: ClassChangeOptions,
     handoff?: MaxHandoffRequest,
   ): Promise<ClassChangeResult> {
-    const { class: className, context: ctx, preserveManualSelection, requiredAgent } = request;
-    if (ctx.signal?.aborted) return "ignored";
-    if (requiredAgent !== undefined && currentAgent !== requiredAgent) return "ignored";
-    if (preserveManualSelection && manual) {
+    const { class: className, context: ctx } = request;
+    const blocked = classChangeBlock(request);
+    if (blocked === "manual") {
       if (ctx.hasUI) {
         ctx.ui.notify(
           `class change to ${className} ignored: manual model selection is active`,
@@ -1899,11 +2015,11 @@ export default function agentsExtension(
       }
       return "ignored";
     }
-    if (className !== undefined && !Object.hasOwn(config.modes[currentMode]!, className))
-      return "ignored";
-    if (preserveManualSelection && effectiveClass(currentAgent) === className) return "unchanged";
-    if (handoff && (!className || !(await applyHandoffModel(currentMode, className, handoff)))) {
-      return "unavailable";
+    if (blocked) return blocked;
+    if (handoff) {
+      if (!className) return "unavailable";
+      clearStartupModel();
+      if (!(await applyHandoffModel(currentMode, className, handoff))) return "unavailable";
     }
     currentClass = className;
     manual = false;
@@ -1937,6 +2053,7 @@ export default function agentsExtension(
     if (handoff) {
       const className = handoff.class ?? effectiveClass(currentAgent);
       if (!className || !Object.hasOwn(config.modes[mode]!, className)) return false;
+      clearStartupModel();
       if (!(await applyHandoffModel(mode, className, handoff))) return false;
       currentClass = handoff.class ?? currentClass;
     }
@@ -1959,6 +2076,7 @@ export default function agentsExtension(
     if (!isRecord(data) || typeof data.respond !== "function" || !isRecord(data.context)) return;
     if (data.class !== undefined && typeof data.class !== "string") return;
     const request = data as unknown as ClassChangeRequest;
+    if (startupModelLookup && !classChangeBlock(request)) clearStartupModel();
     request.respond(enqueueRoutingChange(() => handleClassChange(request)));
   });
 
@@ -2004,6 +2122,7 @@ export default function agentsExtension(
     pi.registerCommand(`agent:${agent}`, {
       description: `Switch the session agent to ${agent}.`,
       handler: async (args, ctx) => {
+        clearStartupModel();
         currentAgent = agent;
         applyAgentTools(ctx, currentAgent);
         await requestClassChange(pi.events, { class: undefined, context: ctx, source: "manual" });
@@ -2026,6 +2145,7 @@ export default function agentsExtension(
     pi.registerCommand(`mode:${mode}`, {
       description: `Switch the effective agent mode to ${mode}.`,
       handler: async (_args, ctx) => {
+        if (!ctx.signal?.aborted) clearStartupModel();
         await enqueueRoutingChange(() => applyMode(mode, ctx));
       },
     });

@@ -55,6 +55,7 @@ function bindGuardrailsAPI(
     : { status: "pending" };
   const startupController = new AbortController();
   let preparation: Promise<void> | undefined;
+  let needsInitialPromptGuidelines = false;
   let sessionId: string | undefined;
 
   function requireReady(): ReadyGuardrails {
@@ -207,7 +208,7 @@ function bindGuardrailsAPI(
     ctx.ui.notify(`guardrails: ignoring invalid command regex patterns: ${patterns}`, "warning");
   }
 
-  async function prepare(ctx: ExtensionContext): Promise<void> {
+  function prepare(ctx: ExtensionContext): Promise<void> | undefined {
     if (!active || startup.status !== "pending") return;
     preparation ??= Guardrail.prepare(cwd, configPath, { signal: startupController.signal })
       .then((guardrail) => {
@@ -223,7 +224,7 @@ function bindGuardrailsAPI(
         registerAskPermission();
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
       });
-    await preparation;
+    return preparation;
   }
 
   registerAskPermission();
@@ -235,11 +236,12 @@ function bindGuardrailsAPI(
   });
   pi.on("before_agent_start", async (event, ctx) => {
     if (startup.status === "pending") await prepare(ctx);
-    else if (active) return;
+    else if (active && !needsInitialPromptGuidelines) return;
     if (!active) {
       ctx.abort();
       return;
     }
+    needsInitialPromptGuidelines = false;
     const guidelines = askPermissionGuidelines();
     if (guidelines.length > 0) event.systemPromptOptions.toolGuidelines.ask_permission = guidelines;
   });
@@ -256,9 +258,15 @@ function bindGuardrailsAPI(
     guardrail.clearDirectoryGrants();
     guardrail.expireTurnCommandApprovals();
   });
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     if (startup.status === "pending") {
-      await prepare(ctx);
+      const warmStartup =
+        event.reason === "startup" &&
+        ctx.mode === "tui" &&
+        process.env.PI_TMUX_STARTUP_MODE === "warm";
+      needsInitialPromptGuidelines = warmStartup;
+      const pending = prepare(ctx);
+      if (!warmStartup) await pending;
       return;
     }
     if (!active || startup.status !== "ready") return;

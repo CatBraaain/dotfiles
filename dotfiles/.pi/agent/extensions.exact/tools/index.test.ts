@@ -486,11 +486,13 @@ describe("tools with the guardrails public API", () => {
     }),
   );
 
-  it("refuses tools before preparation and updates permissions after startup", async () => {
+  it("refuses tools before preparation and updates permissions after non-warm startup", async () => {
     const directory = mkdtempSync(join(tmpdir(), "guardrails-pending-"));
     const prepare = Guardrail.prepare;
     const rtkDisabled = process.env.RTK_DISABLED;
+    const startupMode = process.env.PI_TMUX_STARTUP_MODE;
     delete process.env.RTK_DISABLED;
+    delete process.env.PI_TMUX_STARTUP_MODE;
     const started = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
     Guardrail.prepare = async (...args) => {
@@ -549,6 +551,8 @@ describe("tools with the guardrails public API", () => {
       Guardrail.prepare = prepare;
       if (rtkDisabled === undefined) delete process.env.RTK_DISABLED;
       else process.env.RTK_DISABLED = rtkDisabled;
+      if (startupMode === undefined) delete process.env.PI_TMUX_STARTUP_MODE;
+      else process.env.PI_TMUX_STARTUP_MODE = startupMode;
       rmSync(directory, { recursive: true, force: true });
     }
   });

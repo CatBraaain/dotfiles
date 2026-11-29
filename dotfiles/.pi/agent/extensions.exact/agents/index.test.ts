@@ -1,9 +1,14 @@
 import { spawn, type SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  SessionManager,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as nextTask } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { beforeEach, describe, it, spyOn } from "bun:test";
@@ -37,6 +42,8 @@ import { SPINNER_FRAMES, spinnerFrame } from "../titlebar/index.ts";
 import { ERROR_OUTPUT_PREVIEW_LIMIT } from "../shared/tool-text.ts";
 import { renderersOf } from "../chat-renderer/index.ts";
 import { CLASS_CHANGE_EVENT, requestClassChange } from "./class-change.ts";
+import { requestMaxHandoff } from "./max-handoff.ts";
+import { STARTUP_MODEL_EVENT, type StartupModelUpdate } from "./startup-model.ts";
 import { parseCronExpression } from "./cron.ts";
 import { runUsage, scoreCandidates } from "./usage.ts";
 import { parseUsageJson } from "../provider-usage/index.ts";
@@ -211,6 +218,8 @@ function succeedChild(child: FakeChild): void {
 }
 
 interface CaptureOptions {
+  mode?: ExtensionContext["mode"];
+  startupMode?: string;
   flags?: Record<string, string | boolean | undefined>;
   inheritedMode?: string;
   findModel?: (
@@ -218,6 +227,10 @@ interface CaptureOptions {
     id: string,
   ) => { provider: string; id: string; input?: string[] } | undefined;
   models?: Array<{ provider: string; id: string }>;
+  getAvailableModels?: (
+    provider: string,
+    signal?: AbortSignal,
+  ) => Promise<Array<{ provider: string; id: string }>>;
   setModelSucceeds?: boolean | boolean[];
   beforeSetModel?: (model: { provider: string; id: string }) => Promise<void>;
   beforeAppendEntry?: (customType: string, data: Record<string, unknown>) => void;
@@ -398,6 +411,7 @@ function captureAgentsExtension(
   };
   const context = {
     cwd: "/parent",
+    mode: options.mode ?? "tui",
     sessionManager: {
       getBranch: () => options.branch ?? titleManager.getBranch(),
       getSessionId: () => titleManager.getSessionId(),
@@ -417,7 +431,13 @@ function captureAgentsExtension(
       },
       hasConfiguredAuth: options.hasConfiguredAuth ?? (() => true),
       getApiKeyAndHeaders: options.resolveAuth ?? (async () => ({ ok: true as const })),
-      async getAvailableOfType(_type: string, provider: string) {
+      async getAvailableOfType(
+        _type: string,
+        provider: string,
+        authOptions?: { signal?: AbortSignal },
+      ) {
+        if (options.getAvailableModels)
+          return options.getAvailableModels(provider, authOptions?.signal);
         const current = context.model;
         return current?.provider === provider && (options.hasConfiguredAuth?.(current) ?? true)
           ? [current]
@@ -501,7 +521,19 @@ function captureAgentsExtension(
       spawnResponder = responder;
     },
     async sessionStart(reason?: string) {
-      for (const handler of handlers.get("session_start") ?? []) await handler({ reason }, context);
+      for (const handler of handlers.get("session_start") ?? []) {
+        const previous = process.env.PI_TMUX_STARTUP_MODE;
+        let completion: Promise<unknown>;
+        try {
+          if (options.startupMode === undefined) delete process.env.PI_TMUX_STARTUP_MODE;
+          else process.env.PI_TMUX_STARTUP_MODE = options.startupMode;
+          completion = handler({ reason }, context);
+        } finally {
+          if (previous === undefined) delete process.env.PI_TMUX_STARTUP_MODE;
+          else process.env.PI_TMUX_STARTUP_MODE = previous;
+        }
+        await completion;
+      }
     },
     setRoutingHistory(startedAtMs: number, branch: ReturnType<SessionManager["getBranch"]>) {
       options.branch = branch;
@@ -516,8 +548,9 @@ function captureAgentsExtension(
       const event = { type: "session_tree", oldLeafId, newLeafId: branch.at(-1)?.id ?? null };
       for (const handler of handlers.get("session_tree") ?? []) await handler(event, context);
     },
-    async sessionShutdown() {
-      for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, context);
+    async sessionShutdown(reason = "quit") {
+      for (const handler of handlers.get("session_shutdown") ?? [])
+        await handler({ reason }, context);
     },
     async turnStart() {
       for (const handler of handlers.get("turn_start") ?? [])
@@ -647,6 +680,268 @@ function captureAgentsExtension(
     },
   };
 }
+describe("warm TUI startup model selection", () => {
+  const firstModel = { provider: "zai", id: "glm-5.2" };
+  const secondModel = { provider: "commandcode", id: "gpt-5.6-luna" };
+  const currentModel = { provider: "external", id: "current" };
+
+  function captureStartup(options: CaptureOptions = {}, config = modeConfig) {
+    const extension = captureAgentsExtension(
+      { config },
+      {
+        startupMode: "warm",
+        getAvailableModels: async () => [firstModel],
+        ...options,
+      },
+    );
+    extension.context.model = currentModel;
+    const session = { sessionId: extension.context.sessionManager.getSessionId() };
+    const updates: StartupModelUpdate[] = [];
+    extension.events.on(STARTUP_MODEL_EVENT, (update) =>
+      updates.push(update as StartupModelUpdate),
+    );
+    return { extension, session, updates };
+  }
+
+  function capturePausedAuthentication(options: CaptureOptions = {}) {
+    const authStarted = Promise.withResolvers<AbortSignal | undefined>();
+    const authentication = Promise.withResolvers<(typeof firstModel)[]>();
+    const startup = captureStartup({
+      ...options,
+      getAvailableModels: (_provider, signal) => {
+        authStarted.resolve(signal);
+        return authentication.promise;
+      },
+    });
+    return { ...startup, authStarted, authentication };
+  }
+
+  it("finishes startup before authentication completes and only publishes the model", async () => {
+    const { extension, session, updates, authStarted, authentication } =
+      capturePausedAuthentication();
+    try {
+      await extension.sessionStart("startup");
+      await authStarted.promise;
+      assert.deepEqual(updates, []);
+      authentication.resolve([firstModel]);
+      await nextTask();
+      assert.deepEqual(updates, [{ ...session, model: firstModel }]);
+      assert.deepEqual(extension.context.model, currentModel);
+      assert.deepEqual(extension.selectedModels, []);
+    } finally {
+      authentication.resolve([]);
+      await nextTask();
+      extension.restore();
+    }
+  });
+
+  it.each([
+    { reason: "startup", startupMode: "cold", mode: "tui" },
+    { reason: "startup", startupMode: "warm", mode: "rpc" },
+    { reason: "new", startupMode: "warm", mode: "tui" },
+    { reason: "resume", startupMode: "warm", mode: "tui" },
+    { reason: "fork", startupMode: "warm", mode: "tui" },
+  ] as const)("still applies a model during $reason ($mode, $startupMode)", async (options) => {
+    const { extension, updates } = captureStartup(options);
+    try {
+      await extension.sessionStart(options.reason);
+      assert.deepEqual(extension.selectedModels, [firstModel]);
+      assert.deepEqual(updates, []);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it.each(["lower", "fallback", "unauthenticated", "unregistered"] as const)(
+    "publishes only eligible and authenticated models: %s",
+    async (scenario) => {
+      const fallback = { provider: "zai", id: "backup-2" };
+      const fallbackModel =
+        scenario === "unregistered"
+          ? unavailableFallbackModel
+          : { provider: fallback.provider, model: "backup-<LATEST>" };
+      const queriedProviders: string[] = [];
+      const { extension, session, updates } = captureStartup(
+        {
+          models: [{ provider: "zai", id: "backup-1" }, fallback],
+          async getAvailableModels(provider) {
+            queriedProviders.push(provider);
+            if (scenario === "lower" && provider === secondModel.provider) return [secondModel];
+            if (scenario === "fallback" && provider === fallback.provider) return [fallback];
+            return [];
+          },
+        },
+        { ...modeConfig, fallbackModel },
+      );
+      try {
+        await extension.sessionStart("startup");
+        await nextTask();
+        const model =
+          scenario === "lower" ? secondModel : scenario === "fallback" ? fallback : undefined;
+        assert.deepEqual(updates, model ? [{ ...session, model }] : []);
+        assert.deepEqual(queriedProviders, [firstModel.provider, secondModel.provider]);
+        assert.deepEqual(extension.context.model, currentModel);
+        assert.deepEqual(extension.selectedModels, []);
+      } finally {
+        extension.restore();
+      }
+    },
+  );
+
+  it.each(["prompt", "agent message"] as const)(
+    "re-resolves the first %s after invalid startup usage without waiting for authentication",
+    async (input) => {
+      let usageCalls = 0;
+      const { extension, updates, authStarted, authentication } = capturePausedAuthentication({
+        async executeUsage() {
+          usageCalls += 1;
+          if (usageCalls === 1) return { exitCode: 0, stdout: "not JSON" };
+          return {
+            exitCode: 0,
+            stdout: usageFixture([
+              { provider: firstModel.provider, short: 0, long: null, remainingFraction: null },
+            ]),
+          };
+        },
+      });
+      let sending: Promise<unknown> | undefined;
+      try {
+        await extension.sessionStart("startup");
+        const startupSignal = await authStarted.promise;
+        sending =
+          input === "prompt"
+            ? extension.input("first prompt")
+            : extension.beforeAgentStart(undefined, "agent-message");
+        await nextTask();
+        assert.equal(startupSignal?.aborted, true);
+        assert.equal(usageCalls, 2);
+        assert.deepEqual(extension.selectedModels, [secondModel]);
+        await sending;
+        authentication.resolve([firstModel]);
+        await nextTask();
+        assert.deepEqual(updates, []);
+      } finally {
+        authentication.resolve([]);
+        await sending;
+        await nextTask();
+        extension.restore();
+      }
+    },
+  );
+
+  it.each(["manual", "quit"] as const)(
+    "discards late authentication after %s without waiting",
+    async (action) => {
+      const { extension, updates, authStarted, authentication } = capturePausedAuthentication();
+      let invalidation: Promise<unknown> | undefined;
+      try {
+        await extension.sessionStart("startup");
+        const signal = await authStarted.promise;
+        invalidation =
+          action === "manual"
+            ? extension.modelSelect("cycle", currentModel)
+            : extension.sessionShutdown("quit");
+        const waiting = Symbol("waiting");
+        assert.notEqual(await Promise.race([invalidation, nextTask(waiting)]), waiting);
+        assert.equal(signal?.aborted, true);
+        authentication.resolve([firstModel]);
+        await nextTask();
+        assert.deepEqual(updates, []);
+        assert.deepEqual(extension.selectedModels, []);
+      } finally {
+        authentication.resolve([]);
+        await invalidation;
+        await nextTask();
+        extension.restore();
+      }
+    },
+  );
+
+  it.each([
+    "manual",
+    "agent",
+    "class",
+    "mode",
+    "prompt",
+    "agent message",
+    "new",
+    "resume",
+    "fork",
+    "reload",
+    "quit",
+  ] as const)("clears the displayed model at the start of %s", async (action) => {
+    const { extension, session, updates } = captureStartup();
+    const invalidate = {
+      manual: () => extension.modelSelect("cycle", currentModel),
+      agent: () => extension.runCommand("worker"),
+      class: () => extension.runClassCommand("reviewer"),
+      mode: () => extension.runModeCommand("batch"),
+      prompt: () => extension.input("first prompt"),
+      "agent message": () => extension.beforeAgentStart(undefined, "agent-message"),
+      new: () => extension.sessionShutdown("new"),
+      resume: () => extension.sessionShutdown("resume"),
+      fork: () => extension.sessionShutdown("fork"),
+      reload: () => extension.sessionShutdown("reload"),
+      quit: () => extension.sessionShutdown("quit"),
+    };
+    let invalidation: Promise<unknown> | undefined;
+    try {
+      await extension.sessionStart("startup");
+      await nextTask();
+      assert.deepEqual(updates, [{ ...session, model: firstModel }]);
+      invalidation = invalidate[action]();
+      await nextTask();
+      assert.deepEqual(updates, [{ ...session, model: firstModel }, session]);
+    } finally {
+      await invalidation;
+      extension.restore();
+    }
+  });
+
+  it.each(["mode", "class"] as const)(
+    "clears the displayed model for an approved Max %s change",
+    async (change) => {
+      const maxModel = { provider: "openai-codex", id: "astra" };
+      const startupModel = change === "mode" ? firstModel : maxModel;
+      const { extension, session, updates } = captureStartup(
+        {
+          flags: { max: change === "class" },
+          getAvailableModels: async () => [startupModel],
+          beforeSetModel: async () => {
+            assert.deepEqual(updates, [{ ...session, model: startupModel }, session]);
+          },
+        },
+        { ...modeConfig, default: "main" },
+      );
+      try {
+        await extension.sessionStart("startup");
+        await nextTask();
+        assert.deepEqual(updates, [{ ...session, model: startupModel }]);
+        const request = {
+          context: extension.context as unknown as ExtensionContext,
+          class: "reviewer",
+          isCurrent: () => true,
+          isOnRequestBranch: () => true,
+        };
+        const stopped = await requestMaxHandoff(extension.events, {
+          ...request,
+          approve: async () => false,
+        });
+        assert.equal(stopped, "stopped");
+        assert.deepEqual(updates, [{ ...session, model: startupModel }]);
+        const ready = await requestMaxHandoff(extension.events, {
+          ...request,
+          approve: async () => true,
+        });
+        assert.equal(ready, "ready");
+        assert.deepEqual(updates, [{ ...session, model: startupModel }, session]);
+      } finally {
+        extension.restore();
+      }
+    },
+  );
+});
+
 describe("best-effort rate-limit observations", () => {
   const scenarios = [
     { kind: "http_429", records: 1 },

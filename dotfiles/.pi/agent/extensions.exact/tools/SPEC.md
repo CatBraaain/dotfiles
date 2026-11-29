@@ -44,7 +44,9 @@ worker は `bun` で起動されるため Bun 固有の API を使える。拡�
 
 Tools は pi の標準tool factory からツール定義（schema・説明文）を取り込み、既存ツールの execute を差し替える。取り込んだ説明文にはサンドボックスの挙動ガイドを追記する: `read` には画像ファイルを画像ブロックとして返す旨を、`bash` には書き込み失敗（read-only file system）時、対象の最終アクションが `ask` または未設定の場合だけ `ask_permission` で許可要求できること、明示 `deny` と credentials は要求不可であること、承認により Guardrails の共通書込許可が更新され、その許可を利用するすべてのツールに適用されることを、理由必須ゲート（`ask_with_reason`）で差し戻されたときは元のコマンドと理由で `ask_permission` に要求することを追記する。`write` / `edit` には、最終アクションが `ask` または未設定のパスは許可確認の対象になり、承認により Guardrails の共通書込許可が選択したスコープに対してセッション内で有効になること、明示 `deny` と credentials は許可ダイアログを出さず拒否すること（承認スコープ内でも拒否は維持する。[Guardrails仕様](../guardrails/SPEC.md) のbind契約に従う）を追記する。
 
-対話 TUI の初回起動では、入力欄を表示してから Guardrails の準備を始める。準備中に入力した文字は、準備の結果が確定する前に入力欄へ反映される。通常メッセージをモデルに送る前に、有効な拡張世代の Guardrails の成功または失敗を確定する。SDK で Tools を使うホストは `bindExtensions()` で拡張セッションを開始する。再読み込みで拡張の開始イベントが発火しない SDK では、再読み込み直後にツールを直接使う場合、先に `bindExtensions()` を呼ぶ。
+[warm会話](../../../../.local/cli.exact/pi-mux/SPEC.md#new) の新しい pi プロセスが対話 TUI を起動するときは、初回入力を待たずに Guardrails の準備を始め、その完了を待たずに入力欄を表示し、キー入力を反映する。`pi-mux new` での作成と、空の warm会話を維持する `pi-mux reload` でのプロセス置き換えが該当する。それ以外の対話 TUI の初回起動では、入力欄を表示してから Guardrails の準備を始め、準備中に入力した文字は準備の結果が確定する前に入力欄へ反映する。
+
+通常メッセージをモデルに送る前に、有効な拡張世代の Guardrails の成功または失敗を確定する。準備に成功した場合は、最初の送信から `ask_permission` の権限案内を含める。SDK で Tools を使うホストは `bindExtensions()` で拡張セッションを開始する。再読み込みで拡張の開始イベントが発火しない SDK では、再読み込み直後にツールを直接使う場合、先に `bindExtensions()` を呼ぶ。
 
 `read` / `write` / `edit` / `grep` / `find` / `ls` / `bash` は、Guardrails 公開APIへ実行を依頼する。通常の SDK 経路の引数検証・tool hooks・実行イベント・履歴は SDK のまま維持する。
 

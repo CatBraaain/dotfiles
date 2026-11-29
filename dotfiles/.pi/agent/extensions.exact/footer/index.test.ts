@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import { afterEach, describe, it, mock, spyOn } from "bun:test";
-import type {
-  ExtensionAPI,
-  ExtensionContext,
-  SessionEntry,
-  Theme,
+import {
+  createEventBus,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type SessionEntry,
+  type Theme,
 } from "@earendil-works/pi-coding-agent";
+import { STARTUP_MODEL_EVENT } from "../agents/startup-model";
 import footerExtension, {
   buildFooterLines,
   formatCwdForFooter,
@@ -31,6 +33,13 @@ const taggingTheme: Pick<Theme, "fg"> = {
   fg: (color, text) => `${ansiCodes[color] ?? "\x1B[39m"}${text}\x1B[0m`,
 };
 
+const CURRENT_MODEL = {
+  provider: "openai-codex",
+  id: "gpt-5.6-luna",
+  reasoning: true,
+  contextWindow: 272000,
+};
+
 function renderData(overrides: Partial<FooterRenderData> = {}): FooterRenderData {
   return {
     cwd: "/workspace/project",
@@ -40,12 +49,7 @@ function renderData(overrides: Partial<FooterRenderData> = {}): FooterRenderData
     sessionId: "12345678-1234-1234-1234-abcdefabcdef",
     contextUsage: { tokens: 113500, contextWindow: 500000, percent: 22.7 },
     sessionCostUsd: 0.731,
-    model: {
-      provider: "openai-codex",
-      id: "gpt-5.6-luna",
-      reasoning: true,
-      contextWindow: 272000,
-    },
+    model: CURRENT_MODEL,
     thinkingLevel: "high",
     availableProviderCount: 2,
     extensionStatuses: new Map(),
@@ -138,7 +142,12 @@ type ExecResult = Awaited<ReturnType<ExtensionAPI["exec"]>>;
 const SESSION_ID = "12345678-1234-1234-1234-abcdefabcdef";
 const EMPTY_ASSIGNMENTS = { worktrees: [], ticket: null };
 
-function createFooterHarness(mode = "tui", sessionFile: string | null = "/sessions/saved.jsonl") {
+function createFooterHarness(
+  mode = "tui",
+  sessionFile: string | null = "/sessions/saved.jsonl",
+  model?: FooterRenderData["model"],
+) {
+  const events = createEventBus();
   const timers = new Map<ReturnType<typeof setInterval>, () => void>();
   const schedulePoll = spyOn(globalThis, "setInterval").mockImplementation(((
     callback: () => void,
@@ -177,22 +186,28 @@ function createFooterHarness(mode = "tui", sessionFile: string | null = "/sessio
     cwd: "/workspace/project",
     sessionManager,
     getContextUsage: () => undefined,
+    model,
+    thinkingLevel: "high",
     ui: {
       setFooter(factory: FooterFactory) {
         footer?.dispose?.();
         footer = factory({ requestRender: () => renderRequests++ } as never, plainTheme as Theme, {
           getGitBranch: () => null,
           getExtensionStatuses: () => new Map(),
-          getAvailableProviderCount: () => 1,
+          getAvailableProviderCount: () => 2,
           onBranchChange: () => () => {},
         });
       },
     },
   };
 
-  footerExtension({
+  const pi: Pick<ExtensionAPI, "events" | "on" | "exec"> = {
+    events,
     on(event, handler) {
       handlers.set(event, handler as never);
+      return () => {
+        handlers.delete(event);
+      };
     },
     exec(command, args, options) {
       const { promise, resolve, reject } = Promise.withResolvers<ExecResult>();
@@ -208,9 +223,11 @@ function createFooterHarness(mode = "tui", sessionFile: string | null = "/sessio
         });
       }
     },
-  } as ExtensionAPI);
+  };
+  footerExtension(pi as ExtensionAPI);
 
   return {
+    events,
     queries,
     getEntries,
     sessionManager,
@@ -421,6 +438,99 @@ describe("extension lifecycle", () => {
       await setImmediate();
       assert.match(harness.render()?.[0] ?? "", /  worktree: retained  /);
     }
+    assert.equal(harness.renderRequests(), 1);
+  });
+});
+
+describe("startup model", () => {
+  const startupModel = { provider: "prepared", id: "prepared-model" };
+  const startupUpdate = { sessionId: SESSION_ID, model: startupModel };
+
+  afterEach(() => mock.restore());
+
+  it("updates the existing right-aligned model field without adding a label or changing context", () => {
+    const harness = createFooterHarness("tui", null, CURRENT_MODEL);
+    harness.emit("session_start");
+    harness.events.emit(STARTUP_MODEL_EVENT, startupUpdate);
+
+    const lines = harness.render()!;
+    assert.equal(lines.length, 2);
+    assert.match(
+      lines[1]!,
+      /^Context \? \/ 272k · Session \$0\.000 {2,}\(prepared\) prepared-model$/,
+    );
+    assert.equal(visibleWidth(lines[1]!), 120);
+    assert.equal(harness.renderRequests(), 1);
+  });
+
+  it.each([
+    { provider: CURRENT_MODEL.provider, id: CURRENT_MODEL.id, expected: /gpt-5\.6-luna • high$/ },
+    { provider: "other", id: CURRENT_MODEL.id, expected: /\(other\) gpt-5\.6-luna$/ },
+    { provider: CURRENT_MODEL.provider, id: "other", expected: /\(openai-codex\) other$/ },
+  ])("only shows thinking for the current model ($provider/$id)", ({ provider, id, expected }) => {
+    const harness = createFooterHarness("tui", null, CURRENT_MODEL);
+    harness.emit("session_start");
+    harness.events.emit(STARTUP_MODEL_EVENT, { sessionId: SESSION_ID, model: { provider, id } });
+
+    assert.match(harness.render()!.at(-1)!, expected);
+  });
+
+  it.each([SESSION_ID, "other"])(
+    "replays an early model only for the same session (%s)",
+    (sessionId) => {
+      const harness = createFooterHarness("tui", null, CURRENT_MODEL);
+      harness.events.emit(STARTUP_MODEL_EVENT, { ...startupUpdate, sessionId });
+      harness.emit("session_start");
+
+      const model =
+        sessionId === SESSION_ID ? /\(prepared\) prepared-model$/ : /gpt-5\.6-luna • high$/;
+      assert.match(harness.render()!.at(-1)!, model);
+    },
+  );
+
+  it("ignores updates and clears for other sessions and clears the matching model", () => {
+    const harness = createFooterHarness("tui", null, CURRENT_MODEL);
+    harness.emit("session_start");
+    harness.events.emit(STARTUP_MODEL_EVENT, startupUpdate);
+    harness.events.emit(STARTUP_MODEL_EVENT, { sessionId: "other", model: CURRENT_MODEL });
+    harness.events.emit(STARTUP_MODEL_EVENT, { sessionId: "other" });
+    assert.match(harness.render()!.at(-1)!, /\(prepared\) prepared-model$/);
+    assert.equal(harness.renderRequests(), 1);
+
+    harness.events.emit(STARTUP_MODEL_EVENT, { sessionId: SESSION_ID });
+    assert.match(harness.render()!.at(-1)!, /\(openai-codex\) gpt-5\.6-luna • high$/);
+    assert.equal(harness.renderRequests(), 2);
+  });
+
+  it("ignores invalid model data instead of rendering it or clearing the current display", () => {
+    const harness = createFooterHarness("tui", null);
+    harness.emit("session_start");
+    harness.events.emit(STARTUP_MODEL_EVENT, startupUpdate);
+    for (const model of [
+      null,
+      { ...startupModel, id: 123 },
+      { ...startupModel, id: "a\n\u001b[2J" },
+    ]) {
+      harness.events.emit(STARTUP_MODEL_EVENT, { sessionId: SESSION_ID, model });
+    }
+
+    assert.match(harness.render()!.at(-1)!, /\(prepared\) prepared-model$/);
+    assert.equal(harness.renderRequests(), 1);
+  });
+
+  it.each([
+    { reason: "new", sessionId: "next-session" },
+    { reason: "reload", sessionId: SESSION_ID },
+  ])("does not retain the old model on $reason after shutdown", ({ reason, sessionId }) => {
+    const harness = createFooterHarness("tui", null);
+    harness.emit("session_start");
+    harness.events.emit(STARTUP_MODEL_EVENT, startupUpdate);
+    harness.emit("session_shutdown");
+    harness.events.emit(STARTUP_MODEL_EVENT, startupUpdate);
+    harness.setSessionId(sessionId);
+    harness.emit("session_start", { reason });
+
+    assert.match(harness.render()!.at(-1)!, /no-model$/);
     assert.equal(harness.renderRequests(), 1);
   });
 });

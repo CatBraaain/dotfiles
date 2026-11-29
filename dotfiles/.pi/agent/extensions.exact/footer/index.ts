@@ -10,6 +10,7 @@ import { basename, relative, resolve, sep, isAbsolute } from "node:path";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
+import { STARTUP_MODEL_EVENT, type StartupModelUpdate } from "../agents/startup-model";
 
 const MIN_LINE_PADDING = 2;
 const ASSIGNMENT_POLL_INTERVAL_MS = 5000;
@@ -23,7 +24,17 @@ const AssignmentSchema = Type.Object({
   ]),
 });
 
+const ModelIdentityText = Type.Refine(
+  Type.String({ minLength: 1 }),
+  (value) => !/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(value),
+);
+const StartupModelUpdateSchema = Type.Object({
+  sessionId: Type.String({ minLength: 1 }),
+  model: Type.Optional(Type.Object({ provider: ModelIdentityText, id: ModelIdentityText })),
+});
+
 type Assignments = Static<typeof AssignmentSchema>;
+type ModelIdentity = NonNullable<StartupModelUpdate["model"]>;
 
 export interface FooterModel {
   provider: string;
@@ -41,6 +52,7 @@ export interface FooterRenderData {
   contextUsage: ContextUsage | undefined;
   sessionCostUsd: number;
   model: FooterModel | undefined;
+  startupModel?: ModelIdentity;
   thinkingLevel: string | undefined;
   availableProviderCount: number;
   extensionStatuses: ReadonlyMap<string, string>;
@@ -123,7 +135,7 @@ function contextDisplay(
 }
 
 function modelDisplay(
-  model: FooterModel | undefined,
+  model: ModelIdentity | undefined,
   thinkingLevel: string | undefined,
   availableProviderCount: number,
   leftWidth: number,
@@ -131,9 +143,8 @@ function modelDisplay(
 ): string {
   if (!model) return "no-model";
 
-  const level = thinkingLevel || "off";
-  const modelName = model.reasoning
-    ? `${model.id} • ${level === "off" ? "thinking off" : level}`
+  const modelName = thinkingLevel
+    ? `${model.id} • ${thinkingLevel === "off" ? "thinking off" : thinkingLevel}`
     : model.id;
   const providerName = `(${model.provider}) ${modelName}`;
   const providerFits = leftWidth + MIN_LINE_PADDING + visibleWidth(providerName) <= width;
@@ -144,15 +155,13 @@ function buildModelLine(width: number, data: FooterRenderData, theme: FooterThem
   const context = contextDisplay(data.contextUsage, data.model);
   const contextAndCost = `${context} · Session $${data.sessionCostUsd.toFixed(3)}`;
   const left = theme.fg("dim", visibleWidth(contextAndCost) <= width ? contextAndCost : context);
+  const model = data.startupModel ?? data.model;
+  const isCurrentModel = model?.provider === data.model?.provider && model?.id === data.model?.id;
+  const thinkingLevel =
+    isCurrentModel && data.model?.reasoning ? data.thinkingLevel || "off" : undefined;
   const right = theme.fg(
     "dim",
-    modelDisplay(
-      data.model,
-      data.thinkingLevel,
-      data.availableProviderCount,
-      visibleWidth(left),
-      width,
-    ),
+    modelDisplay(model, thinkingLevel, data.availableProviderCount, visibleWidth(left), width),
   );
   return rightAlignedLine(left, right, width);
 }
@@ -290,23 +299,40 @@ function getFooterRenderData(
 }
 
 export default function footerExtension(pi: ExtensionAPI): void {
-  let stopPolling: (() => void) | undefined;
+  let beforeFirstStart: { update?: StartupModelUpdate } | undefined = {};
+  let footer: ReturnType<typeof installFooter> | undefined;
+
+  pi.events.on(STARTUP_MODEL_EVENT, (update) => {
+    if (!Value.Check(StartupModelUpdateSchema, update)) return;
+    if (beforeFirstStart) beforeFirstStart.update = update;
+    else footer?.updateStartupModel(update);
+  });
 
   pi.on("session_start", (_event, ctx) => {
-    stopPolling?.();
-    stopPolling = ctx.mode === "tui" ? installFooter(pi, ctx) : undefined;
+    footer?.stop();
+    const pending = beforeFirstStart?.update;
+    beforeFirstStart = undefined;
+    const model =
+      pending?.sessionId === ctx.sessionManager.getSessionId() ? pending?.model : undefined;
+    footer = ctx.mode === "tui" ? installFooter(pi, ctx, model) : undefined;
   });
 
   pi.on("session_shutdown", () => {
-    stopPolling?.();
-    stopPolling = undefined;
+    footer?.stop();
+    footer = undefined;
+    beforeFirstStart = undefined;
   });
 }
 
-function installFooter(pi: ExtensionAPI, ctx: ExtensionContext): () => void {
+function installFooter(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  initialStartupModel: ModelIdentity | undefined,
+) {
   const sessionId = ctx.sessionManager.getSessionId();
   const controller = new AbortController();
   let assignments: Assignments | undefined;
+  let startupModel = initialStartupModel;
   let requestRender: (() => void) | undefined;
   let queryInFlight = false;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -337,7 +363,10 @@ function installFooter(pi: ExtensionAPI, ctx: ExtensionContext): () => void {
           };
         }
         const footer = getFooterRenderData(ctx, footerData, cachedCost.usd);
-        if (footer.sessionId === sessionId) footer.assignments = assignments;
+        if (footer.sessionId === sessionId) {
+          footer.assignments = assignments;
+          footer.startupModel = startupModel;
+        }
         return buildFooterLines(width, footer, theme);
       },
     };
@@ -347,13 +376,23 @@ function installFooter(pi: ExtensionAPI, ctx: ExtensionContext): () => void {
     void refresh();
     pollTimer = setInterval(() => void refresh(), ASSIGNMENT_POLL_INTERVAL_MS);
   }
-  return stop;
+  return { stop, updateStartupModel };
 
   function stop(): void {
     if (pollTimer !== undefined) clearInterval(pollTimer);
     pollTimer = undefined;
     controller.abort();
+    startupModel = undefined;
     requestRender = undefined;
+  }
+
+  function updateStartupModel(update: StartupModelUpdate): void {
+    if (controller.signal.aborted || update.sessionId !== sessionId) return;
+    if (ctx.sessionManager.getSessionId() !== sessionId) return;
+    const next = update.model;
+    if (startupModel?.provider === next?.provider && startupModel?.id === next?.id) return;
+    startupModel = next;
+    requestRender?.();
   }
 
   async function refresh(): Promise<void> {
