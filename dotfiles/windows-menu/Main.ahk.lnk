@@ -1,3 +1,2 @@
-target: powershell
-arguments: '-NoProfile -WindowStyle Hidden -Command "gsudo ''\\wsl.localhost\Ubuntu\home\username\projects\ahkfiles\Main\Main.ahk''"'
-windowStyle: minimized
+target: '%ProgramFiles%\gsudo\Current\gsudo.exe'
+arguments: '-d "%USERPROFILE%\.local\bin\AutoHotkey.exe" "\\wsl.localhost\Ubuntu\home\username\projects\ahkfiles\Main\Main.ahk"'

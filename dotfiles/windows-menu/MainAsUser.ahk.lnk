@@ -1,0 +1,2 @@
+target: '%USERPROFILE%\.local\bin\AutoHotkey.exe'
+arguments: '"\\wsl.localhost\Ubuntu\home\username\projects\ahkfiles\Main\Main.ahk"'
