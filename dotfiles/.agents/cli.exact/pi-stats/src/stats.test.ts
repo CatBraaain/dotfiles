@@ -121,6 +121,58 @@ describe("collectSessionPairs", () => {
     assert.equal(compactionSkips, 1);
   });
 
+  it("counts only changes in project context on the active branch", () => {
+    function response(id: string, parentId: string, offsetMinutes: number) {
+      return assistantEntry(id, parentId, {
+        provider: "zai",
+        model: "glm",
+        offsetMinutes,
+        input: 10,
+        cacheRead: 10,
+      });
+    }
+    function system(id: string, parentId: string | null, sections: Record<string, string | null>) {
+      return messageEntry(id, parentId, { role: "system", sections }, isoMinutes(0));
+    }
+
+    const entries = [
+      system("initial", null, { project_context: "old" }),
+      response("a", "initial", 1),
+      system("omitted", "a", { skills: "updated" }),
+      response("b", "omitted", 2),
+      system("unchanged", "b", { project_context: "old" }),
+      system("inactive-branch", "b", { project_context: "ignored" }),
+      response("c", "unchanged", 3),
+      system("changed", "c", { project_context: "new" }),
+      compactionEntry("compact", "changed"),
+      assistantEntry("filtered", "compact", {
+        provider: "other",
+        model: "glm",
+        offsetMinutes: 4,
+        input: 10,
+        cacheRead: 10,
+      }),
+      response("d", "filtered", 5),
+      response("e", "d", 6),
+      system("removed", "e", { project_context: null }),
+      response("f", "removed", 7),
+      system("still-unset", "f", { project_context: null }),
+      response("g", "still-unset", 8),
+    ];
+
+    const { pairs, compactionSkips, projectContextSkips } = collectSessionPairs(
+      entries,
+      "s",
+      "zai",
+    );
+    assert.deepEqual(
+      pairs.map((pair) => pair.timestampIso),
+      [2, 3, 6, 8].map(isoMinutes),
+    );
+    assert.equal(compactionSkips, 1);
+    assert.equal(projectContextSkips, 2);
+  });
+
   it("follows parentId and pairs only the active branch", () => {
     const entries = [
       assistantEntry("a", null, {

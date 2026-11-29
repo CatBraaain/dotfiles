@@ -10,8 +10,14 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 import { loadEntries } from "./scan";
-import { buildPromptTimeline, type AssistantCandidate, type PromptTimeline } from "./stats";
+import {
+  buildPromptTimeline,
+  PROJECT_CONTEXT_CHANGE,
+  type AssistantCandidate,
+  type PromptTimeline,
+} from "./stats";
 
+const TIMELINE_VERSION = 1;
 const MAX_DATE_EPOCH_MS = 8_640_000_000_000_000;
 const PRIVATE_DB_MODE = 0o600;
 const NON_OWNER_PERMISSION_BITS = 0o077;
@@ -86,7 +92,14 @@ export class PromptCache {
            time_zone = excluded.time_zone,
            timeline = excluded.timeline`,
       )
-      .run(path, mtimeMs, ctimeMs, size, this.timeZone, JSON.stringify({ entries: timeline }));
+      .run(
+        path,
+        mtimeMs,
+        ctimeMs,
+        size,
+        this.timeZone,
+        JSON.stringify({ version: TIMELINE_VERSION, entries: timeline }),
+      );
     return timeline;
   }
 }
@@ -119,10 +132,21 @@ function preparePrivateDatabase(path: string): void {
 function parseCachedTimeline(payload: string): PromptTimeline | null {
   try {
     const parsed: unknown = JSON.parse(payload);
-    if (typeof parsed !== "object" || parsed === null || !("entries" in parsed)) return null;
-    const { entries } = parsed;
-    if (!Array.isArray(entries)) return null;
-    return entries.every((entry) => entry === null || isAssistantCandidate(entry)) ? entries : null;
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      !("version" in parsed) ||
+      parsed.version !== TIMELINE_VERSION ||
+      !("entries" in parsed) ||
+      !Array.isArray(parsed.entries)
+    ) {
+      return null;
+    }
+    return parsed.entries.every(
+      (entry) => entry === null || entry === PROJECT_CONTEXT_CHANGE || isAssistantCandidate(entry),
+    )
+      ? parsed.entries
+      : null;
   } catch {
     return null;
   }

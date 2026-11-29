@@ -67,7 +67,10 @@ it("runs prompt-cache with its existing options and writes per-pair CSV", () => 
 
     assert.equal(result.exitCode, 0, result.stderr.toString());
     assert.match(result.stdout.toString(), /^sessions analyzed: 1,/);
-    assert.match(result.stdout.toString(), /pair samples: 2 .*\(skipped by compaction: 1\)/);
+    assert.match(
+      result.stdout.toString(),
+      /pair samples: 2 .*\(skipped by compaction: 1, skipped by project context change: 0\)/,
+    );
     assert.match(result.stdout.toString(), /0m-1m +1m-2m +>2m/);
     assert.equal(
       readFileSync(csvPath, "utf8"),
@@ -78,6 +81,53 @@ it("runs prompt-cache with its existing options and writes per-pair CSV", () => 
   });
 });
 
+it("excludes project context changes from the CLI report and CSV, but not stats usage", () => {
+  withStatsHome(({ home, sessionsRoot, runCli, runStats }) => {
+    const project = join(sessionsRoot, "project");
+    const csv = join(home, "pairs.csv");
+    mkdirSync(project);
+    writeSession(join(project, "session.jsonl"), "model", { afterCompaction: true });
+
+    const result = runCli("prompt-cache", "-m", "PROVIDER/MODEL", "--csv", csv);
+    assert.equal(result.exitCode, 0, result.stderr.toString());
+    assert.match(
+      result.stdout.toString(),
+      /pair samples: 1 .*\(skipped by compaction: 1, skipped by project context change: 1\)/,
+    );
+    assert.equal(
+      readFileSync(csv, "utf8"),
+      "provider,model,session,timestamp,gap_minutes,input,cache_read,total_tokens,hit_rate\n" +
+        "provider,model,project,2026-01-01T00:05:00.000Z,1,5,15,21,0.75\n",
+    );
+
+    const stats = runStats();
+    assert.equal(stats.exitCode, 0, stats.stderr.toString());
+    assert.match(stats.stdout.toString(), /^events: 5,/);
+    assert.match(stats.stdout.toString(), /^provider\/model +1 +4 +20 +0 +60 +0 +75%/m);
+  });
+});
+
+it("reports project context exclusions when no pairs remain", () => {
+  withStatsHome(({ home, sessionsRoot, runCli }) => {
+    const project = join(sessionsRoot, "project");
+    const csv = join(home, "pairs.csv");
+    mkdirSync(project);
+    writeSession(join(project, "session.jsonl"), "model", {
+      afterCompaction: true,
+      afterMissingUsage: true,
+    });
+
+    const result = runCli("prompt-cache", "--csv", csv);
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.stdout.toString(), "");
+    assert.match(
+      result.stderr.toString(),
+      /^pi-stats: no consecutive same-model response pairs.*skipped by project context change: 2/,
+    );
+    assert.throws(() => readFileSync(csv), { code: "ENOENT" });
+  });
+});
+
 it("persists only selected timelines and reuses them with a different model filter", () => {
   withStatsHome(({ home, sessionsRoot, runCli }) => {
     const project = join(sessionsRoot, "--project--");
@@ -85,7 +135,7 @@ it("persists only selected timelines and reuses them with a different model filt
     const older = join(project, "older.jsonl");
     const newer = join(project, "newer.jsonl");
     writeSession(older);
-    writeSession(newer);
+    writeSession(newer, "model", { afterCompaction: true });
     setFileTime(older, "2026-01-01T00:00:00Z");
     setFileTime(newer, "2026-01-02T00:00:00Z");
 
@@ -104,7 +154,7 @@ it("persists only selected timelines and reuses them with a different model filt
         rows.map(({ path }) => path),
         [newer],
       );
-      assert.doesNotMatch(rows[0]!.timeline, /private (message|compaction)/);
+      assert.doesNotMatch(rows[0]!.timeline, /private (message|compaction|project context)/);
       cache.exec(`
         CREATE TRIGGER reject_cache_rewrite BEFORE INSERT ON prompt_timelines
         BEGIN
@@ -118,7 +168,39 @@ it("persists only selected timelines and reuses them with a different model filt
     if (process.platform === "linux") chmodSync(cachePath, 0o644);
     const reused = runCli("prompt-cache", "-n", "1", "-m", "PROVIDER/MODEL");
     assert.equal(reused.exitCode, 0, reused.stderr.toString());
-    assert.match(reused.stdout.toString(), /skipped by compaction: 1/);
+    assert.match(
+      reused.stdout.toString(),
+      /skipped by compaction: 1, skipped by project context change: 1/,
+    );
+  });
+});
+
+it("reparses a valid legacy prompt timeline even when the source metadata is unchanged", () => {
+  withStatsHome(({ home, sessionsRoot, runCli }) => {
+    const project = join(sessionsRoot, "project");
+    mkdirSync(project);
+    writeSession(join(project, "session.jsonl"), "model", { afterCompaction: true });
+    const first = runCli("prompt-cache");
+    assert.equal(first.exitCode, 0, first.stderr.toString());
+
+    const cache = new Database(join(home, "cache", "pi-stats", "prompt-cache.db"));
+    try {
+      const readTimeline = cache.query<{ timeline: string }, []>(
+        "SELECT timeline FROM prompt_timelines",
+      );
+      const indexedPayload = readTimeline.get()!.timeline;
+      const { entries }: { entries: unknown[] } = JSON.parse(indexedPayload);
+      const legacyPayload = JSON.stringify({
+        entries: entries.filter((entry) => entry === null || typeof entry === "object"),
+      });
+      cache.query("UPDATE prompt_timelines SET timeline = ?").run(legacyPayload);
+      const restored = runCli("prompt-cache");
+      assert.equal(restored.exitCode, 0, restored.stderr.toString());
+      assert.deepEqual(restored.stdout, first.stdout);
+      assert.equal(readTimeline.get()?.timeline, indexedPayload);
+    } finally {
+      cache.close();
+    }
   });
 });
 
@@ -267,17 +349,18 @@ it("reparses original logs instead of using invalid prompt-cache payloads", () =
     const expectedCsv = readFileSync(csv, "utf8");
     const cache = new Database(join(home, "cache", "pi-stats", "prompt-cache.db"));
     try {
-      for (const payload of ["", "null", "[]", '{"entries":[{"provider":"provider"}]}']) {
+      const readTimeline = cache.query<{ timeline: string }, []>(
+        "SELECT timeline FROM prompt_timelines",
+      );
+      const { version }: { version: number } = JSON.parse(readTimeline.get()!.timeline);
+      const invalidEntry = JSON.stringify({ version, entries: [{ provider: "provider" }] });
+      for (const payload of ["", "null", "[]", invalidEntry]) {
         cache.query("UPDATE prompt_timelines SET timeline = ?").run(payload);
         const restored = runCli("prompt-cache", "--csv", csv);
         assert.equal(restored.exitCode, 0, `payload=${payload}: ${restored.stderr}`);
         assert.deepEqual(restored.stdout, indexed.stdout);
         assert.equal(readFileSync(csv, "utf8"), expectedCsv);
-        assert.notEqual(
-          cache.query<{ timeline: string }, []>("SELECT timeline FROM prompt_timelines").get()
-            ?.timeline,
-          payload,
-        );
+        assert.notEqual(readTimeline.get()?.timeline, payload);
       }
     } finally {
       cache.close();
@@ -417,7 +500,11 @@ it("removes and reports stale cache rows when the last session file is deleted",
   });
 });
 
-function writeSession(path: string, model = "model"): void {
+function writeSession(
+  path: string,
+  model = "model",
+  contextChanges: { afterCompaction?: boolean; afterMissingUsage?: boolean } = {},
+): void {
   const usage = { input: 5, cacheRead: 15, totalTokens: 21 };
   function assistant(
     id: string,
@@ -451,11 +538,38 @@ function writeSession(path: string, model = "model"): void {
       summary: "private compaction summary",
     },
     assistant("post-compaction", "compaction", 2, model, usage),
-    assistant("pair", "post-compaction", 3, model, usage),
+    ...(contextChanges.afterCompaction
+      ? [projectContextEntry("context-set", "post-compaction", "private project context")]
+      : []),
+    assistant(
+      "pair",
+      contextChanges.afterCompaction ? "context-set" : "post-compaction",
+      3,
+      model,
+      usage,
+    ),
     assistant("without-usage", "pair", 4, model),
-    assistant("after-missing-usage", "without-usage", 5, model, usage),
+    ...(contextChanges.afterMissingUsage
+      ? [projectContextEntry("context-cleared", "without-usage", null)]
+      : []),
+    assistant(
+      "after-missing-usage",
+      contextChanges.afterMissingUsage ? "context-cleared" : "without-usage",
+      5,
+      model,
+      usage,
+    ),
   ];
   writeFileSync(path, entries.map((entry) => JSON.stringify(entry)).join("\n"));
+}
+
+function projectContextEntry(id: string, parentId: string, projectContext: string | null) {
+  return {
+    type: "message",
+    id,
+    parentId,
+    message: { role: "system", content: "", sections: { project_context: projectContext } },
+  };
 }
 
 function setFileTime(path: string, iso: string): void {

@@ -32,6 +32,7 @@ export interface Pair {
 export interface SessionPairResult {
   pairs: Pair[];
   compactionSkips: number;
+  projectContextSkips: number;
 }
 
 export interface BucketTable {
@@ -55,14 +56,22 @@ export function collectSessionPairs(
   return collectTimelinePairs(buildPromptTimeline(entries), sessionName, modelPattern);
 }
 
-export type PromptTimeline = readonly (AssistantCandidate | null)[];
+export const PROJECT_CONTEXT_CHANGE = "project_context_change";
+type PromptTimelineEntry = AssistantCandidate | null | typeof PROJECT_CONTEXT_CHANGE;
+export type PromptTimeline = readonly PromptTimelineEntry[];
 
 export function buildPromptTimeline(entries: readonly SessionEntry[]): PromptTimeline {
-  const timeline: (AssistantCandidate | null)[] = [];
+  const timeline: PromptTimelineEntry[] = [];
+  let projectContext: string | null = null;
   for (const entry of activeChain(entries)) {
     if (entry.type === "compaction") {
       timeline.push(null);
       continue;
+    }
+    const updatedContext = projectContextUpdate(entry);
+    if (updatedContext !== undefined && updatedContext !== projectContext) {
+      timeline.push(PROJECT_CONTEXT_CHANGE);
+      projectContext = updatedContext;
     }
     const candidate = parseAssistantEntry(entry);
     if (candidate !== null) timeline.push(candidate);
@@ -77,11 +86,17 @@ export function collectTimelinePairs(
 ): SessionPairResult {
   const pairs: Pair[] = [];
   let compactionSkips = 0;
+  let projectContextSkips = 0;
   let previous: AssistantCandidate | null = null;
   let hasCompactionSincePrevious = false;
+  let hasProjectContextChangeSincePrevious = false;
   for (const candidate of timeline) {
     if (candidate === null) {
       hasCompactionSincePrevious = true;
+      continue;
+    }
+    if (candidate === PROJECT_CONTEXT_CHANGE) {
+      hasProjectContextChangeSincePrevious = true;
       continue;
     }
     if (!matchesModelFilter(candidate, modelPattern)) continue;
@@ -92,17 +107,28 @@ export function collectTimelinePairs(
         const gapMinutes = (candidate.epochMs - previous.epochMs) / MS_PER_MINUTE;
         const denominator = candidate.inputTokens + candidate.cacheReadTokens;
         const isUsableSample = gapMinutes >= 0 && denominator > 0;
-        if (isUsableSample && hasCompactionSincePrevious) {
-          compactionSkips += 1;
-        } else if (isUsableSample) {
-          pairs.push(buildPair(candidate, previous, sessionName));
+        if (isUsableSample) {
+          if (hasCompactionSincePrevious) compactionSkips += 1;
+          if (hasProjectContextChangeSincePrevious) projectContextSkips += 1;
+          if (!hasCompactionSincePrevious && !hasProjectContextChangeSincePrevious) {
+            pairs.push(buildPair(candidate, previous, sessionName));
+          }
         }
       }
     }
     previous = candidate;
     hasCompactionSincePrevious = false;
+    hasProjectContextChangeSincePrevious = false;
   }
-  return { pairs, compactionSkips };
+  return { pairs, compactionSkips, projectContextSkips };
+}
+
+function projectContextUpdate(entry: SessionEntry): string | null | undefined {
+  const { message } = entry;
+  if (entry.type !== "message" || !isRecord(message) || message.role !== "system") return;
+  if (!isRecord(message.sections)) return;
+  const context = message.sections.project_context;
+  return typeof context === "string" || context === null ? context : undefined;
 }
 
 export function activeChain(entries: readonly SessionEntry[]): SessionEntry[] {

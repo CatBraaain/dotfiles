@@ -9,6 +9,7 @@ import {
   parseBinEdgesMin,
   renderTable,
   type Pair,
+  type SessionPairResult,
 } from "./stats";
 import { SESSIONS_ROOT, indexSessionFile, listSessionFiles } from "./scan";
 import { StatsDb, defaultDbPath, type IndexedSession, type SessionRecord } from "./db";
@@ -328,11 +329,17 @@ function runGapAnalysis(
   }
   const selected = selectPromptFiles(options);
   if (selected.length === 0) throw new Error("no session files matched the given filters");
-  const { files, pairs, compactionSkips } = collectCachedPairs(selected, options.model);
-  if (pairs.length === 0)
-    throw new Error("no consecutive same-model response pairs found in the matched sessions");
+  const analysis = collectCachedPairs(selected, options.model);
+  const { pairs, projectContextSkips } = analysis;
+  if (pairs.length === 0) {
+    const exclusions =
+      projectContextSkips > 0 ? ` (skipped by project context change: ${projectContextSkips})` : "";
+    throw new Error(
+      `no consecutive same-model response pairs found in the matched sessions${exclusions}`,
+    );
+  }
   if (options.csv !== undefined) writeFileSync(options.csv, pairsToCsv(pairs));
-  stdout(renderReport(files, pairs, compactionSkips, options));
+  stdout(renderReport(analysis, options));
   return 0;
 }
 
@@ -411,13 +418,18 @@ function readPromptFileMeta(path: string, project: string): PromptFile | null {
   }
 }
 
+interface GapAnalysis extends SessionPairResult {
+  files: PromptFile[];
+}
+
 function collectCachedPairs(
   selected: readonly PromptFile[],
   modelPattern: string | undefined,
-): { files: PromptFile[]; pairs: Pair[]; compactionSkips: number } {
+): GapAnalysis {
   const files: PromptFile[] = [];
   const pairs: Pair[] = [];
   let compactionSkips = 0;
+  let projectContextSkips = 0;
   const cache = new PromptCache(join(dirname(defaultDbPath()), "prompt-cache.db"));
   try {
     for (const file of selected) {
@@ -427,24 +439,23 @@ function collectCachedPairs(
       const result = collectTimelinePairs(timeline, file.project, modelPattern);
       for (const pair of result.pairs) pairs.push(pair);
       compactionSkips += result.compactionSkips;
+      projectContextSkips += result.projectContextSkips;
     }
   } finally {
     cache.close();
   }
-  return { files, pairs, compactionSkips };
+  return { files, pairs, compactionSkips, projectContextSkips };
 }
 
 function renderReport(
-  files: readonly PromptFile[],
-  pairs: readonly Pair[],
-  compactionSkips: number,
+  { files, pairs, compactionSkips, projectContextSkips }: GapAnalysis,
   options: GapOptions,
 ): string {
   const oldestDate = new Date(files.at(-1)!.mtimeMs).toISOString().slice(0, 10);
   const newestDate = new Date(files[0]!.mtimeMs).toISOString().slice(0, 10);
   const lines = [
     `sessions analyzed: ${files.length}, period (file mtime): ${oldestDate} .. ${newestDate}`,
-    `pair samples: ${pairs.length} consecutive same provider+model responses (skipped by compaction: ${compactionSkips})`,
+    `pair samples: ${pairs.length} consecutive same provider+model responses (skipped by compaction: ${compactionSkips}, skipped by project context change: ${projectContextSkips})`,
     "hit rate = cacheRead / (input + cacheRead), averaged per gap-to-previous-response bucket",
     "",
     "per provider (all models merged):",
