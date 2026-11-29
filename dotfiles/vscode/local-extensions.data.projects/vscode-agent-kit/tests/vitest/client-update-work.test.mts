@@ -255,7 +255,7 @@ describe("single-row display work", () => {
             .querySelectorAll<HTMLButtonElement>("[data-mode-toggle]")
             .forEach((button) => button.click()),
         );
-        await expect.poll(() => page.locator(".session-row").count()).toBe(1500);
+        await page.waitForFunction(() => document.querySelectorAll(".session-row").length === 1500);
       }
       const group = initial.groups[0];
       const targetIndex =
