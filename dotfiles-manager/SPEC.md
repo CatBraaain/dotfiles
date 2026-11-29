@@ -169,9 +169,11 @@ dist を削除し、`dotfiles/` をコピーして作り直す。名前が `.ign
 
 | キー | 値 |
 | --- | --- |
-| `target` | 必須。文字列で、ドライブ文字から始まる絶対パス、UNC パス、またはプリセット `powershell` を指定する。プリセットは `PATH` 上の `pwsh.exe` を優先し、見つからない場合は `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` を使う。 |
+| `target` | 必須。文字列で、下記の規則に従うパス指定、またはプリセット `powershell` を指定する。プリセットは `PATH` 上の `pwsh.exe` を優先し、見つからない場合は `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` を使う。 |
 | `arguments` | 任意。起動引数を表す文字列。空白と引用符を含め、YAML から読み取った値をそのままショートカットに保存する。既定値は空文字列。 |
 | `windowStyle` | 任意。`normal`（既定）または `minimized`。それぞれショートカットの `SW_SHOWNORMAL` または `SW_SHOWMINNOACTIVE` に対応する。 |
+
+Windows 向けの build は、パス指定の `target` に含まれる `%NAME%` を build プロセスの環境変数で展開する。`%NAME%` は先頭にも途中にも書ける。変数名の大文字小文字は区別しない。未定義の変数を含む場合、または展開後のパスがドライブ文字から始まる絶対パスと UNC パスのいずれでもない場合は宣言エラーとする。ショートカットには展開後の絶対パスを保存する。リンク先の実行ファイルの存在は要求しない。
 
 ```yaml
 target: powershell

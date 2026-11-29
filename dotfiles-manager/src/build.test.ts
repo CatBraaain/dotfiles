@@ -1,5 +1,6 @@
 import { describe, it, beforeEach, afterEach } from "bun:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -3039,6 +3040,116 @@ process.stdout.write("child finished\\r\\n");`,
 });
 
 describe("lnk declarations", () => {
+  it.skipIf(process.platform !== "win32")(
+    "expands Windows environment variables only in the target",
+    async () => {
+      const rootKey = "DOTFILES_LNK_TEST_ROOT";
+      const nameKey = "DOTFILES_LNK_TEST_EXE";
+      const oldRoot = process.env[rootKey];
+      const oldName = process.env[nameKey];
+      const targetRoot = join(root, "Test Programs");
+      const exeName = "Not Installed.exe";
+      const linkPath = "Tool.lnk";
+      const literalArguments = "%DOTFILES_LNK_TEST_EXE%";
+      process.env[rootKey] = targetRoot;
+      process.env[nameKey] = exeName;
+      try {
+        const target = join(targetRoot, exeName);
+        const declaration = JSON.stringify({
+          target: String.raw`%dotfiles_lnk_test_root%\%DOTFILES_LNK_TEST_EXE%`,
+          arguments: literalArguments,
+        });
+        await put(distRoot, linkPath, declaration);
+        const generated = await convertLnkDeclarations(distRoot, "windows");
+        assert.deepEqual([...generated], [linkPath]);
+        assert.equal(existsSync(target), false);
+
+        const systemRoot = process.env.SystemRoot;
+        assert.ok(systemRoot);
+        const result = spawnSync(
+          join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            [
+              "$ErrorActionPreference = 'Stop'",
+              "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+              "$shell = New-Object -ComObject WScript.Shell",
+              "$link = $shell.CreateShortcut($env:DOTFILES_TEST_LINK)",
+              "@{ target = $link.TargetPath; arguments = $link.Arguments } | ConvertTo-Json -Compress",
+            ].join("; "),
+          ],
+          {
+            env: {
+              ...process.env,
+              [rootKey]: join(root, "Other Programs"),
+              [nameKey]: "Other.exe",
+              DOTFILES_TEST_LINK: join(distRoot, linkPath),
+            },
+            windowsHide: true,
+            encoding: "utf8",
+          },
+        );
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout), { target, arguments: literalArguments });
+      } finally {
+        if (oldRoot === undefined) delete process.env[rootKey];
+        else process.env[rootKey] = oldRoot;
+        if (oldName === undefined) delete process.env[nameKey];
+        else process.env[nameKey] = oldName;
+      }
+    },
+  );
+
+  const invalidTargets = [
+    ["an undefined variable", undefined, /undefined environment variable/],
+    [
+      "a variable only set by PowerShell",
+      undefined,
+      /undefined environment variable/,
+      "PSModulePath",
+    ],
+    ["a relative path", "tools\\Editor.exe", /target must resolve to a Windows absolute path/],
+    ["the literal preset", "powershell", /target must resolve to a Windows absolute path/],
+    [
+      "a name with a different Windows case mapping",
+      "C:\\Editor.exe",
+      /undefined environment variable/,
+      "DOTFILES_LNK_TEST_TARGET_SS",
+      "DOTFILES_LNK_TEST_TARGET_ß",
+    ],
+  ] as const;
+
+  for (const [
+    name,
+    value,
+    reason,
+    envKey = "DOTFILES_LNK_TEST_TARGET",
+    reference = envKey,
+  ] of invalidTargets) {
+    it.skipIf(process.platform !== "win32")(
+      `rejects target environment expansion to ${name}`,
+      async () => {
+        const previous = process.env[envKey];
+        if (value === undefined) delete process.env[envKey];
+        else process.env[envKey] = value;
+        try {
+          await put(distRoot, "Tool.lnk", JSON.stringify({ target: `%${reference}%` }));
+          await assert.rejects(convertLnkDeclarations(distRoot, "windows"), (error) => {
+            assert.ok(error instanceof Error);
+            assert.match(error.message, /^lnk Tool\.lnk:/);
+            assert.match(error.message, reason);
+            return true;
+          });
+        } finally {
+          if (previous === undefined) delete process.env[envKey];
+          else process.env[envKey] = previous;
+        }
+      },
+    );
+  }
+
   it.each([
     ["Tools.exact", "tools/EDIT.LNK..executable"],
     ["Tools.exact", "tools/EDIT.LNK .executable"],

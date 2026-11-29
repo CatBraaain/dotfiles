@@ -45,6 +45,9 @@ const WINDOWS_POWERSHELL = "System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const WINDOWS_FSUTIL = "System32\\fsutil.exe";
 const APP_EXEC_LINK_TAG_HEADER = /^[^:\r\n]+:[ \t]*0x8000001b[ \t]*\r?\n/i;
 const REPARSE_DATA_START = /^0000:[ \t]+[0-9a-f]{2}\b/im;
+const TARGET_ENV_VARIABLE = /%([^%]+)%/;
+const WINDOWS_DRIVE_ROOT = /^[a-z]:[\\/]$/i;
+const WINDOWS_UNC_ROOT = /^[\\/]{2}(?!\.[\\/])[^\\/?]+[\\/][^\\/]+[\\/]?$/;
 const CREATE_SHORTCUT_SCRIPT = Buffer.from(
   String.raw`
 $ErrorActionPreference = 'Stop'
@@ -55,6 +58,22 @@ if ($target -ceq 'powershell') {
   $pwsh = Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($pwsh) { $target = $pwsh.Source }
   else { $target = Join-Path $env:SystemRoot '${WINDOWS_POWERSHELL}' }
+} elseif ($target -cmatch '${TARGET_ENV_VARIABLE.source}') {
+  $buildEnvironment = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach ($variable in $shortcut.targetEnvironment) {
+    $buildEnvironment[$variable[0]] = $variable[1]
+  }
+  $target = [regex]::Replace($target, '${TARGET_ENV_VARIABLE.source}', [Text.RegularExpressions.MatchEvaluator]{
+    param($match)
+    $name = $match.Groups[1].Value
+    $value = ''
+    if (-not $buildEnvironment.TryGetValue($name, [ref]$value)) { throw "target references an undefined environment variable: $name" }
+    return $value
+  })
+  $root = [IO.Path]::GetPathRoot($target)
+  if ($root -notmatch '${WINDOWS_DRIVE_ROOT.source}' -and $root -cnotmatch '${WINDOWS_UNC_ROOT.source}') {
+    throw 'target must resolve to a Windows absolute path'
+  }
 }
 $shell = New-Object -ComObject WScript.Shell
 $link = $shell.CreateShortcut($shortcut.path)
@@ -575,12 +594,10 @@ function parseDeclaration(bytes: Buffer): LnkDeclaration {
 }
 
 function isShortcutTarget(target: string): boolean {
-  if (target === "powershell") return true;
   if (target.includes("\0")) return false;
+  if (target === "powershell" || TARGET_ENV_VARIABLE.test(target)) return true;
   const { root } = win32.parse(target);
-  if (/^[a-z]:[\\/]$/i.test(root)) return true;
-  const uncShare = /^[\\/]{2}([^\\/?]+)[\\/][^\\/]+[\\/]?$/.exec(root);
-  return uncShare !== null && uncShare[1] !== ".";
+  return WINDOWS_DRIVE_ROOT.test(root) || WINDOWS_UNC_ROOT.test(root);
 }
 
 async function createShortcut(path: string, declaration: LnkDeclaration): Promise<void> {
@@ -594,6 +611,9 @@ async function createShortcut(path: string, declaration: LnkDeclaration): Promis
       input: JSON.stringify({
         path,
         target: declaration.target,
+        targetEnvironment: TARGET_ENV_VARIABLE.test(declaration.target)
+          ? Object.entries(process.env)
+          : undefined,
         argumentsBase64: Buffer.from(declaration.arguments, "utf8").toString("base64"),
         windowStyle: WINDOW_STYLE[declaration.windowStyle],
       }),
