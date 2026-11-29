@@ -16,6 +16,8 @@ Subagents and custom session directories are not scanned.`;
 const PRIVATE_DIRECTORY_MODE = 0o700;
 const PERMISSIONS_MASK = 0o777;
 const NO_FOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+const HEADER_READ_CHUNK_BYTES = 4096;
+const LINE_FEED = 0x0a;
 
 type Arguments =
   | { kind: "help" }
@@ -143,7 +145,7 @@ export function run(argv: readonly string[], env: RunEnv = {}): number {
       );
       for (const entry of deletionOrder) {
         assertSource(unit, "metadata");
-        assertEntry(entry, loadEntry(entry.path, entry.name, true), "all");
+        assertEntry(entry, loadEntry(entry.path, entry.name, "all"), "all");
         verifyArtifact(unit, "backup");
         verifyArtifact(unit, "destination");
         guardDirectoryChain(dirname(entry.path));
@@ -216,7 +218,7 @@ function createPlan(args: Extract<Arguments, { kind: "move" }>, runtime: Runtime
   guardDirectoryChain(join(destinationSessions, "archive"));
   const backupRoot = join(agentDir, "project-move-backups", randomUUID());
   const units = sessionPaths(sourceSessions).map((source) => {
-    const entry = loadEntry(source, "", true);
+    const entry = loadEntry(source, "", "all");
     const header = readHeaderAt(entry.bytes!, source, "source");
     if (resolve(header.cwd) !== oldCwd) fail("Source header cwd does not match old cwd", source);
     const name = relative(sourceSessions, source);
@@ -240,7 +242,7 @@ function createPlan(args: Extract<Arguments, { kind: "move" }>, runtime: Runtime
   }
   if (units.length > 0) {
     for (const path of sessionPaths(destinationSessions)) {
-      const header = readHeaderAt(loadEntry(path, "", true).bytes!, path, "existing");
+      const header = readHeaderAt(loadEntry(path, "", "header").bytes!, path, "existing");
       if (resolve(header.cwd) !== newCwd)
         fail("Destination header cwd does not match new cwd", path);
       if (ids.has(header.id)) fail("Session id already exists at destination", path);
@@ -362,7 +364,7 @@ function assertCandidates(plan: Plan): void {
 function loadTree(root: string, withBytes: boolean): Entry[] {
   const entries: Entry[] = [];
   function visit(path: string, name: string): void {
-    const entry = loadEntry(path, name, withBytes);
+    const entry = loadEntry(path, name, withBytes ? "all" : "metadata");
     entries.push(entry);
     if (entry.stat.isDirectory()) {
       for (const child of fs.readdirSync(path).sort()) visit(join(path, child), join(name, child));
@@ -372,16 +374,16 @@ function loadTree(root: string, withBytes: boolean): Entry[] {
   return entries;
 }
 
-function loadEntry(path: string, name: string, withBytes: boolean): Entry {
+function loadEntry(path: string, name: string, contents: "all" | "metadata" | "header"): Entry {
   guardDirectoryChain(dirname(path));
   const stat = lstat(path);
   if (!stat || (!stat.isFile() && !stat.isDirectory()))
     fail("Expected regular file or directory", path);
-  if (stat.isDirectory() || !withBytes) return { path, name, stat };
+  if (stat.isDirectory() || contents === "metadata") return { path, name, stat };
   const fd = fs.openSync(path, fs.constants.O_RDONLY | NO_FOLLOW);
   try {
     const opened = fs.fstatSync(fd, { bigint: true });
-    const bytes = fs.readFileSync(fd);
+    const bytes = contents === "header" ? readFirstLine(fd) : fs.readFileSync(fd);
     const after = fs.fstatSync(fd, { bigint: true });
     guardDirectoryChain(dirname(path));
     const current = lstat(path);
@@ -401,11 +403,27 @@ function loadEntry(path: string, name: string, withBytes: boolean): Entry {
   }
 }
 
+function readFirstLine(fd: number): Buffer {
+  const chunks: Buffer[] = [];
+  while (true) {
+    const chunk = Buffer.allocUnsafe(HEADER_READ_CHUNK_BYTES);
+    const bytesRead = fs.readSync(fd, chunk);
+    if (bytesRead === 0) return Buffer.concat(chunks);
+    const bytes = chunk.subarray(0, bytesRead);
+    const newline = bytes.indexOf(LINE_FEED);
+    if (newline >= 0) {
+      chunks.push(bytes.subarray(0, newline + 1));
+      return Buffer.concat(chunks);
+    }
+    chunks.push(bytes);
+  }
+}
+
 function assertSource(unit: Unit, contents: "all" | "metadata"): void {
   const expected = unit.entries.filter((entry) => !unit.removed.has(entry.name));
   const current =
     unit.kind === "session"
-      ? [loadEntry(unit.source, "", contents === "all")]
+      ? [loadEntry(unit.source, "", contents)]
       : loadTree(unit.source, contents === "all");
   if (
     current.length !== expected.length ||
@@ -487,7 +505,7 @@ function createArtifact(unit: Unit, location: "backup" | "destination"): void {
 function verifyArtifact(unit: Unit, location: "backup" | "destination"): void {
   const root = unit[location];
   const artifact = artifactFor(unit, location);
-  const actual = unit.kind === "session" ? [loadEntry(root, "", true)] : loadTree(root, true);
+  const actual = unit.kind === "session" ? [loadEntry(root, "", "all")] : loadTree(root, true);
   if (actual.length !== unit.entries.length) fail("Artifact entry set differs", root);
   for (const [index, entry] of actual.entries()) {
     const original = unit.entries[index]!;

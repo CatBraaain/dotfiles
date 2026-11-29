@@ -488,6 +488,92 @@ describe("migration and preservation", () => {
   });
 });
 
+describe("destination session preflight", () => {
+  it("reads only the first line and at most one chunk of a large archive body", () => {
+    const f = fixture();
+    session(f);
+    const existing = join(sessionDir(f, f.newCwd), "archive", "existing.jsonl");
+    const header = Buffer.from(
+      JSON.stringify({ type: "session", id: "existing", cwd: f.newCwd, note: "界".repeat(4096) }) +
+        "\r\n",
+    );
+    const body = Buffer.alloc(1024 * 1024, 0xff);
+    write(existing, Buffer.concat([header, body]));
+    const readFile = spyOn(fs, "readFileSync");
+    const readChunk = spyOn(fs, "readSync");
+
+    assert.equal(invoke(f, false), 0, f.stderr.join("\n"));
+
+    assert.equal(readFile.mock.calls.length, 1);
+    const bytesRead = readChunk.mock.results.reduce(
+      (sum, result) => sum + (result.type === "return" ? result.value : 0),
+      0,
+    );
+    const maxReadAheadBytes = 4096;
+    assert.ok(
+      bytesRead >= header.length && bytesRead < header.length + maxReadAheadBytes,
+      `Read ${bytesRead} bytes`,
+    );
+  });
+
+  for (const problem of ["cwd mismatch", "invalid UTF-8", "duplicate id key"] as const) {
+    it(`stops before writes on a destination header with ${problem}`, () => {
+      const f = fixture();
+      const source = session(f);
+      const existing = join(sessionDir(f, f.newCwd), "existing.jsonl");
+      const cwd = problem === "cwd mismatch" ? f.oldCwd : f.newCwd;
+      const header = JSON.stringify({ type: "session", id: "existing", cwd });
+      let bytes: string | Buffer = header + "\n";
+      if (problem === "invalid UTF-8") {
+        bytes = Buffer.concat([
+          Buffer.from(header.slice(0, -1) + ',"note":"'),
+          Buffer.from([0xff]),
+          Buffer.from('"}\n'),
+        ]);
+      }
+      if (problem === "duplicate id key") bytes = `{"id":"other",${header.slice(1)}\n`;
+      write(existing, bytes);
+
+      assert.equal(invoke(f), 1);
+      const errors = {
+        "cwd mismatch": /Destination header cwd does not match/,
+        "invalid UTF-8": /Session header/,
+        "duplicate id key": /Duplicate header key "id"/,
+      };
+      assert.match(f.stderr.join("\n"), errors[problem]);
+      assert.ok(fs.existsSync(source));
+      assert.equal(fs.existsSync(join(f.agent, "project-move-backups")), false);
+    });
+  }
+
+  it("rejects a destination session that is not a regular file", () => {
+    const f = fixture();
+    session(f);
+    fs.mkdirSync(join(sessionDir(f, f.newCwd), "existing.jsonl"), { recursive: true });
+
+    assert.equal(invoke(f), 1);
+    assert.match(f.stderr.join("\n"), /Session candidate is not a regular file/);
+  });
+
+  it("stops before writes when a destination session changes during the header read", () => {
+    const f = fixture();
+    const source = session(f);
+    const existing = join(sessionDir(f, f.newCwd), "existing.jsonl");
+    write(existing, JSON.stringify({ type: "session", id: "existing", cwd: f.newCwd }) + "\n");
+    const readSync = fs.readSync;
+    spyOn(fs, "readSync").mockImplementation((fd, buffer) => {
+      const bytesRead = readSync(fd, buffer);
+      fs.appendFileSync(existing, "changed");
+      return bytesRead;
+    });
+
+    assert.equal(invoke(f), 1);
+    assert.match(f.stderr.join("\n"), /File changed while reading/);
+    assert.ok(fs.existsSync(source));
+    assert.equal(fs.existsSync(join(f.agent, "project-move-backups")), false);
+  });
+});
+
 describe("preflight safety", () => {
   for (const collision of [
     "filename",
@@ -519,6 +605,8 @@ describe("preflight safety", () => {
         fs.mkdirSync(ticketsDir(f, f.newCwd));
       }
       assert.equal(invoke(f), 1);
+      if (collision === "id")
+        assert.match(f.stderr.join("\n"), /Session id already exists at destination/);
       assert.deepEqual(fs.readFileSync(source), original);
       assert.equal(fs.existsSync(join(f.agent, "project-move-backups")), false);
     });
