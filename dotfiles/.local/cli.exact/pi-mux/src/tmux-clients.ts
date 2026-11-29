@@ -23,8 +23,11 @@ async function tmuxClients(config: TmuxConfig): Promise<TmuxClient[]> {
     true,
   );
   if (result.exitCode !== 0) {
-    if (serverIsAbsent(config, result.stderr) || result.stderr.includes("no clients")) return [];
-    throw new Error(`Cannot list tmux clients: ${result.stderr.trim()}`);
+    const message = result.stderr.trim();
+    const hasNoTmuxSession = !platform.windows && message === "no current target";
+    if (serverIsAbsent(config, result.stderr) || message.includes("no clients") || hasNoTmuxSession)
+      return [];
+    throw new Error(`Cannot list tmux clients: ${message}`);
   }
   return result.stdout
     .trimEnd()

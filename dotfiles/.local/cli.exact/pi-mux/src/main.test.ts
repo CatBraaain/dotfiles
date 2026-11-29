@@ -2287,6 +2287,19 @@ fi`);
     }
   }, 20_000);
 
+  it("reports an empty result when the server is running without sessions", async () => {
+    const fixture = new SessionFixture();
+    try {
+      fixture.tmux(["start-server"]);
+      assert.ok(existsSync(fixture.socket));
+      const result = fixture.run(["list", "--displayed", "--json", "--client-pid", "999999999"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, "[]\n");
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
   it("reports an empty result with no attached clients or no PID match", async () => {
     const fixture = new SessionFixture();
     try {
