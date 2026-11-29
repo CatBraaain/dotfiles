@@ -82,6 +82,17 @@ test(
       expect(listTmuxSessions()).toContain("handle_existing");
     });
 
+    await test.step("Open and close settings with right-click without starting dispatch", async () => {
+      await start.click({ button: "right" });
+      await expect(concurrent).toHaveValue("5");
+      await expect(start).toHaveAttribute("aria-expanded", "true");
+      await start.click({ button: "right" });
+      await expect(settings).toBeHidden();
+      await expect(start).toHaveAttribute("aria-expanded", "false");
+      await expect(start).toBeFocused();
+      expect(status().running).toBe(false);
+    });
+
     await test.step("Read external settings, adjust the slider and preserve other values", async () => {
       ticketDispatch(
         "start",

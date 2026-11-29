@@ -435,9 +435,17 @@ export function TicketDispatchControl({
           closeSettings();
           onRequest({ type: "toggleTicketDispatch", running: !isRunning });
         }}
+        onMouseDown={(event) => {
+          if (isOpen && event.button === 2) event.preventDefault();
+        }}
         onContextMenu={(event) => {
           event.preventDefault();
           event.stopPropagation();
+          if (isOpen) {
+            closeSettings();
+            event.currentTarget.focus({ preventScroll: true });
+            return;
+          }
           openSettings();
         }}
         onKeyDown={(event) => {
