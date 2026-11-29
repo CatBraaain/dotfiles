@@ -28,7 +28,9 @@ providerごとに用途を保持し、異なる枠・通貨の数値を合算し
 | `commandcode` | Command |
 | `zai` | Z.AI |
 
-Command Code・Z.AIは、必須応答を取得できても補足応答に失敗する場合がある。取得できた通常の利用制限枠から残量率を返す。
+Z.AI の照会先は `quota/limit` のみとする。
+
+Command Code は `subscriptions` の照会が終わり次第、`credits` の完了を待たずに `usage/summary` を照会する。表示結果は `credits` を含む各照会の成否が揃ってから確定する。補足応答を取得できない場合は、取得できた通常の利用制限枠から残量率を返す。
 
 Command Codeのrolling枠の `resetAt` が数値の0、または数字文字列として0を表す場合、リセット日時は未知として扱う。残量率は取得できた利用量と上限から求める。
 

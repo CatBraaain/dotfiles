@@ -1,12 +1,5 @@
 import { sanitizeDisplayText } from "../util";
-import type {
-  UsageBucket,
-  UsageMetric,
-  UsageReport,
-  ZaiPlanInfo,
-  ZaiQuotaPayload,
-  ZaiSubscriptionPayload,
-} from "./types";
+import type { UsageBucket, UsageMetric, UsageReport, ZaiQuotaPayload } from "./types";
 
 import { zaiPayloadError } from "./zai-errors";
 
@@ -18,7 +11,6 @@ export function normalizeZaiQuotaPayload(
   providerName: string,
   payload: ZaiQuotaPayload,
   capturedAt: number,
-  plan?: ZaiPlanInfo,
 ): UsageReport {
   const error = zaiPayloadError(payload);
   if (error) throw new Error(error);
@@ -59,15 +51,7 @@ export function normalizeZaiQuotaPayload(
     throw new Error("Z.AI quota endpoint returned no displayable usage data.");
   }
 
-  const notes: string[] = [];
   const level = asString(data.level);
-  const planLabel = plan?.name ?? level;
-  if (planLabel) {
-    notes.push(
-      plan?.renewsAt ? `Plan: ${planLabel} · renews ${plan.renewsAt}` : `Plan: ${planLabel}`,
-    );
-  }
-
   return {
     providerId,
     providerName,
@@ -76,58 +60,8 @@ export function normalizeZaiQuotaPayload(
     semantics: { kind: "consumer-subscription", label: "GLM Coding Plan usage" },
     buckets,
     metrics,
-    ...(notes.length > 0 ? { notes } : {}),
+    ...(level ? { notes: [`Plan: ${level}`] } : {}),
   };
-}
-
-export function normalizeZaiSubscriptionPayload(
-  payload: ZaiSubscriptionPayload,
-): ZaiPlanInfo | undefined {
-  if (zaiPayloadError(payload)) return undefined;
-  if (!Array.isArray(payload.data)) return undefined;
-
-  const candidates: Array<{
-    plan: ZaiPlanInfo;
-    status?: string;
-    inCurrentPeriod?: boolean;
-  }> = [];
-  for (const raw of payload.data) {
-    const entry = asObject(raw);
-    if (!entry) continue;
-    const name = asString(entry.productName);
-    if (!name) continue;
-    const renewsAt = planRenewalDate(entry.nextRenewTime);
-    const status = asString(entry.status)?.toUpperCase();
-    const inCurrentPeriod = asBoolean(entry.inCurrentPeriod);
-    candidates.push({
-      plan: { name, ...(renewsAt !== undefined ? { renewsAt } : {}) },
-      ...(status !== undefined ? { status } : {}),
-      ...(inCurrentPeriod !== undefined ? { inCurrentPeriod } : {}),
-    });
-  }
-
-  const hasStateMetadata = candidates.some(
-    (candidate) => candidate.status !== undefined || candidate.inCurrentPeriod !== undefined,
-  );
-  if (!hasStateMetadata) return candidates[0]?.plan;
-  return (
-    candidates.find(
-      (candidate) => candidate.inCurrentPeriod === true && candidate.status === "VALID",
-    )?.plan ??
-    candidates.find(
-      (candidate) => candidate.inCurrentPeriod === true && candidate.status === undefined,
-    )?.plan ??
-    candidates.find(
-      (candidate) => candidate.status === "VALID" && candidate.inCurrentPeriod === undefined,
-    )?.plan
-  );
-}
-
-function planRenewalDate(value: unknown): string | undefined {
-  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}/u.test(value)) return value.slice(0, 10);
-  const millis = asNonnegativeNumber(value);
-  if (millis === undefined || millis === 0) return undefined;
-  return new Date(millis).toISOString().slice(0, 10);
 }
 
 function sessionWindowMinutes(limit: Record<string, unknown>): number {
@@ -221,13 +155,6 @@ function asNonnegativeNumber(value: unknown): number | undefined {
 function asPositiveNumber(value: unknown): number | undefined {
   const number = asNonnegativeNumber(value);
   return number !== undefined && number > 0 ? number : undefined;
-}
-
-function asBoolean(value: unknown): boolean | undefined {
-  if (typeof value === "boolean") return value;
-  if (value === 1) return true;
-  if (value === 0) return false;
-  return undefined;
 }
 
 function asEpochSeconds(value: unknown): number | undefined {

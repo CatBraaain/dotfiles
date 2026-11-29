@@ -438,10 +438,7 @@ describe("stored auth to fixed endpoint integration", () => {
     {
       id: "zai",
       credential: { type: "api_key", key: "fixture-access" },
-      urls: [
-        "https://api.z.ai/api/monitor/usage/quota/limit",
-        "https://api.z.ai/api/biz/subscription/list",
-      ],
+      urls: ["https://api.z.ai/api/monitor/usage/quota/limit"],
       authorization: "fixture-access",
       short: 80,
       long: 70,
@@ -461,7 +458,6 @@ describe("stored auth to fixed endpoint integration", () => {
             ],
           },
         },
-        { data: [] },
       ],
     },
     {

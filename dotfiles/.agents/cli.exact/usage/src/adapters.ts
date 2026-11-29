@@ -1,10 +1,8 @@
 import { fetchProviderJson } from "./http";
 import { abortError } from "./util";
-import type { ResolvedAuth, UsageProviderAdapter, UsageReport } from "./types";
+import type { ResolvedAuth, UsageProviderAdapter } from "./types";
 import type {
   ZaiQuotaPayload,
-  ZaiSubscriptionPayload,
-  ZaiPlanInfo,
   CodexBackendPayload,
   CommandCodeAccountPayload,
   CommandCodeCreditsPayload,
@@ -14,7 +12,7 @@ import type {
 } from "./providers/types";
 import { normalizeCodexBackendPayload } from "./providers/codex";
 import { commandCodeOrgId, normalizeCommandCodeUsagePayload } from "./providers/command-code";
-import { normalizeZaiQuotaPayload, normalizeZaiSubscriptionPayload } from "./providers/zai";
+import { normalizeZaiQuotaPayload } from "./providers/zai";
 import { zaiResponseError } from "./providers/zai-errors";
 
 const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
@@ -64,7 +62,7 @@ export const ADAPTERS: readonly UsageProviderAdapter[] = [
       )) as CommandCodeAccountPayload;
       await guard();
       const orgId = commandCodeOrgId(account);
-      const [credits, subscription] = await Promise.all([
+      const [creditsResult, summaryResult] = await Promise.allSettled([
         fetchCommandCodeOptional(
           commandCodeUrl(COMMAND_CODE_CREDITS_URL, { orgId }),
           auth,
@@ -78,19 +76,25 @@ export const ADAPTERS: readonly UsageProviderAdapter[] = [
           signal,
           timeoutMs - (Date.now() - startedAt),
           "Command Code plan endpoint",
-        ),
-      ]);
-      await guard();
-      const usage = await fetchCommandCodeOptional(
-        commandCodeUrl(COMMAND_CODE_USAGE_SUMMARY_URL, {
-          orgId,
-          since: commandCodeSubscriptionStart(subscription),
+        ).then(async (subscription) => {
+          await guard();
+          const usage = await fetchCommandCodeOptional(
+            commandCodeUrl(COMMAND_CODE_USAGE_SUMMARY_URL, {
+              orgId,
+              since: commandCodeSubscriptionStart(subscription),
+            }),
+            auth,
+            signal,
+            timeoutMs - (Date.now() - startedAt),
+            "Command Code usage summary endpoint",
+          );
+          return { subscription, usage };
         }),
-        auth,
-        signal,
-        timeoutMs - (Date.now() - startedAt),
-        "Command Code usage summary endpoint",
-      );
+      ]);
+      if (creditsResult.status === "rejected") throw creditsResult.reason;
+      if (summaryResult.status === "rejected") throw summaryResult.reason;
+      const credits = creditsResult.value;
+      const { subscription, usage } = summaryResult.value;
       await guard();
       if (signal.aborted) throw abortError();
 
@@ -109,7 +113,18 @@ export const ADAPTERS: readonly UsageProviderAdapter[] = [
     invalidateCacheOnFailure: true,
     semantics: { kind: "consumer-subscription", label: "GLM Coding Plan usage" },
     async query(auth, signal, timeoutMs, guard) {
-      return queryZaiUsage("zai", "Z.AI", auth, signal, timeoutMs, guard);
+      if (!guard) throw new Error("Z.AI usage requires request-boundary revalidation.");
+      const startedAt = Date.now();
+      await guard();
+      const payload = (await fetchProviderJson(
+        "https://api.z.ai/api/monitor/usage/quota/limit",
+        zaiMonitorAuth(auth),
+        signal,
+        remainingTimeout(timeoutMs, startedAt, "fetching the Z.AI quota"),
+        "Z.AI quota endpoint",
+        { responseError: zaiResponseError, redirect: "error" },
+      )) as ZaiQuotaPayload;
+      return normalizeZaiQuotaPayload("zai", "Z.AI", payload, Date.now());
     },
   },
 ];
@@ -130,54 +145,6 @@ function zaiMonitorAuth(auth: ResolvedAuth): ResolvedAuth {
     authorization === undefined ? undefined : (bearerToken(authorization) ?? authorization);
   if (token === undefined || token === authorization) return auth;
   return { ...auth, headers: { ...auth.headers, Authorization: token } };
-}
-
-async function queryZaiUsage(
-  providerId: "zai",
-  providerName: string,
-  auth: ResolvedAuth,
-  signal: AbortSignal,
-  timeoutMs: number,
-  guard: () => Promise<void>,
-): Promise<UsageReport> {
-  if (!guard) throw new Error("Z.AI usage requires request-boundary revalidation.");
-  const startedAt = Date.now();
-  await guard();
-  const payload = (await fetchProviderJson(
-    `https://api.z.ai/api/monitor/usage/quota/limit`,
-    zaiMonitorAuth(auth),
-    signal,
-    remainingTimeout(timeoutMs, startedAt, `fetching ${providerName} quota`),
-    `${providerName} quota endpoint`,
-    { responseError: zaiResponseError, redirect: "error" },
-  )) as ZaiQuotaPayload;
-  await guard();
-  const planTimeoutMs = timeoutMs - (Date.now() - startedAt);
-  const plan = await fetchZaiPlan(providerName, auth, signal, planTimeoutMs);
-  return normalizeZaiQuotaPayload(providerId, providerName, payload, Date.now(), plan);
-}
-
-async function fetchZaiPlan(
-  providerName: string,
-  auth: ResolvedAuth,
-  signal: AbortSignal,
-  timeoutMs: number,
-): Promise<ZaiPlanInfo | undefined> {
-  if (timeoutMs <= 0 || signal.aborted) return undefined;
-  try {
-    const payload = (await fetchProviderJson(
-      `https://api.z.ai/api/biz/subscription/list`,
-      zaiMonitorAuth(auth),
-      signal,
-      timeoutMs,
-      `${providerName} plan endpoint`,
-      { responseError: zaiResponseError, redirect: "error" },
-    )) as ZaiSubscriptionPayload;
-    return normalizeZaiSubscriptionPayload(payload);
-  } catch (error) {
-    if (isAbortError(error)) throw error;
-    return undefined;
-  }
 }
 
 function isAbortError(error: unknown): boolean {

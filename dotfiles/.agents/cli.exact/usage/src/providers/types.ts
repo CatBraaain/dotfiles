@@ -7,18 +7,6 @@ export type ZaiQuotaPayload = {
   data?: unknown;
 };
 
-export type ZaiSubscriptionPayload = {
-  error?: unknown;
-  code?: unknown;
-  success?: unknown;
-  data?: unknown;
-};
-
-export interface ZaiPlanInfo {
-  name: string;
-  renewsAt?: string;
-}
-
 export type CodexBackendPayload = {
   plan_type?: unknown;
   rate_limit?: unknown;

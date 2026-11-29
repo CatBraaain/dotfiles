@@ -2,7 +2,7 @@ import { describe, it } from "bun:test";
 import assert from "node:assert/strict";
 import { normalizeCodexBackendPayload } from "./codex";
 import { commandCodeOrgId, normalizeCommandCodeUsagePayload } from "./command-code";
-import { normalizeZaiQuotaPayload, normalizeZaiSubscriptionPayload } from "./zai";
+import { normalizeZaiQuotaPayload } from "./zai";
 import { zaiPayloadError, zaiResponseError } from "./zai-errors";
 
 const capturedAt = 1_700_000_000_000;
@@ -104,6 +104,7 @@ describe("subscription windows", () => {
       "Z.AI",
       {
         data: {
+          level: "Pro",
           limits: [
             { type: "TOKENS_LIMIT", unit: 3, percentage: 12 },
             { type: "TOKENS_LIMIT", unit: 6, currentValue: 40, usage: 100 },
@@ -112,7 +113,6 @@ describe("subscription windows", () => {
         },
       },
       capturedAt,
-      { name: "Pro" },
     );
     assert.deepEqual(
       report.buckets.map((bucket) => bucket.remaining),
@@ -123,15 +123,6 @@ describe("subscription windows", () => {
       true,
     );
     assert.deepEqual(report.notes, ["Plan: Pro"]);
-    assert.deepEqual(
-      normalizeZaiSubscriptionPayload({
-        data: [
-          { productName: "Expired", status: "EXPIRED" },
-          { productName: "Current", status: "VALID", inCurrentPeriod: true },
-        ],
-      }),
-      { name: "Current" },
-    );
   });
 });
 
