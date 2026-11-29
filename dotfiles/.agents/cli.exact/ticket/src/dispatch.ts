@@ -18,7 +18,8 @@ import {
   WORKER_TOKEN_ENV,
 } from "./windows-dispatch";
 
-const OPTION_KEYS = ["--max", "--status"];
+const START_OPTIONS = ["--max", "--status", "--include", "--exclude"];
+const DEFAULT_MAX = 5;
 const INSPECT_TIMEOUT_MS = 8_000;
 const MAX_LOCKED_LAUNCH_ATTEMPTS = 2;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
@@ -36,10 +37,26 @@ const DEFAULT_TICK_MS = 3_000;
 export interface DispatchOptions {
   max: number;
   statuses?: DispatchStatus[];
+  include?: string[];
+  exclude?: string[];
 }
 
-export const DISPATCH_USAGE =
-  "ticket dispatch list\n       ticket dispatch [-p|--project <project>] [-a|--all] [--max N] [--status <open|locked>]...\n       ticket dispatch start [-p|--project <project>] [-a|--all] [--max N] [--status <open|locked>]...\n       ticket dispatch stop [-p|--project <project>] [-a|--all]\n       ticket dispatch one --project <project> <id>";
+export function includesProject(options: DispatchOptions, project: string): boolean {
+  return (
+    (!options.include?.length || options.include.includes(project)) &&
+    !options.exclude?.includes(project)
+  );
+}
+
+const START_USAGE =
+  "[--include <project>]... [--exclude <project>]... [--max N] [--status <open|locked>]...";
+
+export const DISPATCH_USAGE = `ticket dispatch status --json
+       ticket dispatch ${START_USAGE}
+       ticket dispatch start ${START_USAGE}
+       ticket dispatch stop
+       ticket dispatch one --project <project> <id>
+       ticket dispatch --help`;
 
 function tickMs(): number {
   const override = Number(process.env.TICKET_TEST_TICK_MS);
@@ -100,6 +117,10 @@ export interface TicketSnapshot {
 }
 
 export type LoadSnapshot = () => Promise<TicketSnapshot[]>;
+type LoadExcludedRunning = (
+  keys: Iterable<string>,
+  snapshot: TicketSnapshot[],
+) => Promise<TicketSnapshot[]>;
 
 export interface PlanInput {
   tickets: TicketSnapshot[];
@@ -168,67 +189,99 @@ export function planTick(input: PlanInput): Plan {
 }
 
 export function parseDispatchArgs(argv: string[]): {
-  action?: "start" | "stop" | "list" | "one";
+  action?: "start" | "stop" | "status" | "one";
   project?: string;
   ticketId?: string;
-  all?: boolean;
   options?: DispatchOptions;
   error?: string;
 } {
   const [subcommand] = argv;
-  const action =
-    subcommand === "stop" || subcommand === "list" || subcommand === "one" ? subcommand : "start";
-  if (subcommand === action) argv = argv.slice(1);
-  const given = new Map<string, string>();
+  if (subcommand === "stop") {
+    return argv.length === 1 ? { action: subcommand } : { error: `unknown option: ${argv[1]}` };
+  }
+  if (subcommand === "status") {
+    return argv.length === 2 && argv[1] === "--json"
+      ? { action: "status" }
+      : { error: "status requires --json" };
+  }
+  if (subcommand === "one") return parseDispatchOneArgs(argv.slice(1));
+  if (subcommand === "start") argv = argv.slice(1);
+
+  let max = DEFAULT_MAX;
   const statuses = new Set<DispatchStatus>();
-  let project: string | undefined;
-  let ticketId: string | undefined;
-  let all = false;
-  let optionsEnded = false;
+  const include = new Set<string>();
+  const exclude = new Set<string>();
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
-    if (action === "list") return { error: `unknown option: ${arg}` };
-    const isProject = arg === "--project" || (action !== "one" && arg === "-p");
-    const isTicketId = action === "one" && (optionsEnded || !arg.startsWith("-"));
-    if (isTicketId && ticketId === undefined) ticketId = arg;
-    else if (optionsEnded) return { error: "positional arguments are not supported" };
-    else if (arg === "--") optionsEnded = true;
-    else if (action !== "one" && (arg === "-a" || arg === "--all")) all = true;
-    else if (isProject || (action === "start" && OPTION_KEYS.includes(arg))) {
-      const value = argv[++index];
-      if (
-        value === undefined ||
-        value.startsWith("--") ||
-        value === "-p" ||
-        value === "-a" ||
-        (isProject && value.startsWith("-"))
-      )
-        return { error: `missing value for ${arg}` };
-      if (isProject) {
-        if (action === "one" && project !== undefined) return { error: "duplicate --project" };
-        project = value;
-      } else if (arg === "--status") {
+    if (arg === "--" && index === argv.length - 1) break;
+    const equals = arg.indexOf("=");
+    const attachedFilter = arg.startsWith("--include=") || arg.startsWith("--exclude=");
+    const flag = attachedFilter ? arg.slice(0, equals) : arg;
+    if (!START_OPTIONS.includes(flag))
+      return {
+        error: arg.startsWith("-")
+          ? `unknown option: ${arg}`
+          : "positional arguments are not supported",
+      };
+    const value = attachedFilter ? arg.slice(equals + 1) : argv[++index];
+    if (value === undefined || (!attachedFilter && value.startsWith("--")))
+      return { error: `missing value for ${flag}` };
+    switch (flag) {
+      case "--include":
+        include.add(value);
+        break;
+      case "--exclude":
+        exclude.add(value);
+        break;
+      case "--status":
         if (value !== "open" && value !== "locked")
           return { error: "--status must be open or locked" };
         statuses.add(value);
-      } else given.set(arg, value);
-    } else if (arg.startsWith("-")) return { error: `unknown option: ${arg}` };
-    else return { error: "positional arguments are not supported" };
+        break;
+      case "--max":
+        max = Number(value);
+        break;
+    }
   }
-  if (action === "one") {
-    if (project === undefined || !ticketId)
-      return { error: "one requires --project and a ticket ID" };
-    return { action, project, ticketId };
-  }
-  if (action !== "start") return { action, project, all };
-  const max = given.has("--max") ? Number(given.get("--max")) : 5;
   if (!Number.isInteger(max) || max < 1) return { error: "--max must be an integer >= 1" };
   return {
     action: "start",
-    project,
-    all,
-    options: statuses.size === 0 ? { max } : { max, statuses: [...statuses] },
+    options: {
+      max,
+      ...(statuses.size && { statuses: [...statuses] }),
+      ...(include.size && { include: [...include] }),
+      ...(exclude.size && { exclude: [...exclude] }),
+    },
   };
+}
+
+function parseDispatchOneArgs(argv: string[]): {
+  action?: "one";
+  project?: string;
+  ticketId?: string;
+  error?: string;
+} {
+  let project: string | undefined;
+  let ticketId: string | undefined;
+  let optionsEnded = false;
+  for (let index = 0; index < argv.length; index++) {
+    const arg = argv[index]!;
+    if (!optionsEnded && arg === "--project") {
+      if (project !== undefined) return { error: "duplicate --project" };
+      project = argv[++index];
+      if (project === undefined || project.startsWith("-"))
+        return { error: "missing value for --project" };
+    } else if (!optionsEnded && arg === "--") {
+      optionsEnded = true;
+    } else if (!optionsEnded && arg.startsWith("-")) {
+      return { error: `unknown option: ${arg}` };
+    } else if (ticketId === undefined) {
+      ticketId = arg;
+    } else return { error: "positional arguments are not supported" };
+  }
+  if (project === undefined || !ticketId)
+    return { error: "one requires --project and a ticket ID" };
+  return { action: "one", project, ticketId };
 }
 
 function timestamp(date = new Date()): string {
@@ -309,14 +362,6 @@ function sessionEnv(socket: string, target: string, key: string): string | undef
   return result.stdout.slice(key.length + 1, -1);
 }
 
-function ownsDispatcher(socket: string, name: string, project: string | null): boolean {
-  const target = `=${name}`;
-  return (
-    sessionEnv(socket, target, PROJECT_ENV) === (project ?? "") &&
-    sessionEnv(socket, target, ROLE_ENV) === "dispatcher"
-  );
-}
-
 function sessionEnvArgs(project: string | null, role: string): string[] {
   const entries = {
     HOME: process.env.HOME,
@@ -331,13 +376,22 @@ function sessionEnvArgs(project: string | null, role: string): string[] {
   );
 }
 
-export function workerCommand(entry: string, argv: string[], project: string | null): string[] {
+export function workerCommand(entry: string, argv: string[], options: DispatchOptions): string[] {
+  const windows = process.platform === "win32";
   const compiled =
-    entry.startsWith("/$bunfs/") ||
-    (process.platform === "win32" && /^[a-z]:[\\/]~bun[\\/]/i.test(entry));
+    entry.startsWith("/$bunfs/") || (windows && /^[a-z]:[\\/]~bun[\\/]/i.test(entry));
   const executable = compiled ? [process.execPath] : [process.execPath, entry];
-  const workerProject = project ?? (process.platform === "win32" ? "-" : "");
-  return [...executable, "__ticket_dispatch_worker", workerProject, ...argv];
+  const workerArgs = windows
+    ? [Buffer.from(serializeSettings(options)).toString("base64url")]
+    : ["", ...argv];
+  return [...executable, "__ticket_dispatch_worker", ...workerArgs];
+}
+
+export function parseWindowsWorkerSettings(argv: string[]): DispatchOptions {
+  const [encoded] = argv;
+  if (argv.length !== 1 || !encoded || !/^[a-zA-Z0-9_-]+$/.test(encoded))
+    throw new Error("Invalid Windows dispatcher worker arguments");
+  return parseSettings(Buffer.from(encoded, "base64url").toString("utf8"));
 }
 
 const DISPATCH_LOCK_TIMEOUT_MS = 4_000;
@@ -375,88 +429,195 @@ async function withDispatcherLock<T>(socket: string, operation: () => Promise<T>
   }
 }
 
-function sessionNames(socket: string): string[] {
-  const result = tmux(socket, ["list-sessions", "-F", "#{session_name}"]);
-  return result.ok ? result.stdout.trimEnd().split("\n") : [];
+const SETTINGS_ENV = "TICKET_DISPATCH_SETTINGS";
+
+function serializeSettings(options: DispatchOptions): string {
+  return JSON.stringify({
+    max: options.max,
+    include: options.include ?? [],
+    exclude: options.exclude ?? [],
+    statuses: options.statuses ?? ["open"],
+  });
+}
+
+type DispatcherSettings = Required<DispatchOptions>;
+
+function parseSettings(serialized: string): DispatcherSettings {
+  const value: Partial<DispatcherSettings> | null = JSON.parse(serialized);
+  function projectNames(names: unknown): names is string[] {
+    return (
+      Array.isArray(names) &&
+      names.every(
+        (name) =>
+          typeof name === "string" &&
+          name.length > 0 &&
+          !/[\\/\0]/.test(name) &&
+          name !== "." &&
+          name !== "..",
+      )
+    );
+  }
+  if (
+    !value ||
+    typeof value.max !== "number" ||
+    !Number.isInteger(value.max) ||
+    value.max < 1 ||
+    !projectNames(value.include) ||
+    !projectNames(value.exclude) ||
+    !Array.isArray(value.statuses) ||
+    value.statuses.length === 0 ||
+    !value.statuses.every((status) => status === "open" || status === "locked")
+  )
+    throw new Error("Invalid running dispatcher settings");
+
+  return {
+    max: value.max,
+    include: value.include,
+    exclude: value.exclude,
+    statuses: value.statuses,
+  };
+}
+
+interface LinuxSession {
+  name: string;
+  id: string;
+  server: string;
+}
+
+function listLinuxSessionIds(socket: string): LinuxSession[] {
+  const result = tmux(socket, [
+    "list-sessions",
+    "-F",
+    "#{pid}:#{start_time}\t#{session_id}\t#{session_name}",
+  ]);
+  if (!result.ok) {
+    if (isMissingTmuxServer(result.stderr)) return [];
+    throw new Error(`cannot list dispatcher sessions: ${result.stderr.trim()}`);
+  }
+  return result.stdout
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      const match = /^(\d+:\d+)\t(\$\d+)\t(.+)$/.exec(line);
+      if (!match) throw new Error("Invalid dispatcher session list");
+      return { server: match[1]!, id: match[2]!, name: match[3]! };
+    });
+}
+
+function readLinuxDispatcherEnv(socket: string, id: string, key: string): string | undefined {
+  const result = tmux(socket, ["show-environment", "-t", id, key]);
+  const prefix = `${key}=`;
+  if (result.ok && result.stdout.startsWith(prefix))
+    return result.stdout.slice(prefix.length).replace(/\n$/, "");
+  if (result.ok && result.stdout.trimEnd() === "-" + key) return undefined;
+  if (!result.ok && result.stderr.trimEnd() === "unknown variable: " + key) return undefined;
+  if (!result.ok && !listLinuxSessionIds(socket).some((session) => session.id === id))
+    return undefined;
+  throw new Error(`cannot verify dispatcher session ${id}: ${result.stderr.trim() || key}`);
+}
+
+function findLinuxDispatchers(socket: string): LinuxSession[] {
+  return listLinuxSessionIds(socket).filter(({ id, name }) => {
+    if (!/^ticket_dispatch_(all|[a-f0-9]+)$/.test(name)) return false;
+    if (readLinuxDispatcherEnv(socket, id, ROLE_ENV) !== "dispatcher") return false;
+    const owner = readLinuxDispatcherEnv(socket, id, PROJECT_ENV);
+    if (owner !== undefined) return dispatcherName(owner === "" ? null : owner) === name;
+    if (!listLinuxSessionIds(socket).some((session) => session.id === id)) return false;
+    throw new Error(`cannot verify dispatcher ownership: ${name}`);
+  });
+}
+
+function stopLinuxDispatchers(socket: string): boolean {
+  const dispatchers = findLinuxDispatchers(socket);
+  for (const { id, name, server } of dispatchers) {
+    const result = tmux(socket, [
+      "if-shell",
+      "-F",
+      "-t",
+      id,
+      `#{==:#{pid}:#{start_time},${server}}`,
+      `kill-session -t '${id}'`,
+      "display-message -p Dispatcher server changed",
+    ]);
+    if (result.stdout.trim() === "Dispatcher server changed")
+      throw new Error(`dispatcher server changed before stopping ${name}`);
+    if (!result.ok && listLinuxSessionIds(socket).some((entry) => entry.id === id))
+      throw new Error(`dispatcher stop failed for ${name}: ${result.stderr.trim()}`);
+  }
+  return dispatchers.length > 0;
+}
+
+export async function readDispatcherSettings(
+  socket: string,
+): Promise<DispatcherSettings | undefined> {
+  return withDispatcherLock(socket, async () => {
+    const serialized =
+      process.platform === "win32"
+        ? await new WindowsWorkerRights(windowsDispatchDirectory(socket)).readSettings(socket)
+        : readLinuxDispatcherSettings(socket);
+    return serialized === undefined ? undefined : parseSettings(serialized);
+  });
+}
+
+function readLinuxDispatcherSettings(socket: string): string | undefined {
+  const dispatchers = findLinuxDispatchers(socket);
+  if (dispatchers.length === 0) return undefined;
+  if (dispatchers.length === 1 && dispatchers[0]?.name === dispatcherName(null)) {
+    const settings = readLinuxDispatcherEnv(socket, dispatchers[0].id, SETTINGS_ENV);
+    if (settings !== undefined) return settings;
+    if (findLinuxDispatchers(socket).length === 0) return undefined;
+  }
+  throw new Error("Cannot verify running dispatcher settings");
 }
 
 interface StartDispatcherInput {
-  project: string | null;
   loadSnapshot: LoadSnapshot;
   options?: DispatchOptions;
   command: string[];
 }
 
-async function startWindowsDispatcher(socket: string, input: StartDispatcherInput): Promise<void> {
-  const options = input.options ?? { max: 5 };
-  const generation = await requireWindowsManagement(socket);
-  const { project } = input;
-  const name = dispatcherName(project);
+export async function startDispatcher(input: StartDispatcherInput): Promise<void> {
+  const socket = dispatchSocket();
+  const name = dispatcherName(null);
+  const options = input.options ?? { max: DEFAULT_MAX };
   await withDispatcherLock(socket, async () => {
-    if ((await requireWindowsManagement(socket)) !== generation)
-      throw new Error("Windows pi-mux management changed before dispatcher start");
+    const windows = process.platform === "win32";
+    const generation = windows ? await requireWindowsManagement(socket) : undefined;
     const openEnabled = includesStatus(options, "open");
     const lockedEnabled = includesStatus(options, "locked");
     if (openEnabled) await Bun.file(dispatchPromptPath).text();
     if (lockedEnabled) await Bun.file(lockedPromptPath).text();
     const tickets = await input.loadSnapshot();
-    if (project === null) {
-      const sessions = await readWindowsDispatchInventory(socket);
-      const started = new Set(
-        sessions.map(({ project, ticketId }) => `${project}/${ticketId}`.toLowerCase()),
-      );
-      await validateCwds(
-        tickets,
-        (ticket) =>
-          !started.has(ticket.id.toLowerCase()) &&
-          ((openEnabled && ticket.actionable) ||
-            (lockedEnabled && lockedTarget(ticket, null, process.cwd()) !== undefined)),
-        console.log,
-      );
-    }
-    const rights = new WindowsWorkerRights(windowsDispatchDirectory(socket));
-    const restarted = await rights.start(socket, { project, name, generation }, input.command);
-    console.log(`dispatcher ${restarted ? "restarted" : "started"}: ${name}`);
-  });
-}
+    const started = windows
+      ? new Set(
+          (await readWindowsDispatchInventory(socket)).map(({ project, ticketId }) =>
+            `${project}/${ticketId}`.toLowerCase(),
+          ),
+        )
+      : new Set(readPiSessions(socket, null).values());
+    await validateCwds(
+      tickets,
+      (ticket) =>
+        !started.has(windows ? ticket.id.toLowerCase() : ticket.id) &&
+        ((openEnabled && ticket.actionable) ||
+          (lockedEnabled && lockedTarget(ticket, null, process.cwd()) !== undefined)),
+      console.log,
+    );
 
-export async function startDispatcher(input: StartDispatcherInput): Promise<void> {
-  const { project } = input;
-  const socket = dispatchSocket();
-  if (process.platform === "win32") return startWindowsDispatcher(socket, input);
-  await withDispatcherLock(socket, async () => {
-    const name = dispatcherName(project);
-    for (const other of sessionNames(socket)) {
-      if (other === name) continue;
-      if (sessionEnv(socket, `=${other}`, ROLE_ENV) !== "dispatcher") continue;
-      const owner = sessionEnv(socket, `=${other}`, PROJECT_ENV);
-      if (owner !== undefined && (project === null || owner === ""))
-        throw new Error(`overlapping dispatcher already running: ${other}`);
-    }
-    let restarted = false;
-    if (ownsDispatcher(socket, name, project)) {
-      const killed = tmux(socket, ["kill-session", "-t", `=${name}`]);
-      if (!killed.ok && ownsDispatcher(socket, name, project))
-        throw new Error(`dispatcher restart failed for ${name}: ${killed.stderr.trim()}`);
-      restarted = true;
-    }
-    const options = input.options ?? { max: 5 };
-    const lockedEnabled = includesStatus(options, "locked");
-    if (includesStatus(options, "open")) await Bun.file(dispatchPromptPath).text();
-    if (lockedEnabled) await Bun.file(lockedPromptPath).text();
-    const tickets = await input.loadSnapshot();
-    if (project === null) {
-      const started = new Set(readPiSessions(socket, project).values());
-      const openEnabled = includesStatus(options, "open");
-      await validateCwds(
-        tickets,
-        (ticket) =>
-          !started.has(ticket.id) &&
-          ((openEnabled && ticket.actionable) ||
-            (lockedEnabled && lockedTarget(ticket, null, process.cwd()) !== undefined)),
-        console.log,
+    if (generation !== undefined) {
+      if ((await requireWindowsManagement(socket)) !== generation)
+        throw new Error("Windows pi-mux management changed before dispatcher start");
+      const rights = new WindowsWorkerRights(windowsDispatchDirectory(socket));
+      const restarted = await rights.start(
+        socket,
+        { project: null, name, generation, settings: serializeSettings(options) },
+        input.command,
       );
+      console.log(`dispatcher ${restarted ? "restarted" : "started"}: ${name}`);
+      return;
     }
+
+    const restarted = stopLinuxDispatchers(socket);
     const sessionDirKey = "PI_CODING_AGENT_SESSION_DIR";
     const sessionDir = process.env[sessionDirKey];
     const sessionDirSetup =
@@ -474,7 +635,9 @@ export async function startDispatcher(input: StartDispatcherInput): Promise<void
       name,
       "-c",
       process.cwd(),
-      ...sessionEnvArgs(project, "dispatcher"),
+      ...sessionEnvArgs(null, "dispatcher"),
+      "-e",
+      `${SETTINGS_ENV}=${serializeSettings(options)}`,
       ...(lockedEnabled
         ? [
             "-e",
@@ -490,26 +653,14 @@ export async function startDispatcher(input: StartDispatcherInput): Promise<void
   });
 }
 
-export async function stopDispatcher(project: string | null): Promise<void> {
+export async function stopDispatcher(): Promise<void> {
   const socket = dispatchSocket();
   await withDispatcherLock(socket, async () => {
-    const name = dispatcherName(project);
-    if (process.platform === "win32") {
-      const stopped = await new WindowsWorkerRights(windowsDispatchDirectory(socket)).stop(
-        socket,
-        project,
-      );
-      console.log(`dispatcher ${stopped ? "stopped" : "already stopped"}: ${name}`);
-      return;
-    }
-    if (!ownsDispatcher(socket, name, project)) {
-      console.log(`dispatcher already stopped: ${name}`);
-      return;
-    }
-    const result = tmux(socket, ["kill-session", "-t", `=${name}`]);
-    if (!result.ok && ownsDispatcher(socket, name, project))
-      throw new Error(`dispatcher stop failed for ${name}: ${result.stderr.trim()}`);
-    console.log(`dispatcher stopped: ${name}`);
+    const stopped =
+      process.platform === "win32"
+        ? await new WindowsWorkerRights(windowsDispatchDirectory(socket)).stopAll(socket)
+        : stopLinuxDispatchers(socket);
+    console.log(`dispatcher ${stopped ? "stopped" : "already stopped"}: ${dispatcherName(null)}`);
   });
 }
 
@@ -664,70 +815,18 @@ export function hasSession(socket: string, name: string): boolean {
   return tmux(socket, ["has-session", "-t", `=${name}`]).ok;
 }
 
-export interface DispatcherEntry {
-  project: string | null;
-  name: string;
-  created: number;
-}
-
-export function sortDispatchers(entries: DispatcherEntry[]): DispatcherEntry[] {
-  return [...entries].sort((left, right) => {
-    if (left.project === null) return right.project === null ? 0 : -1;
-    if (right.project === null) return 1;
-    return left.project < right.project ? -1 : left.project > right.project ? 1 : 0;
-  });
-}
-
-export function formatDispatchers(entries: DispatcherEntry[]): string {
-  const projectWidth = Math.max(...entries.map((entry) => (entry.project ?? "(all)").length));
-  const nameWidth = Math.max(...entries.map((entry) => entry.name.length));
-  return entries
-    .map((entry) =>
-      [
-        (entry.project ?? "(all)").padEnd(projectWidth),
-        entry.name.padEnd(nameWidth),
-        timestamp(new Date(entry.created * 1000)),
-      ].join("  "),
-    )
-    .join("\n");
-}
-
-export function listDispatchers(socket: string): DispatcherEntry[] {
-  const result = tmux(socket, ["list-sessions", "-F", "#{session_name}\t#{session_created}"]);
-  if (!result.ok) return [];
-  const entries: DispatcherEntry[] = [];
-  for (const line of result.stdout.trimEnd().split("\n")) {
-    const separator = line.indexOf("\t");
-    if (separator === -1) continue;
-    const name = line.slice(0, separator);
-    const created = Number(line.slice(separator + 1));
-    if (sessionEnv(socket, `=${name}`, ROLE_ENV) !== "dispatcher") continue;
-    const owner = sessionEnv(socket, `=${name}`, PROJECT_ENV);
-    if (owner === undefined || !Number.isFinite(created)) continue;
-    entries.push({ project: owner === "" ? null : owner, name, created });
-  }
-  return sortDispatchers(entries);
-}
-
-export async function listCurrentDispatchers(socket: string): Promise<DispatcherEntry[]> {
-  if (process.platform !== "win32") return listDispatchers(socket);
-  return await withDispatcherLock(socket, async () => {
-    const rights = new WindowsWorkerRights(windowsDispatchDirectory(socket));
-    return sortDispatchers(await rights.list(socket));
-  });
-}
-
 export async function dispatchWorker(
   options: DispatchOptions,
   loadSnapshot: LoadSnapshot,
-  project: string | null,
+  loadExcludedRunning: LoadExcludedRunning,
 ): Promise<void> {
-  if (process.platform !== "win32") return dispatch(options, loadSnapshot, project);
+  if (process.platform !== "win32")
+    return dispatch(options, loadSnapshot, loadExcludedRunning, dispatchSocket());
   const socket = windowsWorkerSocket();
   if (!socket) throw new Error("Missing Windows dispatcher worker socket");
   const rights = new WindowsWorkerRights(windowsDispatchDirectory(socket));
-  await rights.runWorker(socket, project, process.env[WORKER_TOKEN_ENV] ?? "", () =>
-    dispatch(options, loadSnapshot, project, socket),
+  await rights.runWorker(socket, null, process.env[WORKER_TOKEN_ENV] ?? "", () =>
+    dispatch(options, loadSnapshot, loadExcludedRunning, socket),
   );
 }
 
@@ -803,6 +902,7 @@ export interface RunDeps {
   all?: boolean;
   project?: string;
   loadSnapshot: LoadSnapshot;
+  loadExcludedRunning?: LoadExcludedRunning;
   log(line: string): void;
   withTickLock?(tick: () => Promise<boolean>): Promise<boolean>;
   readPiSessions(
@@ -871,8 +971,12 @@ export async function run(deps: RunDeps): Promise<void> {
     const liveSessions = await deps.readPiSessions(snapshot);
     const newSessions = [...liveSessions].filter(([session]) => !seenSessions.has(session));
     const observedRunning = new Map([...running, ...newSessions]);
+    const excluded = (await deps.loadExcludedRunning?.(observedRunning.values(), snapshot)) ?? [];
     const plan = planTick({
-      tickets: snapshot.map((ticket) => ({ ...ticket, actionable: candidates.has(ticket.id) })),
+      tickets: [
+        ...snapshot.map((ticket) => ({ ...ticket, actionable: candidates.has(ticket.id) })),
+        ...excluded,
+      ],
       started,
       running: observedRunning,
       max: options.max,
@@ -1020,8 +1124,9 @@ export async function run(deps: RunDeps): Promise<void> {
         ? isLockedReady(ticket)
         : openTemplate !== undefined && ticket.actionable,
     }));
+    const excluded = (await deps.loadExcludedRunning?.(running.values(), snapshot)) ?? [];
     const plan = planTick({
-      tickets,
+      tickets: [...tickets, ...excluded],
       skipped,
       started,
       running,
@@ -1216,15 +1321,14 @@ export async function dispatchOne(input: {
   });
 }
 
-export async function dispatch(
+async function dispatch(
   options: DispatchOptions,
   loadSnapshot: LoadSnapshot,
-  project: string | null,
-  socket = dispatchSocket(),
+  loadExcludedRunning: LoadExcludedRunning,
+  socket: string,
 ): Promise<void> {
-  const cwd = process.cwd();
   const windowsSessions =
-    process.platform === "win32" ? windowsPiSessions(socket, project) : undefined;
+    process.platform === "win32" ? windowsPiSessions(socket, null) : undefined;
   function log(line: string): void {
     const stamped = `[${timestamp()}] ${line}`;
     console.log(stamped);
@@ -1240,8 +1344,8 @@ export async function dispatch(
     prompt: string,
     assignment?: LockedAssignment,
   ): Promise<LaunchResult> {
-    const [owner, id] = project === null ? splitTicketKey(key) : [project, key];
-    const targetCwd = project === null ? projectCwd(owner) : cwd;
+    const [owner, id] = splitTicketKey(key);
+    const targetCwd = projectCwd(owner);
     const launch = { socket, project: owner, id, name, cwd: targetCwd, prompt };
     if (!assignment && !windowsSessions) {
       const result = startPiSession(launch);
@@ -1269,12 +1373,12 @@ export async function dispatch(
     const history = includesStatus(options, "locked") ? new LockHistory() : undefined;
     await run({
       options,
-      all: project === null,
-      project: project ?? undefined,
+      all: true,
       loadSnapshot,
+      loadExcludedRunning,
       log,
       withTickLock: (tick) => withDispatcherLock(socket, tick),
-      readPiSessions: windowsSessions?.read ?? (() => readPiSessions(socket, project)),
+      readPiSessions: windowsSessions?.read ?? (() => readPiSessions(socket, null)),
       locked: history
         ? {
             findOwners: (targets) => history.findOwners(targets),

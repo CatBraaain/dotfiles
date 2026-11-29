@@ -91,6 +91,38 @@ describe("session list loading in the mounted client", () => {
     );
   }
 
+  it("keeps the dispatch settings disabled until their matching refresh arrives", async () => {
+    const ready = {
+      state: "ready" as const,
+      running: false,
+      settings: { max: 5, include: [], exclude: [], statuses: ["open" as const] },
+      projects: [],
+    };
+    await receive({ type: "ticketDispatch", state: ready });
+    const start = page.getByRole("button", { name: "Start Ticket Dispatch", exact: true });
+    await start.click({ button: "right" });
+    const request = await page.evaluate(() =>
+      (Reflect.get(window, "__requests") as { type: string; requestId: string }[]).find(
+        (request) => request.type === "refreshTicketDispatch",
+      ),
+    );
+    expect(request?.requestId).toBeTruthy();
+    const slider = page.getByRole("slider", { name: "Concurrent tickets" });
+    expect(await slider.isDisabled()).toBe(true);
+
+    await receive({ type: "ticketDispatch", state: ready });
+    await receive({ type: "ticketDispatch", requestId: "previous-request", state: ready });
+    expect(await slider.isDisabled()).toBe(true);
+
+    await receive({
+      type: "ticketDispatch",
+      requestId: request?.requestId,
+      state: { ...ready, settings: { ...ready.settings, max: 9 } },
+    });
+    await expect.poll(() => slider.isEnabled()).toBe(true);
+    expect(await slider.inputValue()).toBe("9");
+  });
+
   async function expectLoading(): Promise<void> {
     await expect.poll(() => page.locator("#sessions").textContent()).toBe("Loading sessions…");
     expect(await page.locator("#sessions").textContent()).not.toContain("No sessions yet");

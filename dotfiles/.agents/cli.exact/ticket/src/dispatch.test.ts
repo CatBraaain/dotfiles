@@ -1,6 +1,5 @@
 import { afterEach, describe, it } from "bun:test";
 import {
-  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -15,7 +14,6 @@ import {
   buildPrompt,
   dispatcherName,
   DispatchInventoryUnavailable,
-  formatDispatchers,
   hasSession,
   parseDispatchArgs,
   parseWindowsDispatchInventory,
@@ -23,7 +21,6 @@ import {
   run,
   sessionName,
   shQuote,
-  sortDispatchers,
   type RunDeps,
   type TicketSnapshot,
 } from "./dispatch";
@@ -579,7 +576,7 @@ for (const text of ["first {{ TICKET_ID }}", "second {{ TICKET_ID }}"]) {
 rmSync(asset);
 await assert.rejects(run(deps), /ENOENT/);
 await assert.rejects(startDispatcher({
-  project: "sample", command: [],
+  command: [],
   loadSnapshot: async () => assert.fail("asset failure must precede ticket reads"),
 }), /ENOENT/);
 `;
@@ -658,29 +655,12 @@ describe("parseDispatchArgs", () => {
     assert.deepEqual(parseDispatchArgs([]).options, { max: 5 });
   });
 
-  it("accepts project and all flags after stop", () => {
-    assert.deepEqual(parseDispatchArgs(["stop"]), {
-      action: "stop",
-      project: undefined,
-      all: false,
-    });
-    for (const flag of ["-p", "--project"]) {
-      assert.deepEqual(parseDispatchArgs(["stop", flag, "w"]), {
-        action: "stop",
-        project: "w",
-        all: false,
-      });
-    }
-    for (const flag of ["-a", "--all"]) {
-      assert.deepEqual(parseDispatchArgs(["stop", flag]), {
-        action: "stop",
-        project: undefined,
-        all: true,
-      });
-      assert.equal(parseDispatchArgs([flag]).all, true);
-      assert.equal(parseDispatchArgs(["start", flag, "-p", "../ignored"]).all, true);
-    }
+  it("takes no scope arguments after stop", () => {
+    assert.deepEqual(parseDispatchArgs(["stop"]), { action: "stop" });
     for (const args of [
+      ["stop", "--include", "w"],
+      ["stop", "--project", "w"],
+      ["stop", "--all"],
       ["stop", "w"],
       ["stop", "--max", "1"],
     ]) {
@@ -693,27 +673,34 @@ describe("parseDispatchArgs", () => {
     assert.deepEqual(parsed.options, { max: 3 });
   });
 
-  it.each(["w", "other project", "quote's project", "start", "stop"])(
-    "preserves the project %s for implicit and explicit start",
-    (project) => {
-      for (const args of [
-        ["-p", project],
-        ["--project", project],
-        ["start", "-p", project],
-        ["start", "--project", project],
-      ]) {
-        const parsed = parseDispatchArgs(args);
-        assert.equal(parsed.project, project);
-        assert.equal(parsed.action, "start");
-        assert.equal(parsed.error, undefined);
-      }
-    },
-  );
+  it("preserves repeatable filters and removes duplicates", () => {
+    assert.deepEqual(
+      parseDispatchArgs([
+        "start",
+        "--include",
+        "other project",
+        "--exclude",
+        "other project",
+        "--max",
+        "3",
+        "--include",
+        "quote's project",
+        "--include",
+        "other project",
+        "--exclude=--dash",
+      ]).options,
+      {
+        max: 3,
+        include: ["other project", "quote's project"],
+        exclude: ["other project", "--dash"],
+      },
+    );
+  });
 
-  it("accepts a project between options", () => {
-    const parsed = parseDispatchArgs(["--max", "3", "-p", "other"]);
-    assert.equal(parsed.project, "other");
-    assert.equal(parsed.options?.max, 3);
+  it("parses only the JSON status action", () => {
+    assert.deepEqual(parseDispatchArgs(["status", "--json"]), { action: "status" });
+    for (const args of [["status"], ["status", "--json", "--include", "w"]])
+      assert.ok(parseDispatchArgs(args).error);
   });
 
   it("rejects positionals and missing option values", () => {
@@ -755,55 +742,10 @@ describe("parseDispatchArgs", () => {
     }
   });
 
-  it("parses the bare list action and rejects its arguments", () => {
-    assert.deepEqual(parseDispatchArgs(["list"]), {
-      action: "list",
-      project: undefined,
-      all: false,
-    });
-    assert.equal(parseDispatchArgs(["list", "-p", "w"]).error, "unknown option: -p");
-    for (const args of [
-      ["list", "--project", "w"],
-      ["list", "-a"],
-      ["list", "--max", "1"],
-      ["list", "start"],
-      ["list", "--"],
-      ["list", ""],
-    ]) {
-      assert.ok(parseDispatchArgs(args).error, JSON.stringify(args));
-    }
-  });
-
   it("requires a positive integer max", () => {
     for (const max of ["0", "-1", "1.5", "Infinity", "NaN", ""]) {
       assert.equal(parseDispatchArgs(["--max", max]).error, "--max must be an integer >= 1");
     }
-  });
-});
-
-describe("dispatch list", () => {
-  it("sorts the global dispatcher first and projects alphabetically", () => {
-    const sorted = sortDispatchers([
-      { project: "beta", name: "b", created: 1 },
-      { project: null, name: "g", created: 2 },
-      { project: "alpha", name: "a", created: 3 },
-    ]);
-    assert.deepEqual(
-      sorted.map((entry) => entry.project),
-      [null, "alpha", "beta"],
-    );
-  });
-
-  it("aligns columns and renders the global marker with local time", () => {
-    const created = Math.floor(new Date(2026, 0, 2, 3, 4, 5).getTime() / 1000);
-    const formatted = formatDispatchers([
-      { project: null, name: "ticket_dispatch_all", created },
-      { project: "alpha", name: "ticket_dispatch_long_name", created },
-    ]);
-    assert.deepEqual(formatted.split("\n"), [
-      "(all)  ticket_dispatch_all        2026-01-02 03:04:05",
-      "alpha  ticket_dispatch_long_name  2026-01-02 03:04:05",
-    ]);
   });
 });
 
@@ -1183,6 +1125,63 @@ describe("dispatch execution", () => {
 });
 
 describe("dispatch CLI", () => {
+  it.skipIf(process.platform === "win32")(
+    "reports unreadable dispatcher metadata as unknown",
+    () => {
+      const { home, socket } = fixture();
+      writeFileSync(
+        join(home, "tmux"),
+        `#!/bin/sh
+case "$3:$5" in
+  list-sessions:*session_name*) printf '31:123\\t$1\\tticket_dispatch_616c706861\\n' ;;
+  list-sessions:*) printf '$1\\n' ;;
+  show-environment:*) printf 'socket read denied\\n' >&2; exit 1 ;;
+  *) exit 77 ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+
+      const result = invoke(home, ["status", "--json"], socket, { PATH: home });
+      assert.equal(result.code, 1);
+      assert.match(JSON.parse(result.stdout).error, /socket read denied/);
+      const stop = invoke(home, ["stop"], socket, { PATH: home });
+      assert.equal(stop.code, 1);
+      assert.match(stop.stderr, /socket read denied/);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "aborts a conditional stop when tmux server identity changes",
+    () => {
+      const { home, socket } = fixture();
+      writeFileSync(
+        join(home, "tmux"),
+        `#!/bin/sh
+case "$3" in
+  list-sessions) printf '31:123\\t$1\\tticket_dispatch_616c706861\\n' ;;
+  show-environment)
+    case "$6" in
+      TICKET_DISPATCH_ROLE) printf 'TICKET_DISPATCH_ROLE=dispatcher\\n' ;;
+      TICKET_DISPATCH_PROJECT) printf 'TICKET_DISPATCH_PROJECT=alpha\\n' ;;
+      *) exit 77 ;;
+    esac ;;
+  if-shell)
+    [ "$4" = -F ] && [ "$5" = -t ] && [ "$6" = '$1' ] || exit 77
+    [ "$7" = '#{==:#{pid}:#{start_time},31:123}' ] || exit 77
+    printf 'Dispatcher server changed\\n' ;;
+  *) exit 77 ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+      const result = invoke(home, ["stop"], socket, { PATH: home });
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /dispatcher server changed before stopping/);
+      assert.equal(result.stdout, "");
+    },
+  );
+
   it.skipIf(process.platform === "win32").each(["complete", "malformed"])(
     "rejects duplicate launches with %s bulk inventory",
     (inventory) => {
@@ -1238,9 +1237,25 @@ esac
     },
   );
 
+  it("prints dispatch help without a ticket store or tmux", () => {
+    const { home, socket } = fixture();
+    rmSync(join(home, ".agents", "tickets"), { recursive: true });
+
+    const result = invoke(home, ["--help"], socket, { PATH: home });
+
+    assert.equal(result.code, 0);
+    assert.equal(result.stderr, "");
+    assert.match(result.stdout, /^usage: ticket dispatch status --json/m);
+    assert.match(result.stdout, /ticket dispatch --help/);
+    assert.match(result.stdout, /start targets all projects by default/);
+    assert.doesNotMatch(result.stdout, /--all|ticket dispatch list/);
+    assert.equal(existsSync(socket), false);
+  });
+
   it("returns usage error 2 for invalid dispatch inputs", () => {
     const { home } = fixture();
     const invalid = [
+      ["list"],
       ["stop", "extra"],
       ["stop", "--max", "1"],
       ["a"],
@@ -1265,64 +1280,22 @@ esac
     for (const args of invalid) {
       const result = invoke(home, args);
       assert.equal(result.code, 2, JSON.stringify(args));
-      assert.match(result.stderr, /usage: ticket dispatch list/);
+      assert.match(result.stderr, /usage: ticket dispatch status --json/);
       assert.equal(result.stdout, "");
     }
   });
-
-  it("rejects list arguments with the same usage status", () => {
-    const { home } = fixture();
-    for (const args of [
-      ["list", "-p", "w"],
-      ["list", "start"],
-      ["list", "--"],
-    ]) {
-      const result = invoke(home, args);
-      assert.equal(result.code, 2, JSON.stringify(args));
-      assert.match(result.stderr, /usage: ticket dispatch list/);
-      assert.equal(result.stdout, "");
-    }
-  });
-
-  it.each(["missing", "file", "inaccessible"])(
-    "rejects a %s target directory before starting a dispatcher",
-    (kind) => {
-      const { home, socket } = fixture();
-      const directory = join(home, "projects", "target");
-      mkdirSync(join(home, "projects"), { recursive: true });
-      if (kind === "file") writeFileSync(directory, "not a directory");
-      if (kind === "inaccessible") {
-        mkdirSync(directory);
-        chmodSync(directory, 0o600);
-      }
-      try {
-        const result = invoke(home, ["-p", "target"]);
-        assert.equal(result.code, 1, result.stderr);
-        assert.match(result.stderr, /^I\/O error:/);
-        assert.equal(result.stdout, "");
-        assert.equal(existsSync(socket), false);
-      } finally {
-        if (kind === "inaccessible") chmodSync(directory, 0o700);
-      }
-    },
-  );
 
   it.each(["", ".", "..", "../outside", "/tmp/target", "nested/target", "nested\\target"])(
-    "rejects invalid project %j before accessing directories or starting tmux",
+    "rejects invalid project filter %j before accessing directories or starting tmux",
     (project) => {
       const { home, socket } = fixture();
-      for (const args of [
-        ["-p", project],
-        ["start", "--project", project],
-        ["stop", "-p", project],
-      ]) {
-        const result = invoke(home, args);
-        assert.equal(result.code, 1, JSON.stringify(args));
+      for (const flag of ["--include", "--exclude"]) {
+        const result = invoke(home, ["start", flag, project]);
+        assert.equal(result.code, 1);
         assert.equal(result.stderr, `invalid project: ${project}\n`);
         assert.equal(result.stdout, "");
         assert.equal(existsSync(socket), false);
       }
-      assert.equal(existsSync(join(home, "projects")), false);
     },
   );
 
@@ -1340,7 +1313,7 @@ esac
     const result = invoke(home, ["start"]);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.stderr, "");
-    assert.equal(result.stdout, `dispatcher started: ${dispatcherName(basename(home))}\n`);
+    assert.equal(result.stdout, `dispatcher started: ${dispatcherName(null)}\n`);
     await waitStopped(home, socket);
     assert.equal(existsSync(join(home, "dispatch.log")), false);
     assert.equal(existsSync(join(home, "fix")), false);
@@ -1354,17 +1327,14 @@ esac
     assert.equal(result.stderr, "");
   });
 
-  it.each(["-p", "--project"])(
-    "stops a missing named project without reading its store or changing cwd (%s)",
-    (flag) => {
-      const { home } = fixture();
-      const result = invoke(home, ["stop", flag, "missing"]);
-      assert.equal(result.code, 0, result.stderr);
-      assert.equal(result.stdout, `dispatcher already stopped: ${dispatcherName("missing")}\n`);
-      assert.equal(result.stderr, "");
-      assert.equal(existsSync(join(home, "projects")), false);
-    },
-  );
+  it("stops without reading a ticket store or changing cwd", () => {
+    const { home } = fixture();
+    rmSync(join(home, ".agents", "tickets"), { recursive: true });
+    const result = invoke(home, ["stop"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, `dispatcher already stopped: ${dispatcherName(null)}\n`);
+    assert.equal(existsSync(join(home, "projects")), false);
+  });
 
   it.each([false, true])(
     "keeps worker lifecycle or error messages on stdout (invalid=%s)",
@@ -1384,16 +1354,13 @@ esac
         "sleep 60",
       ]);
       assert.equal(server.exitCode, 0, new TextDecoder().decode(server.stderr));
-      const result = Bun.spawnSync(
-        [process.execPath, CLI, "__ticket_dispatch_worker", basename(home)],
-        {
-          cwd: home,
-          env: { ...process.env, HOME: home, TICKET_TEST_TMUX_SOCKET: socket },
-          stdout: "pipe",
-          stderr: "pipe",
-          timeout: 5000,
-        },
-      );
+      const result = Bun.spawnSync([process.execPath, CLI, "__ticket_dispatch_worker", ""], {
+        cwd: home,
+        env: { ...process.env, HOME: home, TICKET_TEST_TMUX_SOCKET: socket },
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 5000,
+      });
       const stdout = new TextDecoder().decode(result.stdout);
       const stderr = new TextDecoder().decode(result.stderr);
       assert.equal(result.exitCode, invalid ? 1 : 0, stderr);
@@ -1444,32 +1411,9 @@ describe("dispatch snapshot validation", () => {
     assert.match(result.stderr, /^invalid status "unknown"/);
     assert.ok(!result.stderr.includes("I/O error"));
   });
-
-  it("uses the existing missing-project error", () => {
-    const { home, store } = fixture();
-    rmSync(store, { recursive: true });
-    const result = invoke(home, []);
-    assert.equal(result.code, 1);
-    assert.match(result.stderr, /^project not found:/);
-    assert.ok(!result.stderr.includes("I/O error"));
-  });
 });
 
 describe("global dispatch snapshot validation", () => {
-  it.each(["-a", "--all"])(
-    "finishes an empty global store without requiring project directories (%s)",
-    async (flag) => {
-      const { home, socket } = fixture();
-      const result = invoke(home, [flag]);
-      assert.equal(result.code, 0, result.stderr);
-      assert.equal(result.stdout, `dispatcher started: ${dispatcherName(null)}\n`);
-      const deadline = Date.now() + 5000;
-      while (hasSession(socket, dispatcherName(null)) && Date.now() < deadline) await Bun.sleep(10);
-      assert.equal(hasSession(socket, dispatcherName(null)), false);
-      assert.equal(existsSync(join(home, "projects")), false);
-    },
-  );
-
   it("rejects a file as the global cwd for a selected locked ticket before creating a dispatcher", async () => {
     const { home, store, socket } = fixture();
     const id = "20261123-010001";
@@ -1478,12 +1422,12 @@ describe("global dispatch snapshot validation", () => {
     mkdirSync(join(home, "projects"));
     writeFileSync(cwd, "not a directory");
 
-    const result = invoke(home, ["--all", "--status", "locked"]);
+    const result = invoke(home, ["--status", "locked"]);
     assert.equal(result.code, 1, result.stderr);
     assert.equal(result.stderr.trimEnd(), `I/O error: not a directory: ${cwd}`);
     assert.equal(existsSync(socket), false);
 
-    const openOnly = invoke(home, ["--all"]);
+    const openOnly = invoke(home, []);
     assert.equal(openOnly.code, 0, openOnly.stderr);
     await waitStopped(home, socket, null);
   });
@@ -1492,7 +1436,7 @@ describe("global dispatch snapshot validation", () => {
     const { home, store, socket } = fixture();
     if (kind === "missing") rmSync(join(home, ".agents", "tickets"), { recursive: true });
     else writeFileSync(join(store, "invalid.md"), "---\nstatus: unknown\n---\n");
-    const result = invoke(home, ["--all"]);
+    const result = invoke(home, []);
     assert.equal(result.code, 1);
     assert.match(
       result.stderr,
@@ -1504,13 +1448,11 @@ describe("global dispatch snapshot validation", () => {
 
 describe("dispatcher lock recovery", () => {
   it.each([
-    { name: "global start", args: ["--all"], project: null },
-    { name: "global stop", args: ["stop", "--all"], project: null },
-    { name: "project start", args: [], project: "local" },
-    { name: "project stop", args: ["stop"], project: "local" },
+    { name: "start", args: ["start"] },
+    { name: "stop", args: ["stop"] },
   ])(
     "recovers $name after a lock holder is killed during its snapshot read",
-    async ({ args, project }) => {
+    async ({ args }) => {
       const { home, socket } = fixture();
       const holder = Bun.spawn(
         [
@@ -1519,7 +1461,6 @@ describe("dispatcher lock recovery", () => {
           `
 import { startDispatcher } from ${JSON.stringify(join(import.meta.dir, "dispatch.ts"))};
 await startDispatcher({
-  project: null,
   command: [],
   async loadSnapshot() {
     console.log("snapshot holds lock");
@@ -1546,7 +1487,7 @@ await startDispatcher({
         assert.equal(recovered.code, 0, recovered.stderr);
         assert.equal(recovered.stderr, "");
         assert.match(recovered.stdout, /dispatcher (started|already stopped):/);
-        const name = dispatcherName(project === null ? null : basename(home));
+        const name = dispatcherName(null);
         const deadline = Date.now() + 5000;
         while (hasSession(socket, name) && Date.now() < deadline) await Bun.sleep(10);
         assert.equal(hasSession(socket, name), false);

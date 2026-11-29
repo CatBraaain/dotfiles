@@ -5,7 +5,18 @@
 
 import { $ } from "bun";
 import { randomUUID } from "node:crypto";
-import { link, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import {
+  link,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, relative } from "node:path";
 import {
@@ -13,12 +24,14 @@ import {
   DISPATCH_USAGE,
   dispatchSocket,
   dispatchWorker,
-  formatDispatchers,
-  listCurrentDispatchers,
+  includesProject,
+  readDispatcherSettings,
   parseDispatchArgs,
+  parseWindowsWorkerSettings,
   projectCwd,
   startDispatcher,
   stopDispatcher,
+  type TicketSnapshot,
   workerCommand,
 } from "./dispatch";
 
@@ -155,7 +168,8 @@ function validateProject(project: string): string {
     project === "." ||
     project === ".." ||
     project.includes("/") ||
-    project.includes("\\")
+    project.includes("\\") ||
+    project.includes("\0")
   ) {
     fail(`invalid project: ${project}`);
   }
@@ -272,7 +286,7 @@ async function loadTickets(project: string, collect?: Issue[]): Promise<Ticket[]
   return tickets;
 }
 
-async function allProjects(): Promise<string[]> {
+async function allProjects({ allowMissing = false } = {}): Promise<string[]> {
   try {
     const entries = await readdir(storeRoot(), { withFileTypes: true });
     return entries
@@ -280,8 +294,10 @@ async function allProjects(): Promise<string[]> {
       .map((entry) => entry.name)
       .sort();
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      if (allowMissing) return [];
       fail(`ticket store not found: ${storeRoot()}`);
+    }
     throw error;
   }
 }
@@ -841,72 +857,135 @@ function hasJsonFlag(argv: string[]): boolean {
 
 async function main(): Promise<void> {
   const [command = "", ...argv] = process.argv.slice(2);
+  if (command === "dispatch" && argv.length === 1 && argv[0] === "--help") {
+    console.log(`usage: ${DISPATCH_USAGE}
+
+start targets all projects by default.
+status --json shows whether the dispatcher is running, its settings, and which projects are included.`);
+    return;
+  }
   if (command === "dispatch" || command === "__ticket_dispatch_worker") {
     const isWorker = command === "__ticket_dispatch_worker";
+    const isWindowsWorker = isWorker && process.platform === "win32";
     const dispatchArgs = isWorker ? argv.slice(1) : argv;
-    const parsed = parseDispatchArgs(dispatchArgs);
+    const parsed = isWindowsWorker
+      ? { action: "start" as const, options: parseWindowsWorkerSettings(argv), error: undefined }
+      : parseDispatchArgs(dispatchArgs);
     const dispatchError =
       parsed.error ??
-      (isWorker && parsed.action === "one" ? "one is not a dispatcher worker action" : undefined) ??
-      (process.platform === "win32" && isWorker && parsed.action !== "start"
-        ? "not a dispatcher worker action"
-        : undefined);
+      (isWorker && parsed.action !== "start" ? "not a dispatcher worker action" : undefined);
     if (dispatchError || !parsed.action)
       throw new TicketError(2, `${dispatchError}\nusage: ${DISPATCH_USAGE}`);
-    if (parsed.action === "list") {
-      const entries = await listCurrentDispatchers(dispatchSocket());
-      console.log(entries.length === 0 ? "no dispatcher running" : formatDispatchers(entries));
-      return;
+
+    switch (parsed.action) {
+      case "status": {
+        const [settings, projects] = await Promise.all([
+          readDispatcherSettings(dispatchSocket()),
+          allProjects({ allowMissing: true }),
+        ]);
+        output({
+          running: settings !== undefined,
+          ...settings,
+          projects: projects.map((name) => ({
+            name,
+            included: settings === undefined ? null : includesProject(settings, name),
+          })),
+        });
+        return;
+      }
+      case "stop":
+        return stopDispatcher();
+      case "one": {
+        const project = validateProject(parsed.project!);
+        const id = parsed.ticketId!;
+        process.chdir(projectCwd(project));
+        return dispatchOne({
+          project,
+          id,
+          async validate() {
+            const tickets = await loadTickets(project);
+            const byId = new Map(tickets.map((entry) => [entry.id, entry]));
+            const ticket = byId.get(id);
+            if (!ticket) fail(`ticket not found: ${id}`);
+            if (!isActionable(ticket, byId)) fail(`ticket is not actionable: ${id}`);
+          },
+        });
+      }
     }
-    const project = parsed.all
-      ? null
-      : isWorker
-        ? validateProject(argv[0] ?? "")
-        : await resolveProject(parsed);
-    if (parsed.action === "stop") return stopDispatcher(project);
-    if (!isWorker && project !== null && parsed.project !== undefined)
-      process.chdir(projectCwd(project));
+
+    const options = parsed.options!;
+    for (const name of [...(options.include ?? []), ...(options.exclude ?? [])])
+      validateProject(name);
+
     async function loadSnapshot() {
-      const projects = project === null ? await allProjects() : [project];
+      const projects = (await allProjects()).filter((name) => includesProject(options, name));
       const snapshots = await Promise.all(
         projects.map(async (name) => {
           const tickets = await loadTickets(name);
           const byId = new Map(tickets.map((ticket) => [ticket.id, ticket] as const));
           return tickets.map((ticket) => ({
-            id: project === null ? `${name}/${ticket.id}` : ticket.id,
+            id: `${name}/${ticket.id}`,
             status: ticket.status,
             actionable: isActionable(ticket, byId),
           }));
         }),
       );
-      const tickets = snapshots.flat();
-      if (project === null)
-        tickets.sort((left, right) => {
-          const leftId = left.id.slice(left.id.indexOf("/") + 1);
-          const rightId = right.id.slice(right.id.indexOf("/") + 1);
-          if (leftId !== rightId) return leftId < rightId ? -1 : 1;
-          return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
-        });
-      return tickets;
-    }
-    if (parsed.action === "one") {
-      const id = parsed.ticketId!;
-      return dispatchOne({
-        project: project!,
-        id,
-        async validate() {
-          const ticket = (await loadSnapshot()).find((entry) => entry.id === id);
-          if (!ticket) fail(`ticket not found: ${id}`);
-          if (!ticket.actionable) fail(`ticket is not actionable: ${id}`);
-        },
+      return snapshots.flat().sort((left, right) => {
+        const leftId = left.id.slice(left.id.indexOf("/") + 1);
+        const rightId = right.id.slice(right.id.indexOf("/") + 1);
+        if (leftId !== rightId) return leftId < rightId ? -1 : 1;
+        return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
       });
     }
-    if (isWorker) return dispatchWorker(parsed.options!, loadSnapshot, project);
+
+    async function loadExcludedRunning(keys: Iterable<string>, snapshot: TicketSnapshot[]) {
+      if (!options.include?.length && !options.exclude?.length) return [];
+      const known = new Set(snapshot.map(({ id }) => id));
+      const excludedTickets = await Promise.all(
+        [...new Set(keys)].map(async (key) => {
+          if (known.has(key)) return;
+          const slash = key.indexOf("/");
+          if (slash < 1) return;
+          const project = key.slice(0, slash);
+          const id = key.slice(slash + 1);
+          if (!id || /[\\/\0]/.test(id)) return;
+          const path = join(projectDir(project), `${id}.md`);
+          let content: string;
+          try {
+            const flags =
+              process.platform === "win32"
+                ? constants.O_RDONLY
+                : constants.O_RDONLY | constants.O_NONBLOCK;
+            const file = await open(path, flags);
+            try {
+              if (!(await file.stat()).isFile()) return;
+              content = await file.readFile("utf8");
+            } finally {
+              await file.close();
+            }
+          } catch {
+            return;
+          }
+          if (!content.startsWith("---\n")) return;
+          const end = content.indexOf("\n---\n", 4);
+          if (end === -1) return;
+          const statuses = [...content.slice(4, end).matchAll(/^status:[^\S\n]*(.*)$/gm)];
+          if (statuses.length !== 1) return;
+          return { id: key, status: statuses[0]![1]!.trim(), actionable: false };
+        }),
+      );
+      return excludedTickets.filter((ticket) => ticket !== undefined);
+    }
+
+    if (isWorker) {
+      if (!isWindowsWorker && argv[0] !== "")
+        throw new TicketError(2, "Invalid dispatcher worker scope");
+      return dispatchWorker(options, loadSnapshot, loadExcludedRunning);
+    }
     return startDispatcher({
-      project,
       loadSnapshot,
-      options: parsed.options,
-      command: workerCommand(import.meta.path, dispatchArgs, project),
+      options,
+      command: workerCommand(import.meta.path, dispatchArgs, options),
     });
   }
   const { flags, positional } = parseArgs(argv, command);
@@ -937,7 +1016,9 @@ try {
     error instanceof TicketError
       ? error
       : new TicketError(1, `I/O error: ${(error as Error).message}`);
-  const jsonMode = process.argv[2] !== "dispatch" && hasJsonFlag(process.argv.slice(2));
+  const jsonMode =
+    (process.argv[2] !== "dispatch" || process.argv[3] === "status") &&
+    hasJsonFlag(process.argv.slice(2));
   const errorMessage = jsonMode ? failure.message.replace(/\r?\n/g, "\\n") : failure.message;
   if (jsonMode) output({ error: errorMessage });
   console.error(errorMessage);

@@ -343,7 +343,7 @@ windowsTest(
       fixture.seed(otherProject, firstId, "open");
       const one = ["one", "--project", project, firstId];
       await fixture.rejectsDispatch(1, /management/i, ...one);
-      await fixture.rejectsDispatch(1, /management/i, "start", "--project", project);
+      await fixture.rejectsDispatch(1, /management/i, "start", "--include", project);
       assert.equal((await fixture.tmux("list-sessions")).code, 1);
       assert.deepEqual(
         readdirSync(fixture.registry).filter((file) => /\.(pid|port)$/.test(file)),
@@ -370,7 +370,7 @@ windowsTest(
         fixture.projectDir(otherProject),
         openPrompt(firstId),
       );
-      assert.equal(await fixture.dispatch("list"), "no dispatcher running");
+      assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, false);
       assert.equal(fixture.launches().length, 2);
       await fixture.assertStillRunning(first);
       await fixture.assertStillRunning(other);
@@ -380,7 +380,7 @@ windowsTest(
 );
 
 windowsTest(
-  "Windows start defaults to scoped open and globally counts a manual launch with different project casing",
+  "Windows replaces its dispatcher and shares max with retained Pi, including a case-aliased manual launch",
   async () => {
     await nativeFixture(async (fixture) => {
       const olderLockedId = "20301108-135959";
@@ -390,18 +390,28 @@ windowsTest(
       fixture.seed(otherProject, firstId, "open");
       await fixture.restore();
       assert.match(
-        await fixture.dispatch("start", "--project", project, "--max", "1"),
+        await fixture.dispatch("start", "--include", project, "--max", "1"),
         /dispatcher started/,
       );
       const first = await fixture.waitForLaunch(fixture.projectDir(project), openPrompt(firstId));
       await fixture.rejectsDispatch(1, /already running/i, "one", "--project", project, firstId);
       assert.deepEqual(fixture.launches(), [first]);
-      assert.match(await fixture.dispatch("list"), /quote's project/);
-      await fixture.rejectsDispatch(1, /overlapping dispatcher/i, "start", "--all");
-      await fixture.dispatch("stop", "--project", project);
-      assert.equal(await fixture.dispatch("list"), "no dispatcher running");
+      assert.match(
+        await fixture.dispatch("start", "--include", otherProject, "--max", "1"),
+        /dispatcher restarted: ticket_dispatch_all/,
+      );
+      assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, true);
       await fixture.assertStillRunning(first);
+      await fixture.assertNoNewLaunches(1);
       await fixture.close(project, firstId);
+      const other = await fixture.waitForLaunch(
+        fixture.projectDir(otherProject),
+        openPrompt(firstId),
+      );
+      await fixture.dispatch("stop");
+      assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, false);
+      await fixture.assertStillRunning(first);
+      await fixture.assertStillRunning(other);
       await fixture.close(otherProject, firstId);
       const projectAlias = project.toUpperCase();
       await fixture.dispatch("one", "--project", projectAlias, secondId);
@@ -410,20 +420,28 @@ windowsTest(
         openPrompt(secondId),
       );
       const pendingId = "20301108-140002";
-      fixture.seed(project, pendingId, "open");
-      await fixture.dispatch("start", "--all", "--max", "1");
-      await fixture.assertNoNewLaunches(2);
+      fixture.seed(otherProject, pendingId, "open");
+      await fixture.dispatch(
+        "start",
+        "--max",
+        "1",
+        "--exclude",
+        project,
+        "--exclude",
+        `"${otherProject}"`,
+      );
+      await fixture.assertNoNewLaunches(3);
       await fixture.holdDispatchLock(() =>
         fixture.waitForWorkerLog("ticket_dispatch_all", /timed out waiting for dispatcher lock/),
       );
-      assert.match(await fixture.dispatch("list"), /\(all\)/);
+      assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, true);
       await fixture.close(project, secondId);
       const pending = await fixture.waitForLaunch(
-        fixture.projectDir(project),
+        fixture.projectDir(otherProject),
         openPrompt(pendingId),
       );
-      await fixture.dispatch("stop", "--all");
-      assert.equal(fixture.launches().length, 3);
+      await fixture.dispatch("stop");
+      assert.equal(fixture.launches().length, 4);
       await fixture.assertStillRunning(first);
       await fixture.assertStillRunning(manual);
       await fixture.assertStillRunning(pending);
@@ -440,7 +458,7 @@ windowsTest(
       await fixture.restore();
       fixture.removePiBinary();
       await fixture.rejectsDispatch(1, /new-session failed/i, "one", "--project", project, firstId);
-      await fixture.dispatch("start", "--all");
+      await fixture.dispatch("start");
       const log = await fixture.waitForWorkerLog("ticket_dispatch_all", /dispatcher finished/);
       assert.match(log, /new-session failed/i);
       assert.doesNotMatch(log, /\blaunched\b/);
@@ -458,35 +476,26 @@ windowsTest(
       const ownerSessionFile = fixture.seedOwner(file, firstId);
       fixture.seed(otherProject, secondId, "open");
       await fixture.restore();
-      await fixture.dispatch("start", "--all", "--status", "locked");
+      await fixture.dispatch("start", "--status", "locked");
       const assignment = { project, ticketId: firstId, ownerId, ownerSessionFile };
       const prompt = readFileSync(lockedTemplate, "utf8").replace("{{ ASSIGNMENT }}", () =>
         JSON.stringify(assignment),
       );
       const locked = await fixture.waitForLaunch(fixture.projectDir(project), prompt);
-      await fixture.dispatch("stop", "--all");
+      await fixture.dispatch("stop");
       assert.deepEqual(fixture.launches(), [locked]);
       await fixture.assertStillRunning(locked);
 
-      await fixture.dispatch(
-        "start",
-        "--all",
-        "--max",
-        "1",
-        "--status",
-        "open",
-        "--status",
-        "locked",
-      );
-      assert.match(await fixture.dispatch("list"), /\(all\)/);
+      await fixture.dispatch("start", "--max", "1", "--status", "open", "--status", "locked");
+      assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, true);
       await fixture.assertNoNewLaunches(1);
       await fixture.close(project, firstId);
       const open = await fixture.waitForLaunch(
         fixture.projectDir(otherProject),
         openPrompt(secondId),
       );
-      await fixture.dispatch("stop", "--all");
-      assert.equal(await fixture.dispatch("list"), "no dispatcher running");
+      await fixture.dispatch("stop");
+      assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, false);
       assert.equal(fixture.launches().length, 2);
       await fixture.assertStillRunning(locked);
       await fixture.assertStillRunning(open);

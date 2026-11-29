@@ -90,7 +90,7 @@ const api = vi.hoisted(() => ({
 vi.mock("node:os", { spy: true });
 
 vi.mock("../../src/ticket-dispatch", () => ({
-  registerTicketDispatch: vi.fn(),
+  createTicketDispatch: vi.fn(() => vi.fn()),
 }));
 
 vi.mock("vscode", () => ({

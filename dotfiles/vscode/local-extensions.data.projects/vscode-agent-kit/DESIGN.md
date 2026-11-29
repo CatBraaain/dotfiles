@@ -36,12 +36,14 @@ Layout: セッション行の日時 — 行全体の選択領域を保ち、日�
 
 Layout: セッション一覧 — スクロールバーを既存の余白へ重ねる → imposter の右端固定配置（[参照](https://github.com/changeroa/StyleGallery/blob/main/patterns/overlay-exception/imposter.md)）; scroll owner: `html`（document）; anti-patterns: バー専用の幅予約、一覧だけの別スクロール領域、一覧・フッターのフロー変更。
 
+Layout: Ticket Dispatch — Sessions 本体の一覧上部の右端にアイコンを置き、設定を起動位置に重ねる → imposter の viewport 内固定配置版（[参照](https://github.com/changeroa/StyleGallery/blob/main/patterns/overlay-exception/imposter.md)）; scroll owner: `html`（document）、設定内の長いフォルダ一覧のみ縦スクロール; anti-patterns: ヘッダーの重複、設定を開いたときの一覧位置の変化、viewport 外へのはみ出し。
+
 Layout: ワークスペースのメニュー — 一覧を押し下げず起動位置に操作を重ねる → imposter の viewport 内固定配置版（[参照](https://github.com/changeroa/StyleGallery/blob/main/patterns/overlay-exception/imposter.md)）; scroll owner: `html`（document）; anti-patterns: 一覧幅・行位置の変化、viewport 外へのはみ出し、メニュー内の追加スクロール領域。
 
 | 対象 | 値 |
 | --- | --- |
 | 全体の余白 | Webview viewport を基準に、アプリが上と左右12pxを一度だけ確保する。`body` の padding は0。下はフッターの12pxで確保する。グループ間は12px |
-| ビュータイトル | VS Code 標準の `Sessions` タイトルと右側の操作アイコン。`Reload All Pi Sessions` のアイコン（`debug-restart`）の左に Ticket Dispatch のアイコンを1つ表示する。開始は再生（`debug-start`）、停止は一時停止（`debug-pause`）で示す。間隔・寸法・配色・hover・focus は VS Code 標準に従う |
+| ビュータイトル | VS Code 標準の `Sessions` タイトルと右側の `Reload All Pi Sessions` アイコン（`debug-restart`）。間隔・寸法・配色・hover・focus は VS Code 標準に従う |
 | フッター | 一覧の下。上境界線（境界トークン）と上下・左右12pxの余白で区切る。操作の下余白は、一覧の長さとスクロール位置によらず一覧の上余白と同じ12pxとする |
 | 取得状態・操作エラー表示 | 文字があるときだけフッターの操作より上に表示し、高さ16px以上、操作との間隔8pxとする。空のときは表示領域と間隔を確保せず、上境界線の下端から操作の上端まで12pxとする |
 | 通信エラー表示 | 一覧より前の document フローに配置する。12px文字・`errorForeground`・高さ16px以上とし、一覧との間隔は8px。空のときは表示領域と間隔を確保しない |
@@ -64,6 +66,8 @@ New workspace フッターの主操作はワークスペースの登録。情報
 | chevron | 24px 四方の領域に12px の SVG、本文色。展開で下向き、折りたたみで右向きに示す。開閉の操作と状態は SPEC「Webview の表示」に従う |
 | グループ見出しの New session | 24px 四方の ghost 操作、本文色。通常は12px の plus SVG、SPEC「New Session アクション」の待機表示中は同じ位置・寸法・本文色で既存の spinner SVG に置き換える。操作領域と周囲の配置は保つ。hover は hover 面。ホバーのヒントは `New session` |
 | グループ見出しのメニュー | 固定配置で一覧に重ね、viewport 端から4px以上内側に収める。最小幅160px・最大幅は viewport 幅から8pxを除いた幅。内側余白4px、境界1px、角丸は基準角丸。メニューの色はコンテキストメニュートークン。項目は全幅・高さ32px以上・左右余白8px・13px文字・基準角丸で、長い文字は折り返す。hover はメニュー項目トークン。表示層はスクロールバーより上に置く。項目と操作は SPEC「グループ見出しのメニュー」に従う |
+| Ticket Dispatch アイコン | グループ見出しの補助操作と同じ24px四方の ghost 操作。停止中は再生、稼働中は一時停止、確認・操作中は同じスロットの spinner。確認できないときは補助文字色の再生アイコンとし、ツールチップで確認できないことを示す。操作とキーボードフォーカスは SPEC「Ticket Dispatch アクション」に従う |
+| Ticket Dispatch 設定 | 起動アイコンの近くでコンテキストメニューの面・文字・境界・角丸を共用する。上にラベルと現在値を持つスライダー、下に対象モードとフォルダ一覧を縦に置く。開閉時に一覧の配置を変えない。設定が確認できない間は入力を無効にする |
 | セッション行のコンテキストメニュー | グループ見出しのメニューと同じ外観・配置を使う。高さが足りないときはメニュー内を縦にスクロールして全項目へ移動できる。項目と表示条件は SPEC「セッション行のコンテキストメニュー」に従う |
 | フッターの New workspace | フル幅・高さ32px・角丸9.6pxの ghost 操作。13px・500 ラベル、本文色、hover は hover 面。開くとアイコンの位置を保ったまま文字部分が入力へ切り替わる。構造の参照元は agent-open-ui の `SidebarFooter` |
 | フッターの folder-plus | ボタンと入力に共通する16pxの装飾SVG、本文色。操作領域の左端から11px・上端から8pxに配置する。文字先頭は操作領域の左端から33pxで、アイコンの右端との間隔は6px。入力中は入力面の左内側に置く |

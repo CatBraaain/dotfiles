@@ -78,4 +78,137 @@ export const webviewStyles = `
     #connection-status { margin-bottom: 8px; }
     #status:empty, #connection-status:empty { display: none; }
     #status.error, #connection-status.error { color: var(--vscode-errorForeground); }
+.ticket-dispatch-control {
+  display: flex;
+  justify-content: flex-end;
+}
+.ticket-dispatch-trigger {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}
+.ticket-dispatch-trigger[data-unknown] {
+  color: var(--vscode-descriptionForeground);
+}
+.ticket-dispatch-trigger[aria-disabled="true"] {
+  cursor: default;
+}
+.ticket-dispatch-trigger[aria-busy="true"] svg {
+  animation: session-spin 1s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ticket-dispatch-trigger[aria-busy="true"] svg {
+    animation: none;
+  }
+}
+.ticket-dispatch-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(300px, calc(100% - 8px));
+  max-height: calc(100dvh - 8px);
+  padding: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 13px;
+}
+.ticket-dispatch-field,
+.ticket-dispatch-folders {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ticket-dispatch-folders {
+  min-height: min-content;
+}
+.ticket-dispatch-value-label {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.ticket-dispatch-settings label,
+.ticket-dispatch-note {
+  overflow-wrap: anywhere;
+}
+.ticket-dispatch-settings input {
+  accent-color: var(--vscode-focusBorder);
+}
+.ticket-dispatch-range {
+  box-sizing: border-box;
+  width: 100%;
+  height: 24px;
+  margin: 0;
+}
+.ticket-dispatch-folders select {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 24px;
+  padding: 0 4px;
+  border: 1px solid var(--vscode-input-border, var(--vscode-widget-border));
+  border-radius: var(--session-radius);
+  color: var(--vscode-input-foreground, var(--vscode-foreground));
+  background: var(--vscode-input-background, var(--vscode-sideBar-background));
+  font: inherit;
+}
+.ticket-dispatch-settings
+  :is(.ticket-dispatch-range, select, .ticket-dispatch-projects):focus-visible,
+.ticket-dispatch-project:has(input:focus-visible) {
+  outline: 2px solid var(--vscode-focusBorder);
+  outline-offset: -2px;
+}
+.ticket-dispatch-note {
+  margin: 0;
+  color: var(--vscode-descriptionForeground);
+}
+.ticket-dispatch-projects {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--vscode-scrollbarSlider-background, var(--vscode-descriptionForeground))
+    transparent;
+  max-height: min(256px, 45dvh);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ticket-dispatch-project {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  padding: 2px 4px;
+}
+label.ticket-dispatch-project {
+  border-radius: var(--session-radius);
+  cursor: pointer;
+}
+label.ticket-dispatch-project:hover {
+  color: var(--vscode-menu-selectionForeground, var(--vscode-foreground));
+  background: var(--vscode-menu-selectionBackground, var(--vscode-list-hoverBackground));
+}
+.ticket-dispatch-project input {
+  flex: none;
+  margin: 0;
+}
+.ticket-dispatch-project input:focus-visible {
+  outline: none;
+}
+.ticket-dispatch-project-text {
+  display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ticket-dispatch-project-text small {
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+}
+label.ticket-dispatch-project:hover small {
+  color: inherit;
+}
 `;

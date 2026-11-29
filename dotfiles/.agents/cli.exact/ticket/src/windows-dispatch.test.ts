@@ -117,8 +117,12 @@ function fixture({ disconnectAfterActiveCommit = false } = {}) {
     disconnectWithoutSessionExit() {
       stopDisconnectsOnly = true;
     },
-    start(project: string | null) {
-      return rights.start(socket, { project, name: dispatcherName(project), generation }, []);
+    start(project: string | null, settings?: string) {
+      return rights.start(
+        socket,
+        { project, name: dispatcherName(project), generation, settings },
+        [],
+      );
     },
     async finish() {
       for (const session of sessions.values()) session.finish();
@@ -132,14 +136,10 @@ describe("Windows dispatcher worker launch rights", () => {
     const f = fixture();
     try {
       assert.equal(await f.start("a"), false);
-      const entries = await f.rights.list(socket);
-      assert.deepEqual(
-        entries.map(({ project, name }) => [project, name]),
-        [["a", dispatcherName("a")]],
-      );
+      assert.deepEqual([...f.sessions.keys()], [dispatcherName("a")]);
       assert.equal(await f.rights.stop(socket, "a"), true);
       assert.deepEqual(f.stopped, [f.attempted[0]!.token]);
-      assert.deepEqual(await f.rights.list(socket), []);
+      assert.equal(await f.rights.readSettings(socket), undefined);
     } finally {
       await f.finish();
     }
@@ -180,33 +180,52 @@ describe("Windows dispatcher worker launch rights", () => {
     }
   });
 
-  it("preserves other projects and rejects a global start that overlaps live workers", async () => {
+  it("retires every verified legacy dispatcher before launching the single worker", async () => {
     const f = fixture();
     try {
       await f.start("a");
       await f.start("b");
-      await assert.rejects(f.start(null), /overlapping dispatcher/);
-      assert.equal(await f.rights.stop(socket, null), false);
-      assert.equal(await f.rights.stop(socket, "a"), true);
+      assert.equal(await f.start(null, "first settings"), true);
       assert.deepEqual(
-        (await f.rights.list(socket)).map(({ project }) => project),
-        ["b"],
+        f.stopped,
+        f.attempted.slice(0, 2).map(({ token }) => token),
       );
+      assert.deepEqual([...f.sessions.keys()], [dispatcherName(null)]);
+      assert.equal(await f.rights.readSettings(socket), "first settings");
+      assert.equal(await f.start(null, "last settings"), true);
+      assert.equal(await f.rights.readSettings(socket), "last settings");
+      assert.equal(await f.rights.stopAll(socket), true);
+      assert.equal(await f.rights.readSettings(socket), undefined);
     } finally {
       await f.finish();
     }
   });
 
-  it("rejects a project start while global is active and keeps global on project stop", async () => {
+  it("fails closed when the running settings cannot be verified", async () => {
     const f = fixture();
     try {
-      await f.start(null);
-      await assert.rejects(f.start("a"), /overlapping dispatcher/);
-      assert.equal(await f.rights.stop(socket, "a"), false);
-      assert.deepEqual(
-        (await f.rights.list(socket)).map(({ project }) => project),
-        [null],
-      );
+      assert.equal(await f.start(null, "settings"), false);
+      f.makeObservationUnknown();
+      await assert.rejects(f.rights.readSettings(socket), /Cannot verify dispatcher worker/);
+    } finally {
+      await f.finish();
+    }
+  });
+
+  it("rejects status and replacement when a live worker has no ledger entry", async () => {
+    const f = fixture();
+    try {
+      await f.start(null, "settings");
+      const ledger = new Database(join(f.directory, "rights.sqlite"));
+      try {
+        ledger.exec("DELETE FROM rights");
+      } finally {
+        ledger.close();
+      }
+      await assert.rejects(f.rights.readSettings(socket), /cannot verify the launch right/i);
+      await assert.rejects(f.start(null, "replacement"), /cannot verify the launch right/i);
+      assert.equal(f.attempted.length, 1);
+      assert.deepEqual(f.stopped, []);
     } finally {
       await f.finish();
     }
@@ -219,10 +238,7 @@ describe("Windows dispatcher worker launch rights", () => {
       assert.equal(await f.start("A"), true);
       assert.deepEqual(f.stopped, [f.attempted[0]!.token]);
       assert.notEqual(f.attempted[1]!.token, f.attempted[0]!.token);
-      assert.deepEqual(
-        (await f.rights.list(socket)).map(({ project }) => project),
-        ["A"],
-      );
+      assert.deepEqual([...f.sessions.keys()], [dispatcherName("A")]);
     } finally {
       await f.finish();
     }
@@ -269,10 +285,7 @@ describe("Windows dispatcher worker launch rights", () => {
       await f.rights.runWorker(socket, "a", token, async () => {
         assert.fail("revoked worker ran");
       });
-      assert.deepEqual(
-        (await f.rights.list(socket)).map(({ project }) => project),
-        [null],
-      );
+      assert.deepEqual([...f.sessions.keys()], [dispatcherName(null)]);
     } finally {
       await f.finish();
     }
@@ -313,7 +326,7 @@ describe("Windows dispatcher worker launch rights", () => {
         /cannot confirm dispatcher worker session is gone/,
       );
       await assert.rejects(f.start("a"), /cannot verify dispatcher worker to stop/);
-      await assert.rejects(f.start(null), /cannot verify overlapping dispatcher has stopped/);
+      await assert.rejects(f.start(null), /cannot verify dispatcher worker to stop/);
       assert.equal(f.attempted.length, 1);
       f.resumeObservation();
       assert.equal(await f.rights.stop(socket, "a"), true);
@@ -330,7 +343,7 @@ describe("Windows dispatcher worker launch rights", () => {
       const name = dispatcherName("a");
       const session = f.sessions.get(name)!;
       f.sessions.set(name, { ...session, right: { ...session.right, token: "other" } });
-      assert.deepEqual(await f.rights.list(socket), []);
+      await assert.rejects(f.rights.readSettings(socket), /cannot verify dispatcher worker/i);
       await assert.rejects(f.rights.stop(socket, "a"), /cannot verify dispatcher worker/);
       await assert.rejects(f.start("a"), /cannot verify dispatcher worker/);
       assert.deepEqual(f.stopped, []);
@@ -399,7 +412,7 @@ await rights.runWorker(${JSON.stringify(socket)}, "a", process.argv[3], async ()
       child.kill();
       await child.exited;
       f.sessions.delete(dispatcherName("a"));
-      assert.deepEqual(await f.rights.list(socket), []);
+      assert.equal(await f.rights.readSettings(socket), undefined);
       f.enableClaim();
       assert.equal(await f.start("a"), false);
     } finally {

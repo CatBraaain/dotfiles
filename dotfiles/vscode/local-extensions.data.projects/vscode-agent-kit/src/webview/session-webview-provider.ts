@@ -19,6 +19,7 @@ import {
   type TerminalRegistry,
 } from "../terminal-registry";
 import { errorMessage, isEpochMs } from "../guards";
+import type { createTicketDispatch } from "../ticket-dispatch";
 import { cwdGroupKey } from "../grouping";
 import {
   flattenPiMuxSessions,
@@ -49,6 +50,7 @@ export interface SessionWebviewDeps {
   registry: TerminalRegistry;
   workspaceStore: Pick<WorkspaceStore, "list" | "add" | "remove">;
   sessionOpenState: Pick<vscode.Memento, "get" | "update">;
+  dispatchTicket?: ReturnType<typeof createTicketDispatch>;
   startNewSession: (cwd: string, onPresented: () => void) => Promise<string | undefined>;
   onWorkspaces?: (cwds: readonly string[]) => void;
   onSessionFiles?: (files: readonly { id: string; file: string; isSaved: boolean }[]) => void;
@@ -60,6 +62,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
   private view: vscode.WebviewView | undefined;
   private hasDeliveredList = false;
   private unconfirmedHiddenList: { state: WebviewState } | undefined;
+  private hasRequestedDispatchStatus = false;
   private listVisibleSinceMs = Number.POSITIVE_INFINITY;
   private registeredCwds = new Set<string>();
   private addedCwds = new Set<string>();
@@ -116,6 +119,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     this.postedStateJson = undefined;
     this.hasDeliveredList = false;
     this.unconfirmedHiddenList = undefined;
+    this.hasRequestedDispatchStatus = false;
     this.view = webviewView;
     this.listVisibleSinceMs = webviewView.visible ? Date.now() : Number.POSITIVE_INFINITY;
     const extensionUri = vscode.Uri.file(this.deps.extensionUri);
@@ -741,7 +745,26 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
   private async handleMessage(message: unknown): Promise<void> {
     const request = parseWebviewRequest(message);
     if (request === undefined) return;
+    if (
+      request.type === "refreshTicketDispatch" ||
+      request.type === "configureTicketDispatch" ||
+      request.type === "toggleTicketDispatch"
+    ) {
+      const requestId = request.type === "refreshTicketDispatch" ? request.requestId : undefined;
+      await this.deps.dispatchTicket?.(request, (state) =>
+        this.post({ type: "ticketDispatch", state, requestId }),
+      );
+      return;
+    }
     if (request.type === "ready") {
+      if (!this.hasRequestedDispatchStatus) {
+        this.hasRequestedDispatchStatus = true;
+        void this.deps.dispatchTicket?.(
+          { type: "refreshTicketDispatch" },
+          (state) => this.post({ type: "ticketDispatch", state }),
+          false,
+        );
+      }
       if (request.requestId !== undefined) {
         if (this.latestListMessage !== undefined)
           this.post({ ...this.latestListMessage, requestId: request.requestId });

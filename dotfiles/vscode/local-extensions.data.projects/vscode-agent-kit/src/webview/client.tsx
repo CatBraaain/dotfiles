@@ -24,6 +24,8 @@ import {
 import { createRoot } from "react-dom/client";
 import { isEpochMs } from "../guards";
 import { initDocumentScrollbar } from "./document-scrollbar";
+import type { ExtensionMessage, TicketDispatchViewState } from "./protocol";
+import { TicketDispatchControl } from "./ticket-dispatch-control";
 
 /** Per-workspace display mode: active sessions only, or all sessions. */
 export type ViewMode = "active" | "all";
@@ -782,6 +784,7 @@ function ContextMenu({
 }
 interface ClientSnapshot {
   state: ClientState;
+  ticketDispatch?: TicketDispatchViewState;
   loadStatus: SessionLoadStatus;
   manualRefresh: boolean;
   errorMessage: string;
@@ -801,6 +804,8 @@ interface ClientSnapshot {
 function createClientStore(): {
   subscribe(listener: () => void): () => void;
   getSnapshot(): ClientSnapshot;
+  beginTicketDispatchRefresh(): string;
+  setTicketDispatch(ticketDispatch: TicketDispatchViewState, requestId?: string): void;
   setLoading(manualRefresh: boolean, displayedSessionId?: string | null, state?: ClientState): void;
   setSessions(state: ClientState, animate?: boolean): void;
   setConnectionError(connectionError: boolean): void;
@@ -824,6 +829,7 @@ function createClientStore(): {
     pendingActivations: new Map(),
     animated: false,
   };
+  let pendingTicketDispatchRefresh: string | undefined;
   const listeners = new Set<() => void>();
   const publish = (next: ClientSnapshot): void => {
     snapshot = next;
@@ -835,6 +841,18 @@ function createClientStore(): {
       return () => listeners.delete(listener);
     },
     getSnapshot: () => snapshot,
+    beginTicketDispatchRefresh: () => {
+      const requestId = crypto.randomUUID();
+      pendingTicketDispatchRefresh = requestId;
+      publish({ ...snapshot, ticketDispatch: { state: "loading" } });
+      return requestId;
+    },
+    setTicketDispatch: (ticketDispatch, requestId) => {
+      if (pendingTicketDispatchRefresh !== undefined && requestId !== pendingTicketDispatchRefresh)
+        return;
+      if (ticketDispatch.state !== "loading") pendingTicketDispatchRefresh = undefined;
+      publish({ ...snapshot, ticketDispatch });
+    },
     setLoading: (manualRefresh, displayedSessionId, state = snapshot.state) =>
       publish({
         ...snapshot,
@@ -1262,6 +1280,18 @@ function SessionsApp({
       visibleGroups={visibleGroups}
       animateSessionTransition={snapshot.animated}
     >
+      {snapshot.ticketDispatch && (
+        <TicketDispatchControl
+          state={snapshot.ticketDispatch}
+          onRequest={(request) => {
+            bridge.postMessage(
+              request.type === "refreshTicketDispatch"
+                ? { ...request, requestId: store.beginTicketDispatchRefresh() }
+                : request,
+            );
+          }}
+        />
+      )}
       {visibleGroups.length === 0 && (
         <p className="empty">{EMPTY_LIST_MESSAGES[snapshot.loadStatus]}</p>
       )}
@@ -1380,6 +1410,11 @@ export function initClient(bridge: ClientBridge): () => void {
   };
   bridge.onMessage((message) => {
     if (disposed || !isRecord(message)) return;
+    if (message.type === "ticketDispatch") {
+      const { state, requestId } = message as Extract<ExtensionMessage, { type: "ticketDispatch" }>;
+      store.setTicketDispatch(state, requestId);
+      return;
+    }
     const isListMessage =
       message.type === "loading" ||
       message.type === "sessionsError" ||

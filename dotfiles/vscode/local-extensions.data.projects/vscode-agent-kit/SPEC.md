@@ -44,7 +44,7 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 | E2E-16 | 稼働 Pi の list.title と非表示中の workspace 追加を自動反映する | [データソース](#データソース)・[実行フェーズの表示](#実行フェーズの表示)どおりの一覧反映 | なし | 保存 E2E（隔離環境の公開 CLI） |
 | E2E-17 | 本体リポジトリの worktree を作成・削除すると `workspaceFolders` に反映する | [workspaceFolders 同期](#workspacefolders-同期)どおりの管理フォルダの追加・削除 | Worktree added／Worktree removed | 保存 E2E（隔離環境の公開 CLI と git） |
 | E2E-18 | どの構成で開いた起動でもフォルダ0を `~/.agents/workspace` に付け替え、フォルダモードでは untitled ワークスペースへ遷移し、タイトルバーからフォルダ名を除く | [workspaceFolders 同期](#workspacefolders-同期)どおりの遷移とタイトルバーの書き込み | After promotion | 保存 E2E |
-| E2E-19 | Sessions のビュータイトルから全プロジェクト向け dispatch を開始・停止する | [Ticket Dispatch アクション](#ticket-dispatch-アクション)どおりの切替と起動済み Pi の保持 | Dispatch stopped／Dispatch running | 保存 E2E（隔離環境の公開 CLI） |
+| E2E-19 | Sessions 本体で dispatch を開始・停止し、設定を変更する | [Ticket Dispatch アクション](#ticket-dispatch-アクション)どおりの切替、CLI から起動した設定の反映、変更していない設定と起動済み Pi の保持 | Dispatch stopped／Dispatch running／Dispatch settings | 保存 E2E（隔離環境の公開 CLI） |
 
 保存 E2E 以外の振る舞いは、unit が workspace 登録 CLI・セッション読み取り・表示名・グルーピング・Webview の描画・グループの開閉・行の選択表示（共有 Terminal の表示先への追従）・メッセージプロトコル・Activate と Deactivate・実行フェーズ表示・Terminal 対応付け・New Session と New Workspace の各契約、worktree の検出・管理フォルダの同期・タイトルバーの書き込みの各契約を検証し、Storybook 静的カタログの smoke が Webview の表示と操作を検証する。各契約の詳細は後続の定義節に従う。
 
@@ -172,7 +172,7 @@ Activity Bar に view container `Agent Kit` を追加し、その中に拡張機
 
 サイドバーは次の順で表示する。
 
-1. VS Code 標準のビュータイトルに `Sessions` と「Ticket Dispatch アクション」「Reload All Pi Sessions アクション」のボタンを表示する
+1. VS Code 標準のビュータイトルに `Sessions` と「Reload All Pi Sessions アクション」のボタンを表示する。Webview 本体の一覧より前に「Ticket Dispatch アクション」のボタンを表示する
 2. Webview 内に cwd ごとのグループを、枠線を持たない余白で区切ったセクションで表示する。一覧に現れるグループは追加済みワークスペースだけである。セッション行は「データソース」に従う。グループ見出しに chevron と basename をまとめた開閉ボタン、「表示モード」に従うモード切替、そのワークスペースで空会話を開く `New session` 操作を表示する。右クリックの操作は「グループ見出しのメニュー」に従う。見出しのホバーのヒントに cwd のフルパスを表示し、同じ basename のプロジェクトや worktree を区別する。開閉ボタンは1つのフォーカス先とし、クリック、`Enter`、`Space` でそのグループの行の表示を開閉する。開閉状態の既定は開いた状態で、VS Code 再起動後も維持しない
 3. グループ内にセッションを行として表示する。行は表示名とセッションの状態（選択・Active / Inactive・実行フェーズ）を示す。左端の状態アイコンと行ホバーのヒントは「実行フェーズの表示」の対応表に従う
 4. 各行の右端には、更新日時（等幅の数字で表示する）と、`Deactivate` または `Activate` 操作をこの順で表示する。`Deactivate` は箱、`Activate` は上向き矢印付きの箱のアイコンで示す。ホバーのヒントとアクセシブル名は `Deactivate` または `Activate` とする
@@ -478,14 +478,27 @@ Storybook のカタログで、VS Code API と実セッションファイルを�
 
 ### Ticket Dispatch アクション
 
-Sessions のビュータイトルに、全プロジェクト向け dispatcher を操作するボタンを1つ表示する。操作対象は選択中のセッションやワークスペースに依存しない。拡張の起動時と dispatch 操作後に `ticket dispatch list` の結果を反映する。
+Sessions 本体のアイコンは、選択中のセッションやワークスペースにかかわらず共通の dispatcher を操作する。拡張の起動時、設定を開いたとき、操作の直前と直後に `ticket dispatch status --json` で稼働状態と現在の設定を確認する。
 
-| 全プロジェクト向け dispatcher | 操作名とツールチップ | 選択したときの動作 |
-| --- | --- | --- |
-| 未稼働 | `Start Ticket Dispatch (All Projects)` | `ticket dispatch start --all` を実行する |
-| 稼働中 | `Stop New Ticket Dispatch (Running Agents Continue)` | `ticket dispatch stop --all` を実行する。起動済みの Pi はそのまま作業を続ける |
+| 稼働状態 | 主操作（クリック・キーボード） |
+| --- | --- |
+| 停止中 | `Start Ticket Dispatch`：設定を引数にして `ticket dispatch start` を実行する |
+| 稼働中 | `Stop New Ticket Dispatch (Running Agents Continue)`：`ticket dispatch stop` を実行する |
+| 確認中・操作中 | 処理中を示し、重ねて開始・停止しない |
+| 確認できない | 開始・停止を無効にする。設定を開く操作で再確認できる |
 
-稼働状態が確認できない間と、確認・操作の処理中はボタンを無効にする。操作直前に稼働状態を確認し、表示された操作が現在の状態に対応しなければ表示だけを更新する。操作中にボタンを再度選んでも、コマンドは重ねて実行しない。ユーザー操作での確認・実行に失敗した場合は、VS Code のエラー通知に理由を表示する。プロジェクト単位の dispatcher は既存の `ticket dispatch` の規則で保護される。
+主操作の直前に、表示していた状態と最新の状態が異なれば、操作せず表示を更新する。右クリックまたはキーボードのコンテキストメニュー操作で設定を開き、`Escape` で閉じてアイコンにフォーカスを戻せる。
+
+| 設定項目 | 表示と操作 |
+| --- | --- |
+| 同時対応チケット数 | 1〜20 の整数スライダー。値を確定したときに反映する。ドラッグ中は起動しない。CLI の設定が20を超える場合も、現在値は実際の値を表示し、スライダーを操作するまで保持する |
+| 対象フォルダ | `ticket dispatch status --json` の `projects` に含まれるフォルダ名を候補とし、稼働中は各フォルダの対象・対象外を表示する。設定に含まれる名前が一覧にない場合も表示する。全対象、選択したフォルダのみ（include）、選択したフォルダを除外（exclude）から選ぶ。「選択したフォルダのみ」は対象を1つ以上選んで確定する。CLI で include と exclude を併用している場合は両方の指定を表示し、対象フォルダの変更を確定するまでは両方を維持する |
+
+稼働中は CLI が返した設定を使う。停止中は拡張が最後に確認した稼働中の設定か、最後に起動に成功した設定のうち新しいものを使う。どちらもなければ全対象・同時対応数5・`open` を使う。
+
+設定の変更を確定するたびに、操作直前の照会で取得した設定に、変更した項目だけを反映して `ticket dispatch start` を実行する。停止中でも起動する。照会時点の include・exclude とチケット状態の指定は、変更対象でない限り同じ値で起動する。照会と起動の間に外部の CLI が起動した場合も、どちらの設定が有効になるかは CLI の start の受理順に従う。同じ値の確定では起動しない。確定が重なった場合は順に扱い、最後に確定した値を捨てない。
+
+設定取得や起動・停止に失敗した場合は VS Code のエラー通知に理由を表示する。設定を確認できない間は設定入力も無効にする。
 
 ### New Workspace アクション
 

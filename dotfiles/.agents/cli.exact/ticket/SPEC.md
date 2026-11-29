@@ -17,7 +17,7 @@
 | --- | --- |
 | `-p/--project <name>` | project指定に対応するコマンドで、指定project を使う |
 | project未指定 | project単位の操作では、Gitリポジトリ内なら main worktree の basename、それ以外なら cwd の basename を使う |
-| `-a/--all` | `list` / `check` / `dispatch start`（短縮形を含む）/ `dispatch stop` で全project を横断する。project指定は無視する |
+| `-a/--all` | `list` / `check` で全project を横断する。project指定は無視する |
 | 対象project のチケットストアがない | 起票条件を満たす `create` はストアを作成し、その他は終了コード1 |
 | `--json` | 成功時stdout は単一JSON。失敗時stdout は `{ "error": "..." }`、stderr は同じ1行、終了コードは失敗種別に従う。省略時はテキスト出力になり、`check` は `ok` または `file: kind: detail` 行、`list` は 1 ticket = 1行の tab区切り、`show` はフィールド行と本文、`create` / `set` / `edit` は `created` / `updated` 行に共通フィールドを続ける |
 | `--` | 後続を位置引数として扱う |
@@ -91,34 +91,29 @@ dispatcher は ticket store から起動可能な ticket を探してプロン�
 
 | コマンド | 動作 |
 | --- | --- |
-| `ticket dispatch list` | 同じ tmux socket 上で動作中の dispatcher を一覧する |
-| `ticket dispatch start [-p\|--project <project>] [-a\|--all] [--max N] [--status <status>]...` | dispatcher を detached tmuxセッションで起動する |
-| `ticket dispatch [-p\|--project <project>] [-a\|--all] [--max N] [--status <status>]...` | `start` と同じ動作 |
-| `ticket dispatch stop [-p\|--project <project>] [-a\|--all]` | 指定した範囲の dispatcher を停止する |
+| `ticket dispatch status --json` | dispatcher の稼働状態・設定と、全project の対象区分を取得する |
+| `ticket dispatch start [options]` | dispatcher を detached tmuxセッションで起動する。稼働中なら置き換える |
+| `ticket dispatch [options]` | `start` と同じ動作 |
+| `ticket dispatch stop` | dispatcher を停止する |
 | `ticket dispatch one --project <project> <id>` | 指定した ticket 1件を手動で起動する |
+| `ticket dispatch --help` | usage を stdout に表示し、終了コード0を返す。dispatcher や ticket store は参照・変更しない |
 
-start と stop では、`-a/--all` 指定時は全project を対象とするグローバルdispatcher、未指定時は1 project を対象とするproject単位dispatcher を操作する。操作範囲が同じなら、別のディレクトリ・worktree からも同じ dispatcher を操作する。
+dispatcher は同じ専用 tmux socket に最大1つ。呼出時のディレクトリ・worktree や対象project に依存せず同じ dispatcher を操作する。
 
 Windows ネイティブでは、[pi-mux の専用管理先](../../../.local/cli.exact/pi-mux/SPEC.md#管理先と起動権) を使い、WSL を必要としない。`start` と `one` にも以下の共通ルールを適用する。専用管理先が初期復元済みで稼働中でなければ、`start` と `one` は管理先を初期化せず、理由を stderr に表示して終了コード1を返す。
 
 #### 入力と配置
 
-start と stop は共通の `-p/--project <name>` と `-a/--all` を受け付ける。start は、さらに次のオプションを受け付ける。
+dispatcher の cwd は呼出時の cwd。新規pi の cwd は ticket が属するproject の `~/projects/<project>` とする。起動先のGitリポジトリや main worktree の basename に置き換えない。
 
-| start の入力 | ticket store のproject | dispatcher の cwd | 新規pi の cwd |
-| --- | --- | --- | --- |
-| `--all` 指定 | 全project。project指定は無視する | 呼出時の cwd | ticket が属するproject の `~/projects/<project>` |
-| `--all` なし、`-p/--project` 指定 | 指定したproject名をそのまま使う | ホームディレクトリ配下の `projects/<project>` | dispatcher と同じ |
-| `--all` なし、`-p/--project` 省略 | 共通の振る舞いに従い、呼出時の cwd から解決する | 呼出時の cwd | dispatcher と同じ |
-
-指定したproject名は、起動先のGitリポジトリや main worktree の basename に置き換えない。project名に含まれる空白・引用符を保持する。
-
-stop は `--all` 指定時にグローバルdispatcher、それ以外では共通の振る舞いに従って解決したproject の dispatcher を操作する。起動先ディレクトリへの移動を行わず、ticket store と起動先ディレクトリの存在や内容に依存せず操作できる。
-
-| オプション | 既定値 | 内容 |
+| start のオプション | 既定値 | 内容 |
 | --- | --- | --- |
-| `--max N` | `5` | 選択した状態で共有する、自動補充に使う稼働数の上限。1以上の整数。グローバルでは全project の合計に適用する |
+| `--include <project>` | 指定なし | 指定なしなら全project。1つ以上指定した場合は指定値の集合だけを対象とする |
+| `--exclude <project>` | 指定なし | 繰り返し指定でき、対象から指定値の集合を除く。両方で指定したproject は除外する |
+| `--max N` | `5` | 全project と選択した状態で共有する、自動補充に使う稼働数の上限。1以上の整数 |
 | `--status <status>` | `open` | `open` または `locked`。繰り返し指定した場合は指定値の集合を対象とする |
+
+include・exclude の値は「ストアと安全境界」のproject名の制約に従い、空白・引用符を保持する。その名前のストアが存在しなくても指定できる。名前が `--` で始まるときは `--include=<project>` または `--exclude=<project>` の形式で指定する。絞り込みはストア名の完全一致で、新規自動起動の候補にだけ適用する。ストアの追加・削除は次の tick で反映する。
 
 | 入出力 | パス・規則 |
 | --- | --- |
@@ -132,31 +127,33 @@ stop は `--all` 指定時にグローバルdispatcher、それ以外では共�
 
 生成するプロンプトの内容の正本は CLI同梱の `dispatch-prompt.md`（`open`）と `dispatch-locked-prompt.md`（`locked`）とする。どちらも通常の pi セッションとして起動し、状態によって渡す初期プロンプトを選ぶ。`locked` のプロンプトはチケットと旧会話の記録を確認し、このセッションで対処を続けるか、旧セッションの再開を提案するかの判断を求める。旧セッションを開く場合だけ、その会話IDを示して会話内で新たにユーザーの承認を得るよう求める。
 
-#### list
+#### status
 
-`ticket dispatch list` は同じ tmux socket 上のセッションから、この CLI が起動した dispatcher をすべて一覧する。範囲の指定・フィルタは行わず、`-p/--project`、`-a/--all`、`--max`、`--status` は受け付けない。ticket store の読み取りや起動先ディレクトリの確認は行わず、tmux server 未起動や list-sessions の失敗も 0件として扱う。
+`ticket dispatch status --json` は、呼出時の cwd にかかわらず、確認した dispatcher の状態を単一の JSON として返す。
 
-1行を「project名・セッション名・起動時刻」の列とし、project単位は project名、グローバルは `(all)` を project名として表示する。並び順はグローバルを先に、project名の辞書順とする。起動時刻はローカル時刻の `YYYY-MM-DD HH:MM:SS`。dispatcher がないときは `no dispatcher running` を出す。
+| 条件 | 標準出力 |
+| --- | --- |
+| 稼働中 | `running: true`、既定値で補った現在の設定 `max`・`include`・`exclude`・`statuses`、および `projects` |
+| 停止中 | `running: false` と `projects` のみ |
+| 状態・稼働中の設定・project 一覧を確認できない | 共通の `--json` エラー形式。終了コード1 |
+
+`include`・`exclude` は展開した対象一覧ではなく、起動時に指定したproject名の集合を配列で返す。`projects` は、ticket store 直下の全project フォルダを名前の辞書順で並べた `{name, included}` の配列とする。稼働中の `included` は、現在の include・exclude の規則に照らして自動起動の対象なら `true`、対象外なら `false`。停止中は全項目が `null`。空のproject フォルダも含め、ticket ファイルは読み取らない。ストアルートが存在しないか空なら `projects` は空配列とする。
 
 #### start と stop
 
-同じ範囲の dispatcher は同時に1つだけ動作する。dispatcher の識別はpiセッション名に依存せず、グローバルと各project を区別する。グローバルとproject単位の dispatcher の同時稼働は、起動順にかかわらず拒否する。同時に start が呼ばれた場合も、この境界を守る。異なるproject のproject単位dispatcher は、それぞれ動作できる。
-
 | 条件・操作 | 結果 |
 | --- | --- |
-| 同じ範囲の dispatcher が起動済みで start | 既存の dispatcher用セッションだけを終了し、今回の start のオプションで作り直す。`dispatcher restarted: <セッション名>` を stdout へ出して終了コード0。稼働済みpi は stop 後の start と同じ規則で引き継ぐ |
-| グローバル起動中にproject単位を start、またはproject単位が1つでも起動中にグローバルを start | 重複する範囲の dispatcher が起動中である旨を stderr へ出して終了コード1。既存セッションを保持する |
-| dispatcher が未起動で start | 固定本文・対象範囲のticket store を読み、その範囲を識別する名前の detached tmuxセッションを作る |
-| dispatcher の起動確定 | セッション名を stdout へ出し、呼出元CLI は終了コード0で戻る。起動確定は Windows 以外では dispatcher用tmuxセッションの作成成功、Windows では開始した worker の照合を指す。全ticket の完了を待たない |
+| dispatcher が起動済みで start | 新しい設定を事前検証し、既存の dispatcher用セッションだけを終了して作り直す。成功時は `dispatcher restarted: <セッション名>` を stdout へ出す。事前検証が失敗した場合は稼働中の dispatcher を保持する |
+| dispatcher が未起動で start | 固定本文・対象範囲の ticket store を事前確認し、detached tmuxセッション `ticket_dispatch_all` を作る。成功時はセッション名を stdout へ出す |
+| dispatcher の起動確定 | 終了コード0で戻る。起動確定は Windows 以外では dispatcher用tmuxセッションの作成成功、Windows では開始した worker の照合を指す。全ticket の完了を待たない |
 | dispatcher が起動中で stop | dispatcher用セッションだけを終了し、停止した旨を stdout へ出して終了コード0。起動済みpi は作業を続ける |
 | dispatcher が未起動で stop | 停止済みである旨を stdout へ出して終了コード0 |
-| stop 後に start | 対象範囲の残存piセッションを起動済み・稼働中として引き継ぎ、同じticket の pi を二重起動しない |
 
-stop は指定した範囲の dispatcher だけを対象とする。グローバルの stop でproject単位dispatcher を停止せず、project単位の stop でグローバルdispatcher を停止しない。
+同じ socket の start は事前確認から起動確定までを直列化する。事前確認を通った時点で start を受理し、後から受理されて起動に成功した設定を有効にする。呼出元でコマンドを実行した時刻では順序を決めない。以前のバージョンの dispatcher が残っている場合も、start はこの CLI の dispatcher であると照合したものをすべて停止してから起動する。stop は起動先ディレクトリへの移動を行わず、ticket store と起動先ディレクトリに依存しない。
 
-Windows では start が同じ管理先と範囲の起動権を確保し、開始した worker を照合してから成功を返す。stop と、同じ範囲の start による置き換えでは、照合した worker への同じ接続にだけ停止を送る。切断後に名前で停止対象を引き直さない。旧 worker が未起動か終了済みと確認できた場合だけ、停止成功や置き換えに進む。照合不能や一覧の空・部分結果だけでは不在と判定しない。
+Windows では start が同じ管理先の起動権を確保し、開始した worker を照合してから成功を返す。stop と start による置き換えでは、照合した worker への同じ接続にだけ停止を送る。切断後に名前で停止対象を引き直さない。worker が未起動か終了済みと確認できた場合だけ、停止成功や置き換えに進む。照合不能や一覧の空・部分結果だけでは不在と判定しない。
 
-引継ぎ対象は ticket CLI が起動したpiセッションであり、グローバルでは全project、project単位ではそのproject に限る。以前の起動がグローバルかproject単位かにかかわらず、対象範囲の残存pi を引き継ぐ。引き継いだpi のセッション名と cwd は保持する。残存pi の数が今回の `--max` 以上なら、その数が上限未満になるまで自動補充を待つ。
+start は、全project の ticket CLI が起動した残存pi を起動済み・稼働中として引き継ぐ。引き継いだpi のセッション名と cwd は保持し、同じ ticket の pi は二重起動しない。絞り込みの対象外にあるpi も稼働数に含め、残存pi の数が今回の `--max` 以上なら、その数が上限未満になるまで自動補充を待つ。
 
 `locked` の履歴検索は、Pi の通常の保存先と、対象 cwd に適用されるカスタム保存先の通常履歴・アーカイブを対象とする。カスタム保存先と新規会話の保存先は、呼び出し元の `PI_CODING_AGENT_SESSION_DIR` が空でなければその値を優先し、未設定・空文字なら通常の保存先設定に従う。tmux server の環境にだけある値は使わない。
 
@@ -174,7 +171,7 @@ start の成功は、その後の監視継続や pi起動成功を保証しな�
 
 ticket はproject と ID の組で識別し、異なるproject に同じ ID があっても別ticket として起動・監視する。手動起動と自動起動が同じ ticket を同時に選んでも、piセッションの起動は1回に限る。
 
-piセッション名の接頭辞は `handle_` で固定であり、オプションでは指定できない。project単位の自動起動で使う ID `X` のセッション名は、接頭辞に `X` の `.` を `_` へ全置換した文字列を連結した名前である。グローバルの自動起動と `one` の手動起動では、接頭辞、project名をUTF-8として小文字の16進表記にした文字列、`_`、同じ変換をした ID を連結する。
+自動起動と `one` のセッション名は、固定の接頭辞 `handle_`、project名をUTF-8として小文字の16進表記にした文字列、`_`、ID の `.` を `_` に全置換した文字列を連結した名前とする。
 
 起動対象ごとに生成した prompt の内容全体を単一引数として `pi` へ直接渡す。本文の空白・引用符・末尾改行を保持する。
 
@@ -186,9 +183,9 @@ Windows の `open` は、`one` と自動起動のどちらでも、専用管理�
 
 #### tick と終了
 
-起動時に `dispatcher start max=<max>` を記録する。最初の tick を直ちに行い、その後は3秒ごとに次の順で繰り返す。各 tick で対象範囲の ticket store を読み直し、起動可能ticket と稼働中ticket の status を判定する。グローバルでは各 tick でproject一覧も読み直す。
+起動時に `dispatcher start max=<max>` を記録する。最初の tick を直ちに行い、その後は3秒ごとに次の順で繰り返す。各 tick でproject一覧を読み直し、絞り込みの対象project の ticket store から起動可能ticket を判定する。対象外のストアでは、稼働枠の解放判定に必要な ticket の status だけを確認する。
 
-各 tick では、下表の判定前に、対象範囲の新たな手動起動を起動済み・稼働中として取り込む。project単位ではそのproject、グローバルでは全project の手動起動が対象となる。自動補充に使う稼働数には、手動・自動を問わず、枠を解放していない piセッションを数える。
+各 tick では、下表の判定前に、全project の新たな手動起動を起動済み・稼働中として取り込む。自動補充に使う稼働数には、手動・自動を問わず、枠を解放していない piセッションを数える。
 
 | 順 | 条件 | 結果 |
 | --- | --- | --- |
@@ -218,26 +215,26 @@ Windows の `open` は、`one` と自動起動のどちらでも、専用管理�
 
 事前照会で pi-mux のライフサイクルロックが競合した場合は、起動せず、後続の tick で1回再照会する。履歴照会不可、再確認での見送り、最終確認での担当会話の存在、または最終確認・起動の結果を確認できない場合は、理由を記録する。以降の tick で起動条件を満たせば1回だけ再試行する。ただし、tmux セッション名が衝突した場合は再試行しない。
 
-`open` と `locked` の両方を指定しても、同じチケットを同時に、または同じ実行中に繰り返し起動しない。グローバルでは全project の候補をまとめて ID の辞書順に選び、同じ ID はproject名の辞書順にする。ID の日時部分を作成日時として扱う。
+`open` と `locked` の両方を指定しても、同じチケットを同時に、または同じ実行中に繰り返し起動しない。対象project の候補をまとめて ID の辞書順に選び、同じ ID はproject名の辞書順にする。ID の日時部分を作成日時として扱う。
 
 引き継いだ ticket、done や incomplete で解放した ticket も今回の起動済みに含まれ、再び起動しない。実行中に store へ追加された ticket と、`after` の解消で open になった ticket は、次の tick から起動可能になる。
 
 #### ログとエラー
 
-ログはローカル時刻の `[YYYY-MM-DD HH:MM:SS] <メッセージ>` を1行として dispatcher の stdout へ出す。グローバルのticket別ログでは `<ID>` を `<project>/<ID>` として表示する。呼出元CLI の stdout は start・stop の操作結果を示す。
+ログはローカル時刻の `[YYYY-MM-DD HH:MM:SS] <メッセージ>` を1行として dispatcher の stdout へ出す。ticket別ログでは `<ID>` を `<project>/<ID>` として表示する。呼出元CLI の stdout は start・stop の操作結果を示す。
 
 | 条件 | 結果 |
 | --- | --- |
 | サブコマンドが受け付けない位置引数・オプションの指定、必須の引数・値の不足、`--max` または `--status` の値の不正 | usage を呼出元CLI の stderr へ出し、終了コード2 |
 | project名がストアと安全境界の制約に違反 | 既存CLI と同じ validationエラーを呼出元CLI の stderr へ出し、終了コード1。dispatcher は起動・停止しない |
-| start の cwd、またはグローバルで新規起動候補となるticket の対象cwd がディレクトリでない、または移動できない | `I/O error: <エラー内容>` を呼出元CLI の stderr へ出し、終了コード1。dispatcher は起動せず、pi も起動しない |
-| グローバルで新規起動候補となるticket の対象cwd が存在しない | そのticket は新規起動せず `skipped <project>: cwd not found: <cwd>` を出し、他の候補の確認・起動を続ける。start の事前確認では dispatcher も起動する。ログは start の事前確認では呼出元CLI の stdout へ、各 tick では時刻付きで dispatcher の stdout へ出す |
-| 新規start の事前確認で ticket の値・状態・環境が不正 | 既存CLI と同じ validationエラーを呼出元CLI の stderr へ出し、終了コード1。dispatcher は起動しない |
-| 新規start の事前確認で固定本文読込みに失敗 | `I/O error: <エラー内容>` を呼出元CLI の stderr へ出し、終了コード1。dispatcher は起動しない |
+| start の cwd、または新規起動候補となるticket の対象cwd がディレクトリでない、または移動できない | `I/O error: <エラー内容>` を呼出元CLI の stderr へ出し、終了コード1。dispatcher は起動せず、pi も起動しない |
+| 新規起動候補となるticket の対象cwd が存在しない | そのticket は新規起動せず `skipped <project>: cwd not found: <cwd>` を出し、他の候補の確認・起動を続ける。start の事前確認では dispatcher も起動する。ログは start の事前確認では呼出元CLI の stdout へ、各 tick では時刻付きで dispatcher の stdout へ出す |
+| start の事前確認で ticket の値・状態・環境が不正 | 既存CLI と同じ validationエラーを呼出元CLI の stderr へ出し、終了コード1。dispatcher は起動しない |
+| start の事前確認で固定本文読込みに失敗 | `I/O error: <エラー内容>` を呼出元CLI の stderr へ出し、終了コード1。dispatcher は起動しない |
 | dispatcher用tmuxセッションの作成、または稼働中dispatcher の停止に失敗 | 操作と理由を呼出元CLI の stderr へ出し、終了コード1 |
-| start成功後に ticket読取り、固定本文読込み、グローバルの新規起動候補の対象cwd確認などの継続不能なエラー | エラーを dispatcher の stderr と stdout へ出し、dispatcher用セッションを終了する。起動済みpi は作業を続け、呼出元CLI の終了コードは変化しない |
+| start成功後に ticket読取り、固定本文読込み、新規起動候補の対象cwd確認などの継続不能なエラー | エラーを dispatcher の stderr と stdout へ出し、dispatcher用セッションを終了する。起動済みpi は作業を続け、呼出元CLI の終了コードは変化しない |
 
-グローバルの新規起動候補の対象cwd は、start の事前確認と各 tick の新規起動前にまとめて確認する。`locked` を選択した場合は、起動対象にできる形式の未起動 `locked` チケットも対象とする。ディレクトリでない・移動できない対象cwd が1つでもあれば、その確認に続くpi起動を行わず、上表の失敗時の動作に従う。存在しない対象cwd のproject は上表のとおりスキップし、スキップは各確認で再評価するため、後から対象cwd が作られれば次の tick の起動候補に戻る。
+新規起動候補の対象cwd は、start の事前確認と各 tick の新規起動前にまとめて確認する。`locked` を選択した場合は、起動対象にできる形式の未起動 `locked` チケットも対象とする。ディレクトリでない・移動できない対象cwd が1つでもあれば、その確認に続くpi起動を行わず、上表の失敗時の動作に従う。存在しない対象cwd のproject は上表のとおりスキップし、スキップは各確認で再評価するため、後から対象cwd が作られれば次の tick の起動候補に戻る。
 
 #### ライフサイクル
 

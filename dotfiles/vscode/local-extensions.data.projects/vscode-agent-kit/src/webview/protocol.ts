@@ -1,4 +1,31 @@
+export interface TicketDispatchSettings {
+  max: number;
+  include: string[];
+  exclude: string[];
+  statuses: ("open" | "locked")[];
+}
+
+export type TicketDispatchChange =
+  | { max: number }
+  | Pick<TicketDispatchSettings, "include" | "exclude">;
+
+export type TicketDispatchViewState =
+  | { state: "loading" | "unknown" }
+  | {
+      state: "ready";
+      running: boolean;
+      settings: TicketDispatchSettings;
+      projects: { name: string; included: boolean | null }[];
+      busy?: boolean;
+    };
+
+export type TicketDispatchRequest =
+  | { type: "refreshTicketDispatch"; requestId?: string }
+  | { type: "toggleTicketDispatch"; running: boolean }
+  | { type: "configureTicketDispatch"; change: TicketDispatchChange };
+
 export type WebviewRequest =
+  | TicketDispatchRequest
   | { type: "ready"; requestId?: string }
   | { type: "refresh" }
   | { type: "newSession"; cwd: string; requestId?: string }
@@ -49,6 +76,7 @@ export type ExtensionMessage =
     }
   | { type: "sessions"; state: WebviewState; requestId?: string }
   | { type: "workspaceAdded" }
+  | { type: "ticketDispatch"; state: TicketDispatchViewState; requestId?: string }
   | { type: "newSessionFinished"; requestId: string }
   | { type: "deactivateFinished"; requestId: string }
   | { type: "activateFinished"; requestId: string }
@@ -57,7 +85,41 @@ export type ExtensionMessage =
 
 export function parseWebviewRequest(value: unknown): WebviewRequest | undefined {
   if (!isRecord(value) || typeof value.type !== "string") return undefined;
-  if (value.type === "refresh") return { type: value.type };
+  switch (value.type) {
+    case "refresh":
+      return { type: value.type };
+    case "refreshTicketDispatch":
+      if (value.requestId !== undefined && !isSessionId(value.requestId)) return undefined;
+      return {
+        type: value.type,
+        ...(value.requestId === undefined ? {} : { requestId: value.requestId }),
+      };
+    case "toggleTicketDispatch":
+      return typeof value.running === "boolean"
+        ? { type: value.type, running: value.running }
+        : undefined;
+    case "configureTicketDispatch": {
+      const change = value.change;
+      if (!isRecord(change)) return undefined;
+      if ("max" in change) {
+        if (
+          typeof change.max !== "number" ||
+          !Number.isInteger(change.max) ||
+          change.max < 1 ||
+          change.max > 20 ||
+          "include" in change ||
+          "exclude" in change
+        )
+          return undefined;
+        return { type: value.type, change: { max: change.max } };
+      }
+      if (!isProjectList(change.include) || !isProjectList(change.exclude)) return undefined;
+      return {
+        type: value.type,
+        change: { include: [...new Set(change.include)], exclude: [...new Set(change.exclude)] },
+      };
+    }
+  }
   if (value.type === "ready") {
     if (value.requestId !== undefined && !isNonEmptyPath(value.requestId)) return undefined;
     return {
@@ -111,6 +173,20 @@ function isNonEmptyPath(value: unknown): value is string {
 
 function isSessionId(value: unknown): value is string {
   return typeof value === "string" && SESSION_ID_PATTERN.test(value);
+}
+
+export function isProjectName(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value !== "." &&
+    value !== ".." &&
+    !/[\\/\0]/.test(value)
+  );
+}
+
+export function isProjectList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(isProjectName);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

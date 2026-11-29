@@ -185,7 +185,7 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
       const project = "empty";
       mkdirSync(join(root, ".agents", "tickets", project), { recursive: true });
       mkdirSync(join(root, "projects", project), { recursive: true });
-      const start = ["start", "--status", "locked", "--project", project];
+      const start = ["start", "--status", "locked", "--include", project];
       const absent = await ticket(...start);
       assert.equal(absent.code, 1, JSON.stringify(absent));
       assert.equal((await tmux("list-sessions")).code, 1);
@@ -193,8 +193,8 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
       env.TICKET_TEST_MANAGEMENT_READY = "0";
       for (const args of [
         start,
-        ["start", "--project", project],
-        ["start", "--project", project, "--status", "open", "--status", "locked"],
+        ["start", "--include", project],
+        ["start", "--include", project, "--status", "open", "--status", "locked"],
       ]) {
         const unready = await ticket(...args);
         assert.equal(unready.code, 1, JSON.stringify(unready));
@@ -203,16 +203,17 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
       assert.equal(successful(await tmux("list-sessions", "-F", "#{session_name}")), "anchor");
       env.TICKET_TEST_MANAGEMENT_READY = "1";
       env.TICKET_TEST_INVALID_INVENTORY = "1";
-      const incomplete = await ticket("start", "--status", "locked", "--all");
+      const incomplete = await ticket("start", "--status", "locked");
       assert.equal(incomplete.code, 1, JSON.stringify(incomplete));
       assert.match(incomplete.stderr, /incomplete peer inventory/);
       assert.equal(successful(await tmux("list-sessions", "-F", "#{session_name}")), "anchor");
       delete env.TICKET_TEST_INVALID_INVENTORY;
       assert.match(successful(await ticket(...start)), /dispatcher started/);
       const deadline = Date.now() + 8_000;
-      const name = dispatcherName(project);
+      const name = dispatcherName(null);
       while ((await tmux("has-session", "-t", `=${name}`)).code === 0 && Date.now() < deadline)
         await Bun.sleep(50);
+      assert.notEqual((await tmux("has-session", "-t", `=${name}`)).code, 0);
       const compiled = join(root, "ticket.exe");
       successful(
         await run([process.execPath, "build", "--compile", main, "--outfile", compiled], env, root),
@@ -227,17 +228,22 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
         Date.now() < compiledDeadline
       )
         await Bun.sleep(50);
+      assert.notEqual((await tmux("has-session", "-t", `=${name}`)).code, 0);
       await keep(name);
-      assert.match(successful(await ticket("stop", "--project", project)), /already stopped/);
+      assert.match(successful(await ticket("stop")), /already stopped/);
       successful(await tmux("has-session", "-t", `=${name}`));
     });
   }, 60_000);
 
-  it("lists, replaces and stops only the selected scope while preserving retained pi sessions", async () => {
+  it("replaces the single dispatcher, reports all project states and preserves retained Pi sessions", async () => {
     await nativeFixture(async ({ root, ticket, tmux, keep }) => {
-      const projects = ["quote's project", "second"];
+      const firstProject = "quote's project";
+      const secondProject = "second";
+      const emptyProject = "empty";
+      const name = dispatcherName(null);
+      mkdirSync(join(root, ".agents", "tickets", emptyProject), { recursive: true });
       await keep("anchor");
-      for (const [index, project] of projects.entries()) {
+      for (const [index, project] of [firstProject, secondProject].entries()) {
         seedProject(root, project);
         await keep(
           `handle_retained_${index}`,
@@ -249,37 +255,81 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
           `TICKET_DISPATCH_ID=${ticketId}`,
         );
       }
-      const [one, two] = projects as [string, string];
-      const first = successful(await ticket("start", "--status", "locked", "--project", one));
-      assert.equal(first, `dispatcher started: ${dispatcherName(one)}`);
-      assert.match(
-        successful(await ticket("start", "--status", "locked", "--project", two)),
-        /started/,
+
+      const first = successful(
+        await ticket("start", "--status", "locked", "--include", firstProject),
       );
-      const overlap = await ticket("start", "--status", "locked", "--all");
-      assert.equal(overlap.code, 1, JSON.stringify(overlap));
-      assert.match(overlap.stderr, /overlapping dispatcher/);
-      assert.match(successful(await ticket("stop", "--all")), /already stopped/);
-      assert.match(
-        successful(await ticket("start", "--status", "locked", "--project", one)),
-        /restarted/,
+      assert.equal(first, `dispatcher started: ${name}`);
+      for (const args of [
+        ["start", "--all"],
+        ["start", "--project", firstProject],
+        ["stop", "--all"],
+        ["stop", "--project", firstProject],
+        ["status"],
+        ["status", "--json", "--include", firstProject],
+      ]) {
+        const rejected = await ticket(...args);
+        assert.equal(rejected.code, 2, JSON.stringify({ args, ...rejected }));
+        assert.match(rejected.stderr, /usage: ticket dispatch/);
+      }
+      assert.deepEqual(JSON.parse(successful(await ticket("status", "--json"))), {
+        running: true,
+        max: 5,
+        include: [firstProject],
+        exclude: [],
+        statuses: ["locked"],
+        projects: [
+          { name: emptyProject, included: false },
+          { name: firstProject, included: true },
+          { name: secondProject, included: false },
+        ],
+      });
+
+      const replacement = successful(
+        await ticket(
+          "start",
+          "--include",
+          firstProject,
+          "--include",
+          secondProject,
+          "--exclude",
+          firstProject,
+          "--max",
+          "1",
+        ),
       );
-      const entries = successful(await ticket("list"));
-      assert.ok(
-        entries.includes(dispatcherName(one)) && entries.includes(dispatcherName(two)),
-        entries,
-      );
-      assert.match(successful(await ticket("stop", "--project", one)), /dispatcher stopped/);
-      assert.match(successful(await ticket("stop", "--project", two)), /dispatcher stopped/);
-      assert.equal(successful(await ticket("list")), "no dispatcher running");
+      assert.equal(replacement, `dispatcher restarted: ${name}`);
+      const sessions = successful(await tmux("list-sessions", "-F", "#{session_name}"));
+      assert.deepEqual(sessions.split(/\r?\n/).sort(), [
+        "anchor",
+        "handle_retained_0",
+        "handle_retained_1",
+        name,
+      ]);
+      assert.deepEqual(JSON.parse(successful(await ticket("status", "--json"))), {
+        running: true,
+        max: 1,
+        include: [firstProject, secondProject],
+        exclude: [firstProject],
+        statuses: ["open"],
+        projects: [
+          { name: emptyProject, included: false },
+          { name: firstProject, included: false },
+          { name: secondProject, included: true },
+        ],
+      });
+
+      assert.equal(successful(await ticket("stop")), `dispatcher stopped: ${name}`);
+      assert.deepEqual(JSON.parse(successful(await ticket("status", "--json"))), {
+        running: false,
+        projects: [
+          { name: emptyProject, included: null },
+          { name: firstProject, included: null },
+          { name: secondProject, included: null },
+        ],
+      });
       successful(await tmux("has-session", "-t", "=handle_retained_0"));
       successful(await tmux("has-session", "-t", "=handle_retained_1"));
-      assert.match(
-        successful(await ticket("start", "--status", "locked", "--all")),
-        /dispatcher started/,
-      );
-      assert.match(successful(await ticket("list")), /\(all\)/);
-      assert.match(successful(await ticket("stop", "--all")), /dispatcher stopped/);
     });
   }, 90_000);
 });

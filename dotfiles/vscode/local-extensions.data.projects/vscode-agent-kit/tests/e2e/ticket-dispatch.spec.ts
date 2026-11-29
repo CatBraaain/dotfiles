@@ -6,13 +6,14 @@ import { expect, test } from "../support/vscode";
 test.use({ withTicketCli: true });
 
 test(
-  "Controls only the global ticket dispatcher from the Sessions toolbar",
+  "Controls the single ticket dispatcher from the Sessions body",
   { annotation: { type: "spec", description: "E2E-19" } },
   async ({ host }, testInfo) => {
     const ticket = join(host.directory, "bin/ticket");
     const home = host.env.HOME;
     const store = join(home, ".agents/tickets/alpha");
     mkdirSync(store, { recursive: true });
+    mkdirSync(join(home, ".agents/tickets/beta"), { recursive: true });
     mkdirSync(join(home, "projects/alpha"), { recursive: true });
     writeFileSync(join(store, "existing.md"), "---\nstatus: open\n---\n# Existing\n");
     mkdirSync(dirname(host.tmuxSocket), { recursive: true });
@@ -33,111 +34,125 @@ test(
       host.tmux(["list-sessions", "-F", "#{session_name}"]).trim().split("\n");
     const ticketDispatch = (...args: string[]) =>
       execFileSync(ticket, ["dispatch", ...args], { cwd: home, env: host.env, encoding: "utf8" });
+    const status = () => JSON.parse(ticketDispatch("status", "--json"));
+    const dispatcherId = () =>
+      host.tmux(["display-message", "-p", "-t", "ticket_dispatch_all", "#{session_id}"]).trim();
 
-    const reload = host.page
-      .getByRole("button", { name: "Reload All Pi Sessions", exact: true })
-      .describe("All-session reload action");
-    const start = host.page
-      .getByRole("button", { name: "Start Ticket Dispatch (All Projects)", exact: true })
-      .describe("Start ticket dispatch action");
-    const stop = host.page
+    const frame = await host.sessionFrame();
+    const start = frame
+      .getByRole("button", { name: "Start Ticket Dispatch", exact: true })
+      .describe("Start dispatch");
+    const stop = frame
       .getByRole("button", {
         name: "Stop New Ticket Dispatch (Running Agents Continue)",
         exact: true,
       })
-      .describe("Stop new ticket dispatch action");
+      .describe("Stop dispatch");
+    const settings = frame
+      .getByRole("dialog", { name: "Ticket Dispatch settings" })
+      .describe("Dispatch settings");
+    const concurrent = settings
+      .getByRole("slider", { name: "Concurrent tickets" })
+      .describe("Concurrent tickets slider");
 
     async function capture(name: string, filename: string): Promise<void> {
       const path = testInfo.outputPath(filename);
-      await host.page.locator(".part.sidebar .composite.title").screenshot({ path });
+      await host.page.locator(".part.sidebar").screenshot({ path });
       await testInfo.attach(name, { path, contentType: "image/png" });
     }
 
-    await test.step("Find the start action to the left of Reload All Pi Sessions", async () => {
-      await expect(start).toBeVisible();
+    await test.step("Keep reload in the title and move dispatch into the Webview", async () => {
+      const title = host.page.locator(".part.sidebar .composite.title");
+      await expect(
+        title.getByRole("button", { name: "Reload All Pi Sessions", exact: true }),
+      ).toBeVisible();
+      await expect(title.getByRole("button", { name: /Ticket Dispatch/ })).toHaveCount(0);
       await expect(start).toBeEnabled();
-      await expect(start).toHaveClass(/codicon-debug-start/);
-      await expect(stop).toHaveCount(0);
-      await expect
-        .poll(async () => {
-          const [startBounds, reloadBounds] = await Promise.all([
-            start.boundingBox(),
-            reload.boundingBox(),
-          ]);
-          return (
-            startBounds !== null &&
-            reloadBounds !== null &&
-            startBounds.x + startBounds.width <= reloadBounds.x
-          );
-        })
-        .toBe(true);
       await capture("Dispatch stopped", "dispatch-stopped.png");
     });
 
-    await test.step("Start the global dispatcher", async () => {
+    await test.step("Start and stop with the keyboard without stopping an active ticket", async () => {
       await start.press("Enter");
       await expect(stop).toBeEnabled();
-      await expect(stop).toHaveClass(/codicon-debug-pause/);
-      await expect(start).toHaveCount(0);
       await expect.poll(listTmuxSessions).toContain("ticket_dispatch_all");
       await capture("Dispatch running", "dispatch-running.png");
-    });
-
-    await test.step("Stop dispatch and keep the active ticket session alive", async () => {
       await stop.press("Enter");
       await expect(start).toBeEnabled();
       expect(listTmuxSessions()).not.toContain("ticket_dispatch_all");
       expect(listTmuxSessions()).toContain("handle_existing");
     });
 
-    await test.step("Recheck an outdated start action without restarting an external dispatcher", async () => {
-      ticketDispatch("start", "--all");
-      const globalSessionId = () =>
-        host.tmux(["display-message", "-p", "-t", "ticket_dispatch_all", "#{session_id}"]).trim();
-      const originalSessionId = globalSessionId();
-      expect(originalSessionId).toMatch(/^\$\d+$/);
+    await test.step("Read external settings, adjust the slider and preserve other values", async () => {
+      ticketDispatch(
+        "start",
+        "--max",
+        "4",
+        "--include",
+        "alpha",
+        "--exclude",
+        "beta",
+        "--status",
+        "locked",
+      );
+      const original = dispatcherId();
+      expect(original).toMatch(/^\$\d+$/);
       await start.click();
       await expect(stop).toBeEnabled();
-      expect(globalSessionId()).toBe(originalSessionId);
-      ticketDispatch("stop", "--all");
+      expect(dispatcherId()).toBe(original);
+      await stop.click({ button: "right" });
+      await expect(concurrent).toHaveValue("4");
+      await expect(settings.getByText(/Include rule.*Included/)).toBeVisible();
+      await expect(settings.getByText(/Exclude rule.*Excluded/)).toBeVisible();
+      await concurrent.press("ArrowRight");
+      await expect.poll(status).toMatchObject({
+        running: true,
+        max: 5,
+        include: ["alpha"],
+        exclude: ["beta"],
+        statuses: ["locked"],
+      });
+      expect(dispatcherId()).not.toBe(original);
+      expect(listTmuxSessions()).toContain("handle_existing");
+      await expect(stop).toBeEnabled();
+      await concurrent.press("Escape");
+      await expect(settings).toBeHidden();
+      await expect(stop).toBeFocused();
+    });
+
+    await test.step("Changing folders while stopped starts dispatch with the new scope", async () => {
+      await stop.click();
+      await expect(start).toBeEnabled();
+      await start.click({ button: "right" });
+      await expect(concurrent).toHaveValue("5");
+      await settings.getByRole("combobox", { name: "Folders" }).selectOption("exclude");
+      await expect
+        .poll(status)
+        .toMatchObject({ running: true, max: 5, include: [], exclude: ["beta"] });
+      await expect(settings.getByRole("checkbox", { name: "beta" })).toBeChecked();
+      await expect(stop).toBeEnabled();
+      await capture("Dispatch settings", "dispatch-settings.png");
+      await settings.press("Escape");
       await stop.click();
       await expect(start).toBeEnabled();
     });
 
-    await test.step("Report a project dispatcher conflict without stopping it", async () => {
-      const projectSession = "ticket_dispatch_616c706861";
-      host.tmux([
-        "new-session",
-        "-d",
-        "-s",
-        projectSession,
-        "-e",
-        "TICKET_DISPATCH_PROJECT=alpha",
-        "-e",
-        "TICKET_DISPATCH_ROLE=dispatcher",
-        "sleep 600",
-      ]);
-      await start.click();
-      await expect(
-        host.page.getByRole("dialog", { name: /overlapping dispatcher already running/ }),
-      ).toBeVisible();
-      await expect(start).toBeEnabled();
-      expect(listTmuxSessions()).toContain(projectSession);
-      expect(listTmuxSessions()).not.toContain("ticket_dispatch_all");
-    });
-
-    await test.step("Disable dispatch when status is unavailable", async () => {
+    await test.step("Distinguish an unavailable status and retry without starting", async () => {
       const savedTicket = `${ticket}.real`;
       renameSync(ticket, savedTicket);
-      writeFileSync(ticket, "#!/bin/sh\necho 'Fixture status unavailable' >&2\nexit 1\n", {
-        mode: 0o700,
-      });
-      await start.click();
-      await expect(start).toBeDisabled();
-      await expect(
-        host.page.getByRole("dialog", { name: /Fixture status unavailable/ }),
-      ).toBeVisible();
-      renameSync(savedTicket, ticket);
+      try {
+        writeFileSync(ticket, "#!/bin/sh\necho 'Fixture status unavailable' >&2\nexit 1\n", {
+          mode: 0o700,
+        });
+        await start.click({ button: "right" });
+        await expect(concurrent).toBeDisabled();
+        await expect(frame.getByRole("button", { name: /status unavailable/ })).toBeDisabled();
+        await expect(
+          host.page.getByRole("dialog", { name: /Fixture status unavailable/ }),
+        ).toBeVisible();
+        expect(listTmuxSessions()).not.toContain("ticket_dispatch_all");
+      } finally {
+        renameSync(savedTicket, ticket);
+      }
     });
   },
 );

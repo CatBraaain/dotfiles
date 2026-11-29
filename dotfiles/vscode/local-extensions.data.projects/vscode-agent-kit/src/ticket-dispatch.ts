@@ -1,67 +1,154 @@
-import * as vscode from "vscode";
+import {
+  isProjectList,
+  isProjectName,
+  type TicketDispatchRequest,
+  type TicketDispatchSettings,
+  type TicketDispatchViewState,
+} from "./webview/protocol";
 
-const GLOBAL_DISPATCHER_ROW =
-  /^\(all\) {2,}ticket_dispatch_all {2,}\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
-const PROJECT_DISPATCHER_ROW =
-  / {2,}ticket_dispatch_[0-9a-f]+ {2,}\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
-const READY_CONTEXT = "agentKit.ticketDispatchReady";
-const RUNNING_CONTEXT = "agentKit.ticketDispatchRunning";
+const DEFAULT_SETTINGS: TicketDispatchSettings = {
+  max: 5,
+  include: [],
+  exclude: [],
+  statuses: ["open"],
+};
 
-type DispatchAction = "start" | "stop";
+type ReadyState = Extract<TicketDispatchViewState, { state: "ready" }>;
 
-export function registerTicketDispatch(
-  context: vscode.ExtensionContext,
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isDispatchStatus(value: unknown): value is "open" | "locked" {
+  return value === "open" || value === "locked";
+}
+
+function parseStatus(text: string, lastSettings: TicketDispatchSettings): ReadyState {
+  const value: unknown = JSON.parse(text);
+  const invalid = () => new Error("Unrecognized ticket dispatch status response");
+  if (!isRecord(value) || typeof value.running !== "boolean" || !Array.isArray(value.projects))
+    throw invalid();
+  const running = value.running;
+  const projects = value.projects.map((project: unknown) => {
+    if (!isRecord(project) || !isProjectName(project.name)) throw invalid();
+    const { name, included } = project;
+    if (included !== null && typeof included !== "boolean") throw invalid();
+    if (running === (included === null)) throw invalid();
+    return { name, included };
+  });
+  if (!running) return { state: "ready", running, settings: lastSettings, projects };
+  const { max, include, exclude, statuses } = value;
+  if (
+    typeof max !== "number" ||
+    !Number.isInteger(max) ||
+    max < 1 ||
+    !isProjectList(include) ||
+    !isProjectList(exclude) ||
+    !Array.isArray(statuses) ||
+    statuses.length === 0 ||
+    !statuses.every(isDispatchStatus)
+  )
+    throw invalid();
+  return { state: "ready", running, settings: { max, include, exclude, statuses }, projects };
+}
+
+function filterArgs(flag: "--include" | "--exclude", names: string[]): string[] {
+  return names.flatMap((name) => (name.startsWith("--") ? [`${flag}=${name}`] : [flag, name]));
+}
+
+function startArgs({ max, statuses, include, exclude }: TicketDispatchSettings): string[] {
+  return [
+    "dispatch",
+    "start",
+    "--max",
+    String(max),
+    ...filterArgs("--include", include),
+    ...filterArgs("--exclude", exclude),
+    ...statuses.flatMap((status) => ["--status", status]),
+  ];
+}
+
+function sameNames(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((name) => right.includes(name));
+}
+
+export function createTicketDispatch(
   runTicket: (args: readonly string[]) => Promise<{ stdout: string }>,
-  log: vscode.LogOutputChannel,
-): void {
-  let isBusy = false;
+  reportFailure: (error: unknown, operation: string, notify: boolean) => void,
+) {
+  let lastSettings = DEFAULT_SETTINGS;
+  let state: TicketDispatchViewState = { state: "loading" };
+  let queue = Promise.resolve();
+  let pending = 0;
+  let pendingRefreshes = 0;
 
-  async function readGlobalDispatcher(): Promise<boolean> {
-    const { stdout } = await runTicket(["dispatch", "list"]);
-    const output = stdout.trimEnd();
-    if (output === "no dispatcher running") return false;
+  function visibleState(): TicketDispatchViewState {
+    if (pendingRefreshes > 0) return { state: "loading" };
+    return state.state === "ready" && pending > 0 ? { ...state, busy: true } : state;
+  }
 
-    const rows = output.split(/\r?\n/);
-    const isRunning = rows.some((row) => GLOBAL_DISPATCHER_ROW.test(row));
-    if (!isRunning && !rows.some((row) => PROJECT_DISPATCHER_ROW.test(row))) {
-      throw new Error("Unrecognized ticket dispatch list response");
+  async function readStatus(): Promise<ReadyState> {
+    const { stdout } = await runTicket(["dispatch", "status", "--json"]);
+    const result = parseStatus(stdout, lastSettings);
+    if (result.running) lastSettings = result.settings;
+    return result;
+  }
+
+  async function apply(request: TicketDispatchRequest): Promise<void> {
+    const current = await readStatus();
+    state = current;
+    if (request.type === "refreshTicketDispatch") return;
+    const settings = current.settings;
+    let nextSettings: TicketDispatchSettings | undefined;
+    let args: string[];
+    if (request.type === "toggleTicketDispatch") {
+      if (current.running === request.running) return;
+      if (request.running) nextSettings = settings;
+      args = nextSettings ? startArgs(nextSettings) : ["dispatch", "stop"];
+    } else {
+      const { change } = request;
+      if (
+        "max" in change
+          ? change.max === settings.max
+          : sameNames(change.include, settings.include) &&
+            sameNames(change.exclude, settings.exclude)
+      )
+        return;
+      nextSettings = { ...settings, ...change };
+      args = startArgs(nextSettings);
     }
-    return isRunning;
-  }
 
-  function reportFailure(error: unknown, operation: string, notify: boolean): void {
-    const reason = error instanceof Error ? error.message : String(error);
-    const message = `Could not ${operation}: ${reason}`;
-    log.error(message);
-    if (notify) void vscode.window.showErrorMessage(message);
-  }
-
-  async function update(action: DispatchAction | undefined, notify: boolean): Promise<void> {
-    if (isBusy) return;
-    isBusy = true;
     try {
-      await vscode.commands.executeCommand("setContext", READY_CONTEXT, false);
-      let isRunning = await readGlobalDispatcher();
-      if (action !== undefined && isRunning === (action === "stop")) {
-        try {
-          await runTicket(["dispatch", action, "--all"]);
-        } catch (error) {
-          reportFailure(error, `${action} ticket dispatch`, notify);
-        }
-        isRunning = await readGlobalDispatcher();
-      }
-      await vscode.commands.executeCommand("setContext", RUNNING_CONTEXT, isRunning);
-      await vscode.commands.executeCommand("setContext", READY_CONTEXT, true);
+      await runTicket(args);
+      if (nextSettings) lastSettings = nextSettings;
     } catch (error) {
-      reportFailure(error, "read ticket dispatch status", notify);
-    } finally {
-      isBusy = false;
+      reportFailure(error, `${args[1]} ticket dispatch`, true);
     }
+    state = await readStatus();
   }
 
-  context.subscriptions.push(
-    vscode.commands.registerCommand("agentKit.startTicketDispatch", () => update("start", true)),
-    vscode.commands.registerCommand("agentKit.stopTicketDispatch", () => update("stop", true)),
-  );
-  void update(undefined, false);
+  return function handleTicketDispatch(
+    request: TicketDispatchRequest,
+    post: (state: TicketDispatchViewState) => void,
+    notify = true,
+  ): Promise<void> {
+    if (request.type === "toggleTicketDispatch" && pending > 0) return queue;
+    pending++;
+    const refresh = request.type === "refreshTicketDispatch";
+    if (refresh) pendingRefreshes++;
+    post(visibleState());
+    queue = queue.then(async () => {
+      try {
+        await apply(request);
+      } catch (error) {
+        state = { state: "unknown" };
+        reportFailure(error, "read ticket dispatch status", notify);
+      } finally {
+        pending--;
+        if (refresh) pendingRefreshes--;
+        post(refresh && request.requestId ? state : visibleState());
+      }
+    });
+    return queue;
+  };
 }

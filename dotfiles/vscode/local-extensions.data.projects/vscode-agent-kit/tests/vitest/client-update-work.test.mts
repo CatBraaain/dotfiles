@@ -123,6 +123,10 @@ describe("single-row display work", () => {
         .replace(
           '"./document-scrollbar"',
           JSON.stringify(resolve("src/webview/document-scrollbar")),
+        )
+        .replace(
+          '"./ticket-dispatch-control"',
+          JSON.stringify(resolve("src/webview/ticket-dispatch-control")),
         ) +
       '\nglobalThis.__receiveListMessage = (data) => flushRowUpdate(() => window.dispatchEvent(new MessageEvent("message", { data })));';
     const entryPath = join(outputDir, "client.tsx");

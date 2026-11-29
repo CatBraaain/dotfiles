@@ -10,7 +10,7 @@ import { PiMux } from "./pi-mux";
 import { SELECT_SCM_REPOSITORIES, SessionScmSelection } from "./session-scm";
 import { TerminalRegistry } from "./terminal-registry";
 import { editorTerminals } from "./terminals";
-import { registerTicketDispatch } from "./ticket-dispatch";
+import { createTicketDispatch } from "./ticket-dispatch";
 import { errorMessage } from "./guards";
 import { WorkspaceStore } from "./workspace-store";
 import { SessionWebviewProvider, VIEW_ID } from "./webview/session-webview-provider";
@@ -146,9 +146,18 @@ export function activate(context: vscode.ExtensionContext): void {
   let rootWatcher: vscode.FileSystemWatcher | undefined;
   let disposed = false;
   const historyWatchers = new Map<string, vscode.FileSystemWatcher>();
+  const dispatchTicket = createTicketDispatch(
+    (args) => execFile("ticket", args, { cwd: homeDir, timeout: TICKET_DISPATCH_TIMEOUT_MS }),
+    (error, operation, notify) => {
+      const message = `Could not ${operation}: ${errorMessage(error)}`;
+      log.error(message);
+      if (notify) void vscode.window.showErrorMessage(message);
+    },
+  );
   const provider = new SessionWebviewProvider({
     extensionUri: context.extensionUri.fsPath,
     sessionOpenState: context.globalState,
+    dispatchTicket,
     workspaceStore: new WorkspaceStore(
       join(context.globalStorageUri.fsPath, "session-list-workspaces"),
     ),
@@ -210,12 +219,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   }
 
-  registerTicketDispatch(
-    context,
-    (args) => execFile("ticket", args, { cwd: homeDir, timeout: TICKET_DISPATCH_TIMEOUT_MS }),
-    log,
-  );
-
+  void dispatchTicket({ type: "refreshTicketDispatch" }, () => {}, false);
   void initializeSessionRoot();
   void provider.refresh();
 

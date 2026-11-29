@@ -20,10 +20,9 @@ interface WorkerRight {
   generation: string;
   created: number;
   peer?: string;
+  settings?: string;
   state: "reserved" | "revoked" | "claimed" | "active";
 }
-
-export type WorkerEntry = Pick<WorkerRight, "project" | "name" | "created">;
 
 type BoundWorker = { peer?: string; isAlive(): boolean; stop(): void; close(): Promise<void> };
 
@@ -390,12 +389,12 @@ export class WindowsWorkerRights {
 
   async start(
     socket: string,
-    worker: Pick<WorkerRight, "project" | "name" | "generation">,
+    worker: Pick<WorkerRight, "project" | "name" | "generation" | "settings">,
     command: string[],
   ): Promise<boolean> {
     const { project, name } = worker;
-    const previous = await this.checkOverlaps(socket, project);
-    const restarted = previous ? await this.retire(socket, previous) : false;
+    const restarted =
+      project === null ? await this.stopAll(socket) : await this.stop(socket, project);
     const right: WorkerRight = {
       ...worker,
       token: randomUUID(),
@@ -449,24 +448,38 @@ export class WindowsWorkerRights {
     return right ? await this.retire(socket, right) : false;
   }
 
-  async list(socket: string): Promise<WorkerEntry[]> {
-    const entries = this.readAll().filter(
-      (right) => right.state === "active" && this.leaseHeld(right),
-    );
-    const verified = await Promise.all(
-      entries.map(async (right) => {
-        const observed = await this.runtime.observe(socket, right);
-        if (observed.state !== "bound") return;
-        const bound = observed.connection;
-        try {
-          if (bound.isAlive() && this.leaseHeld(right))
-            return { project: right.project, name: right.name, created: right.created };
-        } finally {
-          await bound.close();
-        }
-      }),
-    );
-    return verified.filter((entry) => entry !== undefined);
+  async stopAll(socket: string): Promise<boolean> {
+    let stopped = false;
+    for (const right of this.readVerifiedRights()) {
+      if (await this.retire(socket, right)) stopped = true;
+    }
+    return stopped;
+  }
+
+  async readSettings(socket: string): Promise<string | undefined> {
+    let settings: string | undefined;
+    for (const right of this.readVerifiedRights()) {
+      const observed = await this.runtime.observe(socket, right);
+      if (observed.state === "gone" && !this.workerRunning(right)) continue;
+      if (observed.state !== "bound")
+        throw new Error(`Cannot verify dispatcher worker: ${right.name}`);
+
+      try {
+        if (
+          settings !== undefined ||
+          right.project !== null ||
+          right.state !== "active" ||
+          !right.settings ||
+          !observed.connection.isAlive() ||
+          !this.leaseHeld(right)
+        )
+          throw new Error(`Cannot verify dispatcher settings: ${right.name}`);
+        settings = right.settings;
+      } finally {
+        await observed.connection.close();
+      }
+    }
+    return settings;
   }
 
   async runWorker(
@@ -509,28 +522,6 @@ export class WindowsWorkerRights {
     } finally {
       lease.close();
     }
-  }
-
-  private async checkOverlaps(
-    socket: string,
-    project: string | null,
-  ): Promise<WorkerRight | undefined> {
-    for (const other of this.readAll()) {
-      if (scope(other.project) === scope(project) || (project !== null && other.project !== null))
-        continue;
-      const current = await this.revokeUnused(other);
-      if (this.workerRunning(current))
-        throw new Error("overlapping dispatcher already running: " + current.name);
-      const observed = await this.runtime.observe(socket, current);
-      if (observed.state === "bound") {
-        await observed.connection.close();
-        throw new Error("overlapping dispatcher already running: " + current.name);
-      }
-      if (observed.state !== "gone")
-        throw new Error("cannot verify overlapping dispatcher has stopped: " + current.name);
-      await this.removeEnded(current);
-    }
-    return this.read(project);
   }
 
   private async retire(socket: string, right: WorkerRight): Promise<boolean> {
@@ -578,7 +569,26 @@ export class WindowsWorkerRights {
     return (right.state === "claimed" || right.state === "active") && this.leaseHeld(right);
   }
 
-  private leaseHeld(right: WorkerRight): boolean {
+  private readVerifiedRights(): WorkerRight[] {
+    const rights = this.readAll();
+    const known = new Set(rights.map(({ token }) => token));
+    let entries: string[];
+    try {
+      entries = readdirSync(this.directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return rights;
+      throw error;
+    }
+    for (const file of entries) {
+      if (!file.endsWith(".sqlite")) continue;
+      const token = file.slice(0, -".sqlite".length);
+      if (TOKEN.test(token) && !known.has(token) && this.leaseHeld({ token }))
+        throw new Error("Cannot verify the launch right of an active dispatcher worker");
+    }
+    return rights;
+  }
+
+  private leaseHeld(right: Pick<WorkerRight, "token">): boolean {
     const path = leasePath(this.directory, right.token);
     if (!statSync(path).isFile()) throw new Error(`Invalid Windows dispatcher lease: ${path}`);
     const lease = new Database(path, { readwrite: true, create: false });
@@ -662,6 +672,7 @@ export class WindowsWorkerRights {
         right.name !==
           `ticket_dispatch_${right.project === null ? "all" : Buffer.from(right.project).toString("hex")}` ||
         !Number.isSafeInteger(right.created) ||
+        (right.settings !== undefined && typeof right.settings !== "string") ||
         (right.peer !== undefined &&
           (typeof right.peer !== "string" || !PEER_IDENTITY.test(right.peer))) ||
         !["reserved", "revoked", "claimed", "active"].includes(right.state)
