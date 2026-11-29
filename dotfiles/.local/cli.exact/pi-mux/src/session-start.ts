@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import type { Operation } from "./cli-arguments";
 import { type Config, prepareDirectory, type TmuxConfig } from "./configuration";
 import { InitialRequestFiles } from "./initial-request-files";
-import { createNew, openSaved, resolveSaved } from "./launch-session";
+import { createNew, openSaved, resolveSaved, type SessionTarget } from "./launch-session";
 import { windowsClaimLock, withLock } from "./locks";
 import { promoteSession } from "./pane-inventory";
 import { platform } from "./platform";
@@ -13,8 +13,16 @@ import { configuredSessionRoot, rememberSessionRoot } from "./saved-sessions";
 import { errorMessage, type Pane } from "./session-model";
 import { windowsManagement } from "./mux";
 import { switchSession, switchWindowsNewClient } from "./tmux-clients";
+import { attachWindowsEarlyClient } from "./windows/windows-early-attach";
 
 type SessionStartOperation = Extract<Operation, { kind: "new" | "open" | "restore" }>;
+
+const CLIENT_TERMINATION_GRACE_MS = 1_000;
+
+type EarlyAttachment = {
+  wait: () => Promise<number>;
+  disconnect: () => Promise<void>;
+};
 
 export async function startSession(
   config: Config,
@@ -25,6 +33,29 @@ export async function startSession(
       throw new Error(`Workspace is not a directory: ${operation.cwd}`);
     process.chdir(operation.cwd);
   }
+  const canAttachEarly =
+    (platform.windows || process.platform === "linux") &&
+    operation.kind === "new" &&
+    operation.request === undefined &&
+    !operation.detached &&
+    operation.clientPid === undefined &&
+    process.stdin.isTTY &&
+    process.stdout.isTTY;
+  let earlyAttachment: EarlyAttachment | undefined;
+  function attachOnLaunch(target: SessionTarget) {
+    if (platform.windows) {
+      earlyAttachment = attachWindowsEarlyClient(config, target.name, () =>
+        attachClient(config, attachTarget(target)),
+      );
+      return;
+    }
+    const client = attachClient(config, attachTarget(target));
+    earlyAttachment = {
+      wait: () => client.exited,
+      disconnect: () => disconnectEarlyClient(client),
+    };
+  }
+
   const result = await withLock(config, async () => {
     prepareDirectory(config.directory);
     if (operation.kind === "new") {
@@ -50,7 +81,10 @@ export async function startSession(
     const target =
       operation.kind === "open"
         ? await openSaved(config, operation.id, operation.temporary ? "temporary" : "normal", basis)
-        : await createNew(config, operation.request, basis);
+        : await createNew(config, operation.request, {
+            windowsBasis: basis,
+            onCreated: canAttachEarly ? attachOnLaunch : undefined,
+          });
     if (management && basis) await management.assertLive(basis);
     if (operation.kind === "open") {
       try {
@@ -88,23 +122,48 @@ export async function startSession(
       return 0;
     }
     return target;
+  }).catch(async (error: unknown) => {
+    try {
+      if (earlyAttachment) await earlyAttachment.disconnect();
+    } catch (cleanupError) {
+      throw new Error(`${errorMessage(error)}; ${errorMessage(cleanupError)}`);
+    }
+    throw error;
   });
   if (typeof result === "number") return result;
-  const client = Bun.spawn(attachCommand(config, result), {
+  if (earlyAttachment) return await earlyAttachment.wait();
+  return await attachClient(config, attachTarget(result)).exited;
+}
+
+export function printDetachedSession(config: TmuxConfig, target: Pane): void {
+  const attach = platform.quoteCommand(attachCommand(config, attachTarget(target)));
+  console.log(`Pi session ${target.id}\nAttach with: ${attach}`);
+}
+
+function attachClient(config: TmuxConfig, target: string) {
+  return Bun.spawn(attachCommand(config, target), {
     env: config.env,
     stdin: "inherit",
     stdout: "inherit",
     stderr: "inherit",
   });
-  return await client.exited;
 }
 
-export function printDetachedSession(config: TmuxConfig, target: Pane): void {
-  const attach = platform.quoteCommand(attachCommand(config, target));
-  console.log(`Pi session ${target.id}\nAttach with: ${attach}`);
+async function disconnectEarlyClient(client: ReturnType<typeof attachClient>): Promise<void> {
+  client.kill("SIGTERM");
+  client.kill("SIGCONT");
+  const deadline = setTimeout(() => client.kill("SIGKILL"), CLIENT_TERMINATION_GRACE_MS);
+  try {
+    await client.exited;
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
-function attachCommand(config: TmuxConfig, target: Pane): string[] {
-  const sessionTarget = platform.windows ? `=${target.name}` : target.session;
-  return [config.tmux, "-S", config.socket, "attach-session", "-t", sessionTarget];
+function attachTarget(pane: SessionTarget): string {
+  return platform.windows ? `=${pane.name}` : pane.session;
+}
+
+function attachCommand(config: TmuxConfig, target: string): string[] {
+  return [config.tmux, "-S", config.socket, "attach-session", "-t", target];
 }

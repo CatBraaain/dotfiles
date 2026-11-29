@@ -56,10 +56,18 @@ import {
   type WindowsManagementBasis,
 } from "./windows/windows-launch-rights";
 
+export type SessionTarget = Pick<Pane, "session" | "name">;
+
 export async function createNew(
   config: Config,
-  request?: string,
-  windowsBasis?: WindowsManagementBasis,
+  request: string | undefined,
+  {
+    windowsBasis,
+    onCreated,
+  }: {
+    windowsBasis?: WindowsManagementBasis;
+    onCreated?: (target: SessionTarget) => void;
+  },
 ): Promise<Pane> {
   const cwd = process.cwd();
   if (request === undefined && windowsBasis) {
@@ -103,6 +111,7 @@ export async function createNew(
         cwd,
         ...(request === undefined ? { warm: true } : { request }),
         handoff,
+        onCreated,
       },
       name,
       windowsBasis,
@@ -479,6 +488,7 @@ async function createSession(
     temporary?: boolean;
     warm?: boolean;
     handoff?: { files: InitialRequestFiles; token: string };
+    onCreated?: (target: SessionTarget) => void;
   },
   name: string,
   windowsBasis?: WindowsManagementBasis,
@@ -510,16 +520,19 @@ async function createSession(
   if (platform.windows) {
     const management = windowsManagement(config);
     const basis = windowsBasis ?? (await management.audit(PANE_FORMAT, { requireRestored })).basis;
-    return await startWindowsLaunch(config, {
+    const peerName = `${name}-${launchToken.slice(0, 12)}`;
+    const target = await startWindowsLaunch(config, {
       keys: [conversationLaunchKey(session.id)],
       basis,
-      name: `${name}-${launchToken.slice(0, 12)}`,
+      name: peerName,
       cwd: session.cwd,
       environment: desired,
       command,
       requireRestored,
       ...(session.request === undefined ? {} : { initialRequest: { id: session.id, launchToken } }),
     });
+    session.onCreated?.({ session: target, name: peerName });
+    return target;
   }
   const removed = await excludedGlobalEnvironment(config, desired);
   const handoff = session.handoff;
@@ -607,6 +620,7 @@ async function createSession(
       "@pi-mux-launch",
       JSON.stringify({ id: session.id, pid: Number(pid), token: launchToken }),
     ]);
+    session.onCreated?.({ session: target, name });
     return target;
   }
   if (await hasSession(config, name)) return undefined;
