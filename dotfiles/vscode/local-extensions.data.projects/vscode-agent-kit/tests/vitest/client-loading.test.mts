@@ -266,7 +266,7 @@ describe("session list loading in the mounted client", () => {
       await receiveCurrentSession(running);
       await expectLoaded();
       const row = page.locator(`[data-session="${sessionId}"]`);
-      const check = row.locator(".session-status[data-reloaded] > svg");
+      const check = row.locator(".session-status[data-reloaded] .session-reload-mark > svg");
       await page.clock.runFor(4_000);
 
       const completed = { ...running, reloadedAt: 1_100 };
@@ -318,19 +318,23 @@ describe("session list loading in the mounted client", () => {
     expect(await title()).not.toContain("Reloaded");
   });
 
-  it("uses the existing status slot without changing row layout, phase, unread or delay", async () => {
+  it("puts the completion check where the pending mark was without replacing the unread bell", async () => {
     await page.setViewportSize({ width: 320, height: 600 });
     await page.addStyleTag({
       content:
-        ":root { --vscode-descriptionForeground: rgb(1, 2, 3); --vscode-testing-iconPassed: rgb(4, 5, 6); }",
+        ":root { --vscode-descriptionForeground: rgb(1, 2, 3); --vscode-testing-iconPassed: rgb(4, 5, 6); --vscode-editorWarning-foreground: rgb(7, 8, 9); }",
     });
     const waiting = { state: "waiting-user", hasUnread: true, publishDelayed: true } as const;
-    await receiveCurrentSession(waiting);
+    await receiveCurrentSession({ ...waiting, reloadPending: true });
     await expectLoaded();
     const row = page.locator(`[data-row-session="${sessionId}"]`);
     const button = row.locator(".session-button");
     const slot = row.locator(".session-status");
-    const icon = slot.locator(":scope > svg");
+    const phaseIcon = slot.locator(":scope > svg");
+    const reloadIcon = slot.locator(".session-reload-mark > svg");
+    const pendingBounds = await reloadIcon.boundingBox();
+    const bellMarkup = await phaseIcon.innerHTML();
+    expect(pendingBounds).toMatchObject({ width: 8, height: 8 });
     const layoutSelectors = [
       ".session-button",
       ".session-status",
@@ -351,8 +355,13 @@ describe("session list loading in the mounted client", () => {
     );
     expect(await slot.getAttribute("data-unread")).toBe("true");
     expect(await dimensions()).toEqual(before);
+    expect(await phaseIcon.innerHTML()).toBe(bellMarkup);
+    expect(await phaseIcon.evaluate((svg) => getComputedStyle(svg).color)).toBe("rgb(7, 8, 9)");
+    expect(await reloadIcon.count()).toBe(1);
+    expect(await reloadIcon.boundingBox()).toEqual(pendingBounds);
+    expect(await reloadIcon.locator("path").getAttribute("d")).toBe("m5 12 4 4L19 6");
     expect(
-      await icon.evaluate((svg) => {
+      await reloadIcon.evaluate((svg) => {
         const style = getComputedStyle(svg);
         return [
           style.color,
@@ -370,7 +379,10 @@ describe("session list loading in the mounted client", () => {
       reloadedAt: 100,
     });
     await expect.poll(() => button.getAttribute("title")).toContain("Running");
-    expect(await icon.evaluate((svg) => getComputedStyle(svg).animationName)).toBe("none");
+    expect(await phaseIcon.evaluate((svg) => getComputedStyle(svg).animationName)).toBe(
+      "session-spin",
+    );
+    expect(await reloadIcon.evaluate((svg) => getComputedStyle(svg).animationName)).toBe("none");
   });
 
   it("offers Reload Pi Session only while the row is not reloading", async () => {
@@ -1339,10 +1351,8 @@ describe("session list loading in the mounted client", () => {
     await expect.poll(() => page.locator(".session-status svg").count()).toBe(1);
   }
 
-  async function startPausedFade(): Promise<void> {
-    const next = unreadState();
-    next.groups[0].sessions[0].hasUnread = false;
-    await receive({ type: "sessions", state: next });
+  async function startPausedFade(reloadedAt?: number): Promise<void> {
+    await receiveCurrentSession({ state: "waiting-user", hasUnread: false, reloadedAt });
     await page.waitForFunction(() => {
       const animation = document.querySelector(".session-status svg")?.getAnimations()[0];
       if (!animation) return false;
@@ -1379,6 +1389,21 @@ describe("session list loading in the mounted client", () => {
     await expect.poll(() => status.locator("svg").count()).toBe(0);
     expect(await status.boundingBox()).toEqual(before);
     expect(await page.locator(".session-name").first().boundingBox()).toEqual(nameBefore);
+  });
+
+  it("fades the acknowledged bell without removing the completion check", async () => {
+    const reloadedAt = 100;
+    await receiveCurrentSession({ state: "waiting-user", hasUnread: true, reloadedAt });
+    const status = page.locator(".session-status");
+    const check = status.locator(".session-reload-mark > svg");
+    const bell = status.locator(":scope > svg");
+    await expect.poll(() => check.count()).toBe(1);
+    await startPausedFade(reloadedAt);
+    expect(await status.getAttribute("data-fading")).toBe("true");
+    expect(await check.evaluate((svg) => getComputedStyle(svg).animationName)).toBe("none");
+    await bell.evaluate((svg) => svg.getAnimations()[0].finish());
+    await expect.poll(() => bell.count()).toBe(0);
+    expect(await check.count()).toBe(1);
   });
 
   it("removes the acknowledged bell immediately with reduced motion", async () => {

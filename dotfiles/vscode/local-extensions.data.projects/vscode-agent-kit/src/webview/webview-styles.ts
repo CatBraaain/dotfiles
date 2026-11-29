@@ -54,12 +54,11 @@ export const webviewStyles = `
     .session-status { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; width: 12px; height: 12px; color: var(--vscode-descriptionForeground); }
     .session-status[data-state="running"] { color: var(--vscode-testing-iconPassed, var(--vscode-descriptionForeground)); }
     .session-status[data-state="waiting-approval"], .session-status[data-unread="true"], .session-status[data-fading="true"] { color: var(--vscode-editorWarning-foreground, var(--vscode-descriptionForeground)); }
-    .session-status[data-reloaded="true"] { color: var(--vscode-testing-iconPassed, var(--vscode-descriptionForeground)); }
     .session-status[data-state="running"] > svg, .session-status[data-reloading="true"] > svg, .group-new-session[aria-busy="true"] svg, .deactivate[aria-busy="true"] svg, .activate[aria-busy="true"] svg { animation: session-spin 1s linear infinite; }
     .session-status[data-fading="true"] > svg { animation: session-unread-fade 200ms ease-out forwards; }
-    .session-status[data-reloaded="true"] > svg { animation: none; }
     .session-delay-dot { position: absolute; right: 0; bottom: 0; width: 6px; height: 6px; border-radius: 3px; background: var(--vscode-editorWarning-foreground, var(--vscode-descriptionForeground)); }
     .session-reload-mark { position: absolute; top: 0; left: 100%; width: 8px; height: 8px; color: var(--vscode-foreground); pointer-events: none; }
+    .session-status[data-reloaded="true"] .session-reload-mark { color: var(--vscode-testing-iconPassed, var(--vscode-descriptionForeground)); }
     .session-reload-mark > svg { display: block; width: 100%; height: 100%; }
     @keyframes session-unread-fade { from { opacity: 1; } to { opacity: 0; } }
     @keyframes session-spin { to { transform: rotate(360deg); } }

@@ -281,7 +281,10 @@ describe("single-row display work", () => {
       const reloadIndicator = {
         reloadPending: { selector: ".session-reload-mark", hint: "Reload pending" },
         reloading: { selector: ".session-status[data-reloading='true'] > svg", hint: "Reloading" },
-        reloadedAt: { selector: ".session-status[data-reloaded='true'] > svg", hint: "Reloaded" },
+        reloadedAt: {
+          selector: ".session-status[data-reloaded='true'] .session-reload-mark > svg",
+          hint: "Reloaded",
+        },
       } as const;
       if (field in reloadIndicator) {
         const { selector: indicator, hint } =

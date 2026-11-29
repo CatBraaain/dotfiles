@@ -302,9 +302,11 @@ function sessionDescriptor(
               "aria-hidden": "true",
             },
             children: [
-              ...(isReloaded ? [reloadCheckIcon()] : sessionStatusIcons(session)),
+              ...sessionStatusIcons(session),
               ...(session.publishDelayed ? [publishDelayDot()] : []),
-              ...(session.reloadPending ? [reloadMark()] : []),
+              ...(isReloaded || session.reloadPending
+                ? [reloadMark(isReloaded ? "completed" : "pending")]
+                : []),
             ],
           },
           { tag: "span", attrs: { class: "session-name" }, children: [session.displayName] },
@@ -342,10 +344,6 @@ function sessionStatusIcons(session: ClientSession): ElementDescriptor[] {
   return [];
 }
 
-function reloadCheckIcon(): ElementDescriptor {
-  return strokeIcon([{ tag: "path", attrs: { d: "m5 12 4 4L19 6" } }]);
-}
-
 function unreadBellIcon(): ElementDescriptor {
   return strokeIcon([
     { tag: "path", attrs: { d: "M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" } },
@@ -371,16 +369,13 @@ function publishDelayDot(): ElementDescriptor {
   return { tag: "span", attrs: { class: "session-delay-dot" } };
 }
 
-function reloadMark(): ElementDescriptor {
+function reloadMark(kind: "pending" | "completed"): ElementDescriptor {
+  const paths =
+    kind === "completed" ? ["m5 12 4 4L19 6"] : ["M20 10a8 8 0 1 0-1.5 7", "M20 4v6h-6"];
   return {
     tag: "span",
     attrs: { class: "session-reload-mark" },
-    children: [
-      strokeIcon([
-        { tag: "path", attrs: { d: "M20 10a8 8 0 1 0-1.5 7" } },
-        { tag: "path", attrs: { d: "M20 4v6h-6" } },
-      ]),
-    ],
+    children: [strokeIcon(paths.map((d) => ({ tag: "path", attrs: { d } })))],
   };
 }
 
@@ -617,16 +612,15 @@ function SessionStatus({
   const hasUnreadPhase =
     descriptor.attrs?.["data-state"] === "waiting-user" &&
     descriptor.attrs?.["data-inactive"] === "false";
-  const canFade = hasUnreadPhase && descriptor.attrs?.["data-reloaded"] !== "true";
   const isUnread = hasUnreadPhase && descriptor.attrs?.["data-unread"] === "true";
   const [visibility, setVisibility] = useState({ unread: isUnread, fading: false });
-  if (visibility.unread !== isUnread || (visibility.fading && !canFade)) {
+  if (visibility.unread !== isUnread || (visibility.fading && !hasUnreadPhase)) {
     setVisibility({
       unread: isUnread,
       fading:
         visibility.unread &&
         !isUnread &&
-        canFade &&
+        hasUnreadPhase &&
         !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
     });
   }
