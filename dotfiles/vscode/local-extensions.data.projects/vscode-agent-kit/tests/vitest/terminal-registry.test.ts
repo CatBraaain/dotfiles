@@ -9,6 +9,7 @@ import { fakeRuntimes } from "./runtime-fixtures";
 
 const windowMock = vi.hoisted(() => ({
   terminals: [] as vscode.Terminal[],
+  onDidOpenTerminal: vi.fn(() => ({ dispose: vi.fn() })),
   createTerminal: vi.fn(),
   state: { focused: false },
   activeTerminal: undefined as vscode.Terminal | undefined,
@@ -50,6 +51,7 @@ function setup(restored?: vscode.Terminal) {
       return terminal;
     }),
     find: vi.fn(() => restored),
+    restore: vi.fn(async () => {}),
     canFocus: vi.fn(() => false),
   };
   const registry = new TerminalRegistry(displays, runtimes.mux);
@@ -943,6 +945,16 @@ describe("TerminalRegistry", () => {
     expect(mocks.newSession).not.toHaveBeenCalled();
   });
 
+  it("stops the requested session even if the restored display cannot be verified", async () => {
+    const { registry, displays, mocks } = setup();
+    displays.restore.mockRejectedValueOnce(new Error("Client lookup failed"));
+
+    await registry.stop("A");
+
+    expect(mocks.closeSession).toHaveBeenCalledExactlyOnceWith("A");
+    expect(displays.create).not.toHaveBeenCalled();
+  });
+
   it("closes a stopped displayed session and clears its selection", async () => {
     const { registry, live, mocks } = setup();
     const { terminal } = await registry.open(session("A"));
@@ -1116,6 +1128,29 @@ describe("editorTerminals", () => {
     expect(editorTerminals().find()).toBe(owned);
     windowMock.terminals = [unrelated];
     expect(editorTerminals().find()).toBeUndefined();
+  });
+
+  it("does not create a second display if the live terminal PID is not available yet", async () => {
+    const { live, mux, mocks } = fakeRuntimes();
+    live.set("A", { ...session("A"), target: "pi-A" });
+    mocks.current.mockResolvedValue({ id: "A", cwd: "/project", file: "/A.jsonl", target: "pi-A" });
+    const terminals = editorTerminals({
+      state: { get: vi.fn(() => 123) } as unknown as vscode.Memento,
+      mux,
+      onRestored: vi.fn(),
+      log: { error: vi.fn() } as unknown as vscode.LogOutputChannel,
+    });
+    const registry = new TerminalRegistry(terminals, mux);
+    const pending = { ...displayTerminal(), processId: new Promise<number | undefined>(() => {}) };
+    windowMock.terminals = [pending];
+    windowMock.createTerminal.mockClear();
+
+    await expect(registry.open(session("A"))).rejects.toThrow("has not restored the Pi display");
+    const restored = displayTerminal();
+    windowMock.terminals = [restored];
+    await expect(registry.open(session("A"))).resolves.toEqual({ terminal: restored });
+    expect(windowMock.createTerminal).not.toHaveBeenCalled();
+    windowMock.terminals = [];
   });
 
   it("passes temporary open as argv to the native Terminal", () => {

@@ -9,7 +9,7 @@ import { resolveConfiguredSessionRoot } from "./paths";
 import { PiMux } from "./pi-mux";
 import { SELECT_SCM_REPOSITORIES, SessionScmSelection } from "./session-scm";
 import { TerminalRegistry } from "./terminal-registry";
-import { editorTerminals, isDisplayTerminal } from "./terminals";
+import { editorTerminals } from "./terminals";
 import { registerTicketDispatch } from "./ticket-dispatch";
 import { errorMessage } from "./guards";
 import { WorkspaceStore } from "./workspace-store";
@@ -102,24 +102,34 @@ export function activate(context: vscode.ExtensionContext): void {
     selectRepositories: (paths) => vscode.commands.executeCommand(SELECT_SCM_REPOSITORIES, paths),
     log: (message) => log.error(message),
   });
-  const registry = new TerminalRegistry(editorTerminals(), mux, (session) => scm.track(session));
+  const terminals = editorTerminals({
+    state: context.workspaceState,
+    mux,
+    onRestored: () => updateActiveTerminalContext(vscode.window.activeTerminal),
+    log,
+  });
+  const registry = new TerminalRegistry(terminals, mux, (session) => scm.track(session));
 
   function updateActiveTerminalContext(terminal: vscode.Terminal | undefined): void {
     void Promise.resolve(
       vscode.commands.executeCommand(
         "setContext",
         "agentKit.piTerminalActive",
-        isDisplayTerminal(terminal),
+        terminals.owns(terminal),
       ),
     ).catch((error: unknown) => log.error("Could not update the Pi terminal context", error));
   }
 
   context.subscriptions.push(
-    vscode.window.onDidCloseTerminal((closed) => registry.onTerminalClosed(closed)),
+    vscode.window.onDidCloseTerminal((closed) => {
+      terminals.forget(closed);
+      registry.onTerminalClosed(closed);
+    }),
     vscode.window.onDidChangeActiveTerminal(updateActiveTerminalContext),
     log,
   );
   updateActiveTerminalContext(vscode.window.activeTerminal);
+  void terminals.restore().catch(() => {});
 
   const folderSync = new FolderSyncEngine({
     vscode: folderSyncApi(),

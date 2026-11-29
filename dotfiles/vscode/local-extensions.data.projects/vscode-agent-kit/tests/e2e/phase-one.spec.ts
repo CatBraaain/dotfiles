@@ -467,6 +467,29 @@ test(
       expect(restarted[0].pid).not.toBe(firstPids.get("A"));
       expect(host.sessionRuntime("B")?.pid).toBe(firstPids.get("B"));
     });
+    const displayPid = host.snapshot().terminals.find((terminal) => terminal.owned)?.pid;
+    expect(displayPid).toBeDefined();
+    const displayClient = host.displayClient(displayPid)!;
+    await test.step("Reload VS Code with the same terminal and Pi connection", async () => {
+      await host.reloadWindow();
+      await expect
+        .poll(() => host.snapshot().terminals.map(({ pid }) => pid))
+        .toEqual([displayPid]);
+      expect(host.displayClient(displayPid)).toEqual(displayClient);
+    });
+    await test.step("Select B without opening another terminal after Reload", async () => {
+      await host.selectSession("B");
+      const screen = host.page.locator(".terminal.xterm:visible").describe("Restored Pi display");
+      await expect(screen).toContainText("• Fixture B");
+      await expect
+        .poll(() => host.snapshot().terminals.map(({ pid }) => pid))
+        .toEqual([displayPid]);
+      expect(host.displayClient(displayPid)).toEqual({
+        pid: displayClient.pid,
+        target: host.sessionRuntime("B")?.target,
+      });
+      expect(host.snapshot().maxTerminalTabs).toBe(1);
+    });
   },
 );
 

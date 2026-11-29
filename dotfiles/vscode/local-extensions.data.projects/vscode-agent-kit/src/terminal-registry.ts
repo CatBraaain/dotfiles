@@ -105,8 +105,14 @@ export class TerminalRegistry implements vscode.Disposable {
       rejectCreation = reject;
     });
     this.changeDisplay(async () => {
-      this.requireActive();
       if (this.currentDisplay() !== undefined) {
+        resolveCreation(undefined);
+        return;
+      }
+      const restored = await this.restoreExistingDisplay();
+      this.requireActive();
+      if (restored !== undefined) {
+        this.presentExisting();
         resolveCreation(undefined);
         return;
       }
@@ -218,7 +224,8 @@ export class TerminalRegistry implements vscode.Disposable {
   }
 
   async displayForSession(sessionId: string): Promise<vscode.Terminal | undefined> {
-    const display = this.currentDisplay();
+    const display =
+      this.currentDisplay() ?? (await this.restoreExistingDisplay().catch(() => undefined));
     if (display === undefined || display.exitStatus !== undefined) return undefined;
     if (this.displayedSession !== undefined) {
       return this.displayedSession === sessionId ? display : undefined;
@@ -227,7 +234,8 @@ export class TerminalRegistry implements vscode.Disposable {
   }
 
   async stop(sessionId: string): Promise<void> {
-    const display = this.currentDisplay();
+    const display =
+      this.currentDisplay() ?? (await this.restoreExistingDisplay().catch(() => undefined));
     let displayedSessionId = this.displayedSession;
     if (displayedSessionId === undefined && display !== undefined) {
       const restored =
@@ -285,6 +293,11 @@ export class TerminalRegistry implements vscode.Disposable {
     return terminal !== undefined && !this.closed.has(terminal) ? terminal : undefined;
   }
 
+  private async restoreExistingDisplay(): Promise<vscode.Terminal | undefined> {
+    await this.terminals.restore();
+    return this.disposed ? undefined : this.currentDisplay();
+  }
+
   private async resolveRestoredSession(
     display: vscode.Terminal,
   ): Promise<PiMuxCurrentSession | undefined> {
@@ -317,7 +330,9 @@ export class TerminalRegistry implements vscode.Disposable {
   ) {
     const { terminal, created } = await this.changeDisplay(async () => {
       signal?.throwIfAborted();
-      let restored = this.currentDisplay();
+      let restored = this.currentDisplay() ?? (await this.restoreExistingDisplay());
+      this.requireActive();
+      signal?.throwIfAborted();
       let previousClosed = false;
       if (restored !== undefined) {
         const options = restored.creationOptions;

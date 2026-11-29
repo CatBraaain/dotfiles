@@ -26,6 +26,8 @@ const api = vi.hoisted(() => ({
   showInformationMessage: vi.fn(),
   showErrorMessage: vi.fn(),
   onDidCloseTerminal: vi.fn(),
+  onDidOpenTerminal: vi.fn(() => ({ dispose: vi.fn() })),
+  terminals: [] as vscode.Terminal[],
   onDidChangeActiveTerminal: vi.fn(
     (_listener: (terminal: vscode.Terminal | undefined) => void) => ({
       dispose: vi.fn(),
@@ -123,12 +125,15 @@ vi.mock("vscode", () => ({
 
 let root: string;
 const globalState = { get: vi.fn(), update: vi.fn().mockResolvedValue(undefined) };
+const workspaceState = { get: vi.fn(), update: vi.fn().mockResolvedValue(undefined) };
 
 describe("extension commands", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     api.watchers = [];
     api.activeTerminal = undefined;
+    api.terminals = [];
+    workspaceState.get.mockReset();
     api.folders = [];
     api.workspaceFile = undefined;
     api.added = [];
@@ -176,6 +181,7 @@ describe("extension commands", () => {
       extensionUri: { fsPath: "/extension" },
       globalStorageUri: { fsPath: join(root, "profile-storage") },
       globalState,
+      workspaceState,
     } as unknown as vscode.ExtensionContext;
     activate(context);
     expect(api.registerCommand).toHaveBeenCalledWith(commandId, expect.any(Function));
@@ -192,6 +198,7 @@ describe("extension commands", () => {
       extensionUri: { fsPath: "/extension" },
       globalStorageUri: { fsPath: directory },
       globalState,
+      workspaceState,
     } as unknown as vscode.ExtensionContext);
     const provider = api.registerWebviewViewProvider.mock.calls[0][1] as {
       deps: ConstructorParameters<typeof SessionWebviewProvider>[0];
@@ -249,6 +256,50 @@ describe("extension commands", () => {
       true,
     );
   });
+
+  it.each([true, false])(
+    "sets the restored Pi terminal context only for a verified connection (%s)",
+    async (connected) => {
+      const terminal = {
+        processId: Promise.resolve(123),
+        creationOptions: {},
+      } as unknown as vscode.Terminal;
+      const current = vi
+        .spyOn(PiMux.prototype, "current")
+        .mockResolvedValue(
+          connected
+            ? { id: "A", cwd: "/project", file: "/session.jsonl", target: "pi-A" }
+            : undefined,
+        );
+      api.activeTerminal = terminal;
+      api.terminals = [terminal];
+      workspaceState.get.mockReturnValue(123);
+      register();
+
+      await vi.waitFor(() => expect(current).toHaveBeenCalledExactlyOnceWith(123));
+      if (connected) {
+        await vi.waitFor(() =>
+          expect(api.executeCommand).toHaveBeenCalledWith(
+            "setContext",
+            "agentKit.piTerminalActive",
+            true,
+          ),
+        );
+        const [onClose] = api.onDidCloseTerminal.mock.calls[0];
+        onClose(terminal);
+        expect(workspaceState.update).toHaveBeenCalledExactlyOnceWith(
+          "displayTerminalPid",
+          undefined,
+        );
+      } else {
+        expect(api.executeCommand).not.toHaveBeenCalledWith(
+          "setContext",
+          "agentKit.piTerminalActive",
+          true,
+        );
+      }
+    },
+  );
 
   it("keeps the Pi terminal context in sync when the active terminal changes", () => {
     register();
@@ -401,6 +452,7 @@ describe("extension commands", () => {
       extensionUri: { fsPath: "/extension" },
       globalStorageUri: { fsPath: join(root, "profile-storage") },
       globalState,
+      workspaceState,
     } as unknown as vscode.ExtensionContext;
     activate(context);
     await vi.waitFor(() => expect(watcherFor(first)).toBeDefined());
@@ -495,6 +547,7 @@ describe("extension commands", () => {
       extensionUri: { fsPath: "/extension" },
       globalStorageUri: { fsPath: join(root, "profile-storage") },
       globalState,
+      workspaceState,
     } as unknown as vscode.ExtensionContext);
 
     try {

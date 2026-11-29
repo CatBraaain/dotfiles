@@ -407,6 +407,18 @@ export class VSCodeFixture {
       });
   }
 
+  async reloadWindow(): Promise<void> {
+    const previousPid = this.snapshot().hostPid;
+    const navigated = this.page.waitForEvent("framenavigated", {
+      predicate: (frame) => frame === this.page.mainFrame(),
+    });
+    await this.runFixtureCommand("Developer: Reload Window");
+    await navigated;
+    this.page = await this.app.firstWindow();
+    await this.page.locator(".monaco-workbench").waitFor();
+    await expect.poll(() => this.snapshot().hostPid).not.toBe(previousPid);
+  }
+
   async restartExtensionHost(): Promise<void> {
     const previousPid = this.snapshot().hostPid;
     await this.page.keyboard.press("F1");
