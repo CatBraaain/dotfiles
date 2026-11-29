@@ -1003,8 +1003,10 @@ describe("just argument forwarding", () => {
     "forwards revert and --print and propagates CLI errors through the Windows recipe",
     () => {
       withTemporaryDirectory((directory) => {
-        const recipe = recipes.find((candidate) => candidate.includes("[windows]"));
-        assert.ok(recipe !== undefined);
+        const recipe = recipes.find(
+          (candidate) => candidate.includes("[windows]\n") && /^winconfig[ \t:]/m.test(candidate),
+        );
+        assert.ok(recipe !== undefined, "Expected a Windows winconfig recipe in justfile");
         const recipePath = join(directory, "justfile");
         writeFileSync(recipePath, "[positional-arguments]\n" + recipe.replace("[windows]\n", ""));
         const command = [just!, "--justfile", recipePath, "--working-directory", root, "winconfig"];
