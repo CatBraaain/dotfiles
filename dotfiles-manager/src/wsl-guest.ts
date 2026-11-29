@@ -1,4 +1,4 @@
-import { runProcess } from "./wsl.ts";
+import { prepareGitTrace, runProcess } from "./wsl.ts";
 
 async function main(): Promise<void> {
   const [encoded] = process.argv.slice(2);
@@ -10,7 +10,15 @@ async function main(): Promise<void> {
     payload.argv.some((arg: unknown) => typeof arg !== "string")
   )
     throw new Error("Invalid WSL command argv");
-  console.log(JSON.stringify(await runProcess(payload.argv, payload.cwd)));
+  if (
+    payload.traceGitPull === true &&
+    (payload.argv[0] !== "git" || payload.argv[1] !== "-C" || payload.argv[3] !== "pull")
+  )
+    throw new Error("WSL Git Trace2 requires a Git pull");
+
+  const { env, ...notice } = payload.traceGitPull === true ? await prepareGitTrace() : {};
+  const result = await runProcess(payload.argv, payload.cwd, env);
+  console.log(JSON.stringify({ ...result, ...notice }));
 }
 
 if (import.meta.main) {

@@ -1,4 +1,6 @@
-import { join, posix, win32 } from "node:path";
+import { mkdtemp, open, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, posix, resolve, win32 } from "node:path";
 
 export type WslConnection = {
   distro: string;
@@ -8,6 +10,8 @@ export type WslConnection = {
   guest: string;
 };
 export type ProcessResult = { ok: boolean; stdout: string; stderr: string };
+export type GitTraceNotice = { tracePath?: string; traceWarning?: string };
+type WslProcessResult = ProcessResult & GitTraceNotice;
 
 const wslLoginShell = "bash";
 
@@ -78,10 +82,11 @@ export async function runWsl(
   connection: WslConnection,
   argv: string[],
   cwd?: string,
-): Promise<ProcessResult> {
-  const response = await runProcess(guestCommand(connection, { argv, cwd }));
+  traceGitPull?: boolean,
+): Promise<WslProcessResult> {
+  const response = await runProcess(guestCommand(connection, { argv, cwd, traceGitPull }));
   if (!response.ok) throw new Error(`WSL command bridge failed: ${response.stderr}`);
-  let result: ProcessResult;
+  let result: WslProcessResult;
   try {
     result = JSON.parse(response.stdout);
   } catch {
@@ -90,10 +95,35 @@ export async function runWsl(
   if (
     typeof result.ok !== "boolean" ||
     typeof result.stdout !== "string" ||
-    typeof result.stderr !== "string"
+    typeof result.stderr !== "string" ||
+    (result.tracePath !== undefined && typeof result.tracePath !== "string") ||
+    (result.traceWarning !== undefined && typeof result.traceWarning !== "string")
   )
     throw new Error("WSL command bridge returned invalid result");
-  return result;
+  if (result.tracePath === undefined) return result;
+  return { ...result, ...(await readWslTracePath(connection, result.tracePath)) };
+}
+
+async function readWslTracePath(
+  connection: WslConnection,
+  guestPath: string,
+): Promise<GitTraceNotice> {
+  if (
+    posix.isAbsolute(guestPath) &&
+    posix.normalize(guestPath) === guestPath &&
+    !guestPath.includes("\\")
+  ) {
+    const path = win32.join(`\\\\wsl.localhost\\${connection.distro}`, ...guestPath.split("/"));
+    try {
+      const file = await open(path, "r");
+      await file.close();
+      return { tracePath: path };
+    } catch {}
+  }
+  return {
+    tracePath: undefined,
+    traceWarning: "the log was saved in WSL, but its Windows UNC path is unavailable",
+  };
 }
 
 export async function resolveGuestPath(
@@ -148,9 +178,27 @@ function uncGuestPath(path: string): string {
   return "/" + path.split("\\").slice(4).join("/");
 }
 
-export async function runProcess(argv: string[], cwd?: string): Promise<ProcessResult> {
+export async function prepareGitTrace(): Promise<GitTraceNotice & { env?: NodeJS.ProcessEnv }> {
+  if (process.env.GIT_TRACE2_PERF !== undefined) return { env: { ...process.env } };
+
+  try {
+    const traceDir = await mkdtemp(resolve(tmpdir(), "dotfiles-git-trace2-"));
+    const tracePath = join(traceDir, "perf.log");
+    await writeFile(tracePath, "", { flag: "wx", mode: 0o600 });
+    return { tracePath, env: { ...process.env, GIT_TRACE2_PERF: tracePath } };
+  } catch (error) {
+    return { traceWarning: `could not prepare a log file: ${String(error)}` };
+  }
+}
+
+export async function runProcess(
+  argv: string[],
+  cwd?: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<ProcessResult> {
   const proc = Bun.spawn(argv, {
     cwd,
+    env,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",

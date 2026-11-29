@@ -1463,6 +1463,10 @@ replacements:
       name: "skips run_after when an isolated external pull leaves HEAD unchanged",
       mode: "unchanged",
     },
+    {
+      name: "honors a configured trace path for an isolated external pull",
+      mode: "configured-trace",
+    },
   ] as const) {
     it(name, async () => {
       const fixtureParent = "/tmp/work/dotfiles";
@@ -1505,6 +1509,8 @@ writeFileSync("payload.txt", "processed\\n");`;
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const rawArgs = process.argv.slice(2);
+const tracePath = process.env.GIT_TRACE2_PERF;
+if (tracePath) appendFileSync(tracePath, JSON.stringify(rawArgs) + "\\n");
 appendFileSync(${JSON.stringify(gitCalls)}, JSON.stringify(rawArgs) + "\\n");
 const args =
   rawArgs[0] === "-c" && rawArgs[1] === "core.longpaths=true" ? rawArgs.slice(2) : rawArgs;
@@ -1529,12 +1535,17 @@ if (args[0] === "clone") {
 `,
         );
         await chmod(join(binDir, "git"), 0o755);
+        const configuredTrace = join(fixtureRoot, "configured-trace.jsonl");
+        const traceSetup =
+          mode === "configured-trace"
+            ? `process.env.GIT_TRACE2_PERF = ${JSON.stringify(configuredTrace)};`
+            : "";
         const startedAt = Date.now();
         const child = Bun.spawn(
           [
             process.execPath,
             "-e",
-            `import { main } from ${JSON.stringify(join(import.meta.dir, "build.ts"))}; await main(${JSON.stringify(fixtureRoot)}, "linux", ${JSON.stringify(fixtureHome)});`,
+            `import { main } from ${JSON.stringify(join(import.meta.dir, "build.ts"))}; ${traceSetup} await main(${JSON.stringify(fixtureRoot)}, "linux", ${JSON.stringify(fixtureHome)});`,
           ],
           {
             cwd: fixtureRoot,
@@ -1544,6 +1555,7 @@ if (args[0] === "clone") {
               TMPDIR: fixtureRoot,
               PATH: binDir,
               BUILD_FORCE_PULL: "0",
+              GIT_TRACE2_PERF: undefined,
               TEST_EXTERNAL_MODE: mode,
             },
             stdout: "pipe",
@@ -1590,7 +1602,19 @@ if (args[0] === "clone") {
           return;
         }
         assert.equal(code, 0, stderr);
-        assert.equal(stderr, "");
+        if (process.platform === "linux" && mode === "configured-trace") {
+          assert.equal(stderr, "");
+          const trace = await readFile(configuredTrace, "utf8");
+          assert.ok(trace.includes(`${JSON.stringify(expectedCalls[1])}\n`));
+        } else if (process.platform === "linux" && !isClone) {
+          const tracePrefix = "Git Trace2 (example/fixture): ";
+          assert.ok(stderr.startsWith(tracePrefix), stderr);
+          const tracePath = stderr.slice(tracePrefix.length).trimEnd();
+          const tracedCall = JSON.parse(await readFile(tracePath, "utf8"));
+          assert.deepEqual(tracedCall, expectedCalls[1]);
+        } else {
+          assert.equal(stderr, "");
+        }
         const expectedPayload = shouldRunAfter ? "processed\n" : "source\n";
         assert.equal(await readFile(outputPath, "utf8"), expectedPayload);
         assert.equal(existsSync(runAfterPath), shouldRunAfter);
@@ -1604,6 +1628,52 @@ if (args[0] === "clone") {
       }
     });
   }
+
+  it.skipIf(process.platform === "win32")(
+    "returns the WSL pull trace path even when Git fails",
+    async () => {
+      const binDir = join(root, "bin");
+      const gitPath = join(binDir, "git");
+      await put(
+        root,
+        "bin/git",
+        `#!${process.execPath}
+const tracePath = process.env.GIT_TRACE2_PERF;
+if (tracePath) await Bun.write(tracePath, JSON.stringify(process.argv.slice(2)));
+console.error("fixture pull failure");
+process.exit(1);
+`,
+      );
+      await chmod(gitPath, 0o755);
+      const argv = ["git", "-C", root, "pull", "--ff-only", "--quiet"];
+      for (const traceGitPull of [false, true]) {
+        const payload = Buffer.from(JSON.stringify({ argv, traceGitPull })).toString("base64");
+        const guest = Bun.spawn(
+          [process.execPath, join(import.meta.dir, "wsl-guest.ts"), payload],
+          {
+            env: { ...process.env, PATH: binDir, TMPDIR: root, GIT_TRACE2_PERF: undefined },
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        const [code, stdout, stderr] = await Promise.all([
+          guest.exited,
+          new Response(guest.stdout).text(),
+          new Response(guest.stderr).text(),
+        ]);
+        assert.equal(code, 0, stderr);
+        const result = JSON.parse(stdout);
+        assert.equal(result.ok, false);
+        assert.equal(result.stderr, "fixture pull failure");
+        assert.equal(result.traceWarning, undefined);
+        if (traceGitPull) {
+          assert.deepEqual(JSON.parse(await readFile(result.tracePath, "utf8")), argv.slice(1));
+        } else {
+          assert.equal(result.tracePath, undefined);
+        }
+      }
+    },
+  );
 
   it("applies parent and child remaps before writing nested external destinations", async () => {
     await put(

@@ -18,9 +18,11 @@ import { fileOperationConcurrency, runWithConcurrency } from "./concurrency.ts";
 import {
   guestMirrorPath,
   mirrorRoot,
+  prepareGitTrace,
   resolveWsl,
   runWsl,
   runProcess,
+  type GitTraceNotice,
   type WslConnection,
 } from "./wsl.ts";
 import { parseDocument } from "yaml";
@@ -44,7 +46,7 @@ type SyncContext = {
   mirrorRoot: string;
   forcePull: boolean;
   repoUrl: (repo: string) => string;
-  runGit: (args: string[]) => Promise<ProcessResult>;
+  runGit: (args: string[], tracedRepo?: string) => Promise<ProcessResult>;
   runCommand: (args: string[], cwd: string) => Promise<ProcessResult>;
 };
 
@@ -65,12 +67,19 @@ async function defaultContext(connection?: WslConnection): Promise<SyncContext> 
       mirrorRoot: mirrorRoot(wsl),
       forcePull: process.env.BUILD_FORCE_PULL === "1",
       repoUrl: (repo) => `https://github.com/${repo}.git`,
-      runGit: (args) => {
+      runGit: async (args, tracedRepo) => {
         const guestArgs = [...args];
         if (guestArgs[0] === "-C") guestArgs[1] = guestMirrorPath(wsl, guestArgs[1]!);
         if (guestArgs[0] === "clone")
           guestArgs[guestArgs.length - 1] = guestMirrorPath(wsl, guestArgs.at(-1)!);
-        return runWsl(wsl, ["git", ...guestArgs]);
+        const result = await runWsl(
+          wsl,
+          ["git", ...guestArgs],
+          undefined,
+          tracedRepo !== undefined,
+        );
+        if (tracedRepo !== undefined) reportGitTrace(tracedRepo, result);
+        return result;
       },
       runCommand: (args, cwd) => runWsl(wsl, args, guestMirrorPath(wsl, cwd)),
     };
@@ -79,7 +88,11 @@ async function defaultContext(connection?: WslConnection): Promise<SyncContext> 
     mirrorRoot: defaultMirrorRoot,
     forcePull: process.env.BUILD_FORCE_PULL === "1",
     repoUrl: (repo) => `https://github.com/${repo}.git`,
-    runGit: (args) => runProcess(["git", ...longPathArgs, ...args]),
+    runGit: async (args, tracedRepo) => {
+      const trace = tracedRepo === undefined ? undefined : await prepareGitTrace();
+      if (trace && tracedRepo !== undefined) reportGitTrace(tracedRepo, trace);
+      return runProcess(["git", ...longPathArgs, ...args], undefined, trace?.env);
+    },
     runCommand: (args, cwd) => runProcess(args, cwd),
   };
 }
@@ -114,12 +127,15 @@ export async function applyExternals(
   }
   await collect(distDir);
   const context = await defaultContext(connection);
+  const tracePulls =
+    (platform === "linux" && process.platform === "linux") ||
+    (platform === "windows" && process.platform === "win32");
   for (const configPath of configPaths) {
     if (!existsSync(configPath)) continue;
     const config = await loadExternalConfig(configPath, platform);
     await Promise.all(
       config.repos.map(async (repo) => {
-        const sync = await syncMirror(repo.repo, repo.ttlMs, context);
+        const sync = await syncMirror(repo.repo, repo.ttlMs, context, tracePulls);
         if (sync.changed && repo.runAfter.length > 0)
           await runAfterCommands(repo.repo, sync.mirrorDir, repo.runAfter, context);
         await copyRepoEntries(
@@ -176,6 +192,7 @@ async function syncMirror(
   repo: string,
   ttlMs: number,
   context: SyncContext,
+  tracePull = false,
 ): Promise<MirrorSyncResult> {
   const { mirrorRoot: root, forcePull, repoUrl, runGit: run } = context;
   const mirrorDir = join(root, ...repo.split("/"));
@@ -193,7 +210,10 @@ async function syncMirror(
   if (!isPullDue(lastPullAt, Date.now(), ttlMs, forcePull)) return { mirrorDir, changed: false };
 
   const before = await readRevision(repo, mirrorDir, context);
-  const result = await run(["-C", mirrorDir, "pull", "--ff-only", "--quiet"]);
+  const result = await run(
+    ["-C", mirrorDir, "pull", "--ff-only", "--quiet"],
+    tracePull ? repo : undefined,
+  );
   if (!result.ok) {
     await assertMirrorAccessible(mirrorDir);
     console.error(`warning: git pull failed for ${repo}: ${singleLine(result.stderr)}`);
@@ -202,6 +222,12 @@ async function syncMirror(
   const after = await readRevision(repo, mirrorDir, context);
   await markPullAt(mirrorDir);
   return { mirrorDir, changed: before !== after };
+}
+
+function reportGitTrace(repo: string, trace: GitTraceNotice): void {
+  if (trace.tracePath !== undefined) console.error(`Git Trace2 (${repo}): ${trace.tracePath}`);
+  if (trace.traceWarning !== undefined)
+    console.error(`warning: Git Trace2 for ${repo}: ${singleLine(trace.traceWarning)}`);
 }
 
 // Throws when the mirror directory vanished, so a missing mirror becomes a
