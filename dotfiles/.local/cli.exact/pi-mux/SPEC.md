@@ -198,6 +198,8 @@ warm会話の初回送信は、稼働中のpiプロセスで通常のpi入力と
 
 会話IDは `open` と同じ完全一致形式で指定する。`<state>` は `running`・`waiting-approval`・`waiting-user` のいずれかとする。`--source` と `--title` はそれぞれ1個のJSON引数で、順序は入れ替えられる。`--title` は文字列または `null` を受け付け、引用符・改行・tmux formatに見える文字列も文字通りの値として公開する。`--clear` にはstateとtitleを指定しない。引数の不足・過剰・重複、不正JSON、不正な型は、変更せずエラーにする。
 
+`state <会話ID> --send-delay <JSON> --source <JSON>` は一覧表示用の送信待ちを同じ通知元のpaneに公開する。`--send-delay` は猶予の終了時刻（epoch msの正の安全な整数）または解除を示す `null` とする。実行フェーズ・タイトル・確定終了・昇格・復元記録は変えない。`reload` と `restart` は従来どおり公開された実行フェーズで判定する。
+
 sourceは通知元が捕捉した次の情報を持つJSON objectとする。会話IDだけから対象を選ばない。
 
 | 項目 | 型・値 |
@@ -228,7 +230,7 @@ state の処理は、排他ロックを要しない「pane 公開」と、必要
 
 #### pane 公開（排他の外）
 
-全通知で、source検証と、ガード付きの pane 属性書込み（`@pi_session_state` と `@pi-mux-state-source` の公開、`@pi-mux-pending-restart-blocker` の除去）を行う。`waiting-user`・`waiting-approval`・`--clear` はここまでで完了する。
+実行フェーズの通知と `--clear` では、source検証と、ガード付きの pane 属性書込み（`@pi_session_state` と `@pi-mux-state-source` の公開、`@pi-mux-pending-restart-blocker` の除去）を行う。`waiting-user`・`waiting-approval`・`--clear` はここまでで完了する。`--send-delay` は同じsource検証を使い、送信待ちの表示用属性だけを更新または解除する。
 
 #### 昇格・修復（排他の中）
 
@@ -464,17 +466,17 @@ JSONは `[{cwd,sessions:[{id,file,active,saved,state,title,publishPending,lastRu
 | `btime`・`mtime`・`size` | 履歴の値。値がないときは `null` |
 | `history` | 保存会話の履歴を取得できたときだけ `{cwd: string, title: string \| null, source: "normal" \| "live-archive"}` を含める。`cwd` は保存ファイルのヘッダーのcwd、`title` は保存ファイルから解決したタイトル（解決できなければ `null`）、`source` は履歴の出所とする。履歴のファイルパスと日時・サイズは外側の `file`・`btime`・`mtime`・`size` を使う |
 
-表は `WORKSPACE`・`SESSION ID`・`STATE`・`UPDATED (UTC)`・`TITLE` の順で同じ会話を列挙する。時刻の表記は保存済み一覧と同じとする。`STATE` は稼働していなければ `inactive`、稼働中でまだ保存されていなければ `unsaved`、保存済みで稼働中なら `state` の値（なければ `active`）を表示する。
+表は `WORKSPACE`・`SESSION ID`・`STATE`・`UPDATED (UTC)`・`TITLE` の順で同じ会話を列挙する。時刻の表記は保存済み一覧と同じとする。`STATE` は稼働していなければ `inactive`、送信待ちなら `waiting-send`、それ以外でまだ保存されていなければ `unsaved`、保存済みで稼働中なら `state` の値（なければ `active`）を表示する。
 
 稼働一覧の自動登録の結果を保存済み会話の探索対象に反映する。取得に失敗した場合は部分結果を出力せず、stderrへ理由を出して非0で終了する。
 
 #### 稼働一覧
 
-登録済みcwdと専用tmuxの稼働piを統合する。表は `WORKSPACE`・`SESSION ID`・`STATE`・`TITLE` の順で、稼働piごとに1行を表示する。workspaceはJSONと同じ順で、各workspaceでは `sessions`、`empty` の順に表示する。`empty` の行は状態を `unsaved` とし、稼働piがないworkspaceは表に行を作らない。
+登録済みcwdと専用tmuxの稼働piを統合する。表は `WORKSPACE`・`SESSION ID`・`STATE`・`TITLE` の順で、稼働piごとに1行を表示する。workspaceはJSONと同じ順で、各workspaceでは `sessions`、`empty` の順に表示する。`empty` の行は送信待ちなら `waiting-send`、それ以外は `unsaved` とする。稼働piがないworkspaceは表に行を作らない。
 
-JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?,reloadStatus?,reloadedAt?}],empty:[{id,file,temporary?,reloadStatus?}]}]` 形式の配列と末尾改行を返す。workspaceの `cwd` は絶対パスで、`sessions` と `empty` は該当する会話がなければ空配列になる。復元候補を稼働piとして代用しない。PID・tmux targetは内部検証に使う。
+JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?,reloadStatus?,reloadedAt?}],empty:[{id,file,state?,temporary?,reloadStatus?}]}]` 形式の配列と末尾改行を返す。workspaceの `cwd` は絶対パスで、`sessions` と `empty` は該当する会話がなければ空配列になる。復元候補を稼働piとして代用しない。PID・tmux targetは内部検証に使う。
 
-稼働piは、metadataの `file` が存在すれば `sessions` に、未作成なら `empty` に掲載する。`empty` の要素は `state`・`title`・`publishPending`・`lastRun` を持たない。どちらの配列でも一時再開中だけ `temporary: true` を追加する。
+稼働piは、metadataの `file` が存在すれば `sessions` に、未作成なら `empty` に掲載する。`empty` の要素は送信待ちの間だけ `state: "waiting-send"` を持ち、`title`・`publishPending`・`lastRun` は持たない。どちらの配列でも一時再開中だけ `temporary: true` を追加する。
 
 `list --active --json` は [reload の待機状態](#reload-の待機状態)を `reloadStatus` で示す。`waiting-reload` は掲載対象の稼働piに付ける。`reloading` は、登録済みcwdに属し、対象paneが終了済みでなく現在の専用serverに存在する間、metadataの公開有無にかかわらず付ける。このモードの `reloading` だけが、metadata未公開のpaneを掲載できる例外である。対象paneが終了済みになったか消失した会話は、`reloading` として掲載しない。どちらの状態でもない要素では `reloadStatus` を省略する。`reloading` の掲載と `state`・`title`・`publishPending` の値は `list --active --json` にだけ適用し、ほかのモードでは metadata未公開の間は稼働piとして掲載せず、公開後は通常の稼働piとして掲載する。
 
@@ -490,18 +492,18 @@ JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?
 | --- | --- | --- |
 | `id` | `string` | 会話ID |
 | `file` | `string` | 会話ファイルの絶対パス。未作成の保存予定先も含む |
-| `state` | `string \| null` | `running`・`waiting-approval`・`waiting-user` のいずれか。確認できない場合は `null` |
+| `state` | `string \| null` | `running`・`waiting-approval`・`waiting-user`・`waiting-send` のいずれか。確認できない場合は `null` |
 | `title` | `string \| null` | セッションのタイトル。公開値を優先し、公開値がなければ会話ファイルから解決したタイトル（保存済みセッション名、なければ最初の user メッセージ）を使う。いずれも確認できない場合は `null` |
 | `publishPending` | `{"attemptAt": number} \| null` | pane に未完了の昇格・修復の試行が記録されているとき、その試行時刻を含むオブジェクト。それ以外は `null` |
 
 `lastRun` は同じpane optionの会話 ID と version が一致し、`atMs` が正の安全な整数、`aborted` が真偽値のときだけ返す。保存会話を読んで補完しない。欠落や不正値は他の項目に影響しない。
 
-`reloading` 以外のstateとtitleは、同じpane option `@pi_session_state` のJSONから取得する。titleは公開値を優先し、公開値がなければ会話ファイルから解決したタイトル（保存済みセッション名、なければ後述の最初の user メッセージ）を使う。公開形式と更新契約は「state」の「pane optionの公開契約」に従う。接続・セッションのアクティブ化・保存会話の再読み込みを行わず、タイトル公開後の `list` に反映する。
+`reloading` 以外の実行フェーズとtitleは、同じpane option `@pi_session_state` のJSONから取得する。現在の会話と起動実体に対応する送信待ちの終了時刻がまだ来ていなければ、保存の有無を問わず一覧の `state` を `waiting-send` とする。titleは公開値を優先し、公開値がなければ会話ファイルから解決したタイトル（保存済みセッション名、なければ後述の最初の user メッセージ）を使う。公開形式と更新契約は「state」の「pane optionの公開契約」に従う。接続・セッションのアクティブ化・保存会話の再読み込みを行わず、タイトル公開後の `list` に反映する。
 
 | 条件 | `state` | `title` |
 | --- | --- | --- |
 | optionが未公開、不正JSON、`version` が1でない、または `sessionId` が一覧の会話IDと一致しない | `null` | 会話ファイルから解決したタイトル |
-| `version` と `sessionId` が有効 | 上記3値のいずれかなら採用し、それ以外は `null` | 文字列ならそのまま採用し、`null`・欠落・その他の型は会話ファイルから解決したタイトル |
+| `version` と `sessionId` が有効 | `running`・`waiting-approval`・`waiting-user` のいずれかなら採用し、それ以外は `null` | 文字列ならそのまま採用し、`null`・欠落・その他の型は会話ファイルから解決したタイトル |
 
 共通のversion・会話ID検証後はstateとtitleを独立して検証する。titleを持たない旧形式やtitleの型が不正な値でも、有効なstateは保持する。stateが不正でも有効なtitleは保持する。いずれの値が `null` でも、pi自体は一覧に残す。
 

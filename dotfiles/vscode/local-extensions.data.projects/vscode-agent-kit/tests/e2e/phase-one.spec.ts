@@ -1733,6 +1733,55 @@ test(
       await expectPhase("A", phases[2]);
     });
 
+    const setSendDelay = (deadlineMs: number | null) => {
+      const runtime = host.sessionRuntime("A")!;
+      const format = "#{pid}\t#{pane_id}\t#{@pi-mux-launch}";
+      const [serverPid, pane, launch] = host
+        .tmux(["display-message", "-p", "-t", runtime.target, format])
+        .trim()
+        .split("\t");
+      const source = JSON.stringify({
+        socket: host.tmuxSocket,
+        serverPid: Number(serverPid),
+        pane,
+        pid: runtime.pid,
+        token: JSON.parse(launch).token,
+      });
+      host.piMux([
+        "state",
+        host.sessions.A.id,
+        "--send-delay",
+        JSON.stringify(deadlineMs),
+        "--source",
+        source,
+      ]);
+    };
+
+    await test.step("Publish a send delay over an unread live session", async () => {
+      showPhase("A", phases[2], true);
+      setSendDelay(Date.now() + 60_000);
+      const frame = await host.sessionFrame();
+      const row = frame
+        .locator(`[data-row-session="${host.sessions.A.id}"]`)
+        .describe("Live A waiting to send");
+      const button = row.locator(".session-button").describe("Waiting session row button");
+      const status = row.locator(".session-status").describe("Waiting session status slot");
+      const clock = status.locator(":scope > svg").describe("Static waiting-send clock");
+      await expect(status).toHaveAttribute("data-state", "waiting-send");
+      await expect(clock.locator("circle")).toBeVisible();
+      await expect(clock).toHaveCSS("animation-name", "none");
+      const descriptionColor = await frame
+        .locator(`[data-row-session="${host.sessions.B.id}"] .session-timestamp`)
+        .evaluate((timestamp) => getComputedStyle(timestamp).color);
+      await expect(clock).toHaveCSS("color", descriptionColor);
+      await expect(button).toHaveAccessibleDescription(/Waiting to send\s+Unread$/);
+    });
+
+    await test.step("Clear the send delay and restore the unread bell", async () => {
+      setSendDelay(null);
+      await expectPhase("A", { ...phases[2], hasUnread: true });
+    });
+
     await test.step("Show running, approval, unread, and read standby in one workspace without a conversation display", async () => {
       await host.closePiDisplay();
       host.setSessionPhase("External", "running");

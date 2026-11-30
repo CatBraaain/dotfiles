@@ -15,6 +15,8 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 
+import type { SendDelayStatus } from "./status.ts";
+
 const WIDGET_KEY = "send-delay";
 const SEND_DELAY_MS = 2500;
 const COUNTDOWN_STEP_MS = 500;
@@ -23,7 +25,7 @@ const PREVIEW_HEIGHT_FRACTION = 1 / 3;
 const LOADER_STATUS_OVERHEAD = 4;
 
 type SubmissionDecision = "send" | "discard";
-type StartPreview = (text: string) => Promise<SubmissionDecision>;
+type StartPreview = (text: string, sessionId: string) => Promise<SubmissionDecision>;
 
 const PREVIEW_REGISTRY_KEY = Symbol.for("dotfiles.send-delay.previews.v1");
 const shared = globalThis as typeof globalThis & {
@@ -31,19 +33,25 @@ const shared = globalThis as typeof globalThis & {
 };
 const previews = (shared[PREVIEW_REGISTRY_KEY] ??= new WeakMap());
 
-export function registerPromptPreview(ui: ExtensionUIContext): void {
+export function registerPromptPreview(
+  ui: ExtensionUIContext,
+  onStatus: (status: SendDelayStatus) => void,
+): void {
   if (previews.has(ui)) return;
   ui.setWidget(
     WIDGET_KEY,
     (tui, theme) => {
       let active: ReturnType<typeof createPendingPreview> | undefined;
-      previews.set(ui, (text) => {
+      previews.set(ui, (text, sessionId) => {
         active?.finish("discard");
-        active = createPendingPreview(text, ui, tui, theme, () => {
+        const preview = createPendingPreview(text, ui, tui, theme, () => {
           active = undefined;
+          onStatus({ sessionId, deadlineMs: null });
           tui.requestRender();
         });
-        return active.promise;
+        active = preview;
+        onStatus({ sessionId, deadlineMs: Date.now() + SEND_DELAY_MS });
+        return preview.promise;
       });
       return {
         render: (width) => active?.render(width) ?? [],
@@ -60,7 +68,7 @@ export function registerPromptPreview(ui: ExtensionUIContext): void {
 
 export function previewPromptSubmission(
   event: Pick<InputEvent, "source" | "streamingBehavior" | "text">,
-  ctx: Pick<ExtensionContext, "mode" | "isIdle" | "ui">,
+  ctx: Pick<ExtensionContext, "mode" | "isIdle" | "ui" | "sessionManager">,
 ): Promise<SubmissionDecision> | undefined {
   if (
     event.source !== "interactive" ||
@@ -70,7 +78,7 @@ export function previewPromptSubmission(
   ) {
     return;
   }
-  return previews.get(ctx.ui)?.(event.text);
+  return previews.get(ctx.ui)?.(event.text, ctx.sessionManager.getSessionId());
 }
 
 function createPendingPreview(

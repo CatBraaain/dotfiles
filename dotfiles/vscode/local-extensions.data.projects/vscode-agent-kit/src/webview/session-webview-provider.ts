@@ -696,7 +696,8 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     const unreadIds = new Set<string>();
     for (const { sessions } of workspaces) {
       for (const { id, state, temporary, lastRun } of sessions) {
-        if (temporary || state !== "waiting-user" || lastRun?.aborted !== false) continue;
+        const hasUnreadPhase = state === "waiting-user" || state === "waiting-send";
+        if (temporary || !hasUnreadPhase || lastRun?.aborted !== false) continue;
         if (lastRun.atMs > this.lastOpenedAtMs(id)) unreadIds.add(id);
       }
     }
@@ -1262,7 +1263,10 @@ function phasesFromWorkspaces(workspaces: readonly PiMuxWorkspace[]): Map<string
   for (const { id, state, temporary } of flattenPiMuxSessions(workspaces)) {
     if (
       !temporary &&
-      (state === "running" || state === "waiting-approval" || state === "waiting-user")
+      (state === "running" ||
+        state === "waiting-approval" ||
+        state === "waiting-user" ||
+        state === "waiting-send")
     )
       phases.set(id, state);
   }

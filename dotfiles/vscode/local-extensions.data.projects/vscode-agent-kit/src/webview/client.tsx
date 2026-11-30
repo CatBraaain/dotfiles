@@ -24,16 +24,13 @@ import {
 import { createRoot } from "react-dom/client";
 import { isEpochMs } from "../guards";
 import { initDocumentScrollbar } from "./document-scrollbar";
-import type { ExtensionMessage, TicketDispatchViewState } from "./protocol";
+import type { ExtensionMessage, SessionPhase, TicketDispatchViewState } from "./protocol";
 import { TicketDispatchControl } from "./ticket-dispatch-control";
 
 /** Per-workspace display mode: active sessions only, or all sessions. */
 export type ViewMode = "active" | "all";
 
 type SessionLoadStatus = "loading" | "loaded" | "error";
-
-/** Live execution phase of a session, mirrored from the session state store. */
-export type SessionPhase = "running" | "waiting-approval" | "waiting-user";
 
 /** Display-only session data (the extension sends WebviewState-shaped values). */
 export interface ClientSession {
@@ -268,7 +265,8 @@ function sessionDescriptor(
     .join(" ");
   const showsPhase = !session.isInactive && !session.reloading;
   const showsUnread = showsPhase && session.hasUnread === true;
-  const phaseDisplay = session.reloading ? previousPhase : session;
+  const retainedPhase = previousPhase?.state === "waiting-send" ? undefined : previousPhase;
+  const phaseDisplay = session.reloading ? retainedPhase : session;
   const reloadMarkKind = session.reloading
     ? "reloading"
     : session.reloadPending
@@ -282,7 +280,9 @@ function sessionDescriptor(
     phaseLabel(showsPhase ? session.state : undefined),
     session.publishDelayed ? PUBLISH_DELAYED_HINT : undefined,
     reloadMarkKind === undefined ? undefined : RELOAD_HINTS[reloadMarkKind],
-    showsUnread && session.state === "waiting-user" ? "Unread" : undefined,
+    showsUnread && (session.state === "waiting-user" || session.state === "waiting-send")
+      ? "Unread"
+      : undefined,
   ]
     .filter((line) => line !== undefined)
     .join("\n");
@@ -342,6 +342,14 @@ function sessionStatusIcons(session: SessionPhaseDisplay | undefined): ElementDe
       ]),
     ];
   }
+  if (session.state === "waiting-send") {
+    return [
+      strokeIcon([
+        { tag: "circle", attrs: { cx: "12", cy: "12", r: "9" } },
+        { tag: "path", attrs: { d: "M12 7v5l3 2" } },
+      ]),
+    ];
+  }
   if (session.state === "waiting-user" && session.hasUnread) {
     return [unreadBellIcon()];
   }
@@ -359,6 +367,7 @@ function unreadBellIcon(): ElementDescriptor {
 function phaseLabel(state: SessionPhase | undefined): string | undefined {
   if (state === "running") return "Running";
   if (state === "waiting-approval") return "Waiting for approval";
+  if (state === "waiting-send") return "Waiting to send";
   if (state === "waiting-user") return "Waiting for user";
   return undefined;
 }

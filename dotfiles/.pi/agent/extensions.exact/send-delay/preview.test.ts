@@ -9,6 +9,7 @@ import type {
 import type { Component } from "@earendil-works/pi-tui";
 import sendDelayExtension from "./index.ts";
 import { previewPromptSubmission } from "./preview.ts";
+import { SEND_DELAY_STATUS_EVENT } from "./status.ts";
 
 const ESC = "\x1b";
 const ESC_RELEASE = "\x1b[27;1:3u";
@@ -70,11 +71,23 @@ function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
       }
     },
   } as unknown as ExtensionUIContext;
-  const ctx = { mode, isIdle: () => isIdle, ui };
+  const sessionId = "test-session";
+  const statusEvents: { channel: string; data: unknown }[] = [];
+  const ctx = {
+    mode,
+    isIdle: () => isIdle,
+    ui,
+    sessionManager: { getSessionId: () => sessionId } as ExtensionContext["sessionManager"],
+  };
   let onSessionStart:
     | ((event: Pick<SessionStartEvent, "reason">, context: typeof ctx) => void)
     | undefined;
   sendDelayExtension({
+    events: {
+      emit(channel: string, data: unknown) {
+        statusEvents.push({ channel, data });
+      },
+    },
     on(_name: string, handler: NonNullable<typeof onSessionStart>) {
       onSessionStart = handler;
     },
@@ -85,6 +98,8 @@ function createHarness(mode: ExtensionContext["mode"] = "tui", isIdle = true) {
   };
   startSession("startup");
   return {
+    sessionId,
+    statusEvents,
     startSession,
     registrationCount: () => registrationCount,
     addAnotherWidget() {
@@ -128,6 +143,33 @@ describe("send-delay", () => {
   afterEach(() => {
     jest.useRealTimers();
   });
+
+  it.each(["automatic send", "escape", "widget removal"] as const)(
+    "publishes send-delay status until %s",
+    async (ending) => {
+      const harness = createHarness();
+      const startedAt = Date.now();
+      const pending = harness.start("private prompt");
+      assert.deepEqual(harness.statusEvents, [
+        {
+          channel: SEND_DELAY_STATUS_EVENT,
+          data: { sessionId: harness.sessionId, deadlineMs: startedAt + DELAY_MS },
+        },
+      ]);
+
+      if (ending === "automatic send") jest.advanceTimersByTime(DELAY_MS);
+      else if (ending === "escape") harness.press(ESC);
+      else harness.removeWidget();
+
+      await pending;
+      assert.deepEqual(harness.statusEvents.slice(1), [
+        {
+          channel: SEND_DELAY_STATUS_EVENT,
+          data: { sessionId: harness.sessionId, deadlineMs: null },
+        },
+      ]);
+    },
+  );
 
   it("keeps its initial position and renders no rows outside the wait", async () => {
     const harness = createHarness();

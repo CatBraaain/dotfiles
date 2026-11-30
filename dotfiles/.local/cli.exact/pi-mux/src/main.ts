@@ -30,7 +30,7 @@ import { sessionMetadata, SessionMetadataCache } from "./session-metadata";
 import { errorMessage } from "./session-model";
 import { closeSession, unregisterWorkspace } from "./session-removal";
 import { printDetachedSession, startSession } from "./session-start";
-import { notifyStartupInputDrained, notifyState } from "./state-notification";
+import { notifySendDelay, notifyStartupInputDrained, notifyState } from "./state-notification";
 import { windowsManagement } from "./mux";
 import { displayedSessions, SwitchResolutionError, switchSession } from "./tmux-clients";
 import {
@@ -60,6 +60,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   pi-mux metadata <session-id>
   pi-mux state <session-id> <state> --source <JSON> --title <JSON>
   pi-mux state <session-id> --clear --source <JSON>
+  pi-mux state <session-id> --send-delay <JSON> --source <JSON>
   pi-mux send [--wait <seconds>] <session-id> <text...>
   pi-mux close [--if-temporary] <session-id>
   pi-mux list [--json]
@@ -188,6 +189,15 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       prepareDirectory(config.stateDirectory);
       try {
         return await notifyState(config, operation.id, operation.source, operation.notification);
+      } catch (error) {
+        console.error(`pi-mux: state ${operation.id}: ${errorMessage(error)}`);
+        return 1;
+      }
+    }
+    if (operation.kind === "send-delay") {
+      try {
+        await notifySendDelay({ ...tmuxConfiguration(), noStart: true }, operation);
+        return 0;
       } catch (error) {
         console.error(`pi-mux: state ${operation.id}: ${errorMessage(error)}`);
         return 1;

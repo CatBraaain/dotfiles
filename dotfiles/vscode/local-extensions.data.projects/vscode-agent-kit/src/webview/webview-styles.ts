@@ -53,7 +53,7 @@ export const webviewStyles = `
     .session-row.selected:focus-within .session-button::before { background: var(--vscode-list-activeSelectionBackground, var(--vscode-list-inactiveSelectionBackground)); }
     .session-status { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; width: 12px; height: 12px; color: var(--vscode-descriptionForeground); }
     .session-status[data-state="running"] { color: var(--vscode-testing-iconPassed, var(--vscode-descriptionForeground)); }
-    .session-status[data-state="waiting-approval"], .session-status[data-unread="true"], .session-status[data-fading="true"], .session-status[data-reloading="true"][data-state="waiting-user"] > svg { color: var(--vscode-editorWarning-foreground, var(--vscode-descriptionForeground)); }
+    .session-status[data-state="waiting-approval"], .session-status[data-state="waiting-user"][data-unread="true"], .session-status[data-fading="true"], .session-status[data-reloading="true"][data-state="waiting-user"] > svg { color: var(--vscode-editorWarning-foreground, var(--vscode-descriptionForeground)); }
     .session-status[data-state="running"] > svg, .session-status[data-reloading="true"] .session-reload-mark > svg, .group-new-session[aria-busy="true"] svg, .deactivate[aria-busy="true"] svg, .activate[aria-busy="true"] svg { animation: session-spin 1s linear infinite; }
     .session-status[data-fading="true"] > svg { animation: session-unread-fade 200ms ease-out forwards; }
     .session-delay-dot { position: absolute; right: 0; bottom: 0; width: 6px; height: 6px; border-radius: 3px; background: var(--vscode-editorWarning-foreground, var(--vscode-descriptionForeground)); }

@@ -15,6 +15,31 @@ export type StateNotification =
 
 export type SessionState = "running" | "waiting-approval" | "waiting-user";
 
+export const SEND_DELAY_OPTION = "@pi-mux-send-delay";
+export const WAITING_SEND_STATE = "waiting-send";
+
+export function isSendDelayDeadline(deadlineMs: unknown): deadlineMs is number {
+  return typeof deadlineMs === "number" && Number.isSafeInteger(deadlineMs) && deadlineMs > 0;
+}
+
+export function parseSendDelayDeadline(
+  encoded: string | undefined,
+  id: string,
+  token: unknown,
+): number | undefined {
+  if (!encoded || typeof token !== "string" || !UUID.test(token)) return;
+  const [sessionId, launchToken, deadline, ...extra] = encoded.split(":");
+  if (
+    sessionId !== id ||
+    launchToken !== token ||
+    !/^[1-9]\d*$/.test(deadline ?? "") ||
+    extra.length !== 0
+  )
+    return;
+  const deadlineMs = Number(deadline);
+  if (isSendDelayDeadline(deadlineMs)) return deadlineMs;
+}
+
 export type PublishPending = { attemptAt: number };
 
 export function parseSource(source: unknown): StateSource {

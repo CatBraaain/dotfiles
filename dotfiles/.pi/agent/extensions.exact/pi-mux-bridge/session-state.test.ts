@@ -17,11 +17,15 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { childInvocationArgs, subagentSessionDir } from "../agents/index.ts";
 import type { ExecResult } from "@earendil-works/pi-coding-agent";
+import { SEND_DELAY_STATUS_EVENT } from "../send-delay/status.ts";
 import { registerSessionState } from "./session-state.ts";
 import { dedicatedSocketPath, stateOptionValue } from "./session-state-tmux.ts";
 
 type EventHandler = (event: ExtensionEvent, ctx: ExtensionContext) => unknown;
-type KeywordResponse = (file: string, args: string[]) => ExecResult | Promise<ExecResult>;
+type KeywordResponse = (
+  file: string,
+  args: string[],
+) => ExecResult | Promise<ExecResult> | undefined;
 
 interface CommandCall {
   file: string;
@@ -124,6 +128,7 @@ interface ExtensionHarness {
   entryCountsAtStateCalls: number[];
   commands: Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>;
   server: FakeTmuxServer;
+  events: ExtensionAPI["events"];
   sessionId: string;
   sessionName: string | undefined;
   emit(type: string, fields?: Record<string, unknown>): Promise<void>;
@@ -248,6 +253,7 @@ async function createExtensionHarness(
     entryCountsAtStateCalls,
     commands,
     server,
+    events,
     get sessionId() {
       return harnessSessionId.value;
     },
@@ -369,6 +375,50 @@ describe("sessionStateExtension in child sessions", () => {
 });
 
 describe("sessionStateExtension in top-level sessions", () => {
+  it("publishes send-delay separately without delaying the running phase", async () => {
+    const h = await createExtensionHarness();
+    const release = Promise.withResolvers<void>();
+    const notifications: (number | null)[] = [];
+    try {
+      await h.emit("session_start");
+      await waitFor(
+        "initial waiting-user phase",
+        () => h.server.paneOptionOf("%0") === stateOptionValue(h.sessionId, "waiting-user"),
+      );
+      h.server.responses.state = (_file, args) => {
+        if (args[2] !== "--send-delay") return;
+        const deadlineMs = JSON.parse(args[3]!);
+        notifications.push(deadlineMs);
+        if (deadlineMs !== null) return release.promise.then(() => completedResult(""));
+        return completedResult("");
+      };
+      const deadlineMs = Date.now() + WAIT_TIMEOUT_MS;
+      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: "another-session", deadlineMs });
+      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: h.sessionId, deadlineMs });
+      await waitFor("send-delay notification", () => notifications.length === 1);
+      assert.equal(h.server.paneOptionOf("%0"), stateOptionValue(h.sessionId, "waiting-user"));
+
+      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: h.sessionId, deadlineMs: null });
+      await h.emit("agent_start");
+      await waitFor(
+        "running while send-delay publication is blocked",
+        () => h.server.paneOptionOf("%0") === stateOptionValue(h.sessionId, "running"),
+      );
+      release.resolve();
+      await waitFor("send-delay clear", () => notifications.length === 2);
+      assert.deepEqual(notifications, [deadlineMs, null]);
+      assert.deepEqual(
+        h.server.commands
+          .filter(({ args }) => args[2] === "--send-delay")
+          .map(({ args }) => args[1]),
+        [h.sessionId, h.sessionId],
+      );
+    } finally {
+      release.resolve();
+      await h.close();
+    }
+  });
+
   it("does not append state probe logs from module load through shutdown by default", async () => {
     const previousLogPath = process.env.PI_STATE_PROBE_LOG;
     const appendFileSync = spyOn(fs, "appendFileSync").mockImplementation(() => {});

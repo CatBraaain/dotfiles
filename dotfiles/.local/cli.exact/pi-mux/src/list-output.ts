@@ -1,5 +1,6 @@
+import { WAITING_SEND_STATE } from "./pane-state";
 import type { HistoryEntry, LiveArchiveLookup } from "./saved-sessions";
-import type { EmptySession, ListedSession, ListedWorkspace } from "./session-list";
+import type { ListedSession, ListedWorkspace } from "./session-list";
 
 type UnifiedSession = ListedSession & {
   active: boolean;
@@ -28,11 +29,14 @@ export function mergeSessionLists(
   const seenActive = new Set<string>();
   for (const { cwd, sessions, empty } of active) {
     const workspace = workspaces.get(cwd)!;
-    const entries: (EmptySession & Partial<ListedSession>)[] = [...sessions, ...empty];
-    for (const entry of entries) {
+    const entries = [
+      ...sessions.map((entry) => ({ entry, hasLiveFile: true as const })),
+      ...empty.map((entry) => ({ entry, hasLiveFile: false as const })),
+    ];
+    for (const { entry, hasLiveFile } of entries) {
       if (seenActive.has(entry.id)) continue;
       seenActive.add(entry.id);
-      const hasLiveFile = "state" in entry;
+      const { title, publishPending, lastRun } = hasLiveFile ? entry : {};
       const normal = savedById.get(entry.id);
       const saved = normal ?? (hasLiveFile ? resolveLiveArchive?.(entry) : undefined);
       workspace.sessions.push({
@@ -41,9 +45,9 @@ export function mergeSessionLists(
         active: true,
         saved: hasLiveFile || saved !== undefined,
         state: entry.state ?? null,
-        title: entry.title ?? saved?.title ?? null,
-        publishPending: entry.publishPending ?? null,
-        ...(entry.lastRun ? { lastRun: entry.lastRun } : {}),
+        title: title ?? saved?.title ?? null,
+        publishPending: publishPending ?? null,
+        ...(lastRun ? { lastRun } : {}),
         btime: saved?.btime ?? null,
         mtime: saved?.mtime ?? null,
         size: saved?.size ?? null,
@@ -84,7 +88,13 @@ export function mergeSessionLists(
 export function renderUnifiedTable(workspaces: UnifiedWorkspace[]): string {
   const rows = workspaces.flatMap(({ cwd, sessions }) =>
     sessions.map(({ id, active, saved, state, mtime, title }) => {
-      const status = !active ? "inactive" : !saved ? "unsaved" : (state ?? "active");
+      const status = !active
+        ? "inactive"
+        : state === WAITING_SEND_STATE
+          ? state
+          : saved
+            ? (state ?? "active")
+            : "unsaved";
       return [cwd, id, status, formatUpdatedAt(mtime), title];
     }),
   );
@@ -94,7 +104,7 @@ export function renderUnifiedTable(workspaces: UnifiedWorkspace[]): string {
 export function renderActiveTable(workspaces: ListedWorkspace[]): string {
   const rows = workspaces.flatMap(({ cwd, sessions, empty }) => [
     ...sessions.map(({ id, state, title }) => [cwd, id, state, title]),
-    ...empty.map(({ id }) => [cwd, id, "unsaved", null]),
+    ...empty.map(({ id, state }) => [cwd, id, state ?? "unsaved", null]),
   ]);
   return renderTable(["WORKSPACE", "SESSION ID", "STATE", "TITLE"], rows);
 }

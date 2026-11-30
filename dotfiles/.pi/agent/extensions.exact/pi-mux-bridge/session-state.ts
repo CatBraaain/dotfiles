@@ -2,10 +2,12 @@ import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ExecResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { subagentSessionDir } from "../agents/session-path.ts";
+import { SEND_DELAY_STATUS_EVENT } from "../send-delay/status.ts";
 import {
   detectManagedPane,
   launchToken,
   publishState,
+  stateCommandArgs,
   unsetStateOption,
   type CommandRunner,
   type ManagedPaneBinding,
@@ -25,6 +27,7 @@ interface ExecutionBoundary {
 
 interface PublicationProcess {
   queue: Promise<void>;
+  sendDelayQueue?: Promise<void>;
   execution?: ExecutionBoundary;
   controller?: AbortController;
 }
@@ -55,6 +58,7 @@ interface PublicationGeneration {
   runRevision: number;
   settlementsBeforeBinding?: SettledRun[];
   lastPublished?: StateSnapshot;
+  sendDelayDeadline?: number | null;
   pending: number;
   recoveryRetryIntervalMs: number;
   title: string | null;
@@ -71,6 +75,27 @@ export function registerSessionState(pi: ExtensionAPI): void {
 
   function enqueuePublication(task: () => Promise<void>): void {
     publicationProcess.queue = publicationProcess.queue.then(task).catch(() => {});
+  }
+
+  function publishSendDelay(gen: PublicationGeneration, deadlineMs: number | null): void {
+    const binding = gen.binding;
+    if (!binding) return;
+    publicationProcess.sendDelayQueue = (publicationProcess.sendDelayQueue ?? Promise.resolve())
+      .then(async () => {
+        if (
+          deadlineMs !== null &&
+          (gen.controller.signal.aborted ||
+            gen.sendDelayDeadline !== deadlineMs ||
+            deadlineMs <= Date.now())
+        )
+          return;
+        const args = stateCommandArgs(binding, gen.sessionId, [
+          "--send-delay",
+          JSON.stringify(deadlineMs),
+        ]);
+        await pi.exec("pi-mux", args, { timeout: TMUX_COMMAND_TIMEOUT_MS });
+      })
+      .catch(() => {});
   }
 
   function scheduleStatePublication(
@@ -113,8 +138,32 @@ export function registerSessionState(pi: ExtensionAPI): void {
     });
   }
 
+  pi.events.on(SEND_DELAY_STATUS_EVENT, (event) => {
+    const gen = generation;
+    if (
+      !gen ||
+      typeof event !== "object" ||
+      event === null ||
+      !("sessionId" in event) ||
+      event.sessionId !== gen.sessionId ||
+      !("deadlineMs" in event)
+    )
+      return;
+    const { deadlineMs } = event;
+    if (
+      deadlineMs !== null &&
+      (typeof deadlineMs !== "number" ||
+        !Number.isSafeInteger(deadlineMs) ||
+        deadlineMs <= Date.now())
+    )
+      return;
+    gen.sendDelayDeadline = deadlineMs;
+    publishSendDelay(gen, deadlineMs);
+  });
+
   pi.on("session_start", (_event, ctx) => {
     publicationProcess.controller?.abort();
+    if (generation?.sendDelayDeadline != null) publishSendDelay(generation, null);
     generation = undefined;
     isAgentRunActive = false;
     isWaitingForApproval = false;
@@ -160,6 +209,7 @@ export function registerSessionState(pi: ExtensionAPI): void {
         if (recovery === "retry") continue;
         if (detection.status === "managed") {
           gen.binding = detection.binding;
+          if (gen.sendDelayDeadline != null) publishSendDelay(gen, gen.sendDelayDeadline);
           for (const settlement of gen.settlementsBeforeBinding ?? []) {
             recordSettlement(pi, gen, settlement);
           }
@@ -215,6 +265,7 @@ export function registerSessionState(pi: ExtensionAPI): void {
     isWaitingForApproval = false;
     if (!gen) return;
     gen.controller.abort();
+    if (gen.sendDelayDeadline != null) publishSendDelay(gen, null);
     enqueuePublication(async () => {
       if (!gen.binding) return;
       if (publicationProcess.execution && !publicationProcess.execution.settled) return;

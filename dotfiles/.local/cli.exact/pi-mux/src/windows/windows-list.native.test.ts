@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { SEND_DELAY_OPTION } from "../pane-state";
 
 const tmux = process.platform === "win32" ? Bun.which("tmux.exe") : null;
 const cli = join(import.meta.dir, "..", "main.ts");
@@ -89,14 +90,15 @@ function createPsmuxFixture() {
     const file = join(root, `${title}.jsonl`);
     writeFileSync(file, "");
     const target = `${window}.${pane}`;
-    const metadata = Buffer.from(JSON.stringify({ id, cwd: root, file, pid: Number(pid) }));
+    const token = randomUUID();
+    const metadata = Buffer.from(JSON.stringify({ id, cwd: root, file, pid: Number(pid), token }));
     query("set-option", "-p", "-t", target, "@pi-tmux-session", metadata.toString("base64"));
     const state = { version: 1, sessionId: id, state: "running", title };
     query("set-option", "-p", "-t", target, "@pi_session_state", JSON.stringify(state));
     const publishPending = { attemptAt: Date.now() };
     const pending = { version: 1, sessionId: id, ...publishPending };
     query("set-option", "-p", "-t", target, "@pi_session_state_pending", JSON.stringify(pending));
-    return { id, file, state: state.state, title, publishPending };
+    return { id, file, state: state.state, title, publishPending, target, token };
   }
 
   function startSession(name: string) {
@@ -193,8 +195,12 @@ test.skipIf(!tmux)(
       assert.deepEqual(JSON.parse(result.stdout), [
         {
           cwd: root,
-          sessions: [first, second].map((session) => ({
-            ...session,
+          sessions: [first, second].map(({ id, file, state, title, publishPending }) => ({
+            id,
+            file,
+            state,
+            title,
+            publishPending,
             active: true,
             saved: true,
             btime: null,
@@ -204,6 +210,37 @@ test.skipIf(!tmux)(
         },
       ]);
       assert.equal(firstActiveWindow(), "0");
+    }),
+  30_000,
+);
+
+test.skipIf(!tmux)(
+  "list projects the current Windows send delay without marking an empty session saved",
+  () =>
+    withPsmux(({ root, query, paneCommand, publishConversation, list }) => {
+      query("new-session", "-d", "-s", "first", "-c", root, ...paneCommand);
+      query("new-window", "-d", "-t", "=first", "-c", root, ...paneCommand);
+      const { id, file, target, token } = publishConversation("=first:1", "Empty");
+      rmSync(file);
+      const resultBefore = list("--active", "--json");
+      assert.equal(resultBefore.exitCode, 0, resultBefore.stderr);
+      assert.deepEqual(JSON.parse(resultBefore.stdout), [
+        { cwd: root, sessions: [], empty: [{ id, file }] },
+      ]);
+
+      const deadlineMs = Date.now() + 60_000;
+      query("set-option", "-p", "-t", target, SEND_DELAY_OPTION, `${id}:${token}:${deadlineMs}`);
+      const active = list("--active", "--json");
+      assert.equal(active.exitCode, 0, active.stderr);
+      assert.deepEqual(JSON.parse(active.stdout), [
+        { cwd: root, sessions: [], empty: [{ id, file, state: "waiting-send" }] },
+      ]);
+
+      const unified = list("--json");
+      assert.equal(unified.exitCode, 0, unified.stderr);
+      const [session] = JSON.parse(unified.stdout)[0].sessions;
+      assert.equal(session.state, "waiting-send");
+      assert.equal(session.saved, false);
     }),
   30_000,
 );

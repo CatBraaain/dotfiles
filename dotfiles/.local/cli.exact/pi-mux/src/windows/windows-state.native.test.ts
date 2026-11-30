@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { SEND_DELAY_OPTION } from "../pane-state";
 import { platform } from "../platform";
 import { mutateWindowsPeerPane } from "./windows-lifecycle";
 import { WindowsManagement } from "./windows-management";
@@ -181,6 +182,32 @@ test.skipIf(!tmux)(
       assert.equal(await get("=one", "#{pane_id}"), secondPane);
       assert.match(await query("list-keys", "-T", "root", "F11"), /display-message custom/);
       assert.equal(existsSync(snapshot), false);
+
+      const notifySendDelay = (deadlineMs: number | null, launchToken = token) =>
+        run([
+          mux,
+          "state",
+          id,
+          "--send-delay",
+          JSON.stringify(deadlineMs),
+          "--source",
+          JSON.stringify({ ...source, token: launchToken }),
+        ]);
+      const deadlineMs = Date.now() + 60_000;
+      const published = `${id}:${token}:${deadlineMs}`;
+      const sendDelayFormat = `#{${SEND_DELAY_OPTION}}`;
+      assert.deepEqual(await notifySendDelay(deadlineMs), success);
+      assert.equal(await get(peerPane, sendDelayFormat), published);
+      assert.equal(await get("=two", sendDelayFormat), "");
+      assert.equal(await get(`=one:0.${secondPane}`, sendDelayFormat), "");
+      assert.equal((await notifySendDelay(null, randomUUID())).exitCode, 1);
+      assert.equal(await get(peerPane, sendDelayFormat), published);
+      assert.deepEqual(await notifySendDelay(null), success);
+      assert.equal(await get(peerPane, sendDelayFormat), "");
+      assert.deepEqual(await notifySendDelay(null), success);
+      assert.deepEqual(JSON.parse(await original()), waiting);
+      assert.equal(existsSync(snapshot), false);
+
       assert.equal((await notify("running", { token: randomUUID() })).exitCode, 1);
       assert.equal(
         (await notify("--clear", { serverPid: Number(await get("=two", "#{pid}")) })).exitCode,

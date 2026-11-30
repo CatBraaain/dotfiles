@@ -24,6 +24,7 @@ import { basename, dirname, join } from "node:path";
 import { INITIAL_REQUEST_DIRECTORY } from "./initial-request-files";
 import { parseOperation, type StateSource } from "./main";
 import { PANE_FORMAT, RELOAD_COMPLETION_OPTION } from "./pane-inventory";
+import { SEND_DELAY_OPTION } from "./pane-state";
 import { REPLACING_PANES_FORMAT, type ListedWorkspace } from "./session-list";
 import type { Pane } from "./session-model";
 
@@ -294,7 +295,11 @@ function pendingState(fixture: CloseFixture): string {
 }
 
 function runActiveList(fixture: CloseFixture) {
-  return spawnSync(process.execPath, ["run", source, "list", "--active", "--json"], {
+  return runList(fixture, "--active", "--json");
+}
+
+function runList(fixture: CloseFixture, ...args: string[]) {
+  return spawnSync(process.execPath, ["run", source, "list", ...args], {
     cwd: fixture.cwd,
     env: fixture.env,
     encoding: "utf8",
@@ -313,6 +318,154 @@ async function holdSharedLock(
   });
   return lock;
 }
+
+describe("send delay publication", () => {
+  function list(fixture: CloseFixture, ...args: string[]) {
+    const result = runList(fixture, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  }
+
+  it("overlays an active conversation both before and after its first save without changing execution state", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start();
+      const { id, pid, conversation: file, cwd } = fixture;
+      const { pane } = stateSource(fixture);
+      const lastRun = { atMs: 1760000000000, aborted: true };
+      const executionState = JSON.stringify({
+        version: 1,
+        sessionId: id,
+        state: "waiting-user",
+        title: "Published title",
+        lastRun,
+      });
+      const pending = { attemptAt: 1760000000001 };
+      const executionOptions = [
+        ["@pi_session_state", executionState],
+        ["@pi_session_state_pending", JSON.stringify({ version: 1, sessionId: id, ...pending })],
+        ["@pi-mux-pending-restart-blocker", "1"],
+        ["@pi-mux-state-source", "existing state owner"],
+      ];
+      for (const [option, value] of executionOptions)
+        fixture.tmux(["set-option", "-p", "-t", pane, option!, value!]);
+      fixture.tmux(["set-environment", "PI_TMUX_TEMPORARY", id]);
+      const snapshotBefore = readFileSync(fixture.restore, "utf8");
+      rmSync(file);
+      const deadlineMs = Date.now() + 60_000;
+      const published = notify(fixture, ["--send-delay", String(deadlineMs)]);
+      assert.equal(published.status, 0, published.stderr);
+      assert.equal(published.stdout, "");
+      assert.equal(published.stderr, "");
+
+      const activeList = () => JSON.parse(list(fixture, "--active", "--json"));
+      const unifiedList = () => JSON.parse(list(fixture, "--json"));
+      const unifiedFields = { active: true, btime: null, mtime: null, size: null };
+      const waitingEmpty = { id, file, state: "waiting-send", temporary: true };
+      const unifiedEmpty = {
+        ...waitingEmpty,
+        ...unifiedFields,
+        saved: false,
+        title: null,
+        publishPending: null,
+      };
+      assert.deepEqual(activeList(), [{ cwd, sessions: [], empty: [waitingEmpty] }]);
+      assert.deepEqual(unifiedList(), [{ cwd, sessions: [unifiedEmpty] }]);
+      for (const args of [[], ["--active"]])
+        assert.match(list(fixture, ...args), new RegExp(`${id} +waiting-send`));
+
+      writeFileSync(file, fixture.conversationBefore);
+      const waitingSaved = {
+        ...waitingEmpty,
+        title: "Published title",
+        publishPending: pending,
+        lastRun,
+      };
+      assert.deepEqual(activeList(), [{ cwd, sessions: [waitingSaved], empty: [] }]);
+      assert.deepEqual(unifiedList(), [
+        { cwd, sessions: [{ ...waitingSaved, ...unifiedFields, saved: true }] },
+      ]);
+
+      const cleared = notify(fixture, ["--send-delay", "null"]);
+      assert.equal(cleared.status, 0, cleared.stderr);
+      assert.equal(fixture.tmux(["show-options", "-pqv", "-t", pane, SEND_DELAY_OPTION]), "");
+      assert.deepEqual(activeList(), [
+        { cwd, sessions: [{ ...waitingSaved, state: "waiting-user" }], empty: [] },
+      ]);
+      for (const [option, value] of executionOptions)
+        assert.equal(fixture.tmux(["show-options", "-pqv", "-t", pane, option!]), value);
+      assert.equal(fixture.tmux(["display-message", "-p", "-t", pane, "#{pane_pid}"]), String(pid));
+      assert.equal(readFileSync(fixture.restore, "utf8"), snapshotBefore);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 15000);
+
+  it("ignores invalid, expired, and differently owned overlays and does not clear a different owner's value", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start();
+      const { pane, token } = stateSource(fixture);
+      const { id, cwd, conversation: file } = fixture;
+      rmSync(file);
+      const future = Date.now() + 60_000;
+      const staleOwner = `${id}:${randomUUID()}:${future}`;
+      for (const value of [
+        `${id}:${token}:1`,
+        `${id}:${token}:9007199254740992`,
+        `${randomUUID()}:${token}:${future}`,
+        `${id}:${token}:${future}:extra`,
+        `${id}:${token}:${future}\textra\n%1\t$1\tname\tinvalid\t1\t0\t1\t1`,
+        staleOwner,
+      ]) {
+        fixture.tmux(["set-option", "-p", "-t", pane, SEND_DELAY_OPTION, value]);
+        assert.deepEqual(
+          JSON.parse(list(fixture, "--active", "--json")),
+          [{ cwd, sessions: [], empty: [{ id, file }] }],
+          value,
+        );
+      }
+      const clear = notify(fixture, ["--send-delay", "null"]);
+      assert.equal(clear.status, 0, clear.stderr);
+      assert.equal(
+        fixture.tmux(["show-options", "-pqv", "-t", pane, SEND_DELAY_OPTION]),
+        staleOwner,
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 10000);
+
+  it("refuses a publication if the pane launch changes between source verification and mutation", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start();
+      const origin = stateSource(fixture);
+      const replacement = JSON.stringify({ id: fixture.id, pid: fixture.pid, token: randomUUID() });
+      const wrapper = join(fixture.directory, "bin/tmux");
+      rmSync(wrapper);
+      writeFileSync(
+        wrapper,
+        `#!/bin/sh
+if [ "$5" = -N ] && [ "$6" = source-file ]; then
+  ${JSON.stringify(realTmux)} -S ${JSON.stringify(fixture.socket)} set-option -p -t ${JSON.stringify(origin.pane)} @pi-mux-launch ${JSON.stringify(replacement)}
+fi
+exec ${JSON.stringify(realTmux)} "$@"
+`,
+        { mode: 0o700 },
+      );
+      const result = notify(fixture, ["--send-delay", String(Date.now() + 60_000)], origin);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /Cannot verify source/);
+      assert.equal(
+        fixture.tmux(["show-options", "-pqv", "-t", origin.pane, SEND_DELAY_OPTION]),
+        "",
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+});
 
 describe("state notifications", () => {
   for (const failure of ["metadata", "owner"] as const) {
@@ -4610,6 +4763,18 @@ describe("state argument parsing", () => {
     pid: 9999,
     token: validSource.token,
   };
+
+  it("rejects invalid send-delay deadlines and unexpected arguments", () => {
+    const args = ["state", "abc123", "--send-delay"];
+    const source = JSON.stringify(validSource);
+    for (const deadline of ["0", "-1", "1.5", "9007199254740992", '"1"', "{}", "NaN"])
+      assert.throws(() => parseOperation([...args, deadline, "--source", source]), /state abc123/);
+    assert.throws(() => parseOperation([...args, "null"]), /state abc123/);
+    assert.throws(
+      () => parseOperation([...args, "null", "--source", source, "--title", "null"]),
+      /state abc123/,
+    );
+  });
 
   it("parses source and title in both option orders", () => {
     assert.deepEqual(

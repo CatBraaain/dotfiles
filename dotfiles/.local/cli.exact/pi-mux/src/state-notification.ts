@@ -4,12 +4,19 @@ import type { TmuxConfig } from "./configuration";
 import { type LastRun, readSessionLastRun } from "./history-summary";
 import { LockBusyError, withLock } from "./locks";
 import {
+  currentLaunchToken,
   isTemporarySession,
   launchRecordToken,
   matchesLaunch,
   promoteSession,
 } from "./pane-inventory";
-import { clearStateOptions, type StateNotification, type StateSource } from "./pane-state";
+import {
+  clearStateOptions,
+  parseSendDelayDeadline,
+  SEND_DELAY_OPTION,
+  type StateNotification,
+  type StateSource,
+} from "./pane-state";
 import { platform } from "./platform";
 import { snapshotSessions } from "./restoration";
 import { errorMessage, isRecord } from "./session-model";
@@ -21,7 +28,7 @@ import {
   tmux,
   windowsManagement,
 } from "./mux";
-import { mutateWindowsPeerPane } from "./windows/windows-lifecycle";
+import { mutateWindowsPeerPane, readWindowsPeerPaneFields } from "./windows/windows-lifecycle";
 import type { WindowsManagement } from "./windows/windows-management";
 import { inspectWindowsProcess } from "./windows/windows-process";
 
@@ -31,6 +38,76 @@ type StartupTarget = {
   encoded: string;
   launch: string;
 };
+
+type SendDelayNotification = { id: string; source: StateSource; deadlineMs: number | null };
+
+export async function notifySendDelay(
+  config: TmuxConfig,
+  { id, source, deadlineMs }: SendDelayNotification,
+): Promise<void> {
+  if (source.socket !== config.socket)
+    throw new Error("Source socket does not match the dedicated socket");
+  const { pane, token } = source;
+  const publication = deadlineMs === null ? undefined : `${id}:${token}:${deadlineMs}`;
+  if (platform.windows) {
+    const management = windowsManagement(config);
+    const target = await verifyWindowsStateSource(management, id, source);
+    let owner: readonly [string, string] | undefined;
+    if (publication === undefined) {
+      const [current] = await readWindowsPeerPaneFields(
+        management.scope,
+        target.audit,
+        target.peer,
+        pane,
+        [SEND_DELAY_OPTION],
+      );
+      if (current === undefined || parseSendDelayDeadline(current, id, token) === undefined) return;
+      owner = [SEND_DELAY_OPTION, current];
+    }
+    await mutateWindowsPeerPane(management.scope, target.audit, target.peer, pane, {
+      expected: windowsSourceExpectations(target),
+      owner,
+      mutations: [{ option: SEND_DELAY_OPTION, value: publication }],
+      processes: target.processes,
+    });
+    return;
+  }
+
+  const target = await verifyStateSource(config, id, source);
+  const { panePid, metadata, encoded, launch } = target;
+  if (
+    metadata.pid !== panePid ||
+    currentLaunchToken(launch, id, panePid, metadata.token) !== token ||
+    !platform.processIsAlive(panePid) ||
+    !platform.processIsAlive(source.pid) ||
+    !platform.processDescendsFrom(source.pid, panePid)
+  )
+    throw new Error("Source Pi process is not live in the pane");
+
+  const guards = [
+    paneEntityGuard(source.serverPid, pane, panePid),
+    "#{==:#{pane_dead},0}",
+    formatEquals("@pi-mux-launch", launch),
+    formatEquals("@pi-tmux-session", encoded),
+  ];
+  if (publication === undefined) {
+    const current = (
+      await tmux(config, ["show-options", "-pqv", "-t", pane, SEND_DELAY_OPTION])
+    ).stdout.replace(/\n$/, "");
+    if (parseSendDelayDeadline(current, id, token) === undefined) return;
+    guards.push(formatEquals(SEND_DELAY_OPTION, current));
+  }
+  const mutation =
+    publication === undefined
+      ? ["set-option", "-pu", "-t", pane, SEND_DELAY_OPTION]
+      : ["set-option", "-p", "-t", pane, SEND_DELAY_OPTION, publication];
+  await writeGuardedState(
+    config,
+    pane,
+    guards.reduce((left, right) => `#{&&:${left},${right}}`),
+    [mutation],
+  );
+}
 
 export async function notifyStartupInputDrained(
   config: TmuxConfig,
@@ -130,11 +207,7 @@ function windowsSourceExpectations({ panePid, encoded, launch }: StartupTarget) 
   ] as const;
 }
 
-async function verifyStateSource(
-  config: TmuxConfig,
-  id: string,
-  source: StateSource,
-): Promise<{ session: string; panePid: number; file?: string }> {
+async function verifyStateSource(config: TmuxConfig, id: string, source: StateSource) {
   if (source.socket !== config.socket)
     throw new Error("Source socket does not match the dedicated socket");
   const server = await tmux(config, [
@@ -152,7 +225,7 @@ async function verifyStateSource(
   ).stdout.trimEnd();
   if (!/^\$\d+$/.test(session)) throw new Error("Source server or pane lifetime no longer matches");
   const target = await verifyStateTarget(config, id, source);
-  return { session, panePid: target.panePid, file: target.file };
+  return { ...target, session };
 }
 
 async function deferUnfinishedPublish(
@@ -540,41 +613,39 @@ async function runGuardedStateCommands(
   },
 ): Promise<void> {
   const verified = await verifyStateSource(config, plan.id, source);
-  const entity = paneEntityGuard(source.serverPid, source.pane, plan.panePid);
   const pane = source.pane;
-  const lines: string[] = [];
+  const entity = paneEntityGuard(source.serverPid, pane, plan.panePid);
   if (plan.notification.clear) {
-    lines.push(
-      guardedTmuxLine(
-        pane,
-        entity,
-        [...clearStateOptions(pane), ["display-message", "-p", "PI_MUX_STATE_WRITTEN"]],
-        "PI_MUX_SOURCE_UNVERIFIED",
-      ),
-    );
-  } else {
-    const stateValue = JSON.stringify({
-      version: 1,
-      sessionId: plan.id,
-      state: plan.notification.state,
-      title: plan.notification.title,
-      lastRun: verified.file === plan.file ? plan.lastRun : undefined,
-    });
-    lines.push(
-      guardedTmuxLine(
-        pane,
-        entity,
-        [
-          ["set-option", "-p", "-t", pane, "@pi-mux-state-source", plan.owner],
-          ["set-option", "-p", "-t", pane, "@pi_session_state", stateValue],
-          ["set-option", "-pu", "-t", pane, "@pi-mux-pending-restart-blocker"],
-          ["display-message", "-p", "PI_MUX_STATE_WRITTEN"],
-        ],
-        "PI_MUX_SOURCE_UNVERIFIED",
-      ),
-    );
+    await writeGuardedState(config, pane, entity, clearStateOptions(pane));
+    return;
   }
-  const result = await tmux(config, ["source-file", "-"], false, `${lines.join("\n")}\n`);
+  const stateValue = JSON.stringify({
+    version: 1,
+    sessionId: plan.id,
+    state: plan.notification.state,
+    title: plan.notification.title,
+    lastRun: verified.file === plan.file ? plan.lastRun : undefined,
+  });
+  await writeGuardedState(config, pane, entity, [
+    ["set-option", "-p", "-t", pane, "@pi-mux-state-source", plan.owner],
+    ["set-option", "-p", "-t", pane, "@pi_session_state", stateValue],
+    ["set-option", "-pu", "-t", pane, "@pi-mux-pending-restart-blocker"],
+  ]);
+}
+
+async function writeGuardedState(
+  config: TmuxConfig,
+  pane: string,
+  guard: string,
+  mutations: string[][],
+): Promise<void> {
+  const command = guardedTmuxLine(
+    pane,
+    guard,
+    [...mutations, ["display-message", "-p", "PI_MUX_STATE_WRITTEN"]],
+    "PI_MUX_SOURCE_UNVERIFIED",
+  );
+  const result = await tmux(config, ["source-file", "-"], false, `${command}\n`);
   const markers = result.stdout.trim().split("\n").filter(Boolean);
   if (markers.includes("PI_MUX_SOURCE_UNVERIFIED"))
     throw new Error("Cannot verify source for session state update");

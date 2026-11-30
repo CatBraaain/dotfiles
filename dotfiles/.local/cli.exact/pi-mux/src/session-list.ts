@@ -9,6 +9,7 @@ import {
   parseSessionOption,
   type PublishPending,
   type SessionState,
+  WAITING_SEND_STATE,
 } from "./pane-state";
 import { platform } from "./platform";
 import {
@@ -35,7 +36,7 @@ type PaneIdentity = { session?: string; name?: string; pane?: string };
 export type ListedSession = ReloadStatus & {
   id: string;
   file: string;
-  state: SessionState | null;
+  state: SessionState | typeof WAITING_SEND_STATE | null;
   title: string | null;
   publishPending: PublishPending | null;
   lastRun?: LastRun;
@@ -43,7 +44,12 @@ export type ListedSession = ReloadStatus & {
   temporary?: true;
 };
 
-export type EmptySession = ReloadStatus & { id: string; file: string; temporary?: true };
+export type EmptySession = ReloadStatus & {
+  id: string;
+  file: string;
+  state?: typeof WAITING_SEND_STATE;
+  temporary?: true;
+};
 
 export type ListedWorkspace = { cwd: string; sessions: ListedSession[]; empty: EmptySession[] };
 
@@ -104,6 +110,10 @@ async function collectWorkspaceList(
     ...unsaved.map(({ session }) => temporarySessionQuery(session)),
   ];
   const results = await listTmuxQueries(config, commands);
+  const nowMs = Date.now();
+  function isWaitingToSend(pane: Pane): boolean {
+    return pane.sendDelayDeadlineMs !== undefined && pane.sendDelayDeadlineMs > nowMs;
+  }
   function statusFor(pane: Pane): ReloadStatus {
     return reloadWaiting?.waiting.has(waitingKey(pane)) ? { reloadStatus: "waiting-reload" } : {};
   }
@@ -135,6 +145,7 @@ async function collectWorkspaceList(
         id,
         file,
         ...parseSessionMetadata(stateValue, id, file, summaries),
+        ...(isWaitingToSend(pane) ? { state: WAITING_SEND_STATE } : {}),
         publishPending: parsePublishPending(pendingValue, id),
         ...statusFor(pane),
         ...(reloadedAt === undefined ? {} : { reloadedAt }),
@@ -151,6 +162,7 @@ async function collectWorkspaceList(
       session: {
         id,
         file,
+        ...(isWaitingToSend(pane) ? { state: WAITING_SEND_STATE } : {}),
         ...statusFor(pane),
         ...(temporary ? { temporary: true as const } : {}),
       } satisfies EmptySession,

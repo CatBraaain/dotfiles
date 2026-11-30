@@ -16,6 +16,7 @@ export type Pane = Session & {
   warm: boolean;
   metadata: string;
   reloadedAt?: number;
+  sendDelayDeadlineMs?: number;
 };
 
 export type StopTarget = Pick<Pane, "pane" | "pid" | "panePid">;

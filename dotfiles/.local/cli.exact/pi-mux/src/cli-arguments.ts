@@ -1,5 +1,6 @@
 import { isAbsolute, resolve } from "node:path";
 import {
+  isSendDelayDeadline,
   isSessionState,
   parseSource,
   type StateNotification,
@@ -33,6 +34,7 @@ export type Operation =
   | { kind: "record-view"; id: string; receipt: ViewReceipt }
   | DispatchTicketOperation
   | { kind: "state"; id: string; source: StateSource; notification: StateNotification }
+  | { kind: "send-delay"; id: string; source: StateSource; deadlineMs: number | null }
   | { kind: "startup-input-drained"; id: string; source: StateSource }
   | { kind: "send"; id: string; waitSeconds: number | undefined; text: string }
   | { kind: "close"; id: string; ifTemporary: boolean }
@@ -297,7 +299,7 @@ export function parseOperation(argv: string[]): Operation {
   if ((argv.length === 1 || argv.length === 2) && argv[0] === "snapshot")
     return { kind: "snapshot", generation: argv[1] };
   throw new Error(
-    "usage: pi-mux [new [--detached] [--client-pid <pid>] [--cwd <absolute-cwd>] [initial-request] | open [--temporary] [--detached] <session-id> | open --detached --expect-file <absolute-jsonl-path> <session-id> | inspect <session-id> | metadata <session-id> | state <session-id> <state> --source <JSON> --title <JSON> | state <session-id> --clear --source <JSON> | send [--wait <seconds>] <session-id> <text...> | close [--if-temporary] <session-id> | list [--json] | list --active [--json] | list --all [--cwd <absolute-cwd>] [--json] | list --displayed [--client-pid <pid>] [--json] | switch <session-id> [--client-pid <pid>] | workspace register|unregister <cwd> | snapshot [server-generation] | restore | stop [--force] | reload [<session-id>] | restart [--force]]",
+    "usage: pi-mux [new [--detached] [--client-pid <pid>] [--cwd <absolute-cwd>] [initial-request] | open [--temporary] [--detached] <session-id> | open --detached --expect-file <absolute-jsonl-path> <session-id> | inspect <session-id> | metadata <session-id> | state <session-id> <state> --source <JSON> --title <JSON> | state <session-id> --clear --source <JSON> | state <session-id> --send-delay <JSON> --source <JSON> | send [--wait <seconds>] <session-id> <text...> | close [--if-temporary] <session-id> | list [--json] | list --active [--json] | list --all [--cwd <absolute-cwd>] [--json] | list --displayed [--client-pid <pid>] [--json] | switch <session-id> [--client-pid <pid>] | workspace register|unregister <cwd> | snapshot [server-generation] | restore | stop [--force] | reload [<session-id>] | restart [--force]]",
   );
 }
 
@@ -345,6 +347,15 @@ function parseStateOperation(argv: string[]): Operation {
       if (argv.length !== 5 || key !== "--source" || value === undefined)
         throw new Error("Startup input notification requires only source");
       return { kind: "startup-input-drained", id, source: parseSource(JSON.parse(value)) };
+    }
+    if (state === "--send-delay") {
+      const [, , , deadline, key, value] = argv;
+      if (argv.length !== 6 || deadline === undefined || key !== "--source" || value === undefined)
+        throw new Error("Send delay notification requires a deadline or null and source");
+      const deadlineMs: unknown = JSON.parse(deadline);
+      if (deadlineMs !== null && !isSendDelayDeadline(deadlineMs))
+        throw new Error("Invalid send delay deadline");
+      return { kind: "send-delay", id, source: parseSource(JSON.parse(value)), deadlineMs };
     }
     const clear = state === "--clear";
     if (!clear && !isSessionState(state)) throw new Error("Invalid state");

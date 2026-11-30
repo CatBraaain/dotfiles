@@ -294,6 +294,23 @@ describe("session list loading in the mounted client", () => {
     expect(await badge.locator("path").getAttribute("d")).toBe("m5 12 4 4L19 6");
   });
 
+  it("drops the waiting-send clock when reloading starts but shows the reload spinner", async () => {
+    await receiveCurrentSession({ state: "waiting-send" });
+    await expectLoaded();
+    const row = page.locator(`[data-row-session="${sessionId}"]`);
+    const slot = row.locator(".session-status");
+    const phaseIcon = slot.locator(":scope > svg");
+    expect(await phaseIcon.locator("circle").count()).toBe(1);
+
+    await receiveCurrentSession({ state: "waiting-user", reloading: true });
+    await expect.poll(() => slot.getAttribute("data-reloading")).toBe("true");
+    expect(await phaseIcon.count()).toBe(0);
+    expect(await slot.getAttribute("data-state")).toBeNull();
+    expect(await slot.locator(".session-reload-mark svg path").getAttribute("d")).toBe(
+      "M21 12a9 9 0 1 1-6.219-8.56",
+    );
+  });
+
   async function receiveCurrentSession(
     attributes: Partial<WebviewState["groups"][number]["sessions"][number]>,
   ) {

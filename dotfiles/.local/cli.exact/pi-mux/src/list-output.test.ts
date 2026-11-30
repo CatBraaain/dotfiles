@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { TmuxConfig } from "./configuration";
 import { HistorySummaryCache } from "./history-summary";
 import { mergeSessionLists, renderTable } from "./list-output";
-import { PANE_FORMAT, RELOAD_COMPLETION_OPTION } from "./pane-inventory";
+import { ACTIVE_JSON_PANE_FORMAT, LIST_PANE_FORMAT } from "./pane-inventory";
 import { platform } from "./platform";
 import type { HistoryEntry } from "./saved-sessions";
 import { listWorkspaces, type ListedWorkspace } from "./session-list";
@@ -130,8 +130,9 @@ async function withWindowsListFixture(
       pid: index === 8 ? pid + 1 : pid,
       token: launchToken,
     });
-    const activeJsonRow = [row, launch, completions[index]].join("\t");
-    return { session, sessionTarget, target: `=${name}:.${pane}`, row, activeJsonRow, values };
+    const listRow = [row, launch, ""].join("\t");
+    const activeJsonRow = [listRow, completions[index]].join("\t");
+    return { session, sessionTarget, target: `=${name}:.${pane}`, listRow, activeJsonRow, values };
   });
   writeFileSync(
     join(root, "pi-mux-restore.json"),
@@ -143,11 +144,10 @@ async function withWindowsListFixture(
     assert.ok(Array.isArray(argv));
     const [command, flags, targetFlag, target, option, ...rest] = argv.slice(5);
     if (command === "list-panes") {
-      const activeJsonFormat = `${PANE_FORMAT}\t#{@pi-mux-launch}\t#{${RELOAD_COMPLETION_OPTION}}`;
-      assert.ok(target === PANE_FORMAT || target === activeJsonFormat);
+      assert.ok(target === LIST_PANE_FORMAT || target === ACTIVE_JSON_PANE_FORMAT);
       assert.deepEqual(argv.slice(5), ["list-panes", "-a", "-F", target]);
-      const rows = panes.map(({ row, activeJsonRow }) =>
-        target === PANE_FORMAT ? row : activeJsonRow,
+      const rows = panes.map(({ listRow, activeJsonRow }) =>
+        target === LIST_PANE_FORMAT ? listRow : activeJsonRow,
       );
       return windowsListReply(rows.join("\r\n") + "\r\n");
     }

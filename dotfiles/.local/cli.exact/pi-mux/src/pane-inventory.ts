@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, win32 } from "node:path";
 import type { Config, TmuxConfig } from "./configuration";
 import { windowsClaimLock } from "./locks";
+import { parseSendDelayDeadline, SEND_DELAY_OPTION } from "./pane-state";
 import { platform } from "./platform";
 import {
   type Candidate,
@@ -22,7 +23,9 @@ export const PANE_FORMAT =
   "#{pane_id}\t#{session_id}\t#{session_name}\t#{@pi-tmux-session}\t#{pane_pid}\t#{pane_dead}\t#{window_active}\t#{pane_active}";
 
 export const RELOAD_COMPLETION_OPTION = "@pi-mux-reloaded";
-const ACTIVE_JSON_PANE_FORMAT = `${PANE_FORMAT}\t#{@pi-mux-launch}\t#{${RELOAD_COMPLETION_OPTION}}`;
+const SEND_DELAY_FIELD = `#{${SEND_DELAY_OPTION}}`;
+export const LIST_PANE_FORMAT = `${PANE_FORMAT}\t#{@pi-mux-launch}\t#{?#{m/r:^[A-Za-z0-9._:-]+$,${SEND_DELAY_FIELD}},${SEND_DELAY_FIELD},}`;
+export const ACTIVE_JSON_PANE_FORMAT = `${LIST_PANE_FORMAT}\t#{${RELOAD_COMPLETION_OPTION}}`;
 
 type PaneInventoryPurpose =
   | "startup"
@@ -349,7 +352,9 @@ export async function livePanes(
     ? `${PANE_FORMAT}\t#{==:#{TICKET_DISPATCH_ROLE},pi}\t#{!=:#{PI_TMUX_SESSION_ID},}\t#{@pi-mux-launch}`
     : purpose === "active-json-list"
       ? ACTIVE_JSON_PANE_FORMAT
-      : PANE_FORMAT;
+      : purpose === "list"
+        ? LIST_PANE_FORMAT
+        : PANE_FORMAT;
   const result = await tmux(config, ["list-panes", "-a", "-F", format], true);
   const rows = result.stdout.replace(/\n$/, "");
   if (auditedSessions) {
@@ -424,9 +429,18 @@ export function parseLivePaneRows(
       }
     }
     const reloadReadiness = metadata.reloadReadiness;
+    const [launch, sendDelay, completion] = audit;
     const reloadedAt =
-      purpose === "active-json-list" && !auditedSessions
-        ? parseReloadCompletion(audit, metadata.id, Number(pid), metadata.token)
+      purpose === "active-json-list" && !auditedSessions && audit.length === 3
+        ? parseReloadCompletion(launch, completion, metadata.id, Number(pid), metadata.token)
+        : undefined;
+    const sendDelayDeadlineMs =
+      sendDelay && !auditedSessions && (purpose === "list" || purpose === "active-json-list")
+        ? parseSendDelayDeadline(
+            sendDelay,
+            metadata.id,
+            currentLaunchToken(launch, metadata.id, Number(pid), metadata.token),
+          )
         : undefined;
     return [
       {
@@ -447,19 +461,35 @@ export function parseLivePaneRows(
         warm: metadata.warm === true,
         metadata: encoded,
         ...(reloadedAt === undefined ? {} : { reloadedAt }),
+        ...(sendDelayDeadlineMs === undefined ? {} : { sendDelayDeadlineMs }),
       },
     ];
   });
 }
 
+export function currentLaunchToken(
+  launch: string | undefined,
+  id: string,
+  panePid: number,
+  metadataToken: unknown,
+): string | undefined {
+  if (!launch)
+    return typeof metadataToken === "string" && UUID.test(metadataToken)
+      ? metadataToken
+      : undefined;
+  const token = launchRecordToken(launch);
+  if (metadataToken !== undefined && metadataToken !== token) return;
+  if (matchesLaunch(launch, id, panePid, token)) return token;
+}
+
 function parseReloadCompletion(
-  fields: string[],
+  launch: string | undefined,
+  completion: string | undefined,
   id: string,
   panePid: number,
   metadataToken: unknown,
 ): number | undefined {
-  const [launch, completion] = fields;
-  if (fields.length !== 2 || !launch || !completion) return;
+  if (!launch || !completion) return;
   const [token, time, ...extra] = completion.split(":");
   if (
     token !== metadataToken ||

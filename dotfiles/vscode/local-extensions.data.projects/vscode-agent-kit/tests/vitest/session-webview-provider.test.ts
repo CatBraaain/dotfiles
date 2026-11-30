@@ -2296,9 +2296,14 @@ describe("SessionWebviewProvider", () => {
     expect(await readFile(statePath, "utf8")).toBe(savedState);
   });
 
-  it("projects the public state field through the real mux adapter and client", async () => {
+  it("projects saved live phases through the real mux adapter and ignores unsaved phases", async () => {
     const filePath = await seedSavedSession(activeSessionId);
-    let phase: SessionPhase = "running";
+    const empty = {
+      id: "empty-first-send",
+      file: join(root, "empty.jsonl"),
+      state: "waiting-send",
+    };
+    let phase: string | null = "running";
     const execute = vi.fn(async (_executable: string, args: string[]) => {
       if (args.join(" ") === "list --json")
         return combinedHistoryOutput(root, [sharedRuntimes.history.get(activeSessionId)!]);
@@ -2313,7 +2318,7 @@ describe("SessionWebviewProvider", () => {
               title: null,
             },
           ],
-          empty: [],
+          empty: [empty],
         },
       ]);
     });
@@ -2325,12 +2330,24 @@ describe("SessionWebviewProvider", () => {
     const webview = createView();
     provider.resolveWebviewView(webview.view as never);
     await webview.receive({ type: "ready" });
-    for (const next of ["running", "waiting-approval", "waiting-user"] as const) {
+    const phases = ["running", "waiting-approval", "waiting-send", "waiting-user"] as const;
+    for (const next of [
+      ...phases,
+      "waiting-send",
+      null,
+      "waiting-send",
+      "unknown-phase",
+    ] as const) {
       phase = next;
       await provider.refresh();
-      const state = webview.postMessage.mock.calls.at(-1)?.[0].state as WebviewState;
-      expect(state.groups[0].sessions[0].state).toBe(phase);
-      expect(JSON.stringify(sessionListView(state))).toContain(`"data-state":"${phase}"`);
+      const state = webview.postMessage.mock.lastCall?.[0].state as WebviewState;
+      const displayed = phases.find((candidate) => candidate === next);
+      expect(state.groups.flatMap((group) => group.sessions)).toMatchObject([
+        { sessionId: activeSessionId, state: displayed },
+      ]);
+      const view = JSON.stringify(sessionListView(state));
+      if (displayed) expect(view).toContain(`"data-state":"${displayed}"`);
+      else expect(view).not.toContain('"data-state":"waiting-send"');
     }
     expect(execute).toHaveBeenCalledWith("pi-mux", ["list", "--active", "--json"], undefined);
     expect(await readFile(statePath, "utf8")).toBe(savedState);
@@ -2482,17 +2499,28 @@ describe("SessionWebviewProvider", () => {
       expect(row().hasUnread).toBe(true);
     });
 
-    it("preserves unread through a transient pi-mux list failure", async () => {
-      const { provider, mocks, complete, row } = await unreadFixture();
-      await complete(completedAtMs);
-      expect(row().hasUnread).toBe(true);
+    it.each(["waiting-user", "waiting-send"] as const)(
+      "preserves unread through a transient pi-mux list failure in %s",
+      async (state) => {
+        const { provider, mocks, complete, row, setPhase, webview } = await unreadFixture();
+        await complete(completedAtMs);
+        if (state === "waiting-send") await setPhase(state);
+        expect(row()).toMatchObject({ state, hasUnread: true });
 
-      mocks.list.mockRejectedValueOnce(new Error("lookup failed"));
-      await provider.refresh();
-      expect(row()).toMatchObject({ state: "waiting-user", hasUnread: true });
-      await provider.refresh();
-      expect(row()).toMatchObject({ state: "waiting-user", hasUnread: true });
-    });
+        mocks.list.mockRejectedValueOnce(new Error("lookup failed"));
+        await provider.refresh();
+        expect(webview.postMessage.mock.lastCall?.[0].type).toBe("sessionsError");
+        expect(row()).toMatchObject({ state, hasUnread: true });
+        await provider.refresh();
+        expect(row()).toMatchObject({ state, hasUnread: true });
+
+        vi.setSystemTime(completedAtMs);
+        await webview.receive({ type: "openSession", sessionId: activeSessionId });
+        expect(row()).toMatchObject({ state, hasUnread: false });
+        await setPhase("waiting-user");
+        expect(row()).toMatchObject({ state: "waiting-user", hasUnread: false });
+      },
+    );
 
     it("clears a bell on successful open while saved history is unavailable", async () => {
       const { provider, mocks, webview, complete, row } = await unreadFixture();
