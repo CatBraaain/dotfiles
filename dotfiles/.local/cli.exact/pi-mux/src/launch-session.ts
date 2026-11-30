@@ -529,6 +529,7 @@ async function createSession(
       environment: desired,
       command,
       requireRestored,
+      allowDirectPane: session.warm,
       ...(session.request === undefined ? {} : { initialRequest: { id: session.id, launchToken } }),
     });
     session.onCreated?.({ session: target, name: peerName });

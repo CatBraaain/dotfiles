@@ -211,6 +211,7 @@ type WindowsLaunch = {
   command: string[];
   requireRestored?: boolean;
   initialRequest?: { id: string; launchToken: string };
+  allowDirectPane?: boolean;
 };
 
 export async function startWindowsLaunch(
@@ -227,6 +228,7 @@ export async function startWindowsLaunch(
     ownerId,
     requireRestored = true,
     initialRequest,
+    allowDirectPane,
   } = action;
   const files = initialRequest ? InitialRequestFiles.open(config, true) : undefined;
   const management = windowsManagement(config);
@@ -239,15 +241,22 @@ export async function startWindowsLaunch(
   const { token } = right;
   try {
     const env: Record<string, string> = { ...environment, [WINDOWS_RIGHT_ENV]: token };
-    const unset = [
-      ...new Set([
-        ...(await excludedGlobalEnvironment(config, env)).filter((key) => !PSMUX_ROUTING.has(key)),
-        ...[...PARENT_ENV_KEYS].filter(
-          (key) => !GENERATED_ENV_KEYS.has(key) && !Object.hasOwn(env, key),
-        ),
-        ...(env.PI_CODING_AGENT_SESSION_DIR === undefined ? ["PI_CODING_AGENT_SESSION_DIR"] : []),
-      ]),
-    ];
+    const useDirectPane = allowDirectPane && initialRequest === undefined;
+    const unset = useDirectPane
+      ? []
+      : [
+          ...new Set([
+            ...(await excludedGlobalEnvironment(config, env)).filter(
+              (key) => !PSMUX_ROUTING.has(key),
+            ),
+            ...[...PARENT_ENV_KEYS].filter(
+              (key) => !GENERATED_ENV_KEYS.has(key) && !Object.hasOwn(env, key),
+            ),
+            ...(env.PI_CODING_AGENT_SESSION_DIR === undefined
+              ? ["PI_CODING_AGENT_SESSION_DIR"]
+              : []),
+          ]),
+        ];
     let launchArgs: string[];
     if (initialRequest) {
       files!.publish(token, {
@@ -264,8 +273,15 @@ export async function startWindowsLaunch(
       const destination = Buffer.from(JSON.stringify(cwd), "utf8").toString("base64");
       launchArgs = ["windows-claim-launch", token, payload, destination];
     }
-    const launch = platform.newSessionLaunch([...cliInvocation(), ...launchArgs], env, unset);
-    await tmux(config, [
+    const invocation = [...cliInvocation(), ...launchArgs];
+    const shell = useDirectPane ? undefined : platform.newSessionLaunch(invocation, env, unset);
+    const environmentArgs =
+      shell?.environmentArgs ??
+      Object.entries(env).flatMap(([key, value]) =>
+        platform.acceptsTmuxEnvironmentKey(key) ? ["-e", `${key}=${value}`] : [],
+      );
+    const paneCommand = shell ? platform.tmuxPaneCommand(shell.paneCommand) : invocation;
+    await tmux(useDirectPane ? { ...config, env } : config, [
       "new-session",
       "-d",
       "-s",
@@ -278,9 +294,9 @@ export async function startWindowsLaunch(
       String(process.stdout.columns || 80),
       "-y",
       String(process.stdout.rows || 24),
-      ...launch.environmentArgs,
+      ...environmentArgs,
       "--",
-      ...platform.tmuxPaneCommand(launch.paneCommand),
+      ...paneCommand,
     ]);
     const deadline = Date.now() + STARTUP_TIMEOUT_MS;
     while (Date.now() < deadline) {
@@ -298,8 +314,8 @@ export async function startWindowsLaunch(
           throw new Error("Cannot confirm the Windows pi launch pane");
         await management.assertLive(basis);
         await rights.complete(token, status.receipt, ownerId);
-        if (launch.transportKey)
-          await tmux(config, ["set-environment", "-u", "-t", `=${name}`, launch.transportKey]);
+        if (shell?.transportKey)
+          await tmux(config, ["set-environment", "-u", "-t", `=${name}`, shell.transportKey]);
         return target[0]![0]!;
       }
       if (status.state === "missing" || status.state === "ended" || status.state === "unknown")

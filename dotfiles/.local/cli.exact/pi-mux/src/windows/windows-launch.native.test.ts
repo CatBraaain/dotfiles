@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -18,6 +19,7 @@ import { WindowsManagement, windowsManagementScope } from "./windows-management"
 import { runWindowsPeerPaneCommands } from "./windows-lifecycle";
 import { writeWindowsNpmPiFixture } from "./windows-npm-fixture";
 import { isUncPath } from "./windows-pi-command";
+import { inspectWindowsProcess, readWindowsProcessGroup } from "./windows-process";
 
 const tmux = process.platform === "win32" && Bun.which("tmux.exe");
 const id = "6ec4c4f8-3b28-4b3d-ab62-de7790d46e83";
@@ -51,6 +53,14 @@ if (id) {
   const file = argv[0] === "--session" ? realpathSync(argv[1]) : join(process.env.PI_CODING_AGENT_SESSION_DIR, id + ".jsonl");
   if (process.env.PI_TMUX_STARTUP_MODE === "create" && !existsSync(file))
     writeFileSync(file, JSON.stringify({ type: "session", version: 3, id, cwd, timestamp: new Date().toISOString() }) + "\n");
+  if (process.env.PI_MUX_TEST_PANE_CAPTURE) {
+    writeFileSync(process.env.PI_MUX_TEST_PANE_CAPTURE, JSON.stringify({
+      argv, cwd, parentPid: process.ppid, pane, socket,
+      environment: Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+        /^(PI_MUX_TEST_ENV_|PI_TMUX_ENV_|PI_MUX_WINDOWS_START_RIGHT|BUN_BE_BUN$)/i.test(key)
+      )),
+    }));
+  }
   if (argv.includes("--agent")) {
     const capture = join(process.env.PI_CODING_AGENT_SESSION_DIR, id + ".argv.log");
     const request = argv.at(-1);
@@ -1071,6 +1081,143 @@ test.skipIf(!tmux || !node)(
 );
 
 test.skipIf(!tmux || !node)(
+  "starts a Windows pane as the compiled claimant and reloads and stops it",
+  async () => {
+    assert.ok(tmux);
+    await withWindowsPeers(async ({ root, extension, socket, run, panes }) => {
+      const exe = await compileNativeMux(root, run);
+      const decoy = join(root, "other.conf");
+      writeFileSync(decoy, "set-environment -g BUN_BE_BUN 1\n");
+
+      const restored = await run([exe, "restore"], {
+        PI_MUX_TEST_ENV_STALE: "old",
+        "PI_MUX_TEST_ENV_(STALE)": "old",
+        PSMUX_CONFIG_FILE: decoy,
+      });
+      assert.equal(restored.exitCode, 0, restored.stderr);
+
+      const capture = join(root, "pane.json");
+      const workspace = isUncPath(uncCwd)
+        ? uncCwd
+        : join(root, "workspace with spaces and 'quotes'");
+      if (!isUncPath(workspace)) mkdirSync(workspace);
+      const oddValue = " a'\" $name; \\ 雪\r\nsecond line ";
+      const environment = {
+        "PI_MUX_TEST_ENV_(ODD)": oddValue,
+        PI_MUX_TEST_ENV_EMPTY: "",
+        "PI_MUX_TEST_ENV_(EMPTY)": "",
+        PI_MUX_TEST_PANE_CAPTURE: capture,
+        PI_MUX_TEST_RELOAD_READINESS: "1",
+        PSMUX_CONFIG_FILE: decoy,
+      };
+      const created = await run([exe, "new", "--detached", "--cwd", workspace], environment);
+      assert.equal(created.exitCode, 0, created.stderr);
+      const id = /^Pi session ([a-f0-9-]+)$/m.exec(created.stdout)?.[1];
+      assert.ok(id, created.stdout);
+      const [started] = await panes();
+      assert.ok(started?.processPid);
+      assert.equal(started.id, id);
+      const received = await Bun.file(capture).json();
+      assert.equal(received.parentPid, started.panePid);
+      const claimant = (await readWindowsProcessGroup([started.panePid])).find(
+        ({ pid }) => pid === started.panePid,
+      );
+      assert.equal(claimant?.executable, realpathSync(exe));
+      assert.match(claimant?.command ?? "", / windows-claim-launch [a-f0-9-]+ /);
+      assert.equal(received.cwd, realpathSync(workspace));
+      assert.equal(received.pane, started.pane);
+      assert.equal(received.socket, socket);
+      assert.deepEqual(received.environment, {
+        "PI_MUX_TEST_ENV_(ODD)": oddValue,
+        PI_MUX_TEST_ENV_EMPTY: "",
+        "PI_MUX_TEST_ENV_(EMPTY)": "",
+      });
+      assert.deepEqual(received.argv.slice(0, -1), ["--session-id", id, "-e", extension, "--"]);
+      assert.match(received.argv.at(-1), /^\/pi-mux-startup-[a-f0-9-]+$/);
+      const firstPids = [started.panePid, started.processPid];
+      const reused = await run([exe, "new", "--detached", "--cwd", workspace], environment);
+      assert.equal(reused.exitCode, 0, reused.stderr);
+      assert.equal(reused.stdout, created.stdout);
+      assert.deepEqual(await panes(), [started]);
+
+      const source = JSON.stringify({
+        socket,
+        serverPid: Number(started.peer.split(":")[0]),
+        pane: started.pane,
+        pid: started.processPid,
+        token: started.token,
+      });
+      const state = await run(
+        [exe, "state", id, "waiting-user", "--source", source, "--title", "null"],
+        environment,
+      );
+      assert.equal(state.exitCode, 0, state.stderr);
+      const drained = await run(
+        [exe, "state", id, "--startup-input-drained", "--source", source],
+        environment,
+      );
+      assert.equal(drained.exitCode, 0, drained.stderr);
+      const reloaded = await run([exe, "reload", id], environment);
+      assert.equal(reloaded.exitCode, 0, reloaded.stderr);
+      const replacement = (await panes()).find((pane) => pane.id === id);
+      assert.ok(replacement?.processPid);
+      assert.notEqual(replacement.processPid, started.processPid);
+      await poll(() => firstPids.every((pid) => inspectWindowsProcess(pid).state === "ended"));
+
+      const second = await run([exe, "new", "--detached", "--cwd", root], environment);
+      assert.equal(second.exitCode, 0, second.stderr);
+      const secondId = /^Pi session ([a-f0-9-]+)$/m.exec(second.stdout)?.[1];
+      const cold = (await panes()).find((pane) => pane.id === secondId);
+      assert.ok(cold?.processPid, second.stdout);
+      const coldCapture = await Bun.file(capture).json();
+      assert.equal(coldCapture.parentPid, cold.panePid);
+      assert.deepEqual(coldCapture.environment, received.environment);
+
+      const stopped = await run([exe, "stop", "--force"]);
+      assert.equal(stopped.exitCode, 0, stopped.stderr);
+      const stoppedPids = [
+        cold.panePid,
+        cold.processPid,
+        replacement.panePid,
+        replacement.processPid,
+      ];
+      await poll(() => stoppedPids.every((pid) => inspectWindowsProcess(pid).state === "ended"));
+    });
+  },
+  90_000,
+);
+
+test.skipIf(!tmux || !node)(
+  "closes a directly launched Windows pane and its Pi child",
+  async () => {
+    await withWindowsPeers(async ({ root, run, panes }) => {
+      const exe = await compileNativeMux(root, run);
+      const capture = join(root, "pane.json");
+      const created = await run([exe, "new", "--detached"], { PI_MUX_TEST_PANE_CAPTURE: capture });
+      assert.equal(created.exitCode, 0, created.stderr);
+      const [started] = await panes();
+      assert.ok(started?.processPid);
+      assert.equal((await Bun.file(capture).json()).parentPid, started.panePid);
+
+      const closed = await run([exe, "close", started.id]);
+      assert.equal(closed.exitCode, 0, closed.stderr);
+      const pids = [started.panePid, started.processPid];
+      await poll(() => pids.every((pid) => inspectWindowsProcess(pid).state === "ended"));
+    });
+  },
+  60_000,
+);
+
+async function compileNativeMux(root: string, run: ReturnType<typeof windowsPeerFixture>["run"]) {
+  const installed = join(root, "packaged cli");
+  mkdirSync(installed);
+  const exe = join(installed, "pi-mux.exe");
+  const built = await run([process.execPath, "build", "--compile", main, "--outfile", exe]);
+  assert.equal(built.exitCode, 0, built.stderr);
+  return exe;
+}
+
+test.skipIf(!tmux || !node)(
   "reuses the earlier warm Pi when Windows peers share a pane ID",
   async () => {
     await withWindowsPeers(async ({ create, panes }) => {
@@ -1152,10 +1299,10 @@ function windowsPeerFixture() {
     npm_config_prefix: root,
     PATH: `${dirname(tmux)};${dirname(node)};${process.env.PATH}`,
   });
-  async function run(args: string[]) {
+  async function run(args: string[], overrides: NodeJS.ProcessEnv = {}) {
     const child = Bun.spawn(args, {
       cwd: root,
-      env,
+      env: { ...env, ...overrides },
       timeout: 90_000,
       stdout: "pipe",
       stderr: "pipe",
@@ -1204,11 +1351,11 @@ function windowsPeerFixture() {
         const [pane, pid, dead, launch, metadata] = row.split("\t");
         if (peer.held || dead === "1") return [];
         assert.ok(pane && pid && launch);
-        const { id } = json<{ id: string }>(launch);
+        const { id, token } = json<{ id: string; token: string }>(launch);
         const processPid = metadata
           ? json<{ processPid: number }>(Buffer.from(metadata, "base64").toString()).processPid
           : undefined;
-        return [{ id, peer: peer.identity, pane, panePid: Number(pid), processPid }];
+        return [{ id, token, peer: peer.identity, pane, panePid: Number(pid), processPid }];
       }),
     );
   }
@@ -1217,13 +1364,32 @@ function windowsPeerFixture() {
     for (const session of listed.stdout.trim().split("\n").filter(Boolean))
       await run([...control, "kill-session", "-t", `=${session}`]);
     await run([...control, "kill-server"]);
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await poll(() => {
+      try {
+        rmSync(root, { recursive: true, force: true });
+        return true;
+      } catch (error) {
+        if (!["EBUSY", "ENOTEMPTY", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? ""))
+          throw error;
+        return false;
+      }
+    });
   }
   function requestProcessPid(id: string) {
     const capture = readFileSync(join(sessions, `${id}.argv.log`), "utf8").trim();
     return json<{ processPid: number }>(capture).processPid;
   }
-  return { create, mux, panes, cleanup, requestProcessPid };
+  return {
+    create,
+    mux,
+    panes,
+    cleanup,
+    requestProcessPid,
+    root,
+    socket,
+    run,
+    extension: join(extension, "index.ts"),
+  };
 }
 
 for (const hasSavedMatch of [false, true]) {

@@ -24,12 +24,14 @@ const pollIntervalMs = 30;
 const paneText = "EARLY_PI_PANE";
 
 test.skipIf(!tmux || !node || !npm)(
-  "Windows new attaches to the named Pi pane before ready and then registers the workspace",
+  "Windows new attaches to the direct Pi pane before ready and then registers the workspace",
   async () => {
     const fixture = new NativeFixture();
     try {
       const terminal = fixture.startNew();
-      const { name, client } = await fixture.waitForAttachment(terminal);
+      const { name, client, panePid, piParentPid } = await fixture.waitForAttachment(terminal);
+      assert.match(panePid ?? "", /^[1-9]\d*$/);
+      assert.equal(piParentPid, panePid);
       assert.equal(fixture.isWorkspaceRegistered(), false);
 
       fixture.publishReady("ready");
@@ -189,7 +191,12 @@ class NativeFixture {
       () => existsSync(identity) || terminal.process.exitCode !== null,
     );
     assert.equal(terminal.process.exitCode, null, terminal.output);
-    const [name, pane] = readFileSync(identity, "utf8").split("\t") as [string, string];
+    const [name, pane, panePid, piParentPid] = readFileSync(identity, "utf8").split("\t") as [
+      string,
+      string,
+      string,
+      string,
+    ];
     assert.match(name, /^pi-[a-f0-9-]+$/);
     assert.match(pane, /^%\d+$/);
     const expectedPane = `${name}:${pane}`;
@@ -209,7 +216,7 @@ class NativeFixture {
     assert.equal(terminal.process.exitCode, null, terminal.output);
     const clients = this.clients(name);
     assert.equal(clients.length, 1, observation);
-    return { name, pane, client: clients[0]! };
+    return { name, pane, client: clients[0]!, panePid, piParentPid };
   }
 
   clients(name: string): string[] {
@@ -274,7 +281,16 @@ class NativeFixture {
       await terminal.process.exited;
       terminal.process.terminal?.close();
     }
-    rmSync(this.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    await waitFor("the fixture directory to be removable", () => {
+      try {
+        rmSync(this.root, { recursive: true, force: true });
+        return true;
+      } catch (error) {
+        if (!["EBUSY", "ENOTEMPTY", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? ""))
+          throw error;
+        return false;
+      }
+    });
   }
 }
 
@@ -299,7 +315,7 @@ function tmux(...args) {
 }
 const [name, pid] = tmux("display-message", "-p", "-t", TMUX_PANE, "#{session_name}\\t#{pane_pid}").split("\\t");
 const identity = join(FIXTURE_DIR, "pane");
-writeFileSync(identity + ".tmp", name + "\\t" + TMUX_PANE);
+writeFileSync(identity + ".tmp", [name, TMUX_PANE, pid, process.ppid].join("\\t"));
 renameSync(identity + ".tmp", identity);
 console.log(${JSON.stringify(paneText)});
 const gate = join(FIXTURE_DIR, "publish-ready");
