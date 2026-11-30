@@ -32,7 +32,7 @@ export function appendIntegrityWarningPatch(
   const args = [warningMethod, originalChecksum, checksumSlot, tail].map((value) =>
     JSON.stringify(value),
   );
-  const invocation = `;(${watchIntegrityWarning.toString()})(${serviceName},import.meta.url,${args.join(",")},"`;
+  const invocation = `;(${watchIntegrityWarningSource})(${serviceName},import.meta.url,${args.join(",")},"`;
   const prefix = patched + markers.start + invocation;
   return prefix + checksum(prefix + checksumSlot + tail) + tail;
 }
@@ -41,66 +41,35 @@ function checksum(source: string): string {
   return createHash("sha256").update(source).digest("base64").replace(/=+$/, "");
 }
 
-type IntegrityEntry = { uri: { path: string }; expected: string; actual: string; isPure: boolean };
-type NotificationHandle = { close(): void };
-type NotificationService = Record<"prompt" | "notify", (...args: unknown[]) => NotificationHandle>;
-type IntegrityService = {
-  _showNotification(): void;
-  isPure(): Promise<{ proof: IntegrityEntry[] }>;
-  notificationService: NotificationService;
-};
-
-function watchIntegrityWarning(
-  serviceClass: { prototype: IntegrityService },
-  bundleUrl: string,
-  warningMethod: string,
-  originalChecksum: string,
-  checksumSlot: string,
-  tail: string,
-  normalizedChecksum: string,
-): void {
+// Bun reprints Function.prototype.toString() output, so the CLI (Bun) and the extension host (Node) would write different bytes; embed the renderer source as text.
+const watchIntegrityWarningSource = String.raw`function watchIntegrityWarning(serviceClass, bundleUrl, warningMethod, originalChecksum, checksumSlot, tail, normalizedChecksum) {
   const showWarning = serviceClass.prototype?._showNotification;
-  if (
-    typeof showWarning !== "function" ||
-    Function.prototype.toString.call(showWarning) !== warningMethod
-  )
+  if (typeof showWarning !== "function" || Function.prototype.toString.call(showWarning) !== warningMethod)
     return;
-
-  serviceClass.prototype._showNotification = function (this: IntegrityService) {
-    const capture =
-      (method: keyof NotificationService) =>
-      (...args: unknown[]) => {
-        const handle = this.notificationService[method](...args);
-        void isKnownMismatch(this)
-          .then((known) => {
-            if (known) handle.close();
-          })
-          .catch(() => {});
-        return handle;
-      };
-    showWarning.call(
-      Object.create(this, {
-        notificationService: { value: { prompt: capture("prompt"), notify: capture("notify") } },
-      }),
-    );
+  serviceClass.prototype._showNotification = function() {
+    const capture = (method) => (...args) => {
+      const handle = this.notificationService[method](...args);
+      isKnownMismatch(this).then((known) => {
+        if (known)
+          handle.close();
+      }).catch(() => {});
+      return handle;
+    };
+    showWarning.call(Object.create(this, {
+      notificationService: { value: { prompt: capture("prompt"), notify: capture("notify") } }
+    }));
   };
-
-  async function isKnownMismatch(service: IntegrityService): Promise<boolean> {
+  async function isKnownMismatch(service) {
     const { proof } = await service.isPure();
     const [entry, otherMismatch] = proof.filter(({ isPure }) => !isPure);
-    if (
-      !entry ||
-      otherMismatch ||
-      entry.expected !== originalChecksum ||
-      !entry.uri.path.endsWith("/vs/workbench/workbench.desktop.main.js")
-    )
+    if (!entry || otherMismatch || entry.expected !== originalChecksum || !entry.uri.path.endsWith("/vs/workbench/workbench.desktop.main.js"))
       return false;
-
     const response = await fetch(bundleUrl, { cache: "no-store" });
-    if (!response.ok) return false;
+    if (!response.ok)
+      return false;
     const bytes = new Uint8Array(await response.arrayBuffer());
-    if ((await checksumBytes(bytes)) !== entry.actual) return false;
-
+    if ((await checksumBytes(bytes)) !== entry.actual)
+      return false;
     const encoder = new TextEncoder();
     const trailer = encoder.encode(normalizedChecksum + tail);
     const offset = bytes.length - trailer.length;
@@ -109,9 +78,8 @@ function watchIntegrityWarning(
     bytes.set(encoder.encode(checksumSlot), offset);
     return (await checksumBytes(bytes)) === normalizedChecksum;
   }
-
-  async function checksumBytes(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  async function checksumBytes(bytes) {
     const hash = await crypto.subtle.digest("SHA-256", bytes);
     return btoa(String.fromCharCode(...new Uint8Array(hash))).replace(/=+$/, "");
   }
-}
+}`;

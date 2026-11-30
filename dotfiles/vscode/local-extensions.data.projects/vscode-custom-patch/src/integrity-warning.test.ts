@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, it } from "bun:test";
+import { buildProject } from "../scripts/build.ts";
 import { ensureWorkbenchBundle, readInstalledScmBridgeRevision } from "./workbench-bundle.ts";
 
 const integrityService = `
@@ -85,6 +86,34 @@ it.each([false, true])(
       { method: "notify", message: "restart to apply", closed: false },
       { method: usePrompt ? "prompt" : "notify", message: "integrity warning", closed: true },
     ]);
+  },
+);
+
+it.skipIf(Bun.which("node") === null)(
+  "writes the same bundle when the CLI runs under Bun and Node",
+  async () => {
+    const workbenchDir = join(appOut, "vs", "code", "electron-browser", "workbench");
+    mkdirSync(workbenchDir, { recursive: true });
+    writeFileSync(join(workbenchDir, "workbench.html"), "<html></html>");
+    const buildDir = mkdtempSync(join(tmpdir(), "integrity-warning-cli-"));
+    try {
+      await buildProject(join(import.meta.dir, ".."), buildDir, async () => {});
+      const cli = join(buildDir, "cli.js");
+      const runtimes = [process.execPath, Bun.which("node")!, process.execPath];
+      const outputs = [];
+      for (const runtime of runtimes) {
+        const result = Bun.spawnSync([runtime, cli, "ensure", "--app-out", appOut]);
+        assert.equal(result.exitCode, 0, result.stderr.toString());
+        outputs.push(result.stdout.toString().trim());
+      }
+      assert.deepEqual(outputs, [
+        "custom scripts patched into workbench",
+        "workbench patch already matches",
+        "workbench patch already matches",
+      ]);
+    } finally {
+      rmSync(buildDir, { recursive: true, force: true });
+    }
   },
 );
 
