@@ -10,11 +10,26 @@ dev:
   - winget: Casey.Just
   - winget: OpenJS.NodeJS.LTS
   - winget: Microsoft.PowerShell
-  - winget: marlocarlo.psmux
   - winget: Canonical.Ubuntu
   - winget: astral-sh.uv
   - winget: BurntSushi.ripgrep.MSVC
   - winget: Microsoft.VisualStudioCode
+
+  - github:
+      repo: psmux/psmux
+      asset: '^psmux-v{{VERSION}}-windows-x64\.zip$'
+      extract: psmux.exe
+      to: ~/.local/bin/psmux.exe
+  - github:
+      repo: psmux/psmux
+      asset: '^psmux-v{{VERSION}}-windows-x64\.zip$'
+      extract: pmux.exe
+      to: ~/.local/bin/pmux.exe
+  - github:
+      repo: psmux/psmux
+      asset: '^psmux-v{{VERSION}}-windows-x64\.zip$'
+      extract: tmux.exe
+      to: ~/.local/bin/tmux.exe
 
   - custom: pi
   - npm: "@playwright/cli@0.1.22"
@@ -32,7 +47,6 @@ work:
   - winget:
       id: Google.Chrome
       args: [--no-upgrade]
-  - winget: BluePointLilac.ContextMenuManager
   - winget: sordum.EasyContextMenu
   - winget: w4po.ExplorerTabUtility
   - winget: AdrienAllard.FileConverter
@@ -45,14 +59,23 @@ work:
   - winget: MPC-BE.MPC-BE
   - winget: M2Team.NanaZip
   - winget: OpenWhispr.OpenWhispr
-  - winget: CatBraaain.runx
   - winget: ShareX.ShareX
   - winget: Rime.Weasel
   - winget: WinDirStat.WinDirStat
   - winget: Microsoft.WindowsTerminal
-  - winget: CatBraaain.wintasks
   - winget: ZedIndustries.Zed
 
+  - github:
+      repo: BluePointLilac/ContextMenuManager
+      asset: '^ContextMenuManager\.NET\.4\.0\.exe$'
+      to: ~/.local/bin/ContextMenuManager.NET.4.0.exe
+      alias: ~/.local/bin/ContextMenuManager.exe
+  - github:
+      repo: CatBraaain/runx
+      asset: '^runx\.exe$'
+  - github:
+      repo: CatBraaain/wintasks
+      asset: '^wintasks\.exe$'
   - github:
       repo: AutoHotkey/AutoHotkey
       tag: v1.1.37.02

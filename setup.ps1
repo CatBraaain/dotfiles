@@ -5,7 +5,8 @@ $pathSources = @(
     [Environment]::GetEnvironmentVariable('Path', 'Machine')
     [Environment]::GetEnvironmentVariable('Path', 'User')
 )
-$env:Path = ($pathSources -split ';' | Where-Object { $_ } | Select-Object -Unique) -join ';'
+$userBin = Join-Path $env:USERPROFILE '.local\bin'
+$env:Path = ($pathSources -split ';' | ? { $_ -and $_ -ne $userBin } | Select-Object -Unique) -join ';'
 
 & pwsh -c {
     winget install Git.Git gerardog.gsudo Casey.Just Oven-sh.Bun --source winget

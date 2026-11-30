@@ -13,8 +13,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, win32 } from "node:path";
 import type { InstallProfile } from "./marking";
 import { installCamoufox, installWindows } from "./windows";
 import { PI_LAUNCHER_NAME } from "./windows-pi";
@@ -82,16 +82,24 @@ function wingetInstall(packageIds: string, ...options: string[]): string[] {
 
 const devBeforeDocker = "Oven-sh.Bun Microsoft.coreutils";
 const devAfterDocker = `Git.Git GitHub.cli gerardog.gsudo Casey.Just OpenJS.NodeJS.LTS
-  Microsoft.PowerShell marlocarlo.psmux Canonical.Ubuntu astral-sh.uv BurntSushi.ripgrep.MSVC
+  Microsoft.PowerShell Canonical.Ubuntu astral-sh.uv BurntSushi.ripgrep.MSVC
   Microsoft.VisualStudioCode`;
 const workAfterFirefox = `DuongDieuPhap.ImageGlass RussellBanks.Komac LocalSend.LocalSend MPC-BE.MPC-BE
-  M2Team.NanaZip OpenWhispr.OpenWhispr CatBraaain.runx ShareX.ShareX Rime.Weasel WinDirStat.WinDirStat
-  Microsoft.WindowsTerminal CatBraaain.wintasks ZedIndustries.Zed`;
+  M2Team.NanaZip OpenWhispr.OpenWhispr ShareX.ShareX Rime.Weasel WinDirStat.WinDirStat
+  Microsoft.WindowsTerminal ZedIndustries.Zed`;
 const personalAfterDiscord = `Rem0o.FanControl GIMP.GIMP.3 HaraldBoegeholz.h2testw ch.LosslessCut
   Mojang.MinecraftLauncher OBSProject.OBSStudio Guru3D.RTSS Meltytech.Shotcut Valve.Steam
   Devolutions.UniGetUI`;
+const psmuxInstall = ["psmux.exe", "pmux.exe", "tmux.exe"].map((executable) =>
+  githubInstaller({
+    repo: "psmux/psmux",
+    asset: String.raw`^psmux-v{{VERSION}}-windows-x64\.zip$`,
+    extract: executable,
+    to: `~/.local/bin/${executable}`,
+  }),
+);
 
-function windowsFixture(configText?: string) {
+function windowsFixture(configText?: string, refreshedPath = "machine;user") {
   const appData = mkdtempSync(join(tmpdir(), "windows-installer-test-"));
   const desktop = join(appData, "Desktop");
   const winget = join(appData, "Microsoft", "WinGet");
@@ -136,6 +144,7 @@ function windowsFixture(configText?: string) {
   ) {
     const previousPath = process.env.Path;
     const previousAppData = process.env.LOCALAPPDATA;
+    const commandPaths: (string | undefined)[] = [];
     const npmPaths: (string | undefined)[] = [];
     const errors: string[] = [];
     const lookups: { executable: string; after: string[] | undefined; path: string | undefined }[] =
@@ -149,6 +158,8 @@ function windowsFixture(configText?: string) {
     const spawn = spyOn(Bun, "spawnSync").mockImplementation(
       (args, options?: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
         assert.ok(Array.isArray(args), "expected an argument vector");
+        const commandPath = options?.env?.Path ?? options?.env?.PATH;
+        commandPaths.push(commandPath);
         const [command] = args;
         const compilesLauncher = command === process.execPath && args[1] === "build";
         if (compilesLauncher) {
@@ -160,7 +171,7 @@ function windowsFixture(configText?: string) {
           commands.push(args);
         }
         if (options?.cwd !== undefined) workingDirectoryOverrides.push({ args, cwd: options.cwd });
-        if (command === "cmd" && args[2] === "npm") npmPaths.push(process.env.Path);
+        if (command === "cmd" && args[2] === "npm") npmPaths.push(commandPath);
         if (options?.env) {
           const env = Object.fromEntries(
             Object.entries(options.env).filter(([name]) =>
@@ -169,11 +180,13 @@ function windowsFixture(configText?: string) {
               ),
             ),
           );
-          browserEnvOverrides.push({ args, env, path: options.env.Path ?? options.env.PATH });
+          if (Object.entries(env).some(([name, value]) => value !== process.env[name])) {
+            browserEnvOverrides.push({ args, env, path: commandPath });
+          }
         }
         const refreshesPath = command === "powershell" && args[3]?.startsWith("[Environment]");
         const queriesPrefix = command === "cmd" && args[2] === "npm" && args[3] === "prefix";
-        const stdout = refreshesPath ? "machine;user" : queriesPrefix ? npmPrefix : "1.0.0";
+        const stdout = refreshesPath ? refreshedPath : queriesPrefix ? npmPrefix : "1.0.0";
         const fails =
           (failingCommands.includes("pi-build") && compilesLauncher) ||
           (failingCommands.includes("winget") && command === "winget") ||
@@ -193,8 +206,8 @@ function windowsFixture(configText?: string) {
     const relaunch = spyOn(Bun, "spawn").mockImplementation(() =>
       assert.fail("unexpected relaunch"),
     );
-    const which = spyOn(Bun, "which").mockImplementation((executable) => {
-      lookups.push({ executable, after: commands.at(-1), path: process.env.Path });
+    const which = spyOn(Bun, "which").mockImplementation((executable, options) => {
+      lookups.push({ executable, after: commands.at(-1), path: options?.PATH });
       return join(links, "openserp.exe");
     });
     const stderr = spyOn(console, "error").mockImplementation((error) =>
@@ -206,6 +219,7 @@ function windowsFixture(configText?: string) {
       await installWindows(profile, desktop, readConfig);
       return {
         commands,
+        commandPaths,
         npmPaths,
         errors,
         lookups,
@@ -248,6 +262,7 @@ test("dev installs only its selected packages after the elevation check and refr
       wingetInstall("Docker.DockerDesktop", "--no-upgrade"),
       wingetInstall(devAfterDocker),
       refreshPath,
+      ...psmuxInstall,
       piInstall,
       piPrefixQuery,
       piBuild,
@@ -441,7 +456,7 @@ test("pi installation failure is still fatal", async () => {
       fixture.run("dev", "pi"),
       /command failed with exit code 1: .*pi-coding-agent/,
     );
-    assert.deepEqual(fixture.commands.slice(-2), [refreshPath, piInstall]);
+    assert.deepEqual(fixture.commands.at(-1), piInstall);
   } finally {
     fixture.dispose();
   }
@@ -511,6 +526,36 @@ personal: []
   }
 });
 
+test("excludes the user's GitHub binary directory before and after refreshing installer PATH", async () => {
+  const userBin = win32.join(homedir(), ".local", "bin");
+  const alternateUserBin = `${win32.dirname(userBin).toUpperCase()}\\.\\BIN`;
+  const fixture = windowsFixture(
+    "dev: [{winget: Example.App}, {npm: example-tool}]\nwork: []\npersonal: []\n",
+    `machine;"${alternateUserBin}\\";user`,
+  );
+  const previousPath = process.env.Path;
+  try {
+    process.env.Path = `system;${userBin};${userBin}-other`;
+    const { commands, commandPaths } = await fixture.run("dev");
+    assert.deepEqual(commands, [
+      elevationCheck,
+      wingetInstall("Example.App"),
+      refreshPath,
+      [...npmInstall, "example-tool"],
+    ]);
+    assert.deepEqual(commandPaths, [
+      `system;${userBin}-other`,
+      `system;${userBin}-other`,
+      `system;${userBin}-other`,
+      "machine;user",
+    ]);
+  } finally {
+    if (previousPath === undefined) delete process.env.Path;
+    else process.env.Path = previousPath;
+    fixture.dispose();
+  }
+});
+
 test("rejects GitHub definitions without an asset pattern before running any command", async () => {
   const fixture = windowsFixture("dev: [{github: {repo: example/tool}}]\nwork: []\npersonal: []\n");
   try {
@@ -540,8 +585,7 @@ test.each(["work", "personal"] as const)(
         wingetInstall("Docker.DockerDesktop", "--no-upgrade"),
         wingetInstall(`${devAfterDocker} Microsoft.Sysinternals.Autologon`),
         wingetInstall("Google.Chrome", "--no-upgrade"),
-        wingetInstall(`BluePointLilac.ContextMenuManager sordum.EasyContextMenu
-          w4po.ExplorerTabUtility AdrienAllard.FileConverter`),
+        wingetInstall("sordum.EasyContextMenu w4po.ExplorerTabUtility AdrienAllard.FileConverter"),
         wingetInstall("Mozilla.Firefox", "--no-upgrade"),
         wingetInstall(
           profile === "personal"
@@ -559,6 +603,7 @@ test.each(["work", "personal"] as const)(
         elevationCheck,
         ...wingetCommands,
         refreshPath,
+        ...psmuxInstall,
         piInstall,
         piPrefixQuery,
         piBuild,
@@ -569,6 +614,14 @@ test.each(["work", "personal"] as const)(
         markdownTableInstall,
         trafilaturaInstall,
         uvUpdateShell,
+        githubInstaller({
+          repo: "BluePointLilac/ContextMenuManager",
+          asset: String.raw`^ContextMenuManager\.NET\.4\.0\.exe$`,
+          to: "~/.local/bin/ContextMenuManager.NET.4.0.exe",
+          alias: "~/.local/bin/ContextMenuManager.exe",
+        }),
+        githubInstaller({ repo: "CatBraaain/runx", asset: String.raw`^runx\.exe$` }),
+        githubInstaller({ repo: "CatBraaain/wintasks", asset: String.raw`^wintasks\.exe$` }),
         githubInstaller({
           repo: "AutoHotkey/AutoHotkey",
           tag: "v1.1.37.02",

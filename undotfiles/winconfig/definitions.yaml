@@ -951,11 +951,12 @@ Definitions:
               "$env:USERPROFILE\.local\cli"
           )
           $oldPaths = [Environment]::GetEnvironmentVariable("Path", "User").Split(';')
-          $newPaths = $oldPaths + $additionalPaths | Select-Object -Unique
+          $newPaths = @("$env:USERPROFILE\.local\bin") + $oldPaths + $additionalPaths | Select-Object -Unique
           $additionalPaths | ? { $oldPaths -notcontains $_ } | % { }
           [Environment]::SetEnvironmentVariable("Path", ($newPaths -join ';'), "User")
         revert: |-
           $additionalPaths = @(
+              "$env:USERPROFILE\.local\bin"
               "C:\Program Files\Git\bin"
               "$env:USERPROFILE\.cargo\bin"
               "$env:USERPROFILE\.agents\cli"

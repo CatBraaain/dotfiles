@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, win32 } from "node:path";
 import { parseGitHubPackage } from "./github-release-installer.ts";
 import { markingPath, readInstallProfile, type InstallProfile } from "./marking.ts";
 import { PI_LAUNCHER_NAME, PI_PACKAGE } from "./windows-pi.ts";
@@ -65,6 +65,7 @@ export async function installWindows(
   readConfig = () => Bun.file(configPath).text(),
 ): Promise<void> {
   const entries = parseInstallEntries(await readConfig(), profile);
+  if (process.env.Path !== undefined) process.env.Path = withoutUserBin(process.env.Path);
   if (!isElevated()) await selfElevate();
   installWingetPackages(entries.filter((entry) => entry.key === "winget"));
   refreshProcessPath();
@@ -94,6 +95,7 @@ export async function installWindows(
 
 function selfElevate(): Promise<never> {
   const proc = Bun.spawn(["gsudo", "-d", process.execPath, import.meta.path], {
+    env: process.env,
     stdio: ["inherit", "inherit", "inherit"],
   });
   return proc.exited.then((code) => process.exit(code ?? 1));
@@ -338,7 +340,22 @@ function refreshProcessPath(): void {
   const script =
     "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')";
   const combined = output(["powershell", "-NoProfile", "-Command", script]);
-  if (combined) process.env.Path = combined;
+  if (combined) process.env.Path = withoutUserBin(combined);
+}
+
+function withoutUserBin(path: string): string {
+  const userBin = normalizePathEntry(win32.join(homedir(), ".local", "bin"));
+  return path
+    .split(";")
+    .filter((entry) => normalizePathEntry(entry) !== userBin)
+    .join(";");
+}
+
+function normalizePathEntry(entry: string): string {
+  return win32
+    .normalize(entry.trim().replace(/^"(.*)"$/, "$1"))
+    .replace(/\\+$/, "")
+    .toLowerCase();
 }
 
 async function installTrafilatura(): Promise<void> {
@@ -445,7 +462,7 @@ function ensureCamoufoxVersionFile(browserDir: string): void {
 }
 
 async function installOpenSerp(): Promise<void> {
-  if (Bun.which("openserp")) return;
+  if (Bun.which("openserp", { PATH: process.env.Path ?? "" })) return;
   const releaseArch = process.arch === "x64" ? "amd64" : process.arch;
   const directory = await mkdtemp(join(tmpdir(), "bootstrap-openserp-"));
   const archive = join(directory, "openserp.tgz");
@@ -570,6 +587,7 @@ function linkWingetPackageExes(): void {
 function isElevated(): boolean {
   // `gsudo status IsElevated` exits with 0 when elevated, 1 otherwise.
   const status = Bun.spawnSync(["gsudo", "status", "IsElevated"], {
+    env: process.env,
     stdout: "ignore",
     stderr: "ignore",
   });
@@ -591,7 +609,12 @@ function runAllowingFailure(command: readonly string[]): void {
 }
 
 function runInheritingIO(command: readonly string[], options?: CommandOptions): number | null {
-  return Bun.spawnSync([...command], { ...options, stdout: "inherit", stderr: "inherit" }).exitCode;
+  return Bun.spawnSync([...command], {
+    ...options,
+    env: options?.env ?? process.env,
+    stdout: "inherit",
+    stderr: "inherit",
+  }).exitCode;
 }
 
 function localAppData(): string {
@@ -601,7 +624,12 @@ function localAppData(): string {
 }
 
 function output(command: readonly string[], options?: CommandOptions): string {
-  const result = Bun.spawnSync([...command], { ...options, stdout: "pipe", stderr: "pipe" });
+  const result = Bun.spawnSync([...command], {
+    ...options,
+    env: options?.env ?? process.env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   if (result.exitCode !== 0) throw new Error(result.stderr.toString().trim() || command.join(" "));
   return result.stdout.toString().trim();
 }
