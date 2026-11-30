@@ -56,8 +56,113 @@ function runUsageThroughMockExec(pi: Pick<ExtensionAPI, "exec">, signal?: AbortS
   return runUsage(pi, signal, { platform: "win32" });
 }
 
-describe("Windows Pi invocation", () => {
+describe("Pi invocation", () => {
+  const nodeInstallations = [
+    [
+      "win32",
+      "C:\\Program Files\\nodejs\\node.exe",
+      "D:\\npm prefix\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js",
+    ],
+    ["linux", "/usr/bin/node", "/usr/local/lib/node_modules/pi/dist/cli.js"],
+    ["darwin", "/opt/homebrew/bin/node", "/opt/homebrew/lib/node_modules/pi/dist/cli.js"],
+  ] as const;
+
+  for (const [platform, node, cli] of nodeInstallations) {
+    it(`starts the same Node and CLI as the parent on ${platform} without searching PATH`, () => {
+      const args = ["two words", 'a"b', "", "C:\\path with space\\"];
+      const checked: string[] = [];
+      const invocation = getPiInvocation(
+        args,
+        { platform, execPath: node, argv: [node, cli, "--parent-only"], env: {} },
+        (candidate) => {
+          checked.push(candidate);
+          return candidate === cli;
+        },
+      );
+
+      assert.deepEqual(invocation, { command: node, args: [cli, ...args] });
+      assert.deepEqual(checked, [cli]);
+    });
+  }
+
+  it("reuses an existing script outside Node on non-Windows platforms", () => {
+    const bun = "/usr/bin/bun";
+    const cli = fileURLToPath(import.meta.url);
+    const invocation = getPiInvocation(["--version"], {
+      platform: "linux",
+      execPath: bun,
+      argv: [bun, cli],
+      env: {},
+    });
+    assert.deepEqual(invocation, { command: bun, args: [cli, "--version"] });
+  });
+
+  it("runs the standalone executable instead of its Bun virtual script", () => {
+    const executable = "/usr/local/bin/pi";
+    const invocation = getPiInvocation(["--version"], {
+      platform: "linux",
+      execPath: executable,
+      argv: [executable, "/$bunfs/root/pi"],
+      env: {},
+    });
+    assert.deepEqual(invocation, { command: executable, args: ["--version"] });
+  });
+
+  it("uses pi on PATH when a non-Windows Node parent has no script", () => {
+    const invocation = getPiInvocation(["--version"], {
+      platform: "linux",
+      execPath: "/usr/bin/node",
+      argv: ["/usr/bin/node"],
+      env: {},
+    });
+    assert.deepEqual(invocation, { command: "pi", args: ["--version"] });
+  });
+
+  it("uses pi on PATH when a non-Windows Node script path cannot be resolved", () => {
+    const unreachableScript = join(fileURLToPath(import.meta.url), "cli.js");
+    const invocation = getPiInvocation(["--version"], {
+      platform: "linux",
+      execPath: "/usr/bin/node",
+      argv: ["/usr/bin/node", unreachableScript],
+      env: {},
+    });
+    assert.deepEqual(invocation, { command: "pi", args: ["--version"] });
+  });
+});
+
+describe("Windows Pi invocation fallback", () => {
   const runtime = { platform: "win32" as const, execPath: "C:\\parent\\pi.exe", argv: [] };
+
+  it("does not resolve a root-relative Node script against the child working directory", () => {
+    const node = "C:\\nodejs\\node.exe";
+    const cli = "\\relative\\cli.js";
+    const command = "C:\\bin\\pi.exe";
+    const checked: string[] = [];
+    const invocation = getPiInvocation(
+      [],
+      { ...runtime, execPath: node, argv: [node, cli], env: { PATH: "C:\\bin" } },
+      (candidate) => {
+        checked.push(candidate);
+        return true;
+      },
+    );
+
+    assert.deepEqual(invocation, { command, args: [] });
+    assert.deepEqual(checked, [command]);
+  });
+
+  it("uses pi.exe if the parent Node script is not a file", () => {
+    const node = "C:\\nodejs\\node.exe";
+    const cli = "C:\\npm\\cli.js";
+    const command = "C:\\bin\\pi.exe";
+    const invocation = getPiInvocation(
+      [],
+      { ...runtime, execPath: node, argv: [node, cli], env: { PATH: "C:\\bin" } },
+      (candidate) => candidate === command,
+    );
+
+    assert.deepEqual(invocation, { command, args: [] });
+  });
 
   it("starts the first pi.exe on absolute PATH directories, not the parent or working directory", () => {
     const command = "D:\\npm prefix\\pi.exe";

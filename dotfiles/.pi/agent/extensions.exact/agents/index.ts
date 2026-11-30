@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, isAbsolute, join, resolve, sep, win32 } from "node:path";
+import { isAbsolute, join, posix, resolve, sep, win32 } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
 import {
@@ -681,29 +681,39 @@ function getResultOutput(result: ChildRun): string {
   return getFinalOutput(result.messages) || "(no output)";
 }
 
+function isFullyQualifiedWindowsPath(path: string): boolean {
+  return win32.isAbsolute(path) && win32.parse(path).root.length > 1;
+}
+
 export function getPiInvocation(
   args: string[],
   runtime: Pick<NodeJS.Process, "argv" | "env" | "execPath" | "platform"> = process,
-  isFile = (candidate: string) => statSync(candidate, { throwIfNoEntry: false })?.isFile() ?? false,
+  canUsePath: (candidate: string) => boolean = runtime.platform === "win32"
+    ? (candidate) => statSync(candidate, { throwIfNoEntry: false })?.isFile() ?? false
+    : existsSync,
 ): { command: string; args: string[] } {
-  if (runtime.platform === "win32") {
+  const isWindows = runtime.platform === "win32";
+  const executableName = (isWindows ? win32 : posix).basename(runtime.execPath).toLowerCase();
+  const currentScript = runtime.argv[1];
+  if (currentScript && !currentScript.startsWith("/$bunfs/root/")) {
+    const canReuseScript =
+      !isWindows || (executableName === "node.exe" && isFullyQualifiedWindowsPath(currentScript));
+    if (canReuseScript && canUsePath(currentScript)) {
+      return { command: runtime.execPath, args: [currentScript, ...args] };
+    }
+  }
+
+  if (isWindows) {
     const path = runtime.env.PATH ?? runtime.env.Path ?? "";
     for (const entry of path.split(win32.delimiter)) {
       const directory = entry.replace(/^"(.*)"$/, "$1");
-      if (!win32.isAbsolute(directory) || win32.parse(directory).root.length === 1) continue;
+      if (!isFullyQualifiedWindowsPath(directory)) continue;
       const command = win32.join(directory, "pi.exe");
-      if (isFile(command)) return { command, args };
+      if (canUsePath(command)) return { command, args };
     }
     throw new Error("pi.exe not found on absolute Windows PATH directories");
   }
 
-  const currentScript = runtime.argv[1];
-  const isBunVirtualScript = currentScript?.startsWith("/$bunfs/root/");
-  if (currentScript && !isBunVirtualScript && existsSync(currentScript)) {
-    return { command: runtime.execPath, args: [currentScript, ...args] };
-  }
-
-  const executableName = basename(runtime.execPath).toLowerCase();
   if (!/^(node|bun)(\.exe)?$/.test(executableName)) return { command: runtime.execPath, args };
   return { command: "pi", args };
 }
