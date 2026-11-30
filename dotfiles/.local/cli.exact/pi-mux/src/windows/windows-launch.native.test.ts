@@ -114,6 +114,7 @@ test.skipIf(!tmux || !node)(
       PATH: `${root};${dirname(tmux)};${process.env.PATH}`,
       RECEIVED_PATH: received,
       PI_HARDWARE_CURSOR: "0",
+      TICKET_TEST_TMUX_SOCKET: socket,
     };
     for (const key of Object.keys(env)) {
       if (
@@ -183,8 +184,10 @@ test.skipIf(!tmux || !node)(
       const unavailable = await run([muxExe, "inspect", id]);
       assert.equal(unavailable.code, 1);
       assert.equal(unavailable.stdout, "");
-      const start = ["start", "--status", "locked", "--project", "empty"];
-      assert.equal((await run([ticketExe, "dispatch", ...start])).code, 1);
+      const start = ["start", "--status", "locked", "--include", "empty"];
+      const beforeRestore = await run([ticketExe, "dispatch", ...start]);
+      assert.equal(beforeRestore.code, 1, beforeRestore.stderr);
+      assert.match(beforeRestore.stderr, /not restored and running/);
       await mux("restore");
       const loadedConfig = await ok([
         tmux,
@@ -290,8 +293,8 @@ test.skipIf(!tmux || !node)(
       } finally {
         writeFileSync(ledger, recorded);
       }
-      assert.match(await ticket(...start), /dispatcher started/);
-      await ticket("stop", "--project", "empty");
+      assert.equal(await ticket(...start), "dispatcher started: ticket_dispatch_all");
+      assert.equal(await ticket("stop"), "dispatcher stopped: ticket_dispatch_all");
       const generation = async () =>
         json<{ generation: string }>(await mux("inspect", "--management", socket)).generation;
       const previous = await generation();
