@@ -1265,6 +1265,7 @@ describe("fixed conversation identity", () => {
       delete process.env.PI_TMUX_STARTUP_COMMAND;
       const registrations: string[] = [];
       extension({
+        events: createEventBus(),
         on(event: string) {
           registrations.push(event);
         },
