@@ -1689,11 +1689,11 @@ describe("diff display contract", () => {
     assert.equal(gitTrace, "");
     const heading = "Added: big.txt";
     const fence = "─".repeat(heading.length);
-    const shown = Array.from({ length: 99 }, (_, index) => `+line-${index + 1}`);
+    const shown = Array.from({ length: 49 }, (_, index) => `+line-${index + 1}`);
     assert.equal(
       stdout,
       `${fence}\n${heading}\n${fence}\n\n` +
-        `@@ -0,0 +1,200 @@\n${shown.join("\n")}\n… 101 more lines omitted\n`,
+        `@@ -0,0 +1,200 @@\n${shown.join("\n")}\n… 151 more lines omitted\n`,
     );
   });
 });

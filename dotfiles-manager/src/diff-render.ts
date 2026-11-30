@@ -386,7 +386,7 @@ function pairBody(oldContent: LeafContent | null, newContent: LeafContent | null
   return truncateBodyLines([...modeBody, ...textDiffLines(oldContent, newContent)]);
 }
 
-const MAX_BODY_LINES = 100;
+const MAX_BODY_LINES = 50;
 
 function truncateBodyLines(body: string[]): string[] {
   if (body.length <= MAX_BODY_LINES) return body;
