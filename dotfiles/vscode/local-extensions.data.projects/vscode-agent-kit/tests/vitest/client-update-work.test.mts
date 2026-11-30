@@ -252,14 +252,14 @@ describe("single-row display work", () => {
     await receive(initial);
 
     const timestamp = page.locator(".session-timestamp");
-    expect(await timestamp.textContent()).toBe("now");
+    expect(await timestamp.textContent()).toBe("0m");
     await page.clock.fastForward(30_000);
     session.updatedAtMs = nowMs + 30_000;
     expect(await receive(initial)).toEqual([session.sessionId]);
     await page.evaluate(() => Reflect.set(window, "__rowBuilds", []));
 
     await page.clock.fastForward(30_000);
-    expect(await timestamp.textContent()).toBe("now");
+    expect(await timestamp.textContent()).toBe("0m");
     await page.clock.fastForward(30_000);
     await expect.poll(() => timestamp.textContent()).toBe("1m");
     expect(await page.evaluate(() => Reflect.get(window, "__rowBuilds"))).toEqual([]);

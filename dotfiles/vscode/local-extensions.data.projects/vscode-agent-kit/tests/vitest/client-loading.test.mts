@@ -1656,7 +1656,7 @@ describe("session list loading in the mounted client", () => {
     const timestamp = page.locator(".session-timestamp");
     const minuteMs = 60_000;
     const hourMs = 60 * minuteMs;
-    await expect.poll(() => timestamp.textContent()).toBe("now");
+    await expect.poll(() => timestamp.textContent()).toBe("0m");
     await page.clock.fastForward(minuteMs);
     await expect.poll(() => timestamp.textContent()).toBe("1m");
     await page.clock.fastForward(hourMs - minuteMs);

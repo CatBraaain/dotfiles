@@ -414,7 +414,6 @@ function sessionTimestampDescriptor(
 export function formatSessionTimestamp(updatedAtMs: number | null, now = new Date()): string {
   if (updatedAtMs === null) return "";
   const ageMs = now.getTime() - updatedAtMs;
-  if (ageMs < MINUTE_MS) return "now";
   if (ageMs < MINUTE_DISPLAY_LIMIT_MS) return `${Math.floor(ageMs / MINUTE_MS)}m`;
   if (ageMs < DAY_MS) return `${Math.floor(ageMs / HOUR_MS)}h`;
   const updatedAt = new Date(updatedAtMs);

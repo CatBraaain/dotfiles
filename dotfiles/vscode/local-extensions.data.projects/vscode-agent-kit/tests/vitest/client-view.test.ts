@@ -97,7 +97,7 @@ describe("formatSessionTimestamp", () => {
   const hourMs = 60 * minuteMs;
 
   it.each([
-    [minuteMs - 1, "now"],
+    [minuteMs - 1, "0m"],
     [minuteMs, "1m"],
     [hourMs - 1, "59m"],
     [hourMs, "60m"],
