@@ -230,7 +230,12 @@ buildデータのマシン固有マージの後、`external.data.yaml` をルー
 
 mirror がなければ shallow cloneし、存在するときは前回の取得から `ttlHours`（既定6時間）が経過すると `git pull --ff-only` で更新する。`BUILD_FORCE_PULL=1` は更新を強制する。Git pull が非0 を返したときは、mirror にアクセスできれば警告を表示して既存mirror を利用する。WSL/bridge の失敗は pull の警告として扱わず異常終了する。`entries` のファイルやフォルダを `destination` にコピーし、`run_after` が空でなく、clone または更新前後の HEAD に変更があった場合だけ、mirror cwd で `git clean -fdX` の後に `run_after` の argv配列を記載順に実行してからコピーする。WSL mirror を使うWindows ではこれらを同じWSL内で実行し、Windowsローカルmirror では Windows の mirror cwd で実行する。mirror の `.git/build-pull-time` に epochミリ秒を保存し、clone / 成功したpull（HEAD不変を含む）の後、`run_after` より前に更新する。TTL内の省略と失敗したpull では stamp を保持する。
 
-Linux と Windows の build では、Git の実行環境で `GIT_TRACE2_PERF` が未設定の場合、外部取得の `git pull` ごとに、その環境の一時フォルダへ Git Trace2 の性能ログを記録する。一時ファイルを用意できた場合は、リポジトリ名と保存先を stderr に表示する。Windows から WSL の Git を使う場合は、保存先を Windows から開ける UNC パスで表示する。UNC パスとして表示できない場合も一時ファイルへの記録は続け、保存先の代わりに警告を表示する。変数が設定済みの場合はその設定を使う。一時ファイルを用意できない場合も pull は続行する。
+Linux と Windows の build では、Git の実行環境で `GIT_TRACE2_PERF` が未設定の場合、外部取得の `git pull` ごとに、その環境の一時フォルダへ Git Trace2 の性能ログを記録する。変数が設定済みの場合はその設定を使う。一時ファイルを用意できない場合も pull は続行する。
+
+Git Trace2 の保存先と警告は、内部CLI の `apply`（`--dry-run` を含む）以外の build でのみ stderr に表示する。
+
+- 一時ファイルを用意できた場合は、リポジトリ名と保存先を表示する。Windows から WSL の Git を使う場合は、保存先を Windows から開ける UNC パスで表示する。UNC パスに変換できない場合は、保存先の代わりに警告を表示する。ログの記録は WSL 内で続ける。
+- 一時ファイルを用意できなかった場合は、警告を表示する。
 
 同じフォルダの `external.{platform}-data.yaml`（`linux`・`macos`・`windows` のいずれか）があれば、対応するOS の build でリポジトリ単位で共有設定を置き換える。他のOS の build では、このファイルは存在しないものとして扱う。
 

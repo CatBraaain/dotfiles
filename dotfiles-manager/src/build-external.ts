@@ -60,7 +60,12 @@ const defaultMirrorRoot = join(homedir(), "mirrors", "github.com");
 // Without core.longpaths, Git for Windows cannot delete paths over MAX_PATH (learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation)
 const longPathArgs = ["-c", "core.longpaths=true"];
 
-async function defaultContext(connection?: WslConnection): Promise<SyncContext> {
+export type GitTraceNoticeMode = "show" | "hide";
+
+async function defaultContext(
+  connection?: WslConnection,
+  gitTraceNotices: GitTraceNoticeMode = "show",
+): Promise<SyncContext> {
   const wsl = connection ?? (await resolveWsl(resolve(import.meta.dir, "../..")));
   if (wsl) {
     return {
@@ -78,7 +83,8 @@ async function defaultContext(connection?: WslConnection): Promise<SyncContext> 
           undefined,
           tracedRepo !== undefined,
         );
-        if (tracedRepo !== undefined) reportGitTrace(tracedRepo, result);
+        if (gitTraceNotices === "show" && tracedRepo !== undefined)
+          reportGitTrace(tracedRepo, result);
         return result;
       },
       runCommand: (args, cwd) => runWsl(wsl, args, guestMirrorPath(wsl, cwd)),
@@ -90,7 +96,8 @@ async function defaultContext(connection?: WslConnection): Promise<SyncContext> 
     repoUrl: (repo) => `https://github.com/${repo}.git`,
     runGit: async (args, tracedRepo) => {
       const trace = tracedRepo === undefined ? undefined : await prepareGitTrace();
-      if (trace && tracedRepo !== undefined) reportGitTrace(tracedRepo, trace);
+      if (gitTraceNotices === "show" && trace && tracedRepo !== undefined)
+        reportGitTrace(tracedRepo, trace);
       return runProcess(["git", ...longPathArgs, ...args], undefined, trace?.env);
     },
     runCommand: (args, cwd) => runProcess(args, cwd),
@@ -110,6 +117,7 @@ export async function applyExternals(
   distDir: string,
   connection: WslConnection | undefined,
   platform: string,
+  gitTraceNotices?: GitTraceNoticeMode,
 ): Promise<void> {
   const configPaths: string[] = [];
   async function collect(directory: string): Promise<void> {
@@ -126,7 +134,7 @@ export async function applyExternals(
     }
   }
   await collect(distDir);
-  const context = await defaultContext(connection);
+  const context = await defaultContext(connection, gitTraceNotices);
   const tracePulls =
     (platform === "linux" && process.platform === "linux") ||
     (platform === "windows" && process.platform === "win32");

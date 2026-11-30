@@ -8,7 +8,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 
 import type { ApplyHookLog } from "./apply-log.ts";
 import { applyPathMap, createCopyRouter, type CopyRouter } from "./build-path-map.ts";
 import { currentPlatform, mapSegment, type Platform } from "./path-mapping.ts";
-import { applyExternals } from "./build-external.ts";
+import { applyExternals, type GitTraceNoticeMode } from "./build-external.ts";
 import { composeMergeTargets, mergeMachineData } from "./build-merge.ts";
 import { applyReplaceSidecars } from "./build-replace.ts";
 import { collectHooks, runHooks, type HookEvent } from "./build-hooks.ts";
@@ -25,6 +25,7 @@ type BuildOptions = {
   hookLog?: ApplyHookLog;
   onPhase?: PhaseEvent;
   connection?: WslConnection;
+  gitTraceNotices?: GitTraceNoticeMode;
 };
 
 export async function main(
@@ -54,7 +55,7 @@ export async function main(
   const sidecarPlatform = platform === "darwin" ? "macos" : platform;
   await timed("externals", onPhase, async () => {
     await mergeMachineData(distDir);
-    await applyExternals(distDir, wsl, sidecarPlatform);
+    await applyExternals(distDir, wsl, sidecarPlatform, options.gitTraceNotices);
   });
   await timed("merge", onPhase, () => composeMergeTargets(distDir, homeRoot, sidecarPlatform));
   await timed("replace", onPhase, () => applyReplaceSidecars(distDir, homeRoot));

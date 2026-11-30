@@ -95,6 +95,7 @@ async function logBuild(
   try {
     const generatedLinks = await build(root, undefined, homeRoot, {
       hookLog,
+      gitTraceNotices: hookLog ? "hide" : "show",
       onHookEvent: hookLog
         ? undefined
         : (path, status, seconds) => {
