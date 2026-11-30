@@ -11,6 +11,7 @@ import {
   type WindowsClaimLock,
   type WindowsManagementBasis,
 } from "./windows-launch-rights";
+import { readWindowsPeerInstanceRow } from "./windows-lifecycle";
 import {
   inspectWindowsProcess,
   observeWindowsIdentity,
@@ -20,6 +21,7 @@ import {
   psmuxNamespace,
   readPsmuxObservation,
   readPsmuxPeers,
+  type PsmuxInstanceRowQuery,
   type PsmuxObservation,
   type PsmuxPeer,
   type PsmuxQuery,
@@ -96,14 +98,22 @@ function canonicalPath(path: string): string {
 export class WindowsManagement {
   readonly scope: WindowsManagementScope;
   private readonly inspectProcess: InspectWindowsProcess;
+  private readonly queryInstanceRow: PsmuxInstanceRowQuery;
   private readonly startupPath: string;
 
   constructor(
     private readonly config: WindowsManagementConfig,
-    dependencies: { scope?: WindowsManagementScope; inspectProcess?: InspectWindowsProcess } = {},
+    dependencies: {
+      scope?: WindowsManagementScope;
+      inspectProcess?: InspectWindowsProcess;
+      queryInstanceRow?: PsmuxInstanceRowQuery;
+    } = {},
   ) {
     this.scope = dependencies.scope ?? windowsManagementScope(config);
     this.inspectProcess = dependencies.inspectProcess ?? inspectWindowsProcess;
+    this.queryInstanceRow =
+      dependencies.queryInstanceRow ??
+      ((peer, format) => readWindowsPeerInstanceRow(this.scope, peer, format));
     this.startupPath = join(this.scope.storageDirectory, "startup.json");
   }
 
@@ -252,7 +262,7 @@ export class WindowsManagement {
       try {
         return await readPsmuxObservation(
           () => this.readPeers(),
-          this.config.query,
+          { queryInstanceRow: this.queryInstanceRow, queryPanes: this.config.query },
           (peer) => this.observePeerIdentity(peer),
           paneFormat,
         );

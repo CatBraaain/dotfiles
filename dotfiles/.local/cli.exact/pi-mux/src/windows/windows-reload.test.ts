@@ -212,12 +212,6 @@ function fixture() {
     const name = argv[3]?.replace(/^=/, "") ?? "";
     const peer = peers.get(name);
     if (!peer) return { stdout: "", stderr: "can't find session", exitCode: 1 };
-    if (argv[0] === "display-message")
-      return {
-        stdout: `${peer.pid}\t${instance}\t${name}\t${marker}\r\n`,
-        stderr: "",
-        exitCode: 0,
-      };
     const rows = peer.panes
       .map(
         (spec, index) =>
@@ -230,6 +224,11 @@ function fixture() {
     { socket, directory, env: {}, query },
     {
       scope,
+      queryInstanceRow: async ({ name }) => {
+        const peer = peers.get(name);
+        if (!peer) throw new Error("Cannot find session");
+        return `${peer.pid}\t${instance}\t${name}\t${marker}\r\n`;
+      },
       inspectProcess(pid) {
         const peer = [...peers.values()].find((candidate) => candidate.pid === pid);
         return peer

@@ -136,6 +136,22 @@ async function authenticate(scope: Scope, peer: PsmuxPeer, signal?: AbortSignal)
   }
 }
 
+export async function readWindowsPeerInstanceRow(
+  scope: Scope,
+  peer: PsmuxPeer,
+  format: string,
+): Promise<string> {
+  if (!NAMESPACE.test(scope.namespace)) throw new Error("Invalid psmux management namespace");
+  const socket = await authenticate(scope, peer);
+  try {
+    return await exchange(socket, `display-message -p ${wireArgument(format)}\n`, "instance-read");
+  } catch (error) {
+    throw new Error(`Cannot verify exact psmux peer ${peer.name}`, { cause: error });
+  } finally {
+    socket.destroy();
+  }
+}
+
 function peerGuard(peer: PsmuxPeer, pid: number, instance: string): string {
   const name = peer.held ? "" : peer.name;
   return `#{&&:#{==:#{pid},${pid}},#{&&:#{==:#{server_instance},${instance}},#{==:#{session_name},${name}}}}`;
@@ -445,7 +461,7 @@ async function shutdown({ socket, peer, identity }: BoundPeer, instance: string)
 function exchange(
   socket: Socket,
   request: string,
-  phase: "auth" | "bootstrap" | "shutdown" | "pane-read" | "pane-stop",
+  phase: "auth" | "bootstrap" | "shutdown" | "instance-read" | "pane-read" | "pane-stop",
   expected?: string,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -463,6 +479,7 @@ function exchange(
     const onEnd = () => {
       if (
         phase === "pane-read" ||
+        (phase === "instance-read" && response.endsWith("\n")) ||
         ((phase === "shutdown" || phase === "pane-stop") && !response) ||
         (phase === "pane-stop" && response === "OK\n") ||
         (phase === "bootstrap" && response === expected)

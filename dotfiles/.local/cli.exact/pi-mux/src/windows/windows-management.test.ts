@@ -2,7 +2,9 @@ import { afterEach, describe, it } from "bun:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
+import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { conversationLaunchKey } from "./windows-launch-rights";
 import {
@@ -15,7 +17,7 @@ import {
   observeWindowsIdentity,
   type WindowsProcessIdentity,
 } from "./windows-process";
-import type { PsmuxQuery } from "./windows-psmux";
+import type { PsmuxInstanceRowQuery, PsmuxQuery } from "./windows-psmux";
 
 const directories: string[] = [];
 const marker = "pi-mux-audit-end";
@@ -55,7 +57,7 @@ function fixture() {
     instance: firstInstance,
     failTarget: "",
     omitPane: "",
-    commands: [] as string[][],
+    instanceTargets: [] as string[],
     convertOnNextHeldQuery: false,
   };
   const peers = new Map<string, WindowsProcessIdentity>();
@@ -76,21 +78,22 @@ function fixture() {
     if (name === "__warm__")
       writeFileSync(join(registryDirectory, `mux__${name}.held`), String(identity.pid));
   };
-  const query: PsmuxQuery = async (argv) => {
-    current.commands.push(argv);
-    const name = argv[3]?.replace(/^=/, "") ?? "__warm__";
+  const queryInstanceRow: PsmuxInstanceRowQuery = async ({ name, held }) => {
+    current.instanceTargets.push(name);
     const peer = peers.get(name);
-    if (name === current.failTarget || !peer) return { stdout: "", stderr: "", exitCode: 0 };
-    if (argv[0] === "display-message") {
-      const stdout = `${peer.pid}\t${current.instance}\t${name === "__warm__" ? "" : name}\t${marker}\r\n`;
-      if (name === "__warm__" && current.convertOnNextHeldQuery) {
-        current.convertOnNextHeldQuery = false;
-        remove(name);
-        add("alpha", peer);
-      }
-      return { stdout, stderr: "", exitCode: 0 };
+    if (!peer || name === current.failTarget) return "";
+    if (held && current.convertOnNextHeldQuery) {
+      current.convertOnNextHeldQuery = false;
+      remove(name);
+      add("alpha", peer);
     }
+    return `${peer.pid}\t${current.instance}\t${held ? "" : name}\t${marker}\r\n`;
+  };
+  const query: PsmuxQuery = async (argv) => {
     assert.deepEqual(argv.slice(0, 3), ["list-panes", "-s", "-t"]);
+    const name = argv[3]?.replace(/^=/, "") ?? "";
+    const peer = peers.get(name);
+    if (!peer) return { stdout: "", stderr: "", exitCode: 1 };
     const response =
       current.omitPane === name
         ? ""
@@ -107,6 +110,7 @@ function fixture() {
       },
       {
         scope,
+        queryInstanceRow,
         inspectProcess(pid) {
           if (inaccessible.has(pid)) return { state: "unknown" };
           const identity =
@@ -126,6 +130,67 @@ function fixture() {
     retireProcess: (name: string) => peers.delete(name),
   };
 }
+
+async function loopbackPeer(name: string, reply: string, { rejectAuth = false } = {}) {
+  const { scope } = fixture();
+  mkdirSync(scope.registryDirectory);
+  const base = join(scope.registryDirectory, `mux__${name}`);
+  const witness = `${firstPeer.pid}:${firstPeer.creationTime}`;
+  const key = "abcdef0123456789";
+  const commands: string[][] = [];
+  const requests: string[] = [];
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    createInterface({ input: socket }).on("line", (line) => {
+      requests.push(line);
+      if (line === `AUTH ${key}`) {
+        if (rejectAuth) socket.end("ERROR: Invalid session key\n");
+        else socket.write("OK\n");
+      } else {
+        socket.end(reply);
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const endpoint = server.address();
+  assert.ok(endpoint && typeof endpoint !== "string");
+  writeFileSync(`${base}.pid`, witness);
+  writeFileSync(`${base}.port`, String(endpoint.port));
+  writeFileSync(`${base}.key`, key);
+  if (name === "__warm__") writeFileSync(`${base}.held`, String(firstPeer.pid));
+  const management = new WindowsManagement(
+    {
+      socket: "C:/runtime/server.sock",
+      directory: scope.registryDirectory,
+      env: {},
+      query: async (args) => {
+        commands.push(args);
+        assert.deepEqual(args.slice(0, 5), ["list-panes", "-s", "-t", `=${name}`, "-F"]);
+        const stdout = `${firstInstance}\t${firstPeer.pid}\t${name}\t$1\t1\t@0\t1\t%0\t57\t\t${marker}\n`;
+        return { stdout, stderr: "", exitCode: 0 };
+      },
+    },
+    { scope, inspectProcess: () => ({ state: "live", identity: firstPeer }) },
+  );
+  return {
+    management,
+    key,
+    witness,
+    commands,
+    requests,
+    close() {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+    },
+  };
+}
+
+const instanceCommand = `display-message -p "#{pid}\t#{server_instance}\t#{session_name}\t${marker}"`;
 
 let claimTail = Promise.resolve();
 
@@ -179,7 +244,7 @@ describe("Windows psmux management", () => {
     add("alpha", firstPeer);
     retireProcess("alpha");
     assert.equal(await create().currentBasis(), undefined);
-    assert.deepEqual(current.commands, []);
+    assert.deepEqual(current.instanceTargets, []);
   });
 
   it("does not treat an inaccessible registered process as ended", async () => {
@@ -188,6 +253,89 @@ describe("Windows psmux management", () => {
     add("alpha", firstPeer);
     inaccessible.add(firstPeer.pid);
     await assert.rejects(create().currentBasis(), /Cannot confirm.*inventory/);
+  });
+
+  it("authenticates each held generation query without invoking the psmux CLI", async () => {
+    const peer = await loopbackPeer(
+      "__warm__",
+      `${firstPeer.pid}\t${firstInstance}\t\t${marker}\n`,
+    );
+    try {
+      const expected = { instance: firstInstance, witnesses: [peer.witness] };
+      assert.deepEqual(await peer.management.currentBasis(), expected);
+      assert.deepEqual(await peer.management.currentBasis(), expected);
+      assert.deepEqual(peer.requests, [
+        `AUTH ${peer.key}`,
+        instanceCommand,
+        `AUTH ${peer.key}`,
+        instanceCommand,
+      ]);
+      assert.deepEqual(peer.commands, []);
+    } finally {
+      peer.close();
+    }
+  });
+
+  it("uses the psmux CLI only for pane inventory when an active peer is audited", async () => {
+    const peer = await loopbackPeer(
+      "alpha",
+      `${firstPeer.pid}\t${firstInstance}\talpha\t${marker}\n`,
+    );
+    try {
+      const audit = await peer.management.audit(paneFormat, { requireRestored: false });
+      assert.deepEqual(audit.basis, { instance: firstInstance, witnesses: [peer.witness] });
+      assert.deepEqual(
+        audit.panes.map(({ rows }) => rows),
+        [["57\t"]],
+      );
+      assert.deepEqual(peer.requests, [`AUTH ${peer.key}`, instanceCommand]);
+      assert.equal(peer.commands.length, 1);
+    } finally {
+      peer.close();
+    }
+  });
+
+  it.each([
+    ["a different PID", `12\t${firstInstance}\t\t${marker}\n`, false],
+    ["a different session name", `${firstPeer.pid}\t${firstInstance}\talpha\t${marker}\n`, false],
+    ["an invalid instance", `${firstPeer.pid}\tinvalid\t\t${marker}\n`, false],
+    ["a missing end marker", `${firstPeer.pid}\t${firstInstance}\t\t\n`, false],
+    ["a missing line ending", `${firstPeer.pid}\t${firstInstance}\t\t${marker}`, true],
+    ["an empty response", "", true],
+  ])(
+    "rejects %s from an authenticated peer rather than reporting it absent",
+    async (_, reply, exchangeFailed) => {
+      const peer = await loopbackPeer("__warm__", reply);
+      try {
+        await assert.rejects(peer.management.currentBasis(), (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.match(error.message, /Cannot confirm.*inventory/);
+          assert.ok(error.cause instanceof Error);
+          assert.equal(error.cause.message, "Cannot verify exact psmux peer __warm__");
+          if (exchangeFailed) {
+            assert.ok(error.cause.cause instanceof Error);
+            assert.equal(error.cause.cause.message, "Unexpected psmux instance-read response");
+          }
+          return true;
+        });
+        assert.ok(peer.requests.includes(instanceCommand));
+        assert.deepEqual(peer.commands, []);
+      } finally {
+        peer.close();
+      }
+    },
+  );
+
+  it("does not query the instance or fall back to the CLI after authentication is rejected", async () => {
+    const peer = await loopbackPeer("__warm__", "", { rejectAuth: true });
+    try {
+      await assert.rejects(peer.management.currentBasis(), /Cannot confirm.*inventory/);
+      assert.ok(peer.requests.length > 0);
+      assert.ok(peer.requests.every((request) => request === `AUTH ${peer.key}`));
+      assert.deepEqual(peer.commands, []);
+    } finally {
+      peer.close();
+    }
   });
 
   it("does not change restored state while a claim operation owns the shared lock", async () => {
@@ -239,11 +387,7 @@ describe("Windows psmux management", () => {
         rows: [],
       },
     ]);
-    assert.ok(
-      current.commands.every(
-        (args) => args[0] === "display-message" && args[2] === "-t" && args[3] === "=__warm__",
-      ),
-    );
+    assert.deepEqual([...new Set(current.instanceTargets)], ["__warm__"]);
   });
 
   it("retries held-to-session conversion and accepts the same authenticated witness by its new exact name", async () => {
@@ -260,9 +404,7 @@ describe("Windows psmux management", () => {
     assert.deepEqual(observed.basis, basis);
     assert.equal(observed.panes[0]?.peer.name, "alpha");
     assert.deepEqual(observed.panes[0]?.rows, ["57\t"]);
-    assert.ok(
-      current.commands.some((args) => args[0] === "display-message" && args.includes("=alpha")),
-    );
+    assert.ok(current.instanceTargets.includes("alpha"));
   });
 
   it("cannot use an old restored record after authenticating a replacement generation", async () => {

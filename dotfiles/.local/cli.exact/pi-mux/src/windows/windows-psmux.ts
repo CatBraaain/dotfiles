@@ -9,6 +9,7 @@ const IDENTITY = /^([1-9]\d*):([1-9]\d*)$/;
 const POSITIVE_INTEGER = /^[1-9]\d*$/;
 const INSTANCE = /^[0-9a-f]{16}$/;
 const END_OF_ROW = "pi-mux-audit-end";
+const INSTANCE_FORMAT = `#{pid}\t#{server_instance}\t#{session_name}\t${END_OF_ROW}`;
 
 export function psmuxNamespace(socketPath: string, registryPath: string): string {
   const socket = normalizedAbsolutePath(socketPath);
@@ -112,10 +113,14 @@ export async function readPsmuxPaneInventory(
 }
 
 export type PsmuxObservation = { basis: WindowsManagementBasis; panes: PsmuxPeerPanes[] };
+export type PsmuxInstanceRowQuery = (peer: PsmuxPeer, format: string) => Promise<string>;
 
 export async function readPsmuxObservation(
   readPeers: () => Promise<PsmuxPeer[]>,
-  query: PsmuxQuery,
+  {
+    queryInstanceRow,
+    queryPanes,
+  }: { queryInstanceRow: PsmuxInstanceRowQuery; queryPanes: PsmuxQuery },
   observeIdentity: (peer: PsmuxPeer) => "present" | "ended" | "unknown",
   paneFormat?: string,
 ): Promise<PsmuxObservation | undefined> {
@@ -124,7 +129,9 @@ export async function readPsmuxObservation(
   if (identities.includes("unknown"))
     throw new Error("Cannot identify every registered psmux process");
   const peers = registry.filter((_, index) => identities[index] === "present");
-  const instances = await Promise.all(peers.map((peer) => readPsmuxInstance(peer, query)));
+  const instances = await Promise.all(
+    peers.map((peer) => readPsmuxInstance(peer, queryInstanceRow)),
+  );
   const instance = instances[0];
   if (instances.some((observed) => observed !== instance))
     throw new Error("psmux peers disagree on the management generation");
@@ -134,7 +141,7 @@ export async function readPsmuxObservation(
       : await Promise.all(
           peers.map(async (peer) => ({
             peer,
-            rows: peer.held ? [] : await readPsmuxPeerPanes(peer, query, instance, paneFormat),
+            rows: peer.held ? [] : await readPsmuxPeerPanes(peer, queryPanes, instance, paneFormat),
           })),
         );
   if (
@@ -151,19 +158,22 @@ async function readHeldPanes(
   query: PsmuxQuery,
   instance: string,
 ): Promise<string[]> {
-  if ((await readPsmuxInstance(peer, query)) !== instance)
+  const result = await query(["display-message", "-p", "-t", `=${peer.name}`, INSTANCE_FORMAT]);
+  if (result.exitCode !== 0 || result.stderr)
+    throw new Error(`Cannot verify exact psmux peer ${peer.name}`);
+  if (parsePsmuxInstanceRow(peer, result.stdout) !== instance)
     throw new Error("psmux held peer changed during pane inventory");
   return [];
 }
 
-async function readPsmuxInstance(peer: PsmuxPeer, query: PsmuxQuery): Promise<string> {
-  const format = `#{pid}\t#{server_instance}\t#{session_name}\t${END_OF_ROW}`;
-  const result = await query(["display-message", "-p", "-t", `=${peer.name}`, format]);
-  const fields = result.stdout.replace(/\r?\n$/, "").split("\t");
+async function readPsmuxInstance(peer: PsmuxPeer, query: PsmuxInstanceRowQuery): Promise<string> {
+  return parsePsmuxInstanceRow(peer, await query(peer, INSTANCE_FORMAT));
+}
+
+function parsePsmuxInstanceRow(peer: PsmuxPeer, row: string): string {
+  const fields = row.replace(/\r?\n$/, "").split("\t");
   const [pid, instance, name, end] = fields;
   if (
-    result.exitCode !== 0 ||
-    result.stderr ||
     fields.length !== 4 ||
     pid !== peer.identity.split(":")[0] ||
     !instance ||
