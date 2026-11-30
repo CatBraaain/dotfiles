@@ -415,7 +415,7 @@ export function TicketDispatchControl({
   }
 
   return (
-    <div className="ticket-dispatch-control">
+    <>
       <button
         ref={anchorRef}
         className="ticket-dispatch-trigger"
@@ -430,6 +430,7 @@ export function TicketDispatchControl({
         aria-disabled={canToggle ? undefined : true}
         aria-busy={isBusy || undefined}
         data-unknown={state.state === "unknown" || undefined}
+        data-running={isRunning || undefined}
         onClick={() => {
           if (!canToggle) return;
           closeSettings();
@@ -487,6 +488,6 @@ export function TicketDispatchControl({
           onRequest={onRequest}
         />
       )}
-    </div>
+    </>
   );
 }

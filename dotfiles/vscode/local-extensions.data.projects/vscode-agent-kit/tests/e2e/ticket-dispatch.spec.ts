@@ -54,6 +54,10 @@ test(
     const concurrent = settings
       .getByRole("slider", { name: "Concurrent tickets" })
       .describe("Concurrent tickets slider");
+    const reload = frame
+      .getByRole("button", { name: "Reload All Pi Sessions", exact: true })
+      .describe("Reload all sessions");
+    const color = (element: Element) => getComputedStyle(element).color;
 
     async function capture(name: string, filename: string): Promise<void> {
       const path = testInfo.outputPath(filename);
@@ -61,19 +65,28 @@ test(
       await testInfo.attach(name, { path, contentType: "image/png" });
     }
 
-    await test.step("Keep reload in the title and move dispatch into the Webview", async () => {
+    await test.step("Keep the view title free of actions and place reload right of dispatch", async () => {
       const title = host.page.locator(".part.sidebar .composite.title");
       await expect(
         title.getByRole("button", { name: "Reload All Pi Sessions", exact: true }),
-      ).toBeVisible();
+      ).toHaveCount(0);
       await expect(title.getByRole("button", { name: /Ticket Dispatch/ })).toHaveCount(0);
+      await expect(reload).toBeEnabled();
       await expect(start).toBeEnabled();
+      const startBox = await start.boundingBox();
+      const reloadBox = await reload.boundingBox();
+      expect(startBox).not.toBeNull();
+      expect(reloadBox).not.toBeNull();
+      expect(reloadBox!.x).toBeGreaterThanOrEqual(startBox!.x + startBox!.width);
+      expect(Math.abs(reloadBox!.y - startBox!.y)).toBeLessThan(2);
+      expect(await start.evaluate(color)).not.toBe(await reload.evaluate(color));
       await capture("Dispatch stopped", "dispatch-stopped.png");
     });
 
     await test.step("Start and stop with the keyboard without stopping an active ticket", async () => {
       await start.press("Enter");
       await expect(stop).toBeEnabled();
+      expect(await stop.evaluate(color)).toBe(await reload.evaluate(color));
       await expect.poll(listTmuxSessions).toContain("ticket_dispatch_all");
       await capture("Dispatch running", "dispatch-running.png");
       await stop.press("Enter");

@@ -472,23 +472,13 @@ describe("extension commands", () => {
     for (const subscription of context.subscriptions) subscription.dispose();
   });
 
-  it("shows reload in the Sessions toolbar without a refresh action", () => {
+  it("keeps the Sessions view title free of actions and hides the reload command from the palette", () => {
     expect(manifest.contributes.commands).toContainEqual({
       command: "agentKit.reloadAllPiSessions",
       category: "Agent Kit",
       title: "Reload All Pi Sessions",
-      icon: "$(debug-restart)",
     });
-    expect(manifest.contributes.menus["view/title"]).toContainEqual({
-      command: "agentKit.reloadAllPiSessions",
-      when: "view == agentKit.sessions",
-      group: "navigation@2",
-    });
-    expect(
-      manifest.contributes.menus["view/title"].every(({ group }) =>
-        group.startsWith("navigation@"),
-      ),
-    ).toBe(true);
+    expect(manifest.contributes.menus).not.toHaveProperty("view/title");
     expect(manifest.contributes.menus.commandPalette).toContainEqual({
       command: "agentKit.reloadAllPiSessions",
       when: "false",

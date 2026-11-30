@@ -372,6 +372,7 @@ const RELOAD_HINTS = {
   reloading: "Reloading",
   completed: "Reloaded",
 } as const;
+const RELOAD_ARC_PATHS = ["M20 10a8 8 0 1 0-1.5 7", "M20 4v6h-6"];
 
 /** Warning dot in the status slot marking a session whose state publication is incomplete. */
 function publishDelayDot(): ElementDescriptor {
@@ -379,8 +380,7 @@ function publishDelayDot(): ElementDescriptor {
 }
 
 function reloadMark(kind: keyof typeof RELOAD_HINTS): ElementDescriptor {
-  const paths =
-    kind === "completed" ? ["m5 12 4 4L19 6"] : ["M20 10a8 8 0 1 0-1.5 7", "M20 4v6h-6"];
+  const paths = kind === "completed" ? ["m5 12 4 4L19 6"] : RELOAD_ARC_PATHS;
   return {
     tag: "span",
     attrs: { class: "session-reload-mark" },
@@ -1356,18 +1356,44 @@ function SessionsApp({
       visibleGroups={visibleGroups}
       animateSessionTransition={snapshot.animated}
     >
-      {snapshot.ticketDispatch && (
-        <TicketDispatchControl
-          state={snapshot.ticketDispatch}
-          onRequest={(request) => {
-            bridge.postMessage(
-              request.type === "refreshTicketDispatch"
-                ? { ...request, requestId: store.beginTicketDispatchRefresh() }
-                : request,
-            );
-          }}
-        />
-      )}
+      <div className="list-actions">
+        {snapshot.ticketDispatch && (
+          <TicketDispatchControl
+            state={snapshot.ticketDispatch}
+            onRequest={(request) => {
+              bridge.postMessage(
+                request.type === "refreshTicketDispatch"
+                  ? { ...request, requestId: store.beginTicketDispatchRefresh() }
+                  : request,
+              );
+            }}
+          />
+        )}
+        <button
+          className="reload-all"
+          type="button"
+          title="Reload All Pi Sessions"
+          aria-label="Reload All Pi Sessions"
+          onClick={() => bridge.postMessage({ type: "reloadAllSessions" })}
+        >
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            focusable="false"
+          >
+            {RELOAD_ARC_PATHS.map((d) => (
+              <path key={d} d={d} />
+            ))}
+          </svg>
+        </button>
+      </div>
       {visibleGroups.length === 0 && (
         <p className="empty">{EMPTY_LIST_MESSAGES[snapshot.loadStatus]}</p>
       )}

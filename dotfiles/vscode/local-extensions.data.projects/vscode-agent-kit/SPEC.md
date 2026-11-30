@@ -172,7 +172,7 @@ Activity Bar に view container `Agent Kit` を追加し、その中に拡張機
 
 サイドバーは次の順で表示する。
 
-1. VS Code 標準のビュータイトルに `Sessions` と「Reload All Pi Sessions アクション」のボタンを表示する。Webview 本体の一覧より前に「Ticket Dispatch アクション」のボタンを表示する
+1. VS Code 標準のビュータイトルに `Sessions` を表示する。Webview 本体の一覧より前に「Ticket Dispatch アクション」と「Reload All Pi Sessions アクション」のボタンをこの順に表示する
 2. Webview 内に cwd ごとのグループを、枠線を持たない余白で区切ったセクションで表示する。一覧に現れるグループは追加済みワークスペースだけである。セッション行は「データソース」に従う。グループ見出しに chevron と basename をまとめた開閉ボタン、「表示モード」に従うモード切替、そのワークスペースで空会話を開く `New session` 操作を表示する。右クリックの操作は「グループ見出しのメニュー」に従う。見出しのホバーのヒントに cwd のフルパスを表示し、同じ basename のプロジェクトや worktree を区別する。開閉ボタンは1つのフォーカス先とし、クリック、`Enter`、`Space` でそのグループの行の表示を開閉する。開閉状態の既定は開いた状態で、VS Code 再起動後も維持しない
 3. グループ内にセッションを行として表示する。行は表示名とセッションの状態（選択・Active / Inactive・実行フェーズ）を示す。左端の状態アイコンと行ホバーのヒントは「実行フェーズの表示」の対応表に従う
 4. 各行の右端には、更新日時（等幅の数字で表示する）と、`Deactivate` または `Activate` 操作をこの順で表示する。`Deactivate` は箱、`Activate` は上向き矢印付きの箱のアイコンで示す。ホバーのヒントとアクセシブル名は `Deactivate` または `Activate` とする
@@ -485,7 +485,7 @@ Storybook のカタログで、VS Code API と実セッションファイルを�
 
 ### Reload All Pi Sessions アクション
 
-`Reload All Pi Sessions` は Sessions のビュータイトルからのみ選べる。選ぶと確認を挟まずに引数なしの `pi-mux reload` を開始する。選択直後に、対象の Pi は入力待ちになったものから順次リロードする旨を通知する。待機中も一覧の自動更新と操作を続けられる。失敗した場合は理由を通知する。
+`Reload All Pi Sessions` は Sessions 本体の「Ticket Dispatch アクション」のボタンの右隣からのみ選べる。選ぶと確認を挟まずに引数なしの `pi-mux reload` を開始する。選択直後に、対象の Pi は入力待ちになったものから順次リロードする旨を通知する。待機中も一覧の自動更新と操作を続けられる。失敗した場合は理由を通知する。
 
 ### Ticket Dispatch アクション
 

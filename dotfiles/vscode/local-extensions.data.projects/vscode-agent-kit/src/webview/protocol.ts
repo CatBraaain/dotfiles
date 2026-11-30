@@ -28,6 +28,7 @@ export type WebviewRequest =
   | TicketDispatchRequest
   | { type: "ready"; requestId?: string }
   | { type: "refresh" }
+  | { type: "reloadAllSessions" }
   | { type: "newSession"; cwd: string; requestId?: string }
   | { type: "addWorkspace"; path: string }
   | { type: "openWorkspaceTerminal" | "unregisterWorkspace"; cwd: string }
@@ -87,6 +88,8 @@ export function parseWebviewRequest(value: unknown): WebviewRequest | undefined 
   if (!isRecord(value) || typeof value.type !== "string") return undefined;
   switch (value.type) {
     case "refresh":
+      return { type: value.type };
+    case "reloadAllSessions":
       return { type: value.type };
     case "refreshTicketDispatch":
       if (value.requestId !== undefined && !isSessionId(value.requestId)) return undefined;

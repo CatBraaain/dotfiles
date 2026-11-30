@@ -68,17 +68,16 @@ test(
     }
 
     await test.step("Hold the first response and show loading without an empty message", async () => {
-      const reload = host.page
+      const reload = content
         .getByRole("button", { name: "Reload All Pi Sessions", exact: true })
-        .describe("Native all-session reload action");
+        .describe("Webview all-session reload action");
       await expect(reload).toHaveCount(1);
       await expect(reload).toBeVisible();
-      await expect(reload).toHaveClass(/codicon-debug-restart/);
+      const title = host.page.locator(".part.sidebar .composite.title");
       await expect(
-        host.page
-          .locator(".part.sidebar .composite.title")
-          .getByRole("button", { name: /More Actions/ }),
+        title.getByRole("button", { name: "Reload All Pi Sessions", exact: true }),
       ).toHaveCount(0);
+      await expect(title.getByRole("button", { name: /More Actions/ })).toHaveCount(0);
       await expect(content.locator("header, h1, [data-action=refresh]")).toHaveCount(0);
       await expect(sessions).toHaveText("Loading sessions…");
       await expect(sessions).not.toContainText("No sessions yet");

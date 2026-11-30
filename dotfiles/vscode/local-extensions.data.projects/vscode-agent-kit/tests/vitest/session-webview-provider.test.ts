@@ -3122,6 +3122,14 @@ describe("SessionWebviewProvider", () => {
     );
   });
 
+  it("runs the Reload All Pi Sessions command from the Webview action", async () => {
+    const { webview } = await deactivateFixture();
+    await webview.receive({ type: "reloadAllSessions" });
+    expect(vscodeMocks.executeCommand).toHaveBeenCalledExactlyOnceWith(
+      "agentKit.reloadAllPiSessions",
+    );
+  });
+
   it("hides reload as soon as Deactivate stops the session, before the list refresh", async () => {
     const { webview, mocks } = await deactivateFixture();
     const held = deferred<PiMuxWorkspace[]>();

@@ -779,6 +779,10 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       await this.refreshManually();
       return;
     }
+    if (request.type === "reloadAllSessions") {
+      await vscode.commands.executeCommand("agentKit.reloadAllPiSessions");
+      return;
+    }
     if (request.type === "newSession") {
       let finished = false;
       const requestId = request.requestId;

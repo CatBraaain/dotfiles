@@ -44,18 +44,10 @@
       {
         "command": "agentKit.reloadAllPiSessions",
         "category": "Agent Kit",
-        "title": "Reload All Pi Sessions",
-        "icon": "$(debug-restart)"
+        "title": "Reload All Pi Sessions"
       }
     ],
     "menus": {
-      "view/title": [
-        {
-          "command": "agentKit.reloadAllPiSessions",
-          "when": "view == agentKit.sessions",
-          "group": "navigation@2"
-        }
-      ],
       "commandPalette": [
         {
           "command": "agentKit.reloadAllPiSessions",

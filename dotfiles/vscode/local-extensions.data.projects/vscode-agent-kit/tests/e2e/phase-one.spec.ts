@@ -110,7 +110,7 @@ test(
         0,
       );
       await expect(
-        host.page.getByRole("button", { name: "Reload All Pi Sessions", exact: true }),
+        frame.getByRole("button", { name: "Reload All Pi Sessions", exact: true }),
       ).toHaveCount(1);
       await expect(frame.locator(".session-scrollbar")).toHaveCSS("width", "12px");
       await testInfo.attach("Active（切替前）", {

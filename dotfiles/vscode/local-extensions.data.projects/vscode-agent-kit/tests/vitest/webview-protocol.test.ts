@@ -14,6 +14,7 @@ describe("parseWebviewRequest", () => {
       { type: "ready", requestId: "connection-1" },
     ],
     [{ type: "refresh" }, { type: "refresh" }],
+    [{ type: "reloadAllSessions" }, { type: "reloadAllSessions" }],
     [
       { type: "newSession", cwd: "/home/user/project" },
       { type: "newSession", cwd: "/home/user/project" },

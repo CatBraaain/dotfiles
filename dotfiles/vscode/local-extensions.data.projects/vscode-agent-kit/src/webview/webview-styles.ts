@@ -79,10 +79,12 @@ export const webviewStyles = `
     #connection-status { margin-bottom: 8px; }
     #status:empty, #connection-status:empty { display: none; }
     #status.error, #connection-status.error { color: var(--vscode-errorForeground); }
-.ticket-dispatch-control {
+.list-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 4px;
 }
+.reload-all,
 .ticket-dispatch-trigger {
   display: inline-flex;
   flex: none;
@@ -91,6 +93,13 @@ export const webviewStyles = `
   width: 24px;
   height: 24px;
   padding: 0;
+}
+.ticket-dispatch-trigger {
+  color: var(--vscode-debugIcon-startForeground, var(--vscode-descriptionForeground));
+}
+.ticket-dispatch-trigger[aria-busy="true"],
+.ticket-dispatch-trigger[data-running] {
+  color: var(--vscode-foreground);
 }
 .ticket-dispatch-trigger[data-unknown] {
   color: var(--vscode-descriptionForeground);
