@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import * as fsPromises from "node:fs/promises";
+import * as fs from "node:fs";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createServer } from "node:net";
@@ -368,6 +369,33 @@ describe("sessionStateExtension in child sessions", () => {
 });
 
 describe("sessionStateExtension in top-level sessions", () => {
+  it("does not append state probe logs from module load through shutdown by default", async () => {
+    const previousLogPath = process.env.PI_STATE_PROBE_LOG;
+    const appendFileSync = spyOn(fs, "appendFileSync").mockImplementation(() => {});
+    delete process.env.PI_STATE_PROBE_LOG;
+    try {
+      await import(new URL("./session-state.ts?fresh-load", import.meta.url).href);
+      const harness = await createExtensionHarness();
+      try {
+        await harness.emit("session_start");
+        await harness.emit("agent_start");
+        await harness.emit("ui_prompt_start");
+        await waitFor(
+          "waiting-approval",
+          () =>
+            harness.server.paneOptionOf("%0") ===
+            stateOptionValue(harness.sessionId, "waiting-approval"),
+        );
+      } finally {
+        await harness.close();
+      }
+      assert.equal(appendFileSync.mock.calls.length, 0);
+    } finally {
+      appendFileSync.mockRestore();
+      if (previousLogPath !== undefined) process.env.PI_STATE_PROBE_LOG = previousLogPath;
+    }
+  });
+
   it("waits for resources_discover before checking and publishing", async () => {
     const h = await createExtensionHarness({ deferDiscovery: true });
     try {

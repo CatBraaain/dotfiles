@@ -1,8 +1,5 @@
-import { createHash } from "node:crypto";
-import { appendFileSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
 import type { ExecResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { subagentSessionDir } from "../agents/session-path.ts";
 import {
@@ -36,46 +33,6 @@ const shared = globalThis as typeof globalThis & {
   [PUBLICATION_PROCESS_KEY]?: PublicationProcess;
 };
 const publicationProcess = (shared[PUBLICATION_PROCESS_KEY] ??= { queue: Promise.resolve() });
-
-const PROBE_TAG = "DEBUG-pistateprobe-20261115";
-
-function probe(kind: string, fields: Record<string, unknown> = {}): void {
-  const record = {
-    tag: PROBE_TAG,
-    ts: new Date().toISOString(),
-    pid: process.pid,
-    kind,
-    ...fields,
-  };
-  try {
-    appendFileSync(
-      process.env.PI_STATE_PROBE_LOG ?? "/tmp/work/dotfiles/state-probe/events.jsonl",
-      `${JSON.stringify(record)}\n`,
-    );
-  } catch {}
-}
-
-function sha256Prefix(path: string): string | undefined {
-  try {
-    return createHash("sha256").update(readFileSync(path)).digest("hex").slice(0, 12);
-  } catch {
-    return undefined;
-  }
-}
-
-function probeLoadedVersion(): void {
-  try {
-    probe("loaded", {
-      cwd: process.cwd(),
-      url: import.meta.url,
-      indexSha256: sha256Prefix(fileURLToPath(import.meta.url)),
-      tmuxSha256: sha256Prefix(fileURLToPath(new URL("./session-state-tmux.ts", import.meta.url))),
-      nodeVersion: process.version,
-    });
-  } catch {}
-}
-
-probeLoadedVersion();
 
 export type { SessionState } from "./session-state-tmux.ts";
 
@@ -112,18 +69,8 @@ export function registerSessionState(pi: ExtensionAPI): void {
   let isAgentRunActive = false;
   let isWaitingForApproval = false;
 
-  function identityFields(): { sessionId: string | undefined; pane: string | undefined } {
-    return { sessionId: generation?.sessionId, pane: generation?.binding?.paneId };
-  }
-
-  function enqueuePublication(gen: PublicationGeneration, task: () => Promise<void>): void {
-    publicationProcess.queue = publicationProcess.queue.then(task).catch((error) => {
-      if (!gen.controller.signal.aborted)
-        probe("publication-queue-error", {
-          sessionId: gen.sessionId,
-          message: errorMessage(error),
-        });
-    });
+  function enqueuePublication(task: () => Promise<void>): void {
+    publicationProcess.queue = publicationProcess.queue.then(task).catch(() => {});
   }
 
   function scheduleStatePublication(
@@ -136,16 +83,9 @@ export function registerSessionState(pi: ExtensionAPI): void {
     gen.title = title;
     if (gen.pending === 0 && sameSnapshot(gen.lastPublished, stateSnapshot(gen, state))) return;
     const sessionId = gen.sessionId;
-    probe("schedule", {
-      sessionId,
-      pane: gen.binding?.paneId,
-      state,
-      title,
-      pending: gen.pending,
-    });
     if (gen.pending > 0) return;
     gen.pending++;
-    enqueuePublication(gen, async () => {
+    enqueuePublication(async () => {
       try {
         while (!gen.controller.signal.aborted && gen.binding) {
           if (!(await waitForPriorExecution(gen))) return;
@@ -161,13 +101,6 @@ export function registerSessionState(pi: ExtensionAPI): void {
             state,
             snapshot.title,
           );
-          probe("publish-outcome", {
-            sessionId,
-            pane: gen.binding?.paneId,
-            state,
-            status: outcome.status,
-            ...(outcome.status === "failed" ? { message: outcome.message } : {}),
-          });
           if (gen.controller.signal.aborted) return;
           const recovery = await recoveryRetry(gen, outcome.status !== "published");
           if (recovery === "aborted") return;
@@ -194,7 +127,7 @@ export function registerSessionState(pi: ExtensionAPI): void {
       TMUX: process.env.TMUX,
       TMUX_PANE: process.env.TMUX_PANE,
     };
-    const runner = makeProcessRunner(pi, sessionId);
+    const runner = makeProcessRunner(pi);
     generation = {
       controller,
       initializationStarted: false,
@@ -214,7 +147,7 @@ export function registerSessionState(pi: ExtensionAPI): void {
     const gen = generation;
     if (!gen || gen.initializationStarted) return;
     gen.initializationStarted = true;
-    enqueuePublication(gen, async () => {
+    enqueuePublication(async () => {
       while (!gen.controller.signal.aborted) {
         if (!(await waitForPriorExecution(gen))) return;
         const detection = await detectManagedPane(gen.run, {
@@ -232,7 +165,6 @@ export function registerSessionState(pi: ExtensionAPI): void {
           }
         }
         gen.settlementsBeforeBinding = undefined;
-        probe("pane-detection", { ...identityFields(), status: detection.status });
         return;
       }
     });
@@ -251,18 +183,15 @@ export function registerSessionState(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_start", () => {
-    probe("agent_start", { ...identityFields(), waitingApproval: isWaitingForApproval });
     isAgentRunActive = true;
     if (!isWaitingForApproval) scheduleStatePublication("running");
   });
   pi.on("ui_prompt_start", () => {
     isWaitingForApproval = true;
-    probe("ui_prompt_start", { ...identityFields(), waitingApproval: isWaitingForApproval });
     scheduleStatePublication("waiting-approval");
   });
   pi.on("ui_prompt_end", () => {
     isWaitingForApproval = false;
-    probe("ui_prompt_end", { ...identityFields(), waitingApproval: isWaitingForApproval });
     scheduleStatePublication(isAgentRunActive ? "running" : "waiting-user");
   });
   pi.on("agent_settled", (event, ctx) => {
@@ -274,11 +203,6 @@ export function registerSessionState(pi: ExtensionAPI): void {
       gen.sessionId !== ctx.sessionManager.getSessionId()
     )
       return;
-    probe("agent_settled", {
-      ...identityFields(),
-      aborted: event.aborted,
-      waitingApproval: isWaitingForApproval,
-    });
     isAgentRunActive = false;
     if (gen.binding) recordSettlement(pi, gen, settlement);
     else gen.settlementsBeforeBinding?.push(settlement);
@@ -291,32 +215,10 @@ export function registerSessionState(pi: ExtensionAPI): void {
     isWaitingForApproval = false;
     if (!gen) return;
     gen.controller.abort();
-    enqueuePublication(gen, async () => {
+    enqueuePublication(async () => {
       if (!gen.binding) return;
-      if (publicationProcess.execution && !publicationProcess.execution.settled) {
-        probe("cleanup-skipped", {
-          sessionId: gen.sessionId,
-          pane: gen.binding?.paneId,
-          reason: "prior-execution-unsettled",
-        });
-        return;
-      }
-      try {
-        const outcome = await unsetStateOption(gen.run, gen.binding, gen.sessionId);
-        probe("cleanup-outcome", {
-          sessionId: gen.sessionId,
-          pane: gen.binding?.paneId,
-          status: outcome.status,
-          ...(outcome.status === "failed" ? { message: outcome.message } : {}),
-        });
-      } catch (error) {
-        probe("cleanup-outcome", {
-          sessionId: gen.sessionId,
-          pane: gen.binding?.paneId,
-          status: "thrown",
-          message: errorMessage(error),
-        });
-      }
+      if (publicationProcess.execution && !publicationProcess.execution.settled) return;
+      await unsetStateOption(gen.run, gen.binding, gen.sessionId);
     });
     await publicationProcess.queue;
   });
@@ -350,8 +252,8 @@ function recordSettlement(
       pi.appendEntry(LAST_RUN_ENTRY_TYPE, { sessionId, ...settlement });
       generation.runRevision++;
       return;
-    } catch (error) {
-      probe("settlement-append-error", { sessionId, message: errorMessage(error) });
+    } catch {
+      continue;
     }
   }
 }
@@ -388,7 +290,6 @@ async function waitToRetry(gen: PublicationGeneration, milliseconds: number): Pr
 async function waitForPriorExecution(gen: PublicationGeneration): Promise<boolean> {
   const execution = publicationProcess.execution;
   if (execution && !execution.settled) {
-    probe("wait-prior-execution", { sessionId: gen.sessionId, pane: gen.binding?.paneId });
     return executionSettledOrAborted(gen, execution.promise);
   }
   return !gen.controller.signal.aborted;
@@ -412,18 +313,12 @@ function executionSettledOrAborted(
   });
 }
 
-function makeProcessRunner(
-  pi: Pick<ExtensionAPI, "exec">,
-  sessionId: string,
-): {
+function makeProcessRunner(pi: Pick<ExtensionAPI, "exec">): {
   run: CommandRunner;
   lastFailure: () => unknown;
 } {
   let failure: unknown;
-  let sequence = 0;
   async function run(file: string, args: string[]): Promise<ExecResult> {
-    const execId = ++sequence;
-    probe("process-request", { sessionId, execId, file });
     const completion = Promise.withResolvers<void>();
     const execution: ExecutionBoundary = { settled: false, promise: completion.promise };
     publicationProcess.execution = execution;
@@ -441,7 +336,6 @@ function makeProcessRunner(
     } finally {
       execution.settled = true;
       completion.resolve();
-      probe("process-settled", { sessionId, execId });
     }
   }
   function lastFailure(): unknown {
@@ -455,8 +349,4 @@ function isSubagentSession(ctx: ExtensionContext): boolean {
     resolve(ctx.sessionManager.getSessionDir()) ===
     resolve(subagentSessionDir(ctx.sessionManager.getCwd()))
   );
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
