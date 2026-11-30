@@ -170,22 +170,48 @@ exec ${JSON.stringify(realTmux)} "$@"
   }
 
   async cleanup(): Promise<void> {
-    spawnSync(realTmux!, ["-S", this.socket, "kill-server"], {
-      env: this.env,
-      encoding: "utf8",
-      timeout: 10_000,
-    });
+    try {
+      await this.stopAndReapPanes();
+    } finally {
+      spawnSync(realTmux!, ["-S", this.socket, "kill-server"], {
+        env: this.env,
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      const server = spawnSync(realTmux!, ["-S", this.socket, "display-message", "-p", "#{pid}"], {
+        env: this.env,
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      assert.equal(server.error, undefined);
+      assert.equal(server.status, 1, server.stderr);
+      rmSync(this.directory, { recursive: true, force: true });
+    }
+  }
+
+  private async stopAndReapPanes(): Promise<void> {
+    const panePids = new Set<number>();
+    if (this.pid > 0) panePids.add(this.pid);
+    const hasSessions =
+      existsSync(this.socket) && this.tmux(["list-sessions", "-F", "#{session_id}"]);
+    if (hasSessions) {
+      const panes = this.tmux(["list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}"]);
+      for (const row of panes.split("\n")) {
+        const [pane, pidText] = row.split("\t");
+        const pid = Number(pidText);
+        assert.ok(pane && Number.isSafeInteger(pid) && pid > 0, `Invalid fixture pane: ${row}`);
+        panePids.add(pid);
+        this.tmux(["kill-pane", "-t", pane]);
+      }
+    }
+    const panePaths = Array.from(panePids, (pid) => `/proc/${pid}`);
     const deadline = Date.now() + 2_000;
-    while (existsSync(`/proc/${this.pid}`) && Date.now() < deadline) await Bun.sleep(10);
-    assert.equal(existsSync(`/proc/${this.pid}`), false);
-    const server = spawnSync(realTmux!, ["-S", this.socket, "display-message", "-p", "#{pid}"], {
-      env: this.env,
-      encoding: "utf8",
-      timeout: 10_000,
-    });
-    assert.equal(server.error, undefined);
-    assert.equal(server.status, 1, server.stderr);
-    rmSync(this.directory, { recursive: true, force: true });
+    while (panePaths.some(existsSync) && Date.now() < deadline) await Bun.sleep(10);
+    assert.deepEqual(
+      panePaths.filter(existsSync),
+      [],
+      "Fixture panes must be reaped before tmux exits",
+    );
   }
 }
 
@@ -546,6 +572,7 @@ exec ${JSON.stringify(realTmux)} "$@"
     const fixture = new CloseFixture("none");
     try {
       fixture.start();
+      const origin = stateSource(fixture);
       const wrapper = join(fixture.directory, "bin/tmux");
       rmSync(wrapper);
       writeFileSync(
@@ -556,7 +583,14 @@ if [ "$5" = source-file ] && [ "$6" = - ]; then
   input=$(cat)
   case "$input" in
     *"@pi-mux-state-source"*)
-      ${JSON.stringify(realTmux)} -S ${JSON.stringify(fixture.socket)} kill-server
+      ${JSON.stringify(realTmux)} -S ${JSON.stringify(fixture.socket)} kill-pane -t ${JSON.stringify(origin.pane)} || exit 1
+      attempts=0
+      while [ -d /proc/${fixture.pid} ] && [ "$attempts" -lt 200 ]; do
+        sleep 0.01
+        attempts=$((attempts + 1))
+      done
+      [ ! -d /proc/${fixture.pid} ] || exit 1
+      ${JSON.stringify(realTmux)} -S ${JSON.stringify(fixture.socket)} kill-server || exit 1
       ${JSON.stringify(realTmux)} -S ${JSON.stringify(fixture.socket)} -f ${JSON.stringify(join(fixture.directory, "home/.config/tmux/pi.conf"))} new-session -d -s swapped sleep 300
       pane=$(${JSON.stringify(realTmux)} -S ${JSON.stringify(fixture.socket)} display-message -p -t swapped '#{pane_id}')
       ppid=$(${JSON.stringify(realTmux)} -S ${JSON.stringify(fixture.socket)} display-message -p -t swapped '#{pane_pid}')
@@ -572,7 +606,6 @@ exec ${JSON.stringify(realTmux)} "$@"
 `,
         { mode: 0o700 },
       );
-      const origin = stateSource(fixture);
       const result = notify(
         fixture,
         ["waiting-approval", "--title", JSON.stringify("stale notification")],
