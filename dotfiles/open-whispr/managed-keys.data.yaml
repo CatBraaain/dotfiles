@@ -49,8 +49,6 @@ keys:
 
   - key: notifyMeetingDetection
     value: "false"
-  - key: snippets
-    value: '[{"trigger":". files","replacement":"dotfiles"},{"trigger":".files","replacement":"dotfiles"}]'
   - key: useDictationAgent
     value: "false"
 dictionary:
@@ -86,3 +84,8 @@ dictionary:
   - "brew"
   - "bwrap"
   - "choco"
+snippets:
+  - trigger: ". files"
+    replacement: dotfiles
+  - trigger: ".files"
+    replacement: dotfiles

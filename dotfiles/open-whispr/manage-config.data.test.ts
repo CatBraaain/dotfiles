@@ -11,29 +11,34 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
 import {
   HookError,
   MANAGED_KEYS_FILE,
+  type PlatformName,
   acquireHookLock,
   buildHarnessPackageJson,
   buildHarnessSource,
   clearRecoveryRecord,
+  detectRunningBridge,
   formatStatusLine,
   loadManagedKeys,
   loadManagedConfig,
   validateDictionary,
   managedKeysSha256,
   parseAsarPackageName,
+  parseBridgeFile,
   manageConfig,
   sha256Hex,
   recoveryRecordPath,
   resolvePaths,
   runHarnessMode,
   validateManagedKeys,
+  validateSnippets,
+  writeRecoveryRecord,
 } from "./manage-config.apply.ts";
 
 const hookScriptPath = join(import.meta.dir, "manage-config.apply.ts");
@@ -49,6 +54,7 @@ function verifyPaths(): void {
     assert.equal(paths.profileDir, expectedProfileDir);
     assert.equal(paths.appDir, "/opt/OpenWhispr");
     assert.equal(paths.appBinaryName, "open-whispr-app");
+    assert.equal(paths.bridgeFilePath, join(homedir(), ".openwhispr", "cli-bridge.json"));
     assert.equal(paths.isE2E, false);
   }
   // resolves Windows production defaults from APPDATA and LOCALAPPDATA
@@ -62,6 +68,7 @@ function verifyPaths(): void {
     assert.equal(paths.managedKeysDir, import.meta.dir);
     assert.equal(paths.appDir, join(join(tmpdir(), "localappdata"), "Programs", "OpenWhispr"));
     assert.equal(paths.appBinaryName, "OpenWhispr.exe");
+    assert.equal(paths.bridgeFilePath, join(homedir(), ".openwhispr", "cli-bridge.json"));
   }
   // rejects Windows without APPDATA
   assert.throws(
@@ -90,6 +97,28 @@ function verifyPaths(): void {
     assert.equal(paths.isE2E, true);
     assert.equal(paths.managedKeysDir, keysDir);
     assert.equal(paths.profileDir, profileDir);
+    assert.equal(paths.bridgeFilePath, null);
+  }
+  // reads the e2e bridge file only from an explicit path under tmpdir
+  {
+    const bridgeFile = join(tmpdir(), "openwhispr-unit-bridge", "cli-bridge.json");
+    const paths = resolvePaths("linux", {
+      OPENWHISPR_E2E: "1",
+      OPENWHISPR_E2E_PROFILE: join(tmpdir(), "profile"),
+      OPENWHISPR_E2E_MANAGED_KEYS: join(tmpdir(), "keys"),
+      OPENWHISPR_E2E_BRIDGE_FILE: bridgeFile,
+    });
+    assert.equal(paths.bridgeFilePath, bridgeFile);
+    assert.throws(
+      () =>
+        resolvePaths("linux", {
+          OPENWHISPR_E2E: "1",
+          OPENWHISPR_E2E_PROFILE: join(tmpdir(), "profile"),
+          OPENWHISPR_E2E_MANAGED_KEYS: join(tmpdir(), "keys"),
+          OPENWHISPR_E2E_BRIDGE_FILE: join(homedir(), ".openwhispr", "cli-bridge.json"),
+        }),
+      (error: unknown) => error instanceof HookError && error.code === "INVALID_INPUT",
+    );
   }
   // rejects an e2e managed keys dir outside tmpdir
   assert.throws(
@@ -148,22 +177,10 @@ function verifyManagedKeys(): void {
       assert.deepEqual(keys.sort(), [
         "customPrompt.cleanup",
         "notifyMeetingDetection",
-        "snippets",
         "useDictationAgent",
       ]);
       assert.match(managedKeysSha256(targets), /^[0-9a-f]{64}$/);
       assert.equal(managedKeysSha256(targets), managedKeysSha256(loadManagedKeys(import.meta.dir)));
-    }
-    // declares the dot-files pronunciation snippet replacing . files and .files with dotfiles
-    {
-      const targets = loadManagedKeys(import.meta.dir);
-      const entry = targets.find((target) => target.key === "snippets");
-      assert.ok(entry, "snippets entry must exist in the shipped declaration");
-      const snippets = JSON.parse(entry.value) as unknown;
-      assert.deepEqual(snippets, [
-        { trigger: ". files", replacement: "dotfiles" },
-        { trigger: ".files", replacement: "dotfiles" },
-      ]);
     }
     // rejects duplicate keys
     assert.throws(
@@ -216,6 +233,7 @@ function verifyDictionaryDeclarations(): void {
     const keysYaml = 'keys: [{ key: a, value: "b" }]\n';
     writeFileSync(declaration, keysYaml);
     assert.equal(loadManagedConfig(fixtureRoot).dictionary, undefined);
+    assert.equal(loadManagedConfig(fixtureRoot).snippets, undefined);
     writeFileSync(declaration, keysYaml + "dictionary: []\n");
     assert.deepEqual(loadManagedConfig(fixtureRoot).dictionary, []);
     writeFileSync(declaration, keysYaml + 'dictionary: [" Old ", "old", "", "日本語句"]\n');
@@ -253,6 +271,96 @@ function verifyDictionaryDeclarations(): void {
     assert.notEqual(managedKeysSha256(keys), managedKeysSha256(keys, ["Bun"]));
     assert.notEqual(managedKeysSha256(keys, ["Bun"]), managedKeysSha256(keys, ["Godot"]));
     assert.equal(managedKeysSha256(keys, ["Bun"]), managedKeysSha256(keys, ["Bun"]));
+  }
+}
+
+const dotfilesSnippets = [
+  { trigger: ". files", replacement: "dotfiles" },
+  { trigger: ".files", replacement: "dotfiles" },
+];
+
+function verifySnippetDeclarations(): void {
+  // declares the dot-files pronunciation snippets next to the storage keys
+  {
+    const config = loadManagedConfig(import.meta.dir);
+    assert.deepEqual(config.snippets, dotfilesSnippets);
+    assert.equal(
+      config.keys.some((target) => target.key === "snippets"),
+      false,
+    );
+  }
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "openwhispr-snippet-input-"));
+  try {
+    const declaration = join(fixtureRoot, MANAGED_KEYS_FILE);
+    const keysYaml = 'keys: [{ key: a, value: "b" }]\n';
+    writeFileSync(declaration, keysYaml);
+    assert.equal(loadManagedConfig(fixtureRoot).snippets, undefined);
+    writeFileSync(declaration, keysYaml + "snippets: []\n");
+    assert.deepEqual(loadManagedConfig(fixtureRoot).snippets, []);
+    writeFileSync(
+      declaration,
+      keysYaml +
+        'snippets: [{ trigger: " . files ", replacement: " dotfiles " }, { trigger: ". FILES", replacement: "other" }, { trigger: "", replacement: "x" }, { trigger: "y", replacement: "  " }]\n',
+    );
+    assert.deepEqual(loadManagedConfig(fixtureRoot).snippets, [
+      { trigger: ". files", replacement: "dotfiles" },
+    ]);
+  } finally {
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+  // keeps an omitted declaration apart from explicit entries
+  assert.deepEqual(validateSnippets(undefined), []);
+  assert.deepEqual(validateSnippets([]), []);
+  // trims entries and keeps the first entry for case-insensitive duplicate triggers
+  assert.deepEqual(
+    validateSnippets([
+      { trigger: " .files ", replacement: " dotfiles " },
+      { trigger: ".FILES", replacement: "Dotfiles" },
+      { trigger: "ok", replacement: " fine " },
+    ]),
+    [
+      { trigger: ".files", replacement: "dotfiles" },
+      { trigger: "ok", replacement: "fine" },
+    ],
+  );
+  for (const invalid of [
+    null,
+    "x",
+    [123],
+    [null],
+    [[]],
+    [{ trigger: "a" }],
+    [{ trigger: 1, replacement: "a" }],
+    [{ trigger: "a", replacement: 2 }],
+    [{ trigger: "a\0", replacement: "b" }],
+    [{ trigger: "a", replacement: "\0" }],
+  ]) {
+    // rejects invalid snippet input ${JSON.stringify(invalid)}
+    assert.throws(
+      () => validateSnippets(invalid),
+      (error: unknown) => error instanceof HookError && error.code === "INVALID_INPUT",
+    );
+  }
+  // includes snippets in the declaration hash and keeps the storage-only hash without them
+  {
+    const keys = [{ key: "a", value: "b" }];
+    const storageHash = sha256Hex("a\0b");
+    assert.equal(managedKeysSha256(keys), storageHash);
+    assert.equal(managedKeysSha256(keys, undefined, undefined), storageHash);
+    assert.notEqual(managedKeysSha256(keys, undefined, []), storageHash);
+    assert.notEqual(
+      managedKeysSha256(keys, undefined, []),
+      managedKeysSha256(keys, undefined, dotfilesSnippets),
+    );
+    assert.notEqual(managedKeysSha256(keys, ["Bun"]), managedKeysSha256(keys, ["Bun"], []));
+    assert.notEqual(
+      managedKeysSha256(keys, ["Bun"], dotfilesSnippets),
+      managedKeysSha256(keys, undefined, dotfilesSnippets),
+    );
+    assert.equal(
+      managedKeysSha256(keys, ["Bun"], dotfilesSnippets),
+      managedKeysSha256(keys, ["Bun"], dotfilesSnippets),
+    );
   }
 }
 
@@ -309,7 +417,43 @@ function verifyHarnessGuards(): void {
   assert.ok(source.includes("target.key"));
   assert.ok(source.includes("readKey(target.key)"));
   assert.ok(source.includes("setKey(target.key"));
+  // registers and verifies snippets through the installed app's own API
+  assert.ok(source.includes("OW_HARNESS_SNIPPETS_JSON"));
+  assert.ok(source.includes("setSnippets("));
+  assert.ok(source.includes("snippet verification failed"));
 }
+
+const initialRows = [
+  { word: "Existing", attributes: "preserve-existing" },
+  { word: "Unmanaged", attributes: "preserve-unmanaged" },
+  { word: " Existing ", attributes: "preserve-padded" },
+  { word: "EXISTING", attributes: "preserve-uppercase" },
+];
+const ownerSnippet = { trigger: "owner snippet", replacement: "preserve me" };
+const legacySnippet = { trigger: "legacy snippet", replacement: "old" };
+const ownerSnippetRow = { ...ownerSnippet, client_snippet_id: "owner-snippet" };
+const legacySnippetRow = { ...legacySnippet, client_snippet_id: "legacy-snippet" };
+const initialSnippetRows = [ownerSnippetRow, legacySnippetRow];
+const snippetScenarioDeclarations: Record<
+  string,
+  Array<{ trigger: string; replacement: string }>
+> = {
+  "snippets-add-and-remove": [{ trigger: "addr", replacement: "address" }, ownerSnippet],
+  "snippets-empty-clear": [],
+  "snippets-exact": [ownerSnippet, legacySnippet],
+  "snippets-replace": [{ trigger: "Owner Snippet", replacement: "new text" }],
+};
+const snippetScenarioRows: Record<string, unknown[]> = {
+  "snippets-add-and-remove": [
+    ownerSnippetRow,
+    { trigger: "addr", replacement: "address", client_snippet_id: null },
+  ],
+  "snippets-exact": initialSnippetRows,
+  "snippets-empty-clear": [],
+  "snippets-replace": [
+    { trigger: "Owner Snippet", replacement: "new text", client_snippet_id: "owner-snippet" },
+  ],
+};
 
 async function verifyStorageRecovery(): Promise<void> {
   for (const failure of [
@@ -328,6 +472,12 @@ async function verifyStorageRecovery(): Promise<void> {
     "database-close",
     "window-destroy",
     "app-quit",
+    "snippet-registration",
+    "snippet-verification",
+    "snippets-add-and-remove",
+    "snippets-exact",
+    "snippets-empty-clear",
+    "snippets-replace",
   ] as const) {
     // keeps registration and cleanup consistent for ${failure}
     const before = new Map([
@@ -338,17 +488,24 @@ async function verifyStorageRecovery(): Promise<void> {
     const reads = new Map<string, number>();
     let injected = false;
     let payload:
-      | { status: string; restoreFailed: string[]; detail?: string; dictionaryRemoved?: number }
+      | {
+          status: string;
+          restoreFailed: string[];
+          detail?: string;
+          dictionaryRemoved?: number;
+          snippetsAdded?: number;
+          snippetsRemoved?: number;
+        }
       | undefined;
-    const dictionaryOnly = [
-      "add-and-remove",
-      "remove-only",
-      "already-exact",
-      "empty-clear",
-      "no-dictionary",
-    ].includes(failure);
-    const declaredWords =
-      failure === "no-dictionary"
+    const snippetScenario = failure.includes("snippet");
+    const storageUnchanged = snippetScenario
+      ? failure in snippetScenarioRows
+      : ["add-and-remove", "remove-only", "already-exact", "empty-clear", "no-dictionary"].includes(
+          failure,
+        );
+    const declaredWords = snippetScenario
+      ? undefined
+      : failure === "no-dictionary"
         ? undefined
         : failure === "empty-clear"
           ? []
@@ -357,6 +514,9 @@ async function verifyStorageRecovery(): Promise<void> {
             : failure === "remove-only"
               ? ["Unmanaged"]
               : ["Unmanaged", "Added"];
+    const declaredSnippets = snippetScenario
+      ? (snippetScenarioDeclarations[failure] ?? [{ trigger: "addr", replacement: "address" }])
+      : undefined;
     let databaseOpens = 0;
     let flushCount = 0;
     const db = new FixtureDatabase(":memory:");
@@ -364,14 +524,15 @@ async function verifyStorageRecovery(): Promise<void> {
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       db.exec("CREATE TABLE custom_dictionary (word TEXT, attributes TEXT DEFAULT 'new')");
-      const initialRows = [
-        { word: "Existing", attributes: "preserve-existing" },
-        { word: "Unmanaged", attributes: "preserve-unmanaged" },
-        { word: " Existing ", attributes: "preserve-padded" },
-        { word: "EXISTING", attributes: "preserve-uppercase" },
-      ];
       for (const row of initialRows)
         db.query("INSERT INTO custom_dictionary VALUES (?, ?)").run(row.word, row.attributes);
+      db.exec("CREATE TABLE snippets (trigger TEXT, replacement TEXT, client_snippet_id TEXT)");
+      for (const row of initialSnippetRows)
+        db.query("INSERT INTO snippets VALUES (?, ?, ?)").run(
+          row.trigger,
+          row.replacement,
+          row.client_snippet_id,
+        );
 
       let closedWords: unknown[] = [];
       db.close = function () {
@@ -380,6 +541,7 @@ async function verifyStorageRecovery(): Promise<void> {
       };
       class DictionaryFixture {
         db = db;
+        _registerKeyFolding() {}
         _dictionaryWriteStatements() {}
         getDictionary() {
           return (
@@ -413,6 +575,48 @@ async function verifyStorageRecovery(): Promise<void> {
             this.db.query("INSERT INTO custom_dictionary (word) VALUES (?)").run(word.trim());
           if (failure === "dictionary-registration")
             throw new Error("fixture dictionary registration failure");
+          return { success: true };
+        }
+        getSnippets() {
+          return db.query("SELECT trigger, replacement FROM snippets ORDER BY rowid").all();
+        }
+        setSnippets(snippets: Array<{ trigger: string; replacement: string }>) {
+          if (failure === "snippet-registration")
+            throw new Error("fixture snippet registration failure");
+          const incoming =
+            failure === "snippet-verification"
+              ? snippets.filter((snippet) => snippet.trigger !== "addr")
+              : snippets;
+          const rows = db
+            .query("SELECT rowid AS id, trigger FROM snippets ORDER BY rowid")
+            .all() as Array<{
+            id: number;
+            trigger: string;
+          }>;
+          const byLower = new Map(rows.map((row) => [row.trigger.toLowerCase(), row]));
+          for (const row of rows) {
+            if (
+              !incoming.some(
+                (snippet) => snippet.trigger.toLowerCase() === row.trigger.toLowerCase(),
+              )
+            )
+              db.query("DELETE FROM snippets WHERE rowid = ?").run(row.id);
+          }
+          for (const snippet of incoming) {
+            const existing = byLower.get(snippet.trigger.toLowerCase());
+            if (existing) {
+              db.query("UPDATE snippets SET trigger = ?, replacement = ? WHERE rowid = ?").run(
+                snippet.trigger,
+                snippet.replacement,
+                existing.id,
+              );
+            } else {
+              db.query("INSERT INTO snippets (trigger, replacement) VALUES (?, ?)").run(
+                snippet.trigger,
+                snippet.replacement,
+              );
+            }
+          }
           return { success: true };
         }
       }
@@ -506,8 +710,11 @@ async function verifyStorageRecovery(): Promise<void> {
                 ...(declaredWords === undefined
                   ? {}
                   : { OW_HARNESS_DICTIONARY_JSON: JSON.stringify(declaredWords) }),
+                ...(declaredSnippets === undefined
+                  ? {}
+                  : { OW_HARNESS_SNIPPETS_JSON: JSON.stringify(declaredSnippets) }),
                 OW_HARNESS_TARGETS_JSON: JSON.stringify(
-                  dictionaryOnly
+                  storageUnchanged
                     ? [...before].map(([key, value]) => ({ key, value }))
                     : [
                         { key: "first", value: "new-first" },
@@ -531,6 +738,10 @@ async function verifyStorageRecovery(): Promise<void> {
         clearTimeout(timeout);
       }
       await runFixture();
+      const snippetRows = () =>
+        db
+          .query("SELECT trigger, replacement, client_snippet_id FROM snippets ORDER BY rowid")
+          .all();
       if (
         [
           "registration",
@@ -539,34 +750,58 @@ async function verifyStorageRecovery(): Promise<void> {
           "dictionary-registration",
           "dictionary-removal",
           "dictionary-verification",
+          "snippet-registration",
+          "snippet-verification",
         ].includes(failure)
       ) {
         assert.equal(payload?.status, "error", failure);
         assert.deepEqual(payload?.restoreFailed, []);
         assert.deepEqual(storage, before);
         assert.deepEqual(closedWords, initialRows);
-      } else if (dictionaryOnly) {
-        const expectedStatus =
-          failure === "already-exact" || failure === "no-dictionary" ? "unchanged" : "applied";
-        assert.equal(payload?.status, expectedStatus, failure);
+        assert.deepEqual(snippetRows(), initialSnippetRows);
+      } else if (storageUnchanged) {
         assert.deepEqual(storage, before);
-        const rows = db.query("SELECT * FROM custom_dictionary ORDER BY rowid").all();
-        if (["add-and-remove", "remove-only", "empty-clear"].includes(failure)) {
-          assert.equal(payload?.dictionaryRemoved, failure === "empty-clear" ? 4 : 3);
-          const expectedRows =
-            failure === "empty-clear"
-              ? []
-              : [
-                  { word: "Unmanaged", attributes: "preserve-unmanaged" },
-                  ...(failure === "add-and-remove" ? [{ word: "Added", attributes: "new" }] : []),
-                ];
-          assert.deepEqual(rows, expectedRows);
-          await runFixture();
-          assert.equal(payload?.status, "unchanged");
-          assert.deepEqual(db.query("SELECT * FROM custom_dictionary ORDER BY rowid").all(), rows);
+        if (snippetScenario) {
+          const expectedStatus = failure === "snippets-exact" ? "unchanged" : "applied";
+          assert.equal(payload?.status, expectedStatus, failure);
+          const expectedRows = snippetScenarioRows[failure];
+          assert.deepEqual(snippetRows(), expectedRows);
+          assert.equal(databaseOpens, 1);
+          if (expectedStatus === "applied") {
+            assert.equal(payload?.snippetsAdded, failure === "snippets-empty-clear" ? 0 : 1);
+            assert.equal(
+              payload?.snippetsRemoved,
+              failure === "snippets-add-and-remove" || failure === "snippets-replace" ? 1 : 2,
+            );
+            await runFixture();
+            assert.equal(payload?.status, "unchanged");
+            assert.deepEqual(snippetRows(), expectedRows);
+          }
         } else {
-          assert.deepEqual(rows, initialRows);
-          assert.equal(databaseOpens, failure === "no-dictionary" ? 0 : 1);
+          const expectedStatus =
+            failure === "already-exact" || failure === "no-dictionary" ? "unchanged" : "applied";
+          assert.equal(payload?.status, expectedStatus, failure);
+          const rows = db.query("SELECT * FROM custom_dictionary ORDER BY rowid").all();
+          if (["add-and-remove", "remove-only", "empty-clear"].includes(failure)) {
+            assert.equal(payload?.dictionaryRemoved, failure === "empty-clear" ? 4 : 3);
+            const expectedRows =
+              failure === "empty-clear"
+                ? []
+                : [
+                    { word: "Unmanaged", attributes: "preserve-unmanaged" },
+                    ...(failure === "add-and-remove" ? [{ word: "Added", attributes: "new" }] : []),
+                  ];
+            assert.deepEqual(rows, expectedRows);
+            await runFixture();
+            assert.equal(payload?.status, "unchanged");
+            assert.deepEqual(
+              db.query("SELECT * FROM custom_dictionary ORDER BY rowid").all(),
+              rows,
+            );
+          } else {
+            assert.deepEqual(rows, initialRows);
+            assert.equal(databaseOpens, failure === "no-dictionary" ? 0 : 1);
+          }
         }
       } else {
         assert.equal(payload?.status, "applied");
@@ -669,7 +904,6 @@ async function verifyHookLockAndRecovery(): Promise<void> {
     {
       const profileDir = join(fixtureRoot, "recovery");
 
-      const { writeRecoveryRecord } = await import("./manage-config.apply.ts");
       await writeRecoveryRecord(profileDir, {
         phase: "verify",
         keys: [
@@ -690,6 +924,465 @@ async function verifyHookLockAndRecovery(): Promise<void> {
   }
 }
 
+type MockSnippet = { trigger: string; replacement: string };
+
+type MockBridgeRequest = {
+  method: string;
+  path: string;
+  authorization: string | null;
+  body: unknown;
+};
+
+type MockBridgeOptions = {
+  healthStatus?: number;
+  healthBody?: string;
+  updateStatus?: number;
+  ignoredDictionaryRemovals?: boolean;
+  droppedSnippetTriggers?: string[];
+  stopAfterHealth?: boolean;
+};
+
+function wordKey(word: string): string {
+  return word.trim().toLowerCase();
+}
+
+function startMockBridge(
+  state: { dictionary: string[]; snippets: MockSnippet[] },
+  options: MockBridgeOptions = {},
+) {
+  const token = "fixture-bridge-token";
+  const requests: MockBridgeRequest[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      const recorded: MockBridgeRequest = {
+        method: request.method,
+        path,
+        authorization: request.headers.get("authorization"),
+        body: undefined,
+      };
+      requests.push(recorded);
+      if (recorded.authorization !== `Bearer ${token}`)
+        return Response.json(
+          { error: { code: "unauthorized", message: "Unauthorized" } },
+          { status: 401 },
+        );
+      if (path === "/v1/health") {
+        if (options.stopAfterHealth) setImmediate(() => server.stop(true));
+        if (options.healthBody !== undefined)
+          return new Response(options.healthBody, { status: options.healthStatus ?? 200 });
+        return Response.json(
+          { data: { ok: true, version: 1 } },
+          { status: options.healthStatus ?? 200 },
+        );
+      }
+      if (request.method === "POST") recorded.body = await request.json();
+      if (path === "/v1/dictionary/list") return Response.json({ data: state.dictionary });
+      if (path === "/v1/snippets/list") return Response.json({ data: state.snippets });
+      if (options.updateStatus !== undefined)
+        return Response.json(
+          { error: { code: "internal_error", message: "fixture bridge failure" } },
+          { status: options.updateStatus },
+        );
+      if (path === "/v1/dictionary/update") {
+        const { add, remove } = recorded.body as { add: string[]; remove: string[] };
+        const removedKeys = options.ignoredDictionaryRemovals
+          ? new Set<string>()
+          : new Set(remove.map(wordKey));
+        state.dictionary = [
+          ...state.dictionary.filter((word) => !removedKeys.has(wordKey(word))),
+          ...add,
+        ];
+        return Response.json({
+          data: { words: state.dictionary, added: add.length, removed: remove.length },
+        });
+      }
+      if (path === "/v1/snippets/update") {
+        const { add, remove } = recorded.body as { add: MockSnippet[]; remove: string[] };
+        const removedKeys = new Set(remove.map(wordKey));
+        const addedKeys = new Set(add.map((snippet) => wordKey(snippet.trigger)));
+        const landed = add.filter(
+          (snippet) => !options.droppedSnippetTriggers?.includes(snippet.trigger),
+        );
+        state.snippets = [
+          ...state.snippets.filter(
+            (snippet) =>
+              !removedKeys.has(wordKey(snippet.trigger)) &&
+              !addedKeys.has(wordKey(snippet.trigger)),
+          ),
+          ...landed,
+        ];
+        return Response.json({
+          data: { snippets: state.snippets, added: landed.length, removed: remove.length },
+        });
+      }
+      return Response.json({ error: { code: "not_found", message: "Not found" } }, { status: 404 });
+    },
+  });
+  const connection = { port: server.port!, token };
+  return { token, requests, connection, stop: () => server.stop(true) };
+}
+
+type MockBridge = ReturnType<typeof startMockBridge>;
+
+function requestLines(bridge: MockBridge): string[] {
+  return bridge.requests.map((request) => `${request.method} ${request.path}`);
+}
+
+async function verifyBridgeDetection(): Promise<void> {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "openwhispr-bridge-checks-"));
+  const bridgeFile = join(fixtureRoot, "cli-bridge.json");
+  const servers: Array<{ stop: () => void }> = [];
+  try {
+    // reads a port and a token from the app's bridge file
+    assert.deepEqual(parseBridgeFile('{"version":1,"port":8200,"token":"abc"}'), {
+      port: 8200,
+      token: "abc",
+    });
+    // rejects bridge files without a usable port and token
+    for (const text of [
+      "",
+      "{",
+      "[]",
+      '{"port":8200}',
+      '{"port":"8200","token":"t"}',
+      '{"port":0,"token":"t"}',
+      '{"port":65536,"token":"t"}',
+      '{"port":8200,"token":""}',
+    ])
+      assert.equal(parseBridgeFile(text), null, text);
+    // skips detection without a bridge file path
+    assert.equal(await detectRunningBridge(null), null);
+    // treats a missing or malformed bridge file as not running
+    assert.equal(await detectRunningBridge(bridgeFile), null);
+    writeFileSync(bridgeFile, "{not json");
+    assert.equal(await detectRunningBridge(bridgeFile), null);
+    const state = { dictionary: ["dotfiles"], snippets: [] };
+    // detects a running app when health answers 200 with the file's token
+    {
+      const bridge = startMockBridge(state);
+      servers.push(bridge);
+      writeFileSync(bridgeFile, JSON.stringify(bridge.connection));
+      assert.deepEqual(await detectRunningBridge(bridgeFile), bridge.connection);
+      assert.deepEqual(requestLines(bridge), ["GET /v1/health"]);
+    }
+    // treats a bridge file whose token is rejected as not running
+    {
+      const bridge = startMockBridge(state);
+      servers.push(bridge);
+      writeFileSync(
+        bridgeFile,
+        JSON.stringify({ version: 1, port: bridge.connection.port, token: "stale-token" }),
+      );
+      assert.equal(await detectRunningBridge(bridgeFile), null);
+      assert.deepEqual(requestLines(bridge), ["GET /v1/health"]);
+    }
+    for (const unhealthy of [{ healthStatus: 503 }, { healthBody: "not json" }]) {
+      // treats an unhealthy bridge as not running: ${JSON.stringify(unhealthy)}
+      const bridge = startMockBridge(state, unhealthy);
+      servers.push(bridge);
+      writeFileSync(bridgeFile, JSON.stringify(bridge.connection));
+      assert.equal(await detectRunningBridge(bridgeFile), null);
+    }
+    // treats a port nobody listens on as not running
+    {
+      const bridge = startMockBridge(state);
+      const { connection } = bridge;
+      bridge.stop();
+      writeFileSync(bridgeFile, JSON.stringify(connection));
+      assert.equal(await detectRunningBridge(bridgeFile), null);
+    }
+    // gives up on a health check that does not answer in time
+    {
+      const stalled = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: () => new Promise<Response>(() => {}),
+      });
+      servers.push({ stop: () => stalled.stop(true) });
+      writeFileSync(
+        bridgeFile,
+        JSON.stringify({ version: 1, port: stalled.port!, token: "stalled" }),
+      );
+      assert.equal(await detectRunningBridge(bridgeFile, 200), null);
+    }
+  } finally {
+    for (const server of servers) server.stop();
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
+}
+
+async function verifyRunningAppPath(): Promise<void> {
+  const cacheDir = mkdtempSync(join(tmpdir(), "openwhispr-running-cache-"));
+  const fixtureRoots = [cacheDir];
+  const bridgeFile = join(cacheDir, "cli-bridge.json");
+  const servers: Array<{ stop: () => void }> = [];
+  const declaredDictionary = ["dotfiles", "Bun"];
+  const declaredYaml =
+    unitDeclarationYaml +
+    "\ndictionary: " +
+    JSON.stringify(declaredDictionary) +
+    "\nsnippets: " +
+    JSON.stringify(dotfilesSnippets) +
+    "\n";
+  const matchingState = () => ({
+    dictionary: [...declaredDictionary],
+    snippets: dotfilesSnippets.map((snippet) => ({ ...snippet })),
+  });
+  const storageDeferred =
+    /^Storage keys were not checked or applied because OpenWhispr is running\. Quit OpenWhispr and run apply again\.$/;
+  const profileInUse =
+    "The OpenWhispr profile is in use, so settings were not applied. Quit OpenWhispr and run apply again.";
+  function createFixture(yaml: string, envOverrides: Record<string, string | undefined> = {}) {
+    const fixture = createHookFixture(cacheDir, fixtureRoots, yaml);
+    mkdirSync(fixture.profileDir);
+    writeFileSync(join(fixture.profileDir, "Preferences"), "{}");
+    return {
+      ...fixture,
+      env: { ...fixture.env, OPENWHISPR_E2E_BRIDGE_FILE: bridgeFile, ...envOverrides },
+    };
+  }
+  function startBridge(
+    state: { dictionary: string[]; snippets: MockSnippet[] },
+    options?: MockBridgeOptions,
+  ) {
+    const bridge = startMockBridge(state, options);
+    servers.push(bridge);
+    writeFileSync(bridgeFile, JSON.stringify(bridge.connection));
+    return bridge;
+  }
+  function removeAppBinary(fixture: HookFixture): void {
+    rmSync(
+      join(fixture.appDir, fixture.platform === "win32" ? "OpenWhispr.exe" : "open-whispr-app"),
+    );
+  }
+
+  try {
+    // applies the dictionary and snippets through the bridge and defers storage keys
+    {
+      const fixture = createFixture(declaredYaml);
+      const state = {
+        dictionary: ["dotfiles", "owner-only"],
+        snippets: [
+          { trigger: ". files", replacement: "dotfiles" },
+          { trigger: "owner snippet", replacement: "preserve me" },
+        ],
+      };
+      const bridge = startBridge(state);
+      await writeRecoveryRecord(fixture.profileDir, {
+        phase: "fixture",
+        keys: [],
+        keysSha256: "preserve-fixture-record",
+      });
+      const before = snapshotTree(fixture.root);
+      const runtimesBefore = runtimeEntries();
+      const config = loadManagedConfig(fixture.keysDir);
+      const outcome = await manageConfig(fixture);
+      assert.deepEqual([outcome.status, outcome.code], ["applied", "OK"]);
+      assert.equal(
+        outcome.keysSha256,
+        managedKeysSha256(config.keys, config.dictionary, config.snippets),
+      );
+      assert.match(
+        outcome.detail ?? "",
+        /^OpenWhispr is running; applied through its CLI bridge: dictionary \+1 -1, snippets \+1 -1\.$/,
+      );
+      assert.match(outcome.warning ?? "", storageDeferred);
+      assert.deepEqual(requestLines(bridge), [
+        "GET /v1/health",
+        "GET /v1/dictionary/list",
+        "POST /v1/dictionary/update",
+        "GET /v1/dictionary/list",
+        "GET /v1/snippets/list",
+        "POST /v1/snippets/update",
+        "GET /v1/snippets/list",
+      ]);
+      assert.deepEqual(bridge.requests[2]?.body, { add: ["Bun"], remove: ["owner-only"] });
+      assert.deepEqual(bridge.requests[5]?.body, {
+        add: [{ trigger: ".files", replacement: "dotfiles" }],
+        remove: ["owner snippet"],
+      });
+      assert.deepEqual(state, { dictionary: ["dotfiles", "Bun"], snippets: dotfilesSnippets });
+      assert.deepEqual(snapshotTree(fixture.root), before);
+      assert.deepEqual(runtimeEntries(), runtimesBefore);
+      assert.ok(existsSync(recoveryRecordPath(fixture.profileDir)));
+      assert.equal(
+        existsSync(
+          join(
+            tmpdir(),
+            `openwhispr-manage-config-${sha256Hex(fixture.profileDir).slice(0, 16)}.lock`,
+          ),
+        ),
+        false,
+      );
+    }
+    // reports unchanged through the bridge when the declaration already matches
+    {
+      const fixture = createFixture(declaredYaml);
+      const bridge = startBridge(matchingState());
+      const outcome = await manageConfig(fixture);
+      assert.deepEqual([outcome.status, outcome.code], ["unchanged", "OK"]);
+      assert.match(outcome.detail ?? "", /^OpenWhispr is running; the declaration already matches/);
+      assert.match(outcome.warning ?? "", storageDeferred);
+      assert.deepEqual(requestLines(bridge), [
+        "GET /v1/health",
+        "GET /v1/dictionary/list",
+        "GET /v1/snippets/list",
+      ]);
+    }
+    // applies only the snippets when the dictionary is omitted
+    {
+      const fixture = createFixture(
+        unitDeclarationYaml + "\nsnippets: " + JSON.stringify(dotfilesSnippets) + "\n",
+      );
+      const state = { dictionary: ["leave-me"], snippets: [] };
+      const bridge = startBridge(state);
+      const config = loadManagedConfig(fixture.keysDir);
+      const outcome = await manageConfig(fixture);
+      assert.deepEqual([outcome.status, outcome.code], ["applied", "OK"]);
+      assert.equal(
+        outcome.keysSha256,
+        managedKeysSha256(config.keys, config.dictionary, config.snippets),
+      );
+      assert.deepEqual(requestLines(bridge), [
+        "GET /v1/health",
+        "GET /v1/snippets/list",
+        "POST /v1/snippets/update",
+        "GET /v1/snippets/list",
+      ]);
+      assert.deepEqual(state, { dictionary: ["leave-me"], snippets: dotfilesSnippets });
+    }
+    for (const unhealthy of [
+      {
+        state: { dictionary: ["dotfiles", "owner-only"], snippets: dotfilesSnippets },
+        options: { ignoredDictionaryRemovals: true },
+        detail: /dictionary verification failed through the CLI bridge/,
+      },
+      {
+        state: { dictionary: declaredDictionary, snippets: [dotfilesSnippets[0]!] },
+        options: { droppedSnippetTriggers: [".files"] },
+        detail: /snippet verification failed through the CLI bridge/,
+      },
+      {
+        state: { dictionary: ["owner-only"], snippets: [] },
+        options: { updateStatus: 500 },
+        detail: /CLI bridge returned HTTP 500 for \/v1\/dictionary\/update/,
+      },
+      {
+        state: { dictionary: ["owner-only"], snippets: [] },
+        options: { stopAfterHealth: true },
+        detail: /CLI bridge request failed for \/v1\/dictionary\/list/,
+      },
+    ]) {
+      // fails with APPLY_FAILED when the bridge cannot reconcile: ${unhealthy.detail}
+      const fixture = createFixture(declaredYaml);
+      const bridge = startBridge(unhealthy.state, unhealthy.options);
+      const before = snapshotTree(fixture.root);
+      const config = loadManagedConfig(fixture.keysDir);
+      const outcome = await manageConfig(fixture);
+      assert.deepEqual([outcome.status, outcome.code], ["error", "APPLY_FAILED"]);
+      assert.equal(
+        outcome.keysSha256,
+        managedKeysSha256(config.keys, config.dictionary, config.snippets),
+      );
+      assert.match(outcome.detail ?? "", unhealthy.detail);
+      assert.equal(outcome.warning, undefined);
+      assert.deepEqual(snapshotTree(fixture.root), before);
+      assert.equal(existsSync(recoveryRecordPath(fixture.profileDir)), false);
+    }
+    // skips with LOCKED after a health check when neither the dictionary nor snippets are declared
+    {
+      const fixture = createFixture(unitDeclarationYaml);
+      const bridge = startBridge(matchingState());
+      const outcome = await manageConfig(fixture);
+      assert.deepEqual([outcome.status, outcome.code], ["skipped", "LOCKED"]);
+      assert.equal(outcome.detail, profileInUse);
+      assert.equal(outcome.warning, undefined);
+      assert.deepEqual(requestLines(bridge), ["GET /v1/health"]);
+    }
+    // leaves the bridge alone while the profile is unrecognized
+    {
+      const fixture = createFixture(declaredYaml);
+      rmSync(fixture.profileDir, { recursive: true });
+      const bridge = startBridge(matchingState());
+      const outcome = await manageConfig(fixture);
+      assert.deepEqual([outcome.status, outcome.code], ["skipped", "OK"]);
+      assert.deepEqual(bridge.requests, []);
+    }
+    // prints the detail on stdout and the storage warning on stderr with exit 0
+    {
+      const fixture = createFixture(declaredYaml);
+      startBridge(matchingState());
+      const child = Bun.spawn([process.execPath, hookScriptPath], {
+        env: fixture.env,
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: fixtureTimeoutMs,
+        killSignal: "SIGKILL",
+      });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      const config = loadManagedConfig(fixture.keysDir);
+      assert.equal(exitCode, 0, stderr);
+      assert.equal(
+        stdout,
+        "OpenWhispr is running; the declaration already matches: dictionary +0 -0, snippets +0 -0.\n" +
+          `status=unchanged code=OK keys_sha256=${managedKeysSha256(config.keys, config.dictionary, config.snippets)}\n`,
+      );
+      assert.equal(
+        stderr,
+        "Warning: Storage keys were not checked or applied because OpenWhispr is running. Quit OpenWhispr and run apply again.\n",
+      );
+    }
+    for (const isolation of ["undeclared", "stale"] as const) {
+      // never consults a ${isolation} bridge file and falls back to the storage helper
+      const fixture =
+        isolation === "undeclared"
+          ? createFixture(declaredYaml, { OPENWHISPR_E2E_BRIDGE_FILE: undefined })
+          : createFixture(declaredYaml);
+      const bridge = startMockBridge(matchingState());
+      servers.push(bridge);
+      if (isolation === "undeclared") {
+        mkdirSync(join(fixture.root, ".openwhispr"));
+        writeFileSync(
+          join(fixture.root, ".openwhispr", "cli-bridge.json"),
+          JSON.stringify(bridge.connection),
+        );
+      } else {
+        writeFileSync(bridgeFile, JSON.stringify(bridge.connection));
+      }
+      bridge.stop();
+      removeAppBinary(fixture);
+      const before = snapshotTree(fixture.root);
+      const outcome = await manageConfig(fixture);
+      assert.deepEqual([outcome.status, outcome.code], ["error", "INVALID_INPUT"]);
+      assert.match(outcome.detail ?? "", /installed app binary is missing/);
+      assert.deepEqual(bridge.requests, []);
+      assert.deepEqual(snapshotTree(fixture.root), before);
+    }
+    // rejects an e2e bridge file outside tmpdir before touching the profile
+    {
+      const fixture = createFixture(declaredYaml, {
+        OPENWHISPR_E2E_BRIDGE_FILE: join(homedir(), ".openwhispr", "cli-bridge.json"),
+      });
+      const before = snapshotTree(fixture.root);
+      const outcome = await manageConfig(fixture);
+      assert.deepEqual([outcome.status, outcome.code], ["error", "INVALID_INPUT"]);
+      assert.equal(outcome.keysSha256, null);
+      assert.match(outcome.detail ?? "", /e2e bridge file must be an absolute path under tmpdir/);
+      assert.deepEqual(snapshotTree(fixture.root), before);
+    }
+  } finally {
+    for (const server of servers) server.stop();
+    for (const root of fixtureRoots) rmSync(root, { recursive: true, force: true });
+  }
+}
+
 type StatusLine = { status: string; code: string; keysSha256: string };
 
 function parseStatusLine(stdout: string): StatusLine {
@@ -704,63 +1397,77 @@ function parseStatusLine(stdout: string): StatusLine {
   };
 }
 
+const unitDeclarationYaml = [
+  "keys:",
+  "  - key: customPrompt.cleanup",
+  "    value: |",
+  "      Remove only fillers. Keep 来週、いや、再来週.",
+  "  - key: notifyMeetingDetection",
+  '    value: "false"',
+  "  - key: useDictationAgent",
+  '    value: "false"',
+  "",
+].join("\n");
+
+type HookFixture = {
+  root: string;
+  appDir: string;
+  profileDir: string;
+  keysDir: string;
+  platform: PlatformName;
+  env: Record<string, string | undefined>;
+};
+
+function createHookFixture(cacheDir: string, fixtureRoots: string[], yaml: string): HookFixture {
+  const root = mkdtempSync(join(tmpdir(), "openwhispr-fixture-"));
+  fixtureRoots.push(root);
+  const appDir = join(root, "app");
+  mkdirSync(join(appDir, "resources"), { recursive: true });
+  writeFileSync(join(appDir, "resources", "app.asar"), buildAsarFixture("open-whispr"));
+  const platform = process.platform === "win32" ? ("win32" as const) : ("linux" as const);
+  const binaryName = platform === "win32" ? "OpenWhispr.exe" : "open-whispr-app";
+  writeFileSync(join(appDir, binaryName), `unused fixture binary: ${root}`);
+  const profileDir = join(root, "profile");
+  const keysDir = join(root, "keys");
+  mkdirSync(keysDir, { recursive: true });
+  writeFileSync(join(keysDir, MANAGED_KEYS_FILE), yaml, "utf8");
+  const env = {
+    PATH: process.env.PATH,
+    NODE_PATH: process.env.NODE_PATH,
+    HOME: root,
+    APPDATA: root,
+    LOCALAPPDATA: root,
+    BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+    BUN_INSTALL_CACHE_DIR: cacheDir,
+    OPENWHISPR_E2E: "1",
+    OPENWHISPR_E2E_MANAGED_KEYS: keysDir,
+    OPENWHISPR_E2E_PROFILE: profileDir,
+    OPENWHISPR_E2E_APP_DIR: appDir,
+  };
+  return { root, appDir, profileDir, keysDir, platform, env };
+}
+
+function snapshotTree(root: string) {
+  return readdirSync(root, { recursive: true, encoding: "utf8" })
+    .sort()
+    .map((entry) => {
+      const path = join(root, entry);
+      return [entry, statSync(path).isDirectory() ? null : readFileSync(path).toString("hex")];
+    });
+}
+
+function runtimeEntries() {
+  return readdirSync(tmpdir())
+    .filter((entry) =>
+      /^(openwhispr-register-runtime-|openwhispr-runtime-|openwhispr-harness-home-)/.test(entry),
+    )
+    .sort();
+}
+
 async function verifyUninitializedProfiles(): Promise<void> {
   const cacheDir = mkdtempSync(join(tmpdir(), "openwhispr-check-cache-"));
   const fixtureRoots = [cacheDir];
-  const fixtureYaml = [
-    "keys:",
-    "  - key: customPrompt.cleanup",
-    "    value: |",
-    "      Remove only fillers. Keep 来週、いや、再来週.",
-    "  - key: notifyMeetingDetection",
-    '    value: "false"',
-    "  - key: useDictationAgent",
-    '    value: "false"',
-    "",
-  ].join("\n");
-  function createFixture() {
-    const root = mkdtempSync(join(tmpdir(), "openwhispr-uninitialized-"));
-    fixtureRoots.push(root);
-    const appDir = join(root, "app");
-    mkdirSync(join(appDir, "resources"), { recursive: true });
-    writeFileSync(join(appDir, "resources", "app.asar"), buildAsarFixture("open-whispr"));
-    const platform = process.platform === "win32" ? ("win32" as const) : ("linux" as const);
-    const binaryName = platform === "win32" ? "OpenWhispr.exe" : "open-whispr-app";
-    writeFileSync(join(appDir, binaryName), `unused fixture binary: ${root}`);
-    const profileDir = join(root, "profile");
-    const keysDir = join(root, "keys");
-    mkdirSync(keysDir, { recursive: true });
-    writeFileSync(join(keysDir, MANAGED_KEYS_FILE), fixtureYaml, "utf8");
-    const env = {
-      PATH: process.env.PATH,
-      NODE_PATH: process.env.NODE_PATH,
-      HOME: root,
-      APPDATA: root,
-      LOCALAPPDATA: root,
-      BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
-      BUN_INSTALL_CACHE_DIR: cacheDir,
-      OPENWHISPR_E2E: "1",
-      OPENWHISPR_E2E_MANAGED_KEYS: keysDir,
-      OPENWHISPR_E2E_PROFILE: profileDir,
-      OPENWHISPR_E2E_APP_DIR: appDir,
-    };
-    return { root, appDir, profileDir, keysDir, platform, env };
-  }
-  function snapshot(root: string) {
-    return readdirSync(root, { recursive: true, encoding: "utf8" })
-      .sort()
-      .map((entry) => {
-        const path = join(root, entry);
-        return [entry, statSync(path).isDirectory() ? null : readFileSync(path).toString("hex")];
-      });
-  }
-  function runtimeEntries() {
-    return readdirSync(tmpdir())
-      .filter((entry) =>
-        /^(openwhispr-register-runtime-|openwhispr-runtime-|openwhispr-harness-home-)/.test(entry),
-      )
-      .sort();
-  }
+  const createFixture = () => createHookFixture(cacheDir, fixtureRoots, unitDeclarationYaml);
 
   try {
     for (const profileState of ["missing", "unrecognized-files"] as const) {
@@ -770,7 +1477,7 @@ async function verifyUninitializedProfiles(): Promise<void> {
         mkdirSync(fixture.profileDir);
         writeFileSync(join(fixture.profileDir, ".env"), "preserve-fixture-settings\n");
       }
-      const before = snapshot(fixture.root);
+      const before = snapshotTree(fixture.root);
       const runtimesBefore = runtimeEntries();
       const expectedKeysSha256 = managedKeysSha256(loadManagedKeys(fixture.keysDir));
       const outcome = await manageConfig(fixture);
@@ -783,7 +1490,7 @@ async function verifyUninitializedProfiles(): Promise<void> {
         formatStatusLine(outcome),
         `status=skipped code=OK keys_sha256=${expectedKeysSha256}`,
       );
-      assert.deepEqual(snapshot(fixture.root), before);
+      assert.deepEqual(snapshotTree(fixture.root), before);
       assert.deepEqual(runtimeEntries(), runtimesBefore);
       assert.equal(existsSync(recoveryRecordPath(fixture.profileDir)), false);
       assert.equal(
@@ -800,26 +1507,26 @@ async function verifyUninitializedProfiles(): Promise<void> {
     {
       const fixture = createFixture();
       const declaration = join(fixture.keysDir, MANAGED_KEYS_FILE);
-      writeFileSync(declaration, fixtureYaml + '\ndictionary: ["Bun", "日本語句"]\n');
-      const before = snapshot(fixture.root);
+      writeFileSync(declaration, unitDeclarationYaml + '\ndictionary: ["Bun", "日本語句"]\n');
+      const before = snapshotTree(fixture.root);
       const config = loadManagedConfig(fixture.keysDir);
       const outcome = await manageConfig(fixture);
       assert.equal(outcome.status, "skipped");
       assert.equal(outcome.keysSha256, managedKeysSha256(config.keys, config.dictionary));
-      assert.deepEqual(snapshot(fixture.root), before);
+      assert.deepEqual(snapshotTree(fixture.root), before);
     }
     // rejects invalid dictionary data even when the profile is unrecognized
     {
       const fixture = createFixture();
       writeFileSync(
         join(fixture.keysDir, MANAGED_KEYS_FILE),
-        fixtureYaml + "\ndictionary: [123]\n",
+        unitDeclarationYaml + "\ndictionary: [123]\n",
       );
-      const before = snapshot(fixture.root);
+      const before = snapshotTree(fixture.root);
       const outcome = await manageConfig(fixture);
       assert.equal(outcome.code, "INVALID_INPUT");
       assert.equal(outcome.keysSha256, null);
-      assert.deepEqual(snapshot(fixture.root), before);
+      assert.deepEqual(snapshotTree(fixture.root), before);
     }
     // skips without waiting for or releasing an existing hook lock
     {
@@ -855,13 +1562,13 @@ async function verifyUninitializedProfiles(): Promise<void> {
           "utf8",
         );
       rmSync(fixture.appDir, { recursive: true });
-      const before = snapshot(fixture.root);
+      const before = snapshotTree(fixture.root);
       const outcome = await manageConfig(fixture);
       assert.equal(outcome.status, "error");
       assert.equal(outcome.code, "INVALID_INPUT");
       assert.equal(outcome.keysSha256, null);
       assert.match(outcome.detail ?? "", /managed key/);
-      assert.deepEqual(snapshot(fixture.root), before);
+      assert.deepEqual(snapshotTree(fixture.root), before);
     }
     for (const invalidApp of ["missing", "malformed", "wrong-name"] as const) {
       // rejects a ${invalidApp} app before skipping
@@ -873,13 +1580,13 @@ async function verifyUninitializedProfiles(): Promise<void> {
           asarPath,
           invalidApp === "malformed" ? Buffer.from([1, 2, 3]) : buildAsarFixture("other-app"),
         );
-      const before = snapshot(fixture.root);
+      const before = snapshotTree(fixture.root);
       const outcome = await manageConfig(fixture);
       assert.equal(outcome.status, "error");
       assert.equal(outcome.code, "INVALID_INPUT");
       assert.equal(outcome.keysSha256, managedKeysSha256(loadManagedKeys(fixture.keysDir)));
       assert.match(outcome.detail ?? "", /installed app/);
-      assert.deepEqual(snapshot(fixture.root), before);
+      assert.deepEqual(snapshotTree(fixture.root), before);
     }
     for (const marker of ["Preferences", "Local Storage"] as const) {
       // does not skip a profile recognized by ${marker}
@@ -890,17 +1597,17 @@ async function verifyUninitializedProfiles(): Promise<void> {
       rmSync(
         join(fixture.appDir, fixture.platform === "linux" ? "open-whispr-app" : "OpenWhispr.exe"),
       );
-      const before = snapshot(fixture.root);
+      const before = snapshotTree(fixture.root);
       const outcome = await manageConfig(fixture);
       assert.equal(outcome.status, "error");
       assert.equal(outcome.code, "INVALID_INPUT");
       assert.match(outcome.detail ?? "", /installed app binary is missing/);
-      assert.deepEqual(snapshot(fixture.root), before);
+      assert.deepEqual(snapshotTree(fixture.root), before);
     }
     // returns CLI exit 0 with plain stdout detail and empty stderr
     {
       const fixture = createFixture();
-      const before = snapshot(fixture.root);
+      const before = snapshotTree(fixture.root);
       const runtimesBefore = runtimeEntries();
       const child = Bun.spawn([process.execPath, hookScriptPath], {
         env: fixture.env,
@@ -924,14 +1631,14 @@ async function verifyUninitializedProfiles(): Promise<void> {
       assert.ok(stdout.includes(fixture.profileDir));
       assert.equal(stdout.includes("\u001b"), false);
       assert.equal(stderr, "");
-      assert.deepEqual(snapshot(fixture.root), before);
+      assert.deepEqual(snapshotTree(fixture.root), before);
       assert.deepEqual(runtimeEntries(), runtimesBefore);
     }
     // keeps CLI input errors on stderr with exit 2
     {
       const fixture = createFixture();
       rmSync(join(fixture.keysDir, MANAGED_KEYS_FILE));
-      const before = snapshot(fixture.root);
+      const before = snapshotTree(fixture.root);
       const child = Bun.spawn([process.execPath, hookScriptPath], {
         env: fixture.env,
         stdout: "pipe",
@@ -948,7 +1655,7 @@ async function verifyUninitializedProfiles(): Promise<void> {
       assert.equal(stdout, "status=error code=INVALID_INPUT keys_sha256=-\n");
       assert.match(stderr, /managed keys file is missing/);
       assert.ok(stderr.includes(join(fixture.keysDir, MANAGED_KEYS_FILE)));
-      assert.deepEqual(snapshot(fixture.root), before);
+      assert.deepEqual(snapshotTree(fixture.root), before);
     }
   } finally {
     for (const root of fixtureRoots) rmSync(root, { recursive: true, force: true });
@@ -1111,6 +1818,19 @@ async function verifyInstalledRuntime(): Promise<void> {
     const { ensureShadowRuntime } = await import("./manage-config.apply.ts");
     runtimeDir = await ensureShadowRuntime(e2eAppDir, e2ePlatform);
     await seedProfile();
+    // never resolves the real bridge file in the isolated run
+    assert.equal(
+      resolvePaths(
+        e2ePlatform,
+        hookEnv(
+          hookOverrides({
+            OPENWHISPR_E2E_MANAGED_KEYS: keysDir,
+            OPENWHISPR_E2E_PROFILE: profileDir,
+          }),
+        ),
+      ).bridgeFilePath,
+      null,
+    );
 
     // applies the managed keys with unicode fidelity and preserves unrelated keys
     {
@@ -1188,66 +1908,124 @@ async function verifyInstalledRuntime(): Promise<void> {
         e2eYaml + "\ndictionary: " + JSON.stringify(words),
       );
     }
-    function createDictionaryFixture(): void {
+    function declareSnippets(snippets: Array<{ trigger: string; replacement: string }>): void {
+      writeFileSync(
+        join(keysDir, MANAGED_KEYS_FILE),
+        e2eYaml + "\nsnippets: " + JSON.stringify(snippets),
+      );
+    }
+    const fixtureRowsSql = `
+      INSERT INTO custom_dictionary
+        (word, client_dict_id, cloud_id, source, sync_status, shared_at, updated_at)
+      VALUES ('PI', 'owner-pi', 'cloud-pi', 'learned', 'synced', '2026-01-01', '2026-01-01'),
+             ('owner-only', 'owner-word', 'cloud-word', 'manual', 'synced', NULL, '2026-01-02');
+      INSERT INTO snippets (trigger, replacement, client_snippet_id)
+      VALUES ('owner snippet', 'preserve me', 'owner-snippet');
+    `;
+    const retiredRowSql =
+      "INSERT INTO custom_dictionary (word, client_dict_id, cloud_id, source, sync_status, deleted_at, shared_at, fallback_retired) VALUES (?, 'retired', 'cloud-retired', 'learned', 'synced', '2026-01-03', '2026-01-02', 1)";
+    const installedSchemaSql = `
+      CREATE TABLE custom_dictionary (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        word TEXT NOT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        client_dict_id TEXT,
+        cloud_id TEXT,
+        source TEXT NOT NULL DEFAULT 'manual',
+        sync_status TEXT DEFAULT 'pending',
+        deleted_at TEXT,
+        updated_at TEXT,
+        shared_at TEXT,
+        shared_at_dirty INTEGER NOT NULL DEFAULT 0,
+        fallback_retired INTEGER NOT NULL DEFAULT 0,
+        account_id TEXT,
+        legacy_unattributed INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE UNIQUE INDEX idx_custom_dictionary_account_word
+        ON custom_dictionary(COALESCE(account_id, ''), word);
+      CREATE UNIQUE INDEX idx_custom_dictionary_client_id ON custom_dictionary(client_dict_id);
+      CREATE TRIGGER custom_dictionary_client_id_default AFTER INSERT ON custom_dictionary
+        WHEN new.client_dict_id IS NULL BEGIN
+          UPDATE custom_dictionary SET client_dict_id = lower(hex(randomblob(16))) WHERE id = new.id;
+        END;
+      CREATE TABLE snippets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        trigger TEXT NOT NULL,
+        replacement TEXT NOT NULL,
+        client_snippet_id TEXT,
+        cloud_id TEXT,
+        sync_status TEXT DEFAULT 'pending',
+        deleted_at TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        account_id TEXT,
+        legacy_unattributed INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE UNIQUE INDEX idx_snippets_trigger_lower_active
+        ON snippets(COALESCE(account_id, ''), lower(trigger)) WHERE deleted_at IS NULL;
+      CREATE UNIQUE INDEX idx_snippets_client_id
+        ON snippets(client_snippet_id) WHERE client_snippet_id IS NOT NULL;
+      CREATE TABLE device_accounts (
+        account_id TEXT PRIMARY KEY,
+        first_seen_at TEXT DEFAULT CURRENT_TIMESTAMP
+      );
+    `;
+    const migratedRowsSql =
+      "UPDATE custom_dictionary SET legacy_unattributed = 1; UPDATE snippets SET legacy_unattributed = 1;";
+    const legacySchemaSql = (dictionaryConstraints: string) => `
+      CREATE TABLE custom_dictionary (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        word TEXT NOT NULL UNIQUE,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        client_dict_id TEXT,
+        cloud_id TEXT,
+        source TEXT NOT NULL DEFAULT 'manual',
+        sync_status TEXT DEFAULT 'pending',
+        deleted_at TEXT,
+        updated_at TEXT,
+        shared_at TEXT,
+        shared_at_dirty INTEGER NOT NULL DEFAULT 0,
+        fallback_retired INTEGER NOT NULL DEFAULT 0${dictionaryConstraints}
+      );
+      CREATE TABLE snippets (
+        id INTEGER PRIMARY KEY,
+        trigger TEXT NOT NULL,
+        replacement TEXT NOT NULL,
+        client_snippet_id TEXT,
+        cloud_id TEXT,
+        sync_status TEXT DEFAULT 'pending',
+        deleted_at TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+      );
+    `;
+    type FixtureSnippetRow = {
+      id: number;
+      trigger: string;
+      replacement: string;
+      client_snippet_id: string | null;
+      cloud_id: string | null;
+      sync_status: string | null;
+      deleted_at: string | null;
+    };
+    function createFixtureDatabase(schemaSql: string, tailSql: string): void {
       for (const suffix of ["", "-wal", "-shm"])
         rmSync(join(profileDir, "transcriptions.db" + suffix), { force: true });
       const db = new FixtureDatabase(join(profileDir, "transcriptions.db"));
       try {
-        db.exec(`
-        CREATE TABLE custom_dictionary (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          word TEXT NOT NULL UNIQUE,
-          created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-          client_dict_id TEXT,
-          cloud_id TEXT,
-          source TEXT NOT NULL DEFAULT 'manual',
-          sync_status TEXT DEFAULT 'pending',
-          deleted_at TEXT,
-          updated_at TEXT,
-          shared_at TEXT,
-          shared_at_dirty INTEGER NOT NULL DEFAULT 0,
-          fallback_retired INTEGER NOT NULL DEFAULT 0
-        );
-        INSERT INTO custom_dictionary
-          (word, client_dict_id, cloud_id, source, sync_status, shared_at, updated_at)
-        VALUES ('PI', 'owner-pi', 'cloud-pi', 'learned', 'synced', '2026-01-01', '2026-01-01'),
-               ('owner-only', 'owner-word', 'cloud-word', 'manual', 'synced', NULL, '2026-01-02');
-        CREATE TABLE snippets (trigger TEXT, replacement TEXT);
-        INSERT INTO snippets VALUES ('owner snippet', 'preserve me');
-      `);
-        db.query(
-          "INSERT INTO custom_dictionary (word, client_dict_id, cloud_id, source, sync_status, deleted_at, shared_at, fallback_retired) VALUES (?, 'retired', 'cloud-retired', 'learned', 'synced', '2026-01-03', '2026-01-02', 1)",
-        ).run(retiredWord);
+        db.exec(schemaSql);
+        db.exec(fixtureRowsSql);
+        db.query(retiredRowSql).run(retiredWord);
+        if (tailSql !== "") db.exec(tailSql);
       } finally {
         db.close();
       }
     }
-    function createLegacyDictionaryFixture(): void {
-      createDictionaryFixture();
-      const db = new FixtureDatabase(join(profileDir, "transcriptions.db"));
-      try {
-        db.exec(`
-        ALTER TABLE custom_dictionary DROP COLUMN shared_at;
-        ALTER TABLE custom_dictionary DROP COLUMN shared_at_dirty;
-        ALTER TABLE custom_dictionary DROP COLUMN fallback_retired;
-        DROP TABLE snippets;
-        CREATE TABLE snippets (
-          id INTEGER PRIMARY KEY,
-          trigger TEXT NOT NULL,
-          replacement TEXT NOT NULL,
-          client_snippet_id TEXT,
-          cloud_id TEXT,
-          sync_status TEXT DEFAULT 'pending',
-          deleted_at TEXT,
-          created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-          updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-        INSERT INTO snippets (trigger, replacement, client_snippet_id)
-        VALUES ('owner snippet', 'preserve me', 'owner-snippet');
-      `);
-      } finally {
-        db.close();
-      }
+    function createDictionaryFixture(): void {
+      createFixtureDatabase(installedSchemaSql, migratedRowsSql);
+    }
+    function createLegacyDictionaryFixture(dictionaryConstraints = ""): void {
+      createFixtureDatabase(legacySchemaSql(dictionaryConstraints), "");
     }
     function dictionarySnapshot() {
       const db = new FixtureDatabase(join(profileDir, "transcriptions.db"), { readonly: true });
@@ -1265,7 +2043,11 @@ async function verifyInstalledRuntime(): Promise<void> {
             fallback_retired: number;
           }>,
           schema: db.query("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all(),
-          snippets: db.query("SELECT * FROM snippets").all(),
+          snippets: db
+            .query(
+              "SELECT id, trigger, replacement, client_snippet_id, cloud_id, sync_status, deleted_at FROM snippets ORDER BY id",
+            )
+            .all() as FixtureSnippetRow[],
         };
       } finally {
         db.close();
@@ -1630,21 +2412,19 @@ async function verifyInstalledRuntime(): Promise<void> {
       assert.ok(words.includes("wal-only-word"));
       assert.ok(words.includes("after-wal-migration"));
     }
-    for (const failure of ["migration", "registration", "verification"] as const) {
+    for (const failure of ["migration", "verification"] as const) {
       // keeps the entire legacy DB and storage unchanged after a ${failure} failure
       await seedProfile();
-      createLegacyDictionaryFixture();
+      createLegacyDictionaryFixture(
+        failure === "verification"
+          ? " CONSTRAINT skip_failed_word CHECK (word <> 'failed-word')"
+          : "",
+      );
       const dbPath = join(profileDir, "transcriptions.db");
       const db = new FixtureDatabase(dbPath);
       try {
         if (failure === "migration")
           db.exec("DROP TABLE snippets; CREATE TABLE snippets (trigger TEXT, replacement TEXT)");
-        else
-          db.exec(
-            failure === "registration"
-              ? "CREATE TRIGGER fail_registration BEFORE INSERT ON custom_dictionary WHEN NEW.word = 'failed-word' BEGIN SELECT RAISE(ABORT, 'fixture registration failure'); END"
-              : "CREATE TRIGGER fail_verification BEFORE INSERT ON custom_dictionary WHEN NEW.word = 'failed-word' BEGIN SELECT RAISE(IGNORE); END",
-          );
       } finally {
         db.close();
       }
@@ -1655,11 +2435,7 @@ async function verifyInstalledRuntime(): Promise<void> {
       assert.equal(result.exitCode, 5, result.stderr);
       assert.match(
         result.stderr,
-        failure === "migration"
-          ? /no such column: id/
-          : failure === "registration"
-            ? /fixture registration failure/
-            : /dictionary verification failed/,
+        failure === "migration" ? /no such column: id/ : /dictionary verification failed/,
       );
       assert.deepEqual(readFileSync(dbPath), before);
       assert.deepEqual(await dumpStorage(), storageBefore);
@@ -1754,6 +2530,190 @@ async function verifyInstalledRuntime(): Promise<void> {
       if (declaration !== undefined) assert.deepEqual(await dumpStorage(), storageBefore);
       assert.equal(existsSync(join(profileDir, "transcriptions.db")), false);
     }
+    // Snippet reconciliation
+    {
+      writeFileSync(join(keysDir, MANAGED_KEYS_FILE), e2eYaml);
+      assert.equal((await runDeclaredHook()).exitCode, 0);
+      createDictionaryFixture();
+      declareSnippets(dotfilesSnippets);
+      const db = new FixtureDatabase(join(profileDir, "transcriptions.db"));
+      try {
+        db.exec(
+          "INSERT INTO snippets (trigger, replacement, client_snippet_id) VALUES ('.files', 'Dot Files', 'keep-snippet-id')",
+        );
+        db.exec(
+          "INSERT INTO snippets (trigger, replacement, client_snippet_id, cloud_id) VALUES ('cloud snippet', 'replace me', 'cloud-snippet-id', 'cloud-snippet-1')",
+        );
+      } finally {
+        db.close();
+      }
+      const before = dictionarySnapshot();
+      const storageBefore = await dumpStorage();
+      const result = await runDeclaredHook();
+      assert.equal(result.exitCode, 0, result.stderr);
+      assert.equal(parseStatusLine(result.stdout).status, "applied");
+      const after = dictionarySnapshot();
+      const activeSnippets = after.snippets
+        .filter((row) => row.deleted_at === null)
+        .map((row) => [row.trigger, row.replacement])
+        .sort();
+      assert.deepEqual(
+        activeSnippets,
+        dotfilesSnippets.map((snippet) => [snippet.trigger, snippet.replacement]).sort(),
+      );
+      const kept = after.snippets.find((row) => row.client_snippet_id === "keep-snippet-id");
+      assert.deepEqual(
+        [kept?.id, kept?.trigger, kept?.replacement, kept?.sync_status],
+        [
+          before.snippets.find((row) => row.client_snippet_id === "keep-snippet-id")?.id,
+          ".files",
+          "dotfiles",
+          "pending",
+        ],
+      );
+      assert.equal(
+        after.snippets.some((row) => row.trigger === "owner snippet"),
+        false,
+      );
+      const cloud = after.snippets.find((row) => row.trigger === "cloud snippet");
+      assert.deepEqual([cloud?.deleted_at !== null, cloud?.sync_status], [true, "pending"]);
+      assert.deepEqual(after.rows, before.rows);
+      assert.deepEqual(after.schema, before.schema);
+      assert.deepEqual(await dumpStorage(), storageBefore);
+      const second = await runDeclaredHook();
+      assert.equal(second.exitCode, 0, second.stderr);
+      assert.equal(parseStatusLine(second.stdout).status, "unchanged");
+      assert.deepEqual(dictionarySnapshot(), after);
+    }
+    // clears every snippet for an explicit empty declaration and remains idempotent
+    {
+      createDictionaryFixture();
+      declareSnippets([]);
+      const storageBefore = await dumpStorage();
+      const result = await runDeclaredHook();
+      assert.equal(result.exitCode, 0, result.stderr);
+      assert.equal(parseStatusLine(result.stdout).status, "applied");
+      const after = dictionarySnapshot();
+      assert.deepEqual(after.snippets, []);
+      assert.deepEqual(await dumpStorage(), storageBefore);
+      const second = await runDeclaredHook();
+      assert.equal(second.exitCode, 0, second.stderr);
+      assert.equal(parseStatusLine(second.stdout).status, "unchanged");
+      assert.deepEqual(dictionarySnapshot(), after);
+    }
+    // migrates a legacy DB for a snippets-only declaration and remains idempotent
+    {
+      createLegacyDictionaryFixture();
+      declareSnippets(dotfilesSnippets);
+      const before = dictionarySnapshot();
+      const storageBefore = await dumpStorage();
+      const result = await runDeclaredHook();
+      assert.equal(result.exitCode, 0, result.stderr);
+      assert.equal(parseStatusLine(result.stdout).status, "applied");
+      const after = dictionarySnapshot();
+      assert.ok(
+        after.schema.some((row) => (row as { name: string }).name === "idx_snippets_account_id"),
+      );
+      assert.deepEqual(
+        after.snippets
+          .filter((row) => row.deleted_at === null)
+          .map((row) => [row.trigger, row.replacement])
+          .sort(),
+        dotfilesSnippets.map((snippet) => [snippet.trigger, snippet.replacement]).sort(),
+      );
+      for (const [index, row] of before.rows.entries()) {
+        for (const [key, value] of Object.entries(row))
+          assert.equal(after.rows[index]![key as keyof typeof row], value, key);
+      }
+      assert.deepEqual(await dumpStorage(), storageBefore);
+      const second = await runDeclaredHook();
+      assert.equal(second.exitCode, 0, second.stderr);
+      assert.equal(parseStatusLine(second.stdout).status, "unchanged");
+      assert.deepEqual(dictionarySnapshot(), after);
+    }
+    for (const failure of ["registration", "verification"] as const) {
+      // restores storage and snippets after a snippet ${failure} failure
+      await seedProfile();
+      createDictionaryFixture();
+      const db = new FixtureDatabase(join(profileDir, "transcriptions.db"));
+      try {
+        db.exec(
+          failure === "registration"
+            ? "CREATE TRIGGER fail_snippet_registration BEFORE INSERT ON snippets WHEN NEW.trigger = '. files' BEGIN SELECT RAISE(ABORT, 'fixture snippet registration failure'); END"
+            : "CREATE TRIGGER fail_snippet_registration BEFORE INSERT ON snippets WHEN NEW.trigger = '. files' BEGIN SELECT RAISE(IGNORE); END",
+        );
+      } finally {
+        db.close();
+      }
+      declareSnippets(dotfilesSnippets);
+      const before = dictionarySnapshot();
+      const storageBefore = await dumpStorage();
+      const result = await runDeclaredHook();
+      assert.equal(result.exitCode, 5, result.stderr);
+      assert.equal(parseStatusLine(result.stdout).code, "APPLY_FAILED");
+      assert.match(
+        result.stderr,
+        failure === "registration"
+          ? /fixture snippet registration failure/
+          : /snippet verification failed/,
+      );
+      assert.deepEqual(dictionarySnapshot(), before);
+      assert.deepEqual(await dumpStorage(), storageBefore);
+      assert.equal(existsSync(recoveryRecordPath(profileDir)), false);
+    }
+    // applies through the CLI bridge while the app is running and leaves the profile alone
+    {
+      await seedProfile();
+      createDictionaryFixture();
+      writeFileSync(
+        join(keysDir, MANAGED_KEYS_FILE),
+        e2eYaml + '\ndictionary: ["pi"]\nsnippets: ' + JSON.stringify(dotfilesSnippets) + "\n",
+      );
+      const config = loadManagedConfig(keysDir);
+      const bridge = startMockBridge({
+        dictionary: ["pi", "owner-only"],
+        snippets: [{ trigger: "owner snippet", replacement: "preserve me" }],
+      });
+      const bridgeFile = join(e2eRoot, "cli-bridge.json");
+      writeFileSync(bridgeFile, JSON.stringify(bridge.connection));
+      const before = dictionarySnapshot();
+      const storageBefore = await dumpStorage();
+      const runtimesBefore = runtimeEntries();
+      const result = await runHookScript(
+        hookOverrides({
+          OPENWHISPR_E2E_MANAGED_KEYS: keysDir,
+          OPENWHISPR_E2E_PROFILE: profileDir,
+          OPENWHISPR_E2E_BRIDGE_FILE: bridgeFile,
+        }),
+      );
+      bridge.stop();
+      assert.equal(result.exitCode, 0, result.stderr);
+      assert.deepEqual(parseStatusLine(result.stdout), {
+        status: "applied",
+        code: "OK",
+        keysSha256: managedKeysSha256(config.keys, config.dictionary, config.snippets),
+      });
+      assert.match(
+        result.stdout,
+        /^OpenWhispr is running; applied through its CLI bridge: dictionary \+0 -1, snippets \+2 -1\.\n/,
+      );
+      assert.equal(
+        result.stderr,
+        "Warning: Storage keys were not checked or applied because OpenWhispr is running. Quit OpenWhispr and run apply again.\n",
+      );
+      assert.deepEqual(requestLines(bridge), [
+        "GET /v1/health",
+        "GET /v1/dictionary/list",
+        "POST /v1/dictionary/update",
+        "GET /v1/dictionary/list",
+        "GET /v1/snippets/list",
+        "POST /v1/snippets/update",
+        "GET /v1/snippets/list",
+      ]);
+      assert.deepEqual(dictionarySnapshot(), before);
+      assert.deepEqual(await dumpStorage(), storageBefore);
+      assert.deepEqual(runtimeEntries(), runtimesBefore);
+    }
     // rejects an invalid declaration without touching the profile
     {
       const brokenKeysDir = join(e2eRoot, "broken-keys");
@@ -1778,11 +2738,14 @@ async function verifyInstalledRuntime(): Promise<void> {
 verifyPaths();
 verifyManagedKeys();
 verifyDictionaryDeclarations();
+verifySnippetDeclarations();
 verifyStatusLines();
 verifyHarnessGuards();
 await verifyStorageRecovery();
 verifyAsarIdentity();
 await verifyHookLockAndRecovery();
+await verifyBridgeDetection();
+await verifyRunningAppPath();
 await verifyUninitializedProfiles();
 console.log("OpenWhispr config checks passed");
 if (process.env.OPENWHISPR_E2E === "1") {

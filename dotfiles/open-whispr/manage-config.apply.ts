@@ -16,9 +16,9 @@ import {
   statSync,
   unlinkSync,
 } from "node:fs";
-import { mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 
@@ -61,11 +61,19 @@ const windowsAppBinaryName = "OpenWhispr.exe";
 const defaultHarnessTimeoutMs = 90_000;
 const defaultHookLockWaitMs = 20_000;
 const hookLockStaleMs = 30 * 60_000;
+const bridgeFileSuffix = join(".openwhispr", "cli-bridge.json");
+const bridgeHealthTimeoutMs = 3_000;
+const bridgeRequestTimeoutMs = 30_000;
+const profileInUseDetail =
+  "The OpenWhispr profile is in use, so settings were not applied. Quit OpenWhispr and run apply again.";
+const storageDeferredWarning =
+  "Storage keys were not checked or applied because OpenWhispr is running. Quit OpenWhispr and run apply again.";
 
 export type ResolvedPaths = {
   platform: PlatformName;
   managedKeysDir: string;
   profileDir: string;
+  bridgeFilePath: string | null;
   appDir: string;
   appBinaryName: string;
   timeouts: { harnessMs: number; lockWaitMs: number };
@@ -83,6 +91,15 @@ function resolveManagedKeysDir(env: PathEnv, isE2E: boolean): string {
   return dir;
 }
 
+function resolveBridgeFilePath(env: PathEnv, isE2E: boolean): string | null {
+  if (!isE2E) return join(homedir(), bridgeFileSuffix);
+  const bridgeFile = env.OPENWHISPR_E2E_BRIDGE_FILE;
+  if (bridgeFile === undefined) return null;
+  if (!isAbsolute(bridgeFile) || !isAbsoluteTmpPath(bridgeFile))
+    throw new HookError("INVALID_INPUT", "e2e bridge file must be an absolute path under tmpdir");
+  return bridgeFile;
+}
+
 function isAbsoluteTmpPath(path: string): boolean {
   const tempRoot = tmpdir();
   return path === tempRoot || path.startsWith(tempRoot + "/") || path.startsWith(tempRoot + "\\");
@@ -96,12 +113,14 @@ function linuxPaths(platform: PlatformName, env: PathEnv, isE2E: boolean): Resol
   const homeDir = env.HOME ?? "";
   const productionProfileDir = homeDir ? join(homeDir, linuxProfileSuffix) : null;
   const managedKeysDir = resolveManagedKeysDir(env, isE2E);
+  const bridgeFilePath = resolveBridgeFilePath(env, isE2E);
   if (!isE2E) {
     if (!homeDir) throw new HookError("INVALID_INPUT", "HOME is not set");
     return {
       platform,
       managedKeysDir,
       profileDir: productionProfileDir!,
+      bridgeFilePath,
       appDir: linuxAppDir,
       appBinaryName: linuxAppBinaryName,
       timeouts,
@@ -118,6 +137,7 @@ function linuxPaths(platform: PlatformName, env: PathEnv, isE2E: boolean): Resol
     platform,
     managedKeysDir,
     profileDir: e2eProfile,
+    bridgeFilePath,
     appDir: e2eAppDir,
     appBinaryName: linuxAppBinaryName,
     timeouts,
@@ -137,11 +157,13 @@ function windowsPaths(platform: PlatformName, env: PathEnv, isE2E: boolean): Res
   const productionProfileDir = join(appData, windowsProfileSuffix);
   const productionAppDir = join(localAppData, windowsAppDirSuffix);
   const managedKeysDir = resolveManagedKeysDir(env, isE2E);
+  const bridgeFilePath = resolveBridgeFilePath(env, isE2E);
   if (!isE2E)
     return {
       platform,
       managedKeysDir,
       profileDir: productionProfileDir,
+      bridgeFilePath,
       appDir: productionAppDir,
       appBinaryName: windowsAppBinaryName,
       timeouts,
@@ -155,6 +177,7 @@ function windowsPaths(platform: PlatformName, env: PathEnv, isE2E: boolean): Res
     platform,
     managedKeysDir,
     profileDir: e2eProfile,
+    bridgeFilePath,
     appDir: e2eAppDir,
     appBinaryName: windowsAppBinaryName,
     timeouts,
@@ -215,9 +238,38 @@ export function validateDictionary(raw: unknown): string[] {
   return [...words.values()];
 }
 
+export type SnippetDeclaration = { trigger: string; replacement: string };
+
+export function validateSnippets(raw: unknown): SnippetDeclaration[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw))
+    throw new HookError(
+      "INVALID_INPUT",
+      "snippets must be an array of trigger and replacement pairs",
+    );
+  const snippets = new Map<string, SnippetDeclaration>();
+  for (const entry of raw) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry))
+      throw new HookError("INVALID_INPUT", "snippet entries must be mappings");
+    const { trigger, replacement } = entry as { trigger?: unknown; replacement?: unknown };
+    if (typeof trigger !== "string" || typeof replacement !== "string")
+      throw new HookError("INVALID_INPUT", "snippet must declare a string trigger and replacement");
+    if (trigger.includes("\0") || replacement.includes("\0"))
+      throw new HookError("INVALID_INPUT", "snippet trigger and replacement must not contain NUL");
+    const trimmedTrigger = trigger.trim();
+    const trimmedReplacement = replacement.trim();
+    if (trimmedTrigger === "" || trimmedReplacement === "") continue;
+    const key = trimmedTrigger.toLowerCase();
+    if (!snippets.has(key))
+      snippets.set(key, { trigger: trimmedTrigger, replacement: trimmedReplacement });
+  }
+  return [...snippets.values()];
+}
+
 export type ManagedConfig = {
   keys: ManagedStorageTarget[];
   dictionary?: string[];
+  snippets?: SnippetDeclaration[];
 };
 
 export function loadManagedConfig(baseDir: string): ManagedConfig {
@@ -240,19 +292,26 @@ function parseManagedConfig(text: string, declarationPath: string): ManagedConfi
     throw new HookError("INVALID_INPUT", `managed keys file is not valid YAML: ${declarationPath}`);
   }
   const keys = validateManagedKeys(raw);
-  const declaration = raw as { dictionary?: unknown };
+  const declaration = raw as { dictionary?: unknown; snippets?: unknown };
   const dictionary =
     declaration.dictionary === undefined ? undefined : validateDictionary(declaration.dictionary);
-  return { keys, dictionary };
+  const snippets =
+    declaration.snippets === undefined ? undefined : validateSnippets(declaration.snippets);
+  return { keys, dictionary, snippets };
 }
 
 export function loadManagedKeys(baseDir: string): ManagedStorageTarget[] {
   return loadManagedConfig(baseDir).keys;
 }
 
-export function managedKeysSha256(targets: ManagedStorageTarget[], dictionary?: string[]): string {
+export function managedKeysSha256(
+  targets: ManagedStorageTarget[],
+  dictionary?: string[],
+  snippets?: SnippetDeclaration[],
+): string {
   const storage = targets.map((target) => `${target.key}\0${target.value}`).join("\0");
-  return sha256Hex(dictionary === undefined ? storage : JSON.stringify({ storage, dictionary }));
+  if (dictionary === undefined && snippets === undefined) return sha256Hex(storage);
+  return sha256Hex(JSON.stringify({ storage, dictionary, snippets }));
 }
 
 export type RegistrationOutcome = {
@@ -260,6 +319,7 @@ export type RegistrationOutcome = {
   code: "OK" | HookErrorCode;
   keysSha256: string | null;
   detail?: string;
+  warning?: string;
 };
 
 export function formatStatusLine(outcome: RegistrationOutcome): string {
@@ -426,6 +486,7 @@ export function buildHarnessSource(): string {
       "const mode = process.env.OW_HARNESS_MODE;",
       'const targets = JSON.parse(process.env.OW_HARNESS_TARGETS_JSON || "[]");',
       'const words = JSON.parse(process.env.OW_HARNESS_DICTIONARY_JSON || "null");',
+      'const snippets = JSON.parse(process.env.OW_HARNESS_SNIPPETS_JSON || "null");',
       `if (!profile || !nodePath.isAbsolute(profile)) process.exit(${harnessExitInvalidArguments});`,
       'if ((mode === "read" || mode === "apply") && targets.length === 0) process.exit(90);',
       "",
@@ -497,31 +558,41 @@ export function buildHarnessSource(): string {
     let dictionary = null;
     let missing = [];
     let removals = [];
+    let snippetsMissing = [];
+    let snippetsRemoved = 0;
+    let snippetsList = null;
     let migrationDir = null;
     let migrated = false;
     const databasePath = nodePath.join(profile, "transcriptions.db");
     let result;
     function wordKey(word) { return word.trim().toLowerCase(); }
+    function snippetKey(snippet) { return snippet.trigger.trim().toLowerCase(); }
+    function snippetPair(snippet) { return JSON.stringify([snippet.trigger.trim(), snippet.replacement.trim()]); }
     async function backupDatabase(source, destination) {
       const backup = await source.backup(destination);
       if (backup.totalPages === 0) throw new Error("database backup did not transfer any pages");
     }
     try {
       for (const target of targets) before[target.key] = await readKey(target.key);
-      if (words !== null) {
+      if (words !== null || snippets !== null) {
         const asar = process.env.OW_HARNESS_APP_ASAR;
         if (!asar || !nodePath.isAbsolute(asar)) throw new Error("installed app.asar path is missing");
         const DatabaseManager = require(nodePath.join(asar, "src", "helpers", "database.js"));
         const SQLite = require(nodePath.join(asar, "node_modules", "better-sqlite3"));
-        if (typeof DatabaseManager.prototype.getDictionary !== "function" ||
-            typeof DatabaseManager.prototype.applyDictionaryChanges !== "function")
-          throw new Error("installed app does not support dictionary delta registration");
-        if (typeof DatabaseManager.prototype._dictionaryRows !== "function" ||
-            typeof DatabaseManager.prototype._deleteDictionaryRow !== "function")
-          throw new Error("installed app does not support dictionary row removal");
+        const appApi = DatabaseManager.prototype;
+        function requireAppApi(names, message) {
+          const absent = names.filter((name) => typeof appApi[name] !== "function");
+          if (absent.length > 0) throw new Error(message + ": " + absent.join(", "));
+        }
+        requireAppApi(["_dictionaryWriteStatements"], "installed app does not support dictionary statements");
+        if (words !== null)
+          requireAppApi(["getDictionary", "applyDictionaryChanges", "_dictionaryRows", "_deleteDictionaryRow"], "installed app does not support dictionary delta registration");
+        if (snippets !== null)
+          requireAppApi(["getSnippets", "setSnippets"], "installed app does not support snippet registration");
         database = new SQLite(databasePath, { fileMustExist: true });
         dictionary = Object.create(DatabaseManager.prototype);
         dictionary.db = database;
+        if (typeof dictionary._registerKeyFolding === "function") dictionary._registerKeyFolding();
         try {
           dictionary._dictionaryWriteStatements();
         } catch (error) {
@@ -545,18 +616,30 @@ export function buildHarnessSource(): string {
           dictionary._dictionaryWriteStatements();
           migrated = true;
         }
-        const existing = new Set(dictionary.getDictionary().map(wordKey));
-        missing = words.filter((word) => !existing.has(wordKey(word)));
-        const declared = new Set(words.map(wordKey));
-        removals = dictionary._dictionaryRows().rows.filter((row) =>
-          !row.deleted_at && !declared.has(wordKey(row.word)));
+        if (words !== null) {
+          const existing = new Set(dictionary.getDictionary().map(wordKey));
+          missing = words.filter((word) => !existing.has(wordKey(word)));
+          const declared = new Set(words.map(wordKey));
+          removals = dictionary._dictionaryRows().rows.filter((row) =>
+            !row.deleted_at && !declared.has(wordKey(row.word)));
+        }
+        if (snippets !== null) {
+          const current = dictionary.getSnippets();
+          const declaredPairs = new Set(snippets.map(snippetPair));
+          const declaredKeys = new Set(snippets.map(snippetKey));
+          snippetsMissing = snippets.filter((snippet) =>
+            !current.some((entry) => snippetPair(entry) === snippetPair(snippet)));
+          snippetsRemoved = current.filter((entry) => !declaredKeys.has(snippetKey(entry))).length;
+          snippetsList = current.filter((entry) => declaredPairs.has(snippetPair(entry))).concat(snippetsMissing);
+        }
       }
       const changedTargets = targets.filter((target) => before[target.key] !== target.value);
       const dictionaryChanged = missing.length > 0 || removals.length > 0;
-      if (changedTargets.length === 0 && !dictionaryChanged && !migrated) {
+      const snippetsChanged = snippetsMissing.length > 0 || snippetsRemoved > 0;
+      if (changedTargets.length === 0 && !dictionaryChanged && !snippetsChanged && !migrated) {
         result = { status: "unchanged" };
       } else {
-        if (dictionaryChanged) database.exec("BEGIN IMMEDIATE");
+        if (dictionaryChanged || snippetsChanged) database.exec("BEGIN IMMEDIATE");
         for (const target of changedTargets) {
           applied.push(target.key);
           await setKey(target.key, target.value);
@@ -572,17 +655,28 @@ export function buildHarnessSource(): string {
           const delta = dictionary.applyDictionaryChanges({ add: missing });
           if (delta.success !== true) throw new Error("dictionary delta registration failed");
         }
+        if (snippetsChanged) {
+          const registered = dictionary.setSnippets(snippetsList);
+          if (registered.success !== true) throw new Error("snippet registration failed");
+        }
         session.defaultSession.flushStorageData();
         for (const target of targets) {
           if (await readKey(target.key) !== target.value)
             throw new Error("storage verification failed for " + target.key);
         }
-        if (dictionary) {
+        if (words !== null) {
           const registered = new Set(dictionary.getDictionary().map(wordKey));
           const declared = new Set(words.map(wordKey));
           if (registered.size !== declared.size ||
               !words.every((word) => registered.has(wordKey(word))))
             throw new Error("dictionary verification failed");
+        }
+        if (snippets !== null) {
+          const declaredPairs = new Set(snippets.map(snippetPair));
+          const registered = dictionary.getSnippets();
+          if (registered.length !== snippets.length ||
+              !registered.every((entry) => declaredPairs.has(snippetPair(entry))))
+            throw new Error("snippet verification failed");
         }
         if (database && database.inTransaction) database.exec("COMMIT");
         if (migrated) {
@@ -591,7 +685,14 @@ export function buildHarnessSource(): string {
           if (!nodeFs.statSync(databasePath).isFile()) throw new Error("existing database file is missing");
           await backupDatabase(database, databasePath);
         }
-        result = { status: "applied", applied: applied, dictionaryAdded: missing.length, dictionaryRemoved: removals.length };
+        result = {
+          status: "applied",
+          applied: applied,
+          dictionaryAdded: missing.length,
+          dictionaryRemoved: removals.length,
+          snippetsAdded: snippetsMissing.length,
+          snippetsRemoved: snippetsRemoved,
+        };
       }
     } catch (error) {
       if (database && database.inTransaction) {
@@ -770,6 +871,8 @@ export type HarnessPayload = {
   detail?: string;
   dictionaryAdded?: number;
   dictionaryRemoved?: number;
+  snippetsAdded?: number;
+  snippetsRemoved?: number;
   current?: Record<string, { value: string | null; sha256: string | null; equals: boolean }>;
   applied?: string[];
   restoreFailed?: string[];
@@ -812,6 +915,7 @@ export async function runHarnessMode(options: {
   platform: PlatformName;
   targets?: ManagedStorageTarget[];
   dictionary?: string[];
+  snippets?: SnippetDeclaration[];
   appDir?: string;
   seedJson?: string;
   allowDump?: boolean;
@@ -872,6 +976,8 @@ export async function runHarnessMode(options: {
     childEnv.OW_HARNESS_TARGETS_JSON = JSON.stringify(options.targets);
   if (options.dictionary !== undefined)
     childEnv.OW_HARNESS_DICTIONARY_JSON = JSON.stringify(options.dictionary);
+  if (options.snippets !== undefined)
+    childEnv.OW_HARNESS_SNIPPETS_JSON = JSON.stringify(options.snippets);
   if (options.appDir !== undefined)
     childEnv.OW_HARNESS_APP_ASAR = join(options.appDir, "resources", "app.asar");
   if (options.seedJson !== undefined) childEnv.OW_HARNESS_SEED_JSON = options.seedJson;
@@ -1026,6 +1132,193 @@ export async function clearRecoveryRecord(profileDir: string): Promise<void> {
   await rm(recoveryRecordPath(profileDir), { force: true });
 }
 
+// ---------------------------------------------------------- running app bridge
+
+export type BridgeConnection = { port: number; token: string };
+
+export function parseBridgeFile(text: string): BridgeConnection | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const { port, token } = raw as { port?: unknown; token?: unknown };
+  if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65_535) return null;
+  if (typeof token !== "string" || token === "") return null;
+  return { port, token };
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function fetchBridgeJson(
+  bridge: BridgeConnection,
+  path: string,
+  options: { method: "GET" | "POST"; body?: unknown; timeoutMs?: number },
+): Promise<unknown> {
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(new URL(path, `http://127.0.0.1:${bridge.port}`), {
+      method: options.method,
+      headers: {
+        Authorization: `Bearer ${bridge.token}`,
+        ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
+      },
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      signal: AbortSignal.timeout(options.timeoutMs ?? bridgeRequestTimeoutMs),
+    });
+    text = await response.text();
+  } catch (error) {
+    throw new HookError(
+      "APPLY_FAILED",
+      `CLI bridge request failed for ${path}: ${describeError(error)}`,
+    );
+  }
+  if (!response.ok)
+    throw new HookError(
+      "APPLY_FAILED",
+      `CLI bridge returned HTTP ${response.status} for ${path}: ${text.slice(0, 200)}`,
+    );
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HookError("APPLY_FAILED", `CLI bridge returned invalid JSON for ${path}`);
+  }
+}
+
+export async function detectRunningBridge(
+  bridgeFilePath: string | null,
+  healthTimeoutMs = bridgeHealthTimeoutMs,
+): Promise<BridgeConnection | null> {
+  if (bridgeFilePath === null) return null;
+  const bridge = parseBridgeFile(await readFile(bridgeFilePath, "utf8").catch(() => ""));
+  if (!bridge) return null;
+  const isHealthy = await fetchBridgeJson(bridge, "/v1/health", {
+    method: "GET",
+    timeoutMs: healthTimeoutMs,
+  }).then(
+    () => true,
+    () => false,
+  );
+  return isHealthy ? bridge : null;
+}
+
+function wordKey(word: string): string {
+  return word.trim().toLowerCase();
+}
+
+function snippetKey(snippet: SnippetDeclaration): string {
+  return snippet.trigger.trim().toLowerCase();
+}
+
+function snippetPair(snippet: SnippetDeclaration): string {
+  return JSON.stringify([snippet.trigger.trim(), snippet.replacement.trim()]);
+}
+
+async function fetchBridgeData<T>(
+  bridge: BridgeConnection,
+  path: string,
+  isValidEntry: (entry: unknown) => entry is T,
+): Promise<T[]> {
+  const payload = await fetchBridgeJson(bridge, path, { method: "GET" });
+  const data = (payload as { data?: unknown } | null)?.data;
+  if (!Array.isArray(data))
+    throw new HookError("APPLY_FAILED", `CLI bridge returned an unexpected payload for ${path}`);
+  const entries: T[] = [];
+  for (const entry of data) {
+    if (!isValidEntry(entry))
+      throw new HookError("APPLY_FAILED", `CLI bridge returned an unexpected payload for ${path}`);
+    entries.push(entry);
+  }
+  return entries;
+}
+
+function isSnippet(entry: unknown): entry is SnippetDeclaration {
+  if (typeof entry !== "object" || entry === null) return false;
+  const { trigger, replacement } = entry as { trigger?: unknown; replacement?: unknown };
+  return typeof trigger === "string" && typeof replacement === "string";
+}
+
+function isString(entry: unknown): entry is string {
+  return typeof entry === "string";
+}
+
+type BridgeChange = { label: string; added: number; removed: number };
+
+async function reconcileDictionaryThroughBridge(
+  bridge: BridgeConnection,
+  dictionary: string[],
+): Promise<BridgeChange> {
+  const listPath = "/v1/dictionary/list";
+  const before = await fetchBridgeData(bridge, listPath, isString);
+  const existingKeys = new Set(before.map(wordKey));
+  const declaredKeys = new Set(dictionary.map(wordKey));
+  const add = dictionary.filter((word) => !existingKeys.has(wordKey(word)));
+  const remove = before.filter((word) => !declaredKeys.has(wordKey(word)));
+  if (add.length === 0 && remove.length === 0) return { label: "dictionary", added: 0, removed: 0 };
+  await fetchBridgeJson(bridge, "/v1/dictionary/update", { method: "POST", body: { add, remove } });
+  const after = await fetchBridgeData(bridge, listPath, isString);
+  const afterKeys = new Set(after.map(wordKey));
+  if (
+    afterKeys.size !== declaredKeys.size ||
+    !dictionary.every((word) => afterKeys.has(wordKey(word)))
+  )
+    throw new HookError("APPLY_FAILED", "dictionary verification failed through the CLI bridge");
+  return { label: "dictionary", added: add.length, removed: remove.length };
+}
+
+async function reconcileSnippetsThroughBridge(
+  bridge: BridgeConnection,
+  snippets: SnippetDeclaration[],
+): Promise<BridgeChange> {
+  const listPath = "/v1/snippets/list";
+  const before = await fetchBridgeData(bridge, listPath, isSnippet);
+  const beforePairs = new Set(before.map(snippetPair));
+  const declaredKeys = new Set(snippets.map(snippetKey));
+  const add = snippets.filter((snippet) => !beforePairs.has(snippetPair(snippet)));
+  const remove = before.filter((snippet) => !declaredKeys.has(snippetKey(snippet)));
+  if (add.length === 0 && remove.length === 0) return { label: "snippets", added: 0, removed: 0 };
+  await fetchBridgeJson(bridge, "/v1/snippets/update", {
+    method: "POST",
+    body: { add, remove: remove.map((snippet) => snippet.trigger) },
+  });
+  const after = await fetchBridgeData(bridge, listPath, isSnippet);
+  const afterPairs = new Set(after.map(snippetPair));
+  if (
+    after.length !== snippets.length ||
+    !snippets.every((snippet) => afterPairs.has(snippetPair(snippet)))
+  )
+    throw new HookError("APPLY_FAILED", "snippet verification failed through the CLI bridge");
+  return { label: "snippets", added: add.length, removed: remove.length };
+}
+
+async function reconcileThroughBridge(
+  bridge: BridgeConnection,
+  targets: { dictionary?: string[]; snippets?: SnippetDeclaration[] },
+): Promise<{ status: "applied" | "unchanged"; detail: string }> {
+  const changes: BridgeChange[] = [];
+  if (targets.dictionary !== undefined)
+    changes.push(await reconcileDictionaryThroughBridge(bridge, targets.dictionary));
+  if (targets.snippets !== undefined)
+    changes.push(await reconcileSnippetsThroughBridge(bridge, targets.snippets));
+  const summary = changes
+    .map((change) => `${change.label} +${change.added} -${change.removed}`)
+    .join(", ");
+  if (changes.some((change) => change.added > 0 || change.removed > 0))
+    return {
+      status: "applied",
+      detail: `OpenWhispr is running; applied through its CLI bridge: ${summary}.`,
+    };
+  return {
+    status: "unchanged",
+    detail: `OpenWhispr is running; the declaration already matches: ${summary}.`,
+  };
+}
+
 // ------------------------------------------------------------- orchestration
 
 export async function manageConfig(options: {
@@ -1043,11 +1336,14 @@ export async function manageConfig(options: {
     if (embeddedYaml === null) {
       throw new HookError("INVALID_INPUT", `managed keys file is missing: ${MANAGED_KEYS_FILE}`);
     }
-    const { keys: targets, dictionary } =
-      embeddedYaml === undefined
-        ? loadManagedConfig(paths.managedKeysDir)
-        : parseManagedConfig(embeddedYaml, MANAGED_KEYS_FILE);
-    keysSha256 = managedKeysSha256(targets, dictionary);
+    const {
+      keys: targets,
+      dictionary,
+      snippets,
+    } = embeddedYaml === undefined
+      ? loadManagedConfig(paths.managedKeysDir)
+      : parseManagedConfig(embeddedYaml, MANAGED_KEYS_FILE);
+    keysSha256 = managedKeysSha256(targets, dictionary, snippets);
     const recognizedProfile = isRecognizedProfile(paths.profileDir);
     if (recognizedProfile)
       releaseHookLock = await acquireHookLock(paths.profileDir, paths.timeouts.lockWaitMs);
@@ -1059,11 +1355,17 @@ export async function manageConfig(options: {
         keysSha256,
         detail: `OpenWhispr userData is not initialized: ${paths.profileDir}; launch and quit OpenWhispr, then run apply again`,
       };
+    const bridge = await detectRunningBridge(paths.bridgeFilePath);
+    if (bridge) {
+      const running = await applyThroughRunningApp(bridge, { dictionary, snippets, keysSha256 });
+      return running;
+    }
     const runtimeDir = await ensureShadowRuntime(paths.appDir, paths.platform);
     const run = await runHarnessMode({
       mode: "apply",
       targets,
       dictionary,
+      snippets,
       appDir: paths.appDir,
       runtimeDir,
       profileDir: paths.profileDir,
@@ -1076,8 +1378,7 @@ export async function manageConfig(options: {
         status: "skipped",
         code: "LOCKED",
         keysSha256,
-        detail:
-          "The OpenWhispr profile is in use, so settings were not applied. Quit OpenWhispr and run apply again.",
+        detail: profileInUseDetail,
       };
     }
     if (run.outcome.kind === "error")
@@ -1123,6 +1424,34 @@ export async function manageConfig(options: {
   }
 }
 
+async function applyThroughRunningApp(
+  bridge: BridgeConnection,
+  options: {
+    dictionary?: string[];
+    snippets?: SnippetDeclaration[];
+    keysSha256: string;
+  },
+): Promise<RegistrationOutcome> {
+  if (options.dictionary === undefined && options.snippets === undefined)
+    return {
+      status: "skipped",
+      code: "LOCKED",
+      keysSha256: options.keysSha256,
+      detail: profileInUseDetail,
+    };
+  const reconciled = await reconcileThroughBridge(bridge, {
+    dictionary: options.dictionary,
+    snippets: options.snippets,
+  });
+  return {
+    status: reconciled.status,
+    code: "OK",
+    keysSha256: options.keysSha256,
+    detail: reconciled.detail,
+    warning: storageDeferredWarning,
+  };
+}
+
 async function main(): Promise<void> {
   const platform: PlatformName | null =
     process.platform === "win32" ? "win32" : process.platform === "linux" ? "linux" : null;
@@ -1144,6 +1473,7 @@ async function main(): Promise<void> {
       console.log(outcome.detail);
     }
   }
+  if (outcome.warning) console.warn(`Warning: ${outcome.warning}`);
   console.log(formatStatusLine(outcome));
   if (outcome.detail && outcome.status === "error") console.error(outcome.detail);
   if (outcome.status === "error") process.exit(exitCodeByError[outcome.code as HookErrorCode]);
