@@ -14,9 +14,11 @@ import { parseSessionState, parseSource } from "./pane-state";
 import { platform } from "./platform";
 import { setRestoringSessions, snapshotSessions, startAndRestore } from "./restoration";
 import { readSnapshot, uniqueCandidates, writeSnapshot } from "./restore-state";
+import { confirmedMissingSessionIds } from "./saved-sessions";
 import {
   isRecord,
   type ManagedSession,
+  type Pane,
   POLL_INTERVAL_MS,
   SESSION_ID_PATTERN,
   STARTUP_TIMEOUT_MS,
@@ -257,9 +259,17 @@ async function windowsServerLifecycle(config: Config, operation: ServerOperation
           throw new Error("Dedicated psmux generation changed during stop");
         return 0;
       }
-      if (!(await tryStopWindowsServer(config, management, original, operation.force)))
-        return undefined;
-      if (operation.kind === "stop") return 0;
+      const stoppedPanes = await tryStopWindowsServer(
+        config,
+        management,
+        original,
+        operation.force,
+      );
+      if (!stoppedPanes) return undefined;
+      if (operation.kind === "stop") {
+        if (original) await pruneStoppedEmptySessions(config, original.instance, stoppedPanes);
+        return 0;
+      }
       prepareDirectory(config.directory);
       return (await startAndRestore(config, true, undefined, "fresh")).failures > 0 ? 2 : 0;
     });
@@ -273,16 +283,17 @@ async function tryStopWindowsServer(
   management: WindowsManagement,
   original: WindowsManagementBasis | undefined,
   force: boolean,
-): Promise<boolean> {
+): Promise<Pane[] | undefined> {
   const previous = readSnapshot(config);
   const rights = management.createLaunchRights(windowsClaimLock(management));
+  let stoppedPanes: Pane[] = [];
   if (original) {
     const audit = await auditWindowsLifecycle(management);
     if (!launchBasisStillLive(original, audit.basis))
       throw new Error("Dedicated psmux generation changed during restart");
     if (previous?.generation && previous.generation !== original.instance)
       throw new Error("Snapshot belongs to another psmux generation");
-    if (!force && !windowsRestartIsWaiting(config, audit)) return false;
+    if (!force && !windowsRestartIsWaiting(config, audit)) return undefined;
 
     const panes = captureWindowsProcesses(audit.pids);
     const activeLaunches = await rights.fenceForRestart(true);
@@ -298,7 +309,8 @@ async function tryStopWindowsServer(
       const pi = matchingPanes[0]?.pi;
       return matchingPanes.length !== 1 || !pi || !keys.includes(conversationLaunchKey(pi.id));
     });
-    if (!force && (panes.length !== new Set(audit.pids).size || hasUnmatchedLaunch)) return false;
+    if (!force && (panes.length !== new Set(audit.pids).size || hasUnmatchedLaunch))
+      return undefined;
 
     await management.assertLive(audit.basis);
     const excluded = new Set(
@@ -352,9 +364,12 @@ async function tryStopWindowsServer(
         pollMs: POLL_INTERVAL_MS,
       });
     } catch (error) {
-      if (error === WINDOWS_RESTART_RECHECK) return false;
+      if (error === WINDOWS_RESTART_RECHECK) return undefined;
       throw error;
     }
+    stoppedPanes = audit.entries.flatMap(({ pi, observedId }) =>
+      pi && pi.id === observedId ? [pi] : [],
+    );
   } else {
     if (await management.currentBasis())
       throw new Error("Dedicated psmux generation changed during restart");
@@ -362,7 +377,26 @@ async function tryStopWindowsServer(
   }
   if (await management.currentBasis())
     throw new Error("Dedicated psmux did not remain stopped during restart");
-  return true;
+  return stoppedPanes;
+}
+
+async function pruneStoppedEmptySessions(config: TmuxConfig, generation: string, panes: Pane[]) {
+  const ready = new Map(
+    panes.filter((pane) => pane.startup === "ready").map((pane) => [pane.id, pane]),
+  );
+  if (ready.size === 0) return;
+  const snapshot = readSnapshot(config);
+  if (!snapshot || snapshot.generation !== generation) return;
+  const stoppedCandidates = snapshot.sessions.flatMap(({ id, cwd }) => {
+    const pane = ready.get(id);
+    return pane?.cwd === cwd ? [pane] : [];
+  });
+  const missing = await confirmedMissingSessionIds(config, stoppedCandidates).catch(
+    () => new Set<string>(),
+  );
+  if (missing.size === 0) return;
+  const sessions = snapshot.sessions.filter(({ id }) => !missing.has(id));
+  writeSnapshot(config, { ...snapshot, sessions });
 }
 
 export async function serverLifecycle(config: Config, operation: ServerOperation): Promise<number> {
@@ -442,7 +476,10 @@ export async function serverLifecycle(config: Config, operation: ServerOperation
       }
       if (await serverLifetime(config))
         throw new Error(`Dedicated server did not remain stopped during ${operation.kind}`);
-      if (operation.kind === "stop") return 0;
+      if (operation.kind === "stop") {
+        await pruneStoppedEmptySessions(config, original.generation, panes);
+        return 0;
+      }
       prepareDirectory(config.directory);
       return (await startAndRestore(config, true)).failures > 0 ? 2 : 0;
     });

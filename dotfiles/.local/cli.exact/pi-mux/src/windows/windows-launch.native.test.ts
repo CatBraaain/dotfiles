@@ -473,6 +473,7 @@ test
   .skipIf(!tmux || !node)
   .each([
     "restart",
+    "stop",
     "stop --force",
     "stop --force with a snapshot write error",
     "stop --force with a startup record write error",
@@ -559,8 +560,32 @@ test
         pid: processPid,
         token,
       });
-      const state = command === "restart" ? "waiting-user" : "running";
+      const state = command === "restart" || command === "stop" ? "waiting-user" : "running";
       await mux("state", id, state, "--source", source, "--title", "null");
+      if (command === "stop" || command === "stop --force") {
+        await mux("new", "--detached");
+        const empty = (await panes())
+          .split(/\r?\n/)
+          .map((row) => row.split("\t"))
+          .find(
+            ([owner, paneId, , encoded]) => encoded && (owner !== serverPid || paneId !== pane),
+          );
+        assert.ok(empty);
+        const [emptyServerPid, emptyPane, , emptyMetadata] = empty;
+        const session = json<{ id: string; file: string; processPid: number; token: string }>(
+          Buffer.from(emptyMetadata!, "base64").toString("utf8"),
+        );
+        assert.notEqual(session.id, id);
+        assert.equal(existsSync(session.file), false);
+        const emptySource = JSON.stringify({
+          socket,
+          serverPid: Number(emptyServerPid),
+          pane: emptyPane,
+          pid: session.processPid,
+          token: session.token,
+        });
+        await mux("state", session.id, state, "--source", emptySource, "--title", "null");
+      }
       if (command.endsWith("write error")) {
         const snapshotName = "pi-mux-restore.json";
         const startupName = "startup.json";
@@ -597,8 +622,12 @@ finally { $lock.Dispose() }`,
         assert.equal(await mux("inspect", "--management", socket), management);
         return;
       }
-      if (command === "stop --force") {
-        await mux("stop", "--force");
+      if (command === "stop" || command === "stop --force") {
+        await mux(...command.split(" "));
+        const snapshot = json<{ workspaces: { cwd: string; sessions: string[] }[] }>(
+          readFileSync(join(agent, "pi-tmux", "pi-mux-restore.json"), "utf8"),
+        );
+        assert.deepEqual(snapshot.workspaces, [{ cwd: root, sessions: [id] }]);
         const stopped = Bun.spawnSync([muxExe, "inspect", "--management", socket], {
           env,
           cwd: root,

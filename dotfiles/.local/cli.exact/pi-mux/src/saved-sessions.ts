@@ -209,18 +209,19 @@ async function savedSessionLayers(
   const customRoot = await configuredSessionRoot(config);
   if (customRoot) return { customRoot, layers: [{ directories: [customRoot], archived: false }] };
   const directories = groups ?? (await cwdGroupDirectories(config));
-  return {
-    customRoot: undefined,
-    layers: [
-      { directories, archived: false },
-      { directories: directories.map((group) => join(group, "archive")), archived: true },
-    ],
-  };
+  return { customRoot: undefined, layers: defaultSessionLayers(directories) };
+}
+
+function defaultSessionLayers(groups: string[]): [SessionDirectoryLayer, SessionDirectoryLayer] {
+  return [
+    { directories: groups, archived: false },
+    { directories: groups.map((group) => join(group, "archive")), archived: true },
+  ];
 }
 
 async function cwdGroupDirectories(config: SavedSessionConfig): Promise<string[]> {
   const root = join(config.agentDir, "sessions");
-  return (await sessionDirectoryEntries(root))
+  return ((await sessionDirectoryEntries(root)) ?? [])
     .filter(
       (entry) => entry.isDirectory() && entry.name.startsWith("--") && entry.name.endsWith("--"),
     )
@@ -265,6 +266,60 @@ export async function findSaved(
 ): Promise<Session | undefined> {
   const { layers } = await savedSessionLayers(config);
   return findSavedInLayers(layers, id, purpose);
+}
+
+export async function confirmedMissingSessionIds(
+  config: TmuxConfig,
+  sessions: Session[],
+): Promise<Set<string>> {
+  const absentFiles = sessions.filter(({ file }) => {
+    try {
+      return lstatSync(file, { throwIfNoEntry: false }) === undefined;
+    } catch {
+      return false;
+    }
+  });
+  if (absentFiles.length === 0) return new Set();
+  const [customRoot, groups] = await Promise.all([
+    configuredSessionRoot(config),
+    cwdGroupDirectories(config),
+  ]);
+  const [normalLayer, archiveLayer] = defaultSessionLayers(groups);
+  const normalDirs = new Set(normalLayer.directories);
+  const archiveDirs = archiveLayer.directories;
+  if (customRoot && !archiveDirs.includes(customRoot)) normalDirs.add(customRoot);
+  const coveredDirs = new Set([...normalDirs, ...archiveDirs]);
+  const missing = new Map(
+    absentFiles
+      .filter(({ file }) => coveredDirs.has(dirname(file)))
+      .map(({ id, file }) => [id, dirname(file)]),
+  );
+  const listedDirectories = new Set<string>();
+  for (const directories of [[...normalDirs], archiveDirs]) {
+    if (missing.size === 0) break;
+    const listed = await Promise.all(
+      directories.map(async (directory) => ({
+        directory,
+        files: await listSessionFiles(directory),
+      })),
+    );
+    for (const { directory, files } of listed) {
+      if (!files) {
+        if (archiveDirs.includes(directory) && lstatSync(directory, { throwIfNoEntry: false }))
+          listedDirectories.delete(dirname(directory));
+        continue;
+      }
+      listedDirectories.add(directory);
+      for (const file of files) {
+        const header = readHeader(realpathSync(file));
+        if (!isSavedSessionHeader(header)) throw new Error(`Invalid session header: ${file}`);
+        missing.delete(header.id);
+      }
+    }
+  }
+  return new Set(
+    [...missing].filter(([, directory]) => listedDirectories.has(directory)).map(([id]) => id),
+  );
 }
 
 export async function readSessionMetadata(config: SavedSessionConfig, id: string) {
@@ -316,13 +371,7 @@ async function findSavedInLayers(
       const header = unresolvedFiles
         ? ifPresent(() => readHeader(file, "verified"))
         : readHeader(file);
-      if (
-        header?.type !== "session" ||
-        typeof header.id !== "string" ||
-        !SESSION_ID_PATTERN.test(header.id) ||
-        typeof header.cwd !== "string" ||
-        !isAbsolute(header.cwd)
-      ) {
+      if (!isSavedSessionHeader(header)) {
         if (purpose === "restore" || header?.id === id)
           throw new Error(`Invalid session header: ${file}`);
         if (revision !== undefined) unresolvedFiles?.push({ file, revision });
@@ -338,6 +387,18 @@ async function findSavedInLayers(
   return undefined;
 }
 
+function isSavedSessionHeader(
+  header: Record<string, unknown> | undefined,
+): header is Record<string, unknown> & { id: string; cwd: string } {
+  return (
+    header?.type === "session" &&
+    typeof header.id === "string" &&
+    SESSION_ID_PATTERN.test(header.id) &&
+    typeof header.cwd === "string" &&
+    isAbsolute(header.cwd)
+  );
+}
+
 function ifPresent<T>(read: () => T): T | undefined {
   try {
     return read();
@@ -349,15 +410,19 @@ function ifPresent<T>(read: () => T): T | undefined {
 }
 
 async function sessionFiles(directory: string): Promise<string[]> {
+  return (await listSessionFiles(directory)) ?? [];
+}
+
+async function listSessionFiles(directory: string): Promise<string[] | undefined> {
   const entries = await sessionDirectoryEntries(directory);
   return entries
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
+    ?.filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
     .map((entry) => join(directory, entry.name));
 }
 
 async function sessionDirectoryEntries(directory: string) {
   return await readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return [];
+    if (error.code === "ENOENT") return undefined;
     throw error;
   });
 }

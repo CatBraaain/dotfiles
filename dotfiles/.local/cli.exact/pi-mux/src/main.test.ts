@@ -4906,6 +4906,56 @@ describe("stop", () => {
     20_000,
   );
 
+  it.skipIf(process.platform !== "linux")(
+    "keeps archived and unverified sessions but drops confirmed empty sessions on stop",
+    async () => {
+      const fixture = new SessionFixture();
+      try {
+        prepareManagedPi(fixture);
+        const id = addManagedSession(fixture, "archived", "running");
+        const file = conversationFile(fixture.agentDir, fixture.cwd, id);
+        const archive = join(dirname(file), "archive");
+        mkdirSync(archive);
+        renameSync(file, join(archive, basename(file)));
+        const emptyId = randomUUID();
+        fixture.piSession("empty", { id: emptyId, file: join(dirname(file), `${emptyId}.jsonl`) });
+        const unknownId = randomUUID();
+        fixture.piSession("unknown", {
+          id: unknownId,
+          file: join(fixture.directory, `${unknownId}.jsonl`),
+        });
+        const unavailableId = randomUUID();
+        const customDir = join(fixture.directory, "other-session-dir");
+        symlinkSync(join(fixture.directory, "unavailable"), customDir);
+        fixture.env.PI_CODING_AGENT_SESSION_DIR = customDir;
+        fixture.piSession("unavailable", {
+          id: unavailableId,
+          file: join(customDir, `${unavailableId}.jsonl`),
+        });
+        const unavailableArchiveId = randomUUID();
+        const otherGroup = join(fixture.agentDir, "sessions", "--other-workspace--");
+        mkdirSync(otherGroup);
+        symlinkSync(join(fixture.directory, "unavailable"), join(otherGroup, "archive"));
+        fixture.piSession("unavailable-archive", {
+          id: unavailableArchiveId,
+          file: join(otherGroup, `${unavailableArchiveId}.jsonl`),
+        });
+
+        const stopped = fixture.run(["stop", "--force"]);
+        assert.equal(stopped.status, 0, stopped.stderr);
+        const [workspace] = restoreDocument(fixture).workspaces;
+        assert.equal(workspace?.cwd, fixture.cwd);
+        assert.deepEqual(
+          new Set(workspace.sessions),
+          new Set([id, unknownId, unavailableId, unavailableArchiveId]),
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    20_000,
+  );
+
   it.skipIf(process.platform !== "linux").each([
     ["stop", []],
     ["stop --force", ["--force"]],
