@@ -776,10 +776,9 @@ test.skipIf(!tmux || !node || !isUncPath(uncCwd))(
         cwd: uncCwd,
         inEnvironment: false,
       });
-      const header = json<{ cwd: string }>(
-        readFileSync(join(sessions, `${conversation}.jsonl`), "utf8"),
-      );
-      assert.equal(header.cwd, uncCwd);
+      const savedConversationPath = join(sessions, `${conversation}.jsonl`);
+      const savedConversation = readFileSync(savedConversationPath, "utf8");
+      assert.equal(json<{ cwd: string }>(savedConversation).cwd, uncCwd);
       mux(
         "state",
         conversation,
@@ -796,9 +795,13 @@ test.skipIf(!tmux || !node || !isUncPath(uncCwd))(
       mux("close", "--if-temporary", conversation);
       assert.equal(verifyPane(conversation).token, restoredSource.token);
       mux("close", conversation);
+      assert.throws(() => process.kill(restoredSource.pid, 0), { code: "ESRCH" });
+      assert.equal(readFileSync(savedConversationPath, "utf8"), savedConversation);
       mux("open", "--temporary", "--detached", conversation);
       const temporarySource = verifyPane(conversation);
       mux("close", "--if-temporary", conversation);
+      assert.throws(() => process.kill(temporarySource.pid, 0), { code: "ESRCH" });
+      assert.equal(readFileSync(savedConversationPath, "utf8"), savedConversation);
       mux("open", "--detached", conversation);
       assert.notEqual(verifyPane(conversation).token, temporarySource.token);
       env.npm_config_prefix = join(root, "missing-prefix");

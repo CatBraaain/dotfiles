@@ -27,6 +27,8 @@ import {
 import type { WindowsManagement } from "./windows-management";
 import { assertWindowsPaneAncestor, terminateWindowsProcess } from "./windows-process";
 
+const CLOSE_INVENTORY_RETRY_WINDOW_MS = 5_000;
+
 export async function findWindowsWarmPane(
   config: TmuxConfig,
   cwd: string,
@@ -93,7 +95,9 @@ export async function closeWindowsPane(
       processes: [pane],
     });
   }
-  const current = await confirmClosedWindowsPane(management, audit, target, id);
+  const current = await confirmClosedWindowsPane(management, audit, target, id, {
+    waitForPaneExit: !keepShell,
+  });
   if (current) await clearWindowsRestoreMark(management, current, id, snapshot?.sessions ?? []);
   return true;
 }
@@ -120,16 +124,13 @@ async function confirmClosedWindowsPane(
   before: WindowsLifecycleAudit,
   target: WindowsLifecycleEntry,
   id: string,
+  { waitForPaneExit }: { waitForPaneExit: boolean },
 ) {
-  if (!(await management.currentBasis())) return;
-  const current = await auditWindowsLifecycle(management, "conversation");
-  if (!launchBasisStillLive(before.basis, current.basis))
-    throw new Error("The dedicated psmux management generation changed during close");
-  if (current.entries.some((entry) => entry.pi?.id === id || paneMatchesLaunch(entry, id)))
-    throw new Error("Windows pi is still running after close");
+  const current = await waitForClosedWindowsInventory(management, before, target, id, {
+    waitForPaneExit,
+  });
+  if (!current) return;
   const remaining = current.ownership.filter(({ session }) => session.id === id);
-  if (remaining.some(({ peer }) => peer.identity !== target.peer.identity))
-    throw new Error("Windows conversation ownership changed during close");
   const [owner] = remaining;
   if (!owner) return current;
   const ownerMatches = `#{==:#{PI_TMUX_SESSION_ID},#{l:${id}}}`;
@@ -159,6 +160,57 @@ async function confirmClosedWindowsPane(
   )
     throw new Error(`Cannot clear Windows conversation ownership in ${owner.peer.name}`);
   return current;
+}
+
+async function waitForClosedWindowsInventory(
+  management: WindowsManagement,
+  before: WindowsLifecycleAudit,
+  target: WindowsLifecycleEntry,
+  id: string,
+  { waitForPaneExit }: { waitForPaneExit: boolean },
+) {
+  let retryDeadline: number | undefined;
+  function assertWithinRetryWindow() {
+    if (retryDeadline !== undefined && performance.now() >= retryDeadline)
+      throw new Error("Timed out confirming that the Windows pane exited in psmux");
+  }
+
+  while (true) {
+    assertWithinRetryWindow();
+    const basis = await management.currentBasis();
+    assertWithinRetryWindow();
+    if (!basis) return;
+    const current = await auditWindowsLifecycle(management, "conversation");
+    assertWithinRetryWindow();
+    if (!launchBasisStillLive(before.basis, current.basis))
+      throw new Error("The dedicated psmux management generation changed during close");
+    if (
+      current.ownership.some(
+        ({ peer, session }) => session.id === id && peer.identity !== target.peer.identity,
+      )
+    )
+      throw new Error("Windows conversation ownership changed during close");
+
+    const stoppedPane = waitForPaneExit
+      ? current.entries.find(
+          (entry) => entry.peer.identity === target.peer.identity && entry.paneId === target.paneId,
+        )
+      : undefined;
+    const hasOtherLivePi = current.entries.some(
+      (entry) => entry !== stoppedPane && (entry.pi?.id === id || paneMatchesLaunch(entry, id)),
+    );
+    if (hasOtherLivePi) throw new Error("Windows pi is still running after close");
+    if (!stoppedPane) return current;
+
+    const expected = expectedPaneFields(target);
+    const paneChanged = expectedPaneFields(stoppedPane).some(
+      ([, value], index) => value !== expected[index]![1],
+    );
+    if (paneChanged)
+      throw new Error(`Windows pane changed during close: ${target.peer.name} ${target.paneId}`);
+    retryDeadline ??= performance.now() + CLOSE_INVENTORY_RETRY_WINDOW_MS;
+    await Bun.sleep(POLL_INTERVAL_MS);
+  }
 }
 
 function selectCloseTarget(audit: WindowsLifecycleAudit, id: string) {
