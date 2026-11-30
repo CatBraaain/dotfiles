@@ -14,6 +14,7 @@ export type GitTraceNotice = { tracePath?: string; traceWarning?: string };
 type WslProcessResult = ProcessResult & GitTraceNotice;
 
 const wslLoginShell = "bash";
+export const externalCopyAction = "copy-external";
 
 export async function resolveWsl(sourceRoot: string): Promise<WslConnection | undefined> {
   if (process.platform !== "win32") return undefined;
@@ -104,6 +105,19 @@ export async function runWsl(
   return { ...result, ...(await readWslTracePath(connection, result.tracePath)) };
 }
 
+export async function runWslExternalCopy(
+  connection: WslConnection,
+  requestFile: string,
+): Promise<ProcessResult> {
+  return runProcess([
+    ...wslExecCommand(connection),
+    connection.bun,
+    connection.guest,
+    externalCopyAction,
+    requestFile,
+  ]);
+}
+
 async function readWslTracePath(
   connection: WslConnection,
   guestPath: string,
@@ -156,18 +170,11 @@ function guestCommand(connection: WslConnection, payload: unknown): string[] {
 }
 
 function wslCommand(connection: Pick<WslConnection, "distro" | "user">): string[] {
-  return [
-    "wsl.exe",
-    "--distribution",
-    connection.distro,
-    "--user",
-    connection.user,
-    "--exec",
-    wslLoginShell,
-    "-lc",
-    'exec "$@"',
-    wslLoginShell,
-  ];
+  return [...wslExecCommand(connection), wslLoginShell, "-lc", 'exec "$@"', wslLoginShell];
+}
+
+function wslExecCommand(connection: Pick<WslConnection, "distro" | "user">): string[] {
+  return ["wsl.exe", "--distribution", connection.distro, "--user", connection.user, "--exec"];
 }
 
 export function uncDistro(path: string): string | undefined {

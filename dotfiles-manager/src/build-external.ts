@@ -19,13 +19,16 @@ import {
   guestMirrorPath,
   mirrorRoot,
   prepareGitTrace,
+  resolveGuestPath,
   resolveWsl,
-  runWsl,
   runProcess,
+  runWsl,
+  runWslExternalCopy,
+  uncDistro,
   type GitTraceNotice,
   type WslConnection,
 } from "./wsl.ts";
-import { parseDocument } from "yaml";
+import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from "yaml";
 
 const externalFileName = "external.data.yaml";
 
@@ -42,7 +45,14 @@ type ExternalRepo = {
   markdownEdits: MarkdownEdit[];
 };
 type ExternalConfig = { repos: ExternalRepo[] };
+type RepoCopy = { mirrorDir: string; destinationDir: string; repo: ExternalRepo };
+type WslCopyRequest = Pick<ExternalRepo, "entries" | "edits" | "exclude"> & {
+  mirrorDir: string;
+  destinationDir: string;
+  markdownEdits: (Omit<MarkdownEdit, "sections"> & { sections?: [string, string][] })[];
+};
 type SyncContext = {
+  wsl?: WslConnection;
   mirrorRoot: string;
   forcePull: boolean;
   repoUrl: (repo: string) => string;
@@ -69,6 +79,7 @@ async function defaultContext(
   const wsl = connection ?? (await resolveWsl(resolve(import.meta.dir, "../..")));
   if (wsl) {
     return {
+      wsl,
       mirrorRoot: mirrorRoot(wsl),
       forcePull: process.env.BUILD_FORCE_PULL === "1",
       repoUrl: (repo) => `https://github.com/${repo}.git`,
@@ -135,27 +146,29 @@ export async function applyExternals(
   }
   await collect(distDir);
   const context = await defaultContext(connection, gitTraceNotices);
+  const { wsl } = context;
+  const wslCopy = wsl && isInWslDistro(distDir, wsl) ? wsl : undefined;
   const tracePulls =
     (platform === "linux" && process.platform === "linux") ||
     (platform === "windows" && process.platform === "win32");
   for (const configPath of configPaths) {
     if (!existsSync(configPath)) continue;
     const config = await loadExternalConfig(configPath, platform);
-    await Promise.all(
+    const copies = await Promise.all(
       config.repos.map(async (repo) => {
         const sync = await syncMirror(repo.repo, repo.ttlMs, context, tracePulls);
         if (sync.changed && repo.runAfter.length > 0)
           await runAfterCommands(repo.repo, sync.mirrorDir, repo.runAfter, context);
-        await copyRepoEntries(
-          sync.mirrorDir,
-          join(dirname(configPath), repo.destination),
-          repo.entries,
-          repo.edits,
-          repo.markdownEdits,
-          repo.exclude,
-        );
+        const destinationDir = join(dirname(configPath), repo.destination);
+        const copy: RepoCopy = { mirrorDir: sync.mirrorDir, destinationDir, repo };
+        if (wslCopy && isInWslDistro(destinationDir, wslCopy)) return copy;
+        await copyRepoLocally(copy);
       }),
     );
+    const wslCopies = copies.filter((copy) => copy !== undefined);
+    if (!wslCopy || wslCopies.length === 0) continue;
+    const copied = await tryCopyReposInWsl(wslCopy, configPath, wslCopies);
+    if (!copied) await Promise.all(wslCopies.map(copyRepoLocally));
   }
 }
 
@@ -305,6 +318,168 @@ async function markPullAt(mirrorDir: string): Promise<void> {
 
 // ------------------------------------------------------------- entry copying
 
+function isInWslDistro(path: string, connection: WslConnection): boolean {
+  return (
+    process.platform === "win32" &&
+    uncDistro(resolve(path))?.toLowerCase() === connection.distro.toLowerCase()
+  );
+}
+
+function copyRepoLocally({ mirrorDir, destinationDir, repo }: RepoCopy): Promise<void> {
+  return copyRepoEntries(
+    mirrorDir,
+    destinationDir,
+    repo.entries,
+    repo.edits,
+    repo.markdownEdits,
+    repo.exclude,
+  );
+}
+
+async function createWslCopyRequest(
+  connection: WslConnection,
+  { mirrorDir, destinationDir, repo }: RepoCopy,
+): Promise<WslCopyRequest> {
+  return {
+    mirrorDir: guestMirrorPath(connection, mirrorDir),
+    destinationDir: await resolveGuestPath(connection, resolve(destinationDir)),
+    entries: repo.entries,
+    edits: repo.edits,
+    markdownEdits: repo.markdownEdits.map(({ sections, ...edit }) => ({
+      ...edit,
+      sections: sections === undefined ? undefined : [...sections],
+    })),
+    exclude: repo.exclude,
+  };
+}
+
+async function tryCopyReposInWsl(
+  connection: WslConnection,
+  configPath: string,
+  copies: RepoCopy[],
+): Promise<boolean> {
+  const requests = await Promise.all(copies.map((copy) => createWslCopyRequest(connection, copy)));
+  const payload = stringifyYaml(requests, {
+    defaultStringType: "QUOTE_DOUBLE",
+    doubleQuotedAsJSON: true,
+    lineWidth: 0,
+  });
+  const requestDir = await mkdtemp(join(dirname(configPath), "external-copy-"));
+  try {
+    const requestFile = join(requestDir, "requests.yaml");
+    await writeFile(requestFile, payload, { flag: "wx", mode: 0o600 });
+    const guestRequestFile = await resolveGuestPath(connection, resolve(requestFile));
+    const result = await runWslExternalCopy(connection, guestRequestFile);
+    if (!result.ok) throw new Error(`WSL external copy failed for ${configPath}: ${result.stderr}`);
+    if (result.stdout === "copied") return true;
+    if (result.stdout === "use-windows") return false;
+    throw new Error(`Invalid WSL external copy response for ${configPath}`);
+  } finally {
+    await rm(requestDir, { recursive: true, force: true });
+  }
+}
+
+export async function copyWslRepoEntries(payload: string): Promise<"copied" | "use-windows"> {
+  const requests: unknown = parseYaml(payload);
+  if (!Array.isArray(requests) || !requests.every(isWslCopyRequest)) {
+    throw new Error("Invalid WSL external copy payload");
+  }
+  const eligible = await Promise.all(requests.map(hasCompatibleCopyPaths));
+  if (!eligible.every(Boolean)) return "use-windows";
+  await Promise.all(
+    requests.map(({ mirrorDir, destinationDir, entries, edits, markdownEdits, exclude }) =>
+      copyRepoEntries(
+        mirrorDir,
+        destinationDir,
+        entries,
+        edits,
+        markdownEdits.map(({ sections, ...edit }) => ({
+          ...edit,
+          sections: sections === undefined ? undefined : new Map(sections),
+        })),
+        exclude,
+        "\\",
+      ),
+    ),
+  );
+  return "copied";
+}
+
+async function hasCompatibleCopyPaths({
+  mirrorDir,
+  destinationDir,
+  entries,
+  edits,
+  markdownEdits,
+}: WslCopyRequest): Promise<boolean> {
+  if (entries.some((entry) => entry.includes("\\"))) return false;
+  const editPaths = [...edits, ...markdownEdits].map(({ path }) => path);
+  if (editPaths.some((path) => win32.parse(path).root !== "")) return false;
+  const editTargets = editPaths.map((path) => join(mirrorDir, nativeEditPath(path, "\\")));
+  try {
+    if (!(await hasUnlinkedPath(destinationDir))) return false;
+    for (const entry of entries) {
+      const source = await resolveEntryPath(mirrorDir, entry);
+      if (!editTargets.every((path) => hasSameRelativePath(source, path))) return false;
+      if (hasWindowsReservedCharacters(basename(source))) return false;
+      if (!(await hasUnlinkedPath(source)) || !(await hasRegularTree(source))) return false;
+      if (!(await hasRegularTree(join(destinationDir, basename(source))))) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function hasSameRelativePath(from: string, to: string): boolean {
+  const windowsRelative = win32.relative(from, to).replaceAll("\\", "/");
+  return relative(from, to) === windowsRelative;
+}
+
+async function lstatIfPresent(path: string) {
+  return lstat(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+}
+
+async function hasUnlinkedPath(path: string): Promise<boolean> {
+  const stat = await lstatIfPresent(path);
+  if (!stat) return hasUnlinkedPath(dirname(path));
+  return !stat.isSymbolicLink() && (await realpath(path)) === path;
+}
+
+async function hasRegularTree(path: string): Promise<boolean> {
+  const stat = await lstatIfPresent(path);
+  if (!stat || stat.isFile()) return true;
+  if (!stat.isDirectory()) return false;
+  const entries = await readdir(path, { withFileTypes: true });
+  for (const entry of entries) {
+    if (hasWindowsReservedCharacters(entry.name)) return false;
+    if (entry.isFile()) continue;
+    if (!entry.isDirectory() || !(await hasRegularTree(join(path, entry.name)))) return false;
+  }
+  return true;
+}
+
+function hasWindowsReservedCharacters(name: string): boolean {
+  return /[\\:*?"<>|]/.test(name);
+}
+
+function isWslCopyRequest(request: unknown): request is WslCopyRequest {
+  return (
+    isPlainObject(request) &&
+    typeof request.mirrorDir === "string" &&
+    isAbsolute(request.mirrorDir) &&
+    typeof request.destinationDir === "string" &&
+    isAbsolute(request.destinationDir) &&
+    Array.isArray(request.entries) &&
+    Array.isArray(request.edits) &&
+    Array.isArray(request.markdownEdits) &&
+    Array.isArray(request.exclude)
+  );
+}
+
 export async function copyRepoEntries(
   mirrorDir: string,
   destinationDir: string,
@@ -312,17 +487,18 @@ export async function copyRepoEntries(
   edits: TextEdit[],
   markdownEdits: MarkdownEdit[],
   exclude: string[],
+  editPathSeparator = sep,
 ): Promise<void> {
   const excludedPatterns = exclude.map((pattern) => new Bun.Glob(pattern));
   const resolvedEdits = edits.map((edit, index) => ({
     ...edit,
-    filePath: resolveEditFile(mirrorDir, edit.path),
+    filePath: resolveEditFile(mirrorDir, edit.path, editPathSeparator),
     index,
   }));
   const resolvedMarkdownEdits = await Promise.all(
     markdownEdits.map(async (edit, index) => ({
       ...edit,
-      filePath: await resolveMarkdownFile(mirrorDir, edit),
+      filePath: await resolveMarkdownFile(mirrorDir, edit, editPathSeparator),
       index,
     })),
   );
@@ -415,14 +591,19 @@ function isExcludedPath(path: string, patterns: Bun.Glob[]): boolean {
   });
 }
 
-async function resolveMarkdownFile(mirrorDir: string, edit: MarkdownEdit): Promise<string> {
+async function resolveMarkdownFile(
+  mirrorDir: string,
+  edit: MarkdownEdit,
+  editPathSeparator: string,
+): Promise<string> {
   try {
     const path = edit.path;
-    const filePath = resolve(mirrorDir, path);
+    const filePath = resolve(mirrorDir, nativeEditPath(path, editPathSeparator));
     if (
       !path ||
       isAbsolute(path) ||
       win32.isAbsolute(path) ||
+      (editPathSeparator !== sep && win32.parse(path).root !== "") ||
       /[*?[\]{}\0]/.test(path) ||
       /[\\/]$/.test(path) ||
       !isMarkdownPathInside(mirrorDir, filePath)
@@ -455,8 +636,12 @@ function isMarkdownPathInside(parent: string, candidate: string): boolean {
   return child !== "" && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
 }
 
-function resolveEditFile(mirrorDir: string, path: string): string {
-  const filePath = join(mirrorDir, path);
+function nativeEditPath(path: string, editPathSeparator: string): string {
+  return editPathSeparator === sep ? path : path.replaceAll(editPathSeparator, sep);
+}
+
+function resolveEditFile(mirrorDir: string, path: string, editPathSeparator: string): string {
+  const filePath = join(mirrorDir, nativeEditPath(path, editPathSeparator));
   const parentDir = dirname(filePath);
   if (!existsSync(parentDir) || !statSync(parentDir).isDirectory()) {
     throw new Error(`edit path matched nothing: ${path}`);

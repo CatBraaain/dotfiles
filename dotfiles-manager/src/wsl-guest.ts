@@ -1,7 +1,16 @@
-import { prepareGitTrace, runProcess } from "./wsl.ts";
+import { posix } from "node:path";
+import { externalCopyAction, prepareGitTrace, runProcess } from "./wsl.ts";
 
 async function main(): Promise<void> {
-  const [encoded] = process.argv.slice(2);
+  const [encoded, requestFile] = process.argv.slice(2);
+  if (encoded === externalCopyAction) {
+    if (!requestFile || !posix.isAbsolute(requestFile)) {
+      throw new Error("Invalid WSL external copy request path");
+    }
+    const { copyWslRepoEntries } = await import("./build-external.ts");
+    console.log(await copyWslRepoEntries(await Bun.file(requestFile).text()));
+    return;
+  }
   if (!encoded) throw new Error("Missing WSL guest payload");
   const payload = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
   if (
