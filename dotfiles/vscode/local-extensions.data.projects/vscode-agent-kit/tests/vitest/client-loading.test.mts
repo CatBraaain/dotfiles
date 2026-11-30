@@ -294,13 +294,42 @@ describe("session list loading in the mounted client", () => {
     expect(await badge.locator("path").getAttribute("d")).toBe("m5 12 4 4L19 6");
   });
 
-  it("drops the waiting-send clock when reloading starts but shows the reload spinner", async () => {
+  it("rotates the waiting-send spinner like the running spinner, in the description color", async () => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.addStyleTag({
+      content:
+        ":root { --vscode-descriptionForeground: rgb(128, 128, 128); --vscode-testing-iconPassed: rgb(0, 128, 0); }",
+    });
+    await receiveCurrentSession({ state: "running" });
+    const slot = page.locator(`[data-row-session="${sessionId}"] .session-status`);
+    const icon = slot.locator(":scope > svg");
+    await expect.poll(() => slot.getAttribute("data-state")).toBe("running");
+    const runningGlyph = await icon.innerHTML();
+    const spin = () =>
+      icon.evaluate((svg) => {
+        const style = getComputedStyle(svg);
+        return [style.animationName, style.animationDuration, style.animationTimingFunction];
+      });
+    const runningSpin = await spin();
+    expect(runningSpin).toEqual(["session-spin", "1s", "linear"]);
+
+    await receiveCurrentSession({ state: "waiting-send" });
+    await expect.poll(() => slot.getAttribute("data-state")).toBe("waiting-send");
+    expect(await icon.innerHTML()).toBe(runningGlyph);
+    expect(await spin()).toEqual(runningSpin);
+    expect(await icon.evaluate((svg) => getComputedStyle(svg).color)).toBe("rgb(128, 128, 128)");
+
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    expect(await icon.evaluate((svg) => getComputedStyle(svg).animationName)).toBe("none");
+  });
+
+  it("drops the waiting-send spinner when reloading starts but shows the reload spinner", async () => {
     await receiveCurrentSession({ state: "waiting-send" });
     await expectLoaded();
     const row = page.locator(`[data-row-session="${sessionId}"]`);
     const slot = row.locator(".session-status");
     const phaseIcon = slot.locator(":scope > svg");
-    expect(await phaseIcon.locator("circle").count()).toBe(1);
+    expect(await phaseIcon.count()).toBe(1);
 
     await receiveCurrentSession({ state: "waiting-user", reloading: true });
     await expect.poll(() => slot.getAttribute("data-reloading")).toBe("true");

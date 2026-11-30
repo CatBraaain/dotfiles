@@ -331,7 +331,7 @@ function sessionDescriptor(
 
 function sessionStatusIcons(session: SessionPhaseDisplay | undefined): ElementDescriptor[] {
   if (session === undefined || session.isInactive) return [];
-  if (session.state === "running") {
+  if (session.state === "running" || session.state === "waiting-send") {
     return [spinnerIcon()];
   }
   if (session.state === "waiting-approval") {
@@ -339,14 +339,6 @@ function sessionStatusIcons(session: SessionPhaseDisplay | undefined): ElementDe
       strokeIcon([
         { tag: "path", attrs: { d: "M9 4v16" } },
         { tag: "path", attrs: { d: "M15 4v16" } },
-      ]),
-    ];
-  }
-  if (session.state === "waiting-send") {
-    return [
-      strokeIcon([
-        { tag: "circle", attrs: { cx: "12", cy: "12", r: "9" } },
-        { tag: "path", attrs: { d: "M12 7v5l3 2" } },
       ]),
     ];
   }

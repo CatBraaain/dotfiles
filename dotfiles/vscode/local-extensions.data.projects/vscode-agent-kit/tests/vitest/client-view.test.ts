@@ -441,7 +441,7 @@ describe("sessionListView", () => {
       state: "waiting-send" as const,
       hasUnread,
       label: "Waiting to send",
-      paths: ["M12 7v5l3 2"],
+      paths: ["M21 12a9 9 0 1 1-6.219-8.56"],
     })),
     { state: "waiting-user", hasUnread: false, label: "Waiting for user", paths: [] },
     {
@@ -464,8 +464,6 @@ describe("sessionListView", () => {
       expect(slot.attrs?.["data-unread"]).toBe(String(hasUnread));
       expect(slot.attrs?.["aria-hidden"]).toBe("true");
       expect(statusPaths.map((path) => path.attrs?.d)).toEqual(paths);
-      if (state === "waiting-send")
-        expect(statusElements.filter(({ tag }) => tag === "circle")).toHaveLength(1);
       expect(slot.children).toHaveLength(paths.length === 0 ? 0 : 1);
       expect(byClass(elements, "session-button")[0].attrs?.title).toBe(
         `${atlasActive.displayName}\n${atlasActive.sessionId}\n${label}${hasUnread ? "\nUnread" : ""}`,

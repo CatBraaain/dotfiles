@@ -1766,14 +1766,14 @@ test(
         .describe("Live A waiting to send");
       const button = row.locator(".session-button").describe("Waiting session row button");
       const status = row.locator(".session-status").describe("Waiting session status slot");
-      const clock = status.locator(":scope > svg").describe("Static waiting-send clock");
+      const spinner = status.locator(":scope > svg").describe("Waiting-send spinner");
       await expect(status).toHaveAttribute("data-state", "waiting-send");
-      await expect(clock.locator("circle")).toBeVisible();
-      await expect(clock).toHaveCSS("animation-name", "none");
+      await expect(spinner.locator("path")).toHaveAttribute("d", "M21 12a9 9 0 1 1-6.219-8.56");
+      await expect(spinner).toHaveCSS("animation-name", "session-spin");
       const descriptionColor = await frame
         .locator(`[data-row-session="${host.sessions.B.id}"] .session-timestamp`)
         .evaluate((timestamp) => getComputedStyle(timestamp).color);
-      await expect(clock).toHaveCSS("color", descriptionColor);
+      await expect(spinner).toHaveCSS("color", descriptionColor);
       await expect(button).toHaveAccessibleDescription(/Waiting to send\s+Unread$/);
     });
 
