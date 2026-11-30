@@ -10,7 +10,7 @@ import { mapSegment } from "./path-mapping.ts";
 import type { DiffEntry, DiffResult } from "./diff.ts";
 
 type Section = { label: string; paths: string[]; body: string[] };
-type DiffOptions = { distRoot: string; homeRoot: string };
+type DiffOptions = { distRoot: string; homeRoot: string; indent?: string };
 type Side = "dist" | "home";
 type DisplayInput = { source: string; homePath: string; side: Side };
 type Mark = " " | "-" | "+";
@@ -50,7 +50,7 @@ export async function renderDiffs(result: DiffResult, options: DiffOptions): Pro
       "Deleted",
     ),
   ];
-  if (sections.length > 0) process.stdout.write(renderSections(sections));
+  if (sections.length > 0) process.stdout.write(renderSections(sections, options.indent ?? ""));
 }
 
 async function collectAddedContents(
@@ -779,9 +779,13 @@ function findAnchor(
 
 // ---------------------------------------------------------------- rendering
 
-function renderSections(sections: Section[]): string {
+function renderSections(sections: Section[], indent: string): string {
   const tty = process.stdout.isTTY === true;
-  return sections.map((section) => renderSection(section, tty)).join("\n\n\n") + "\n";
+  const rendered = sections.map((section) => renderSection(section, tty)).join("\n\n\n") + "\n";
+  return rendered
+    .split("\n")
+    .map((line) => (line === "" ? "" : `${indent}${line}`))
+    .join("\n");
 }
 
 function renderSection(section: Section, tty: boolean): string {

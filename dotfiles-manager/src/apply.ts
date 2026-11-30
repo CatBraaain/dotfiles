@@ -394,7 +394,7 @@ export async function main(
         `${result.removedIgnored.length} surplus (ignored) (${elapsedSeconds(diffStarted)}s)`,
     );
   }
-  await renderDiffs(result, { distRoot, homeRoot });
+  await renderDiffs(result, { distRoot, homeRoot, indent: hookLog ? "    " : undefined });
 
   const proceed = options.yes || (await confirmApply());
   if (!proceed) {
