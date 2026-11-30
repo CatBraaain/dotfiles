@@ -21,6 +21,8 @@ const LINK_CLSID = Buffer.from("0114020000000000c000000000000046", "hex");
 const LINK_HEADER_SIZE = 0x4c;
 const LINK_CLSID_OFFSET = 4;
 const LINK_FLAGS_OFFSET = 0x14;
+const LINK_ACCESS_TIME_OFFSET = 0x24;
+const LINK_WRITE_TIME_OFFSET = 0x2c;
 const HAS_TARGET_ID_LIST = 0x01;
 const HAS_LINK_INFO = 0x02;
 const HAS_RELATIVE_PATH = 0x08;
@@ -184,7 +186,8 @@ export function createGeneratedLinkComparison() {
   let aliasesMatch: boolean | undefined;
   return async function differs(distPath: string, homePath: string): Promise<boolean> {
     const [distBytes, homeBytes] = await Promise.all([readFile(distPath), readFile(homePath)]);
-    if (distBytes.equals(homeBytes)) return false;
+    if (distBytes.equals(homeBytes) || sameLinkBytesIgnoringAccessTime(distBytes, homeBytes))
+      return false;
     const dist = readLinkSettings(distBytes);
     const home = readLinkSettings(homeBytes);
     if (!dist || !home || !sameLinkSettings(dist, home)) return true;
@@ -213,6 +216,16 @@ export function createGeneratedLinkComparison() {
       return true;
     }
   };
+}
+
+function sameLinkBytesIgnoringAccessTime(left: Buffer, right: Buffer): boolean {
+  return (
+    left.length >= LINK_HEADER_SIZE &&
+    left.length === right.length &&
+    isShellLink(left) &&
+    left.subarray(0, LINK_ACCESS_TIME_OFFSET).equals(right.subarray(0, LINK_ACCESS_TIME_OFFSET)) &&
+    left.subarray(LINK_WRITE_TIME_OFFSET).equals(right.subarray(LINK_WRITE_TIME_OFFSET))
+  );
 }
 
 function sameLinkSettings(left: LinkSettings, right: LinkSettings): boolean {
