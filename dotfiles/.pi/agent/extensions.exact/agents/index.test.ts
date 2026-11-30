@@ -14,7 +14,8 @@ import assert from "node:assert/strict";
 import { beforeEach, describe, it, spyOn } from "bun:test";
 import { stringify as stringifyYaml } from "yaml";
 import { CombinedAutocompleteProvider, Container, Text } from "@earendil-works/pi-tui";
-import { isRetryableAssistantError } from "@earendil-works/pi-ai";
+import { onBlockedRunInput, RUN_RESTART_MARKER } from "../run/restart.ts";
+import { QUOTA_ROUTED_EVENT, type QuotaRoute } from "../run/routing.ts";
 import agentsExtension, {
   __abortTimer,
   __resetRoutingState,
@@ -621,6 +622,10 @@ function captureAgentsExtension(
           context,
         );
     },
+    async providerRequest() {
+      for (const handler of handlers.get("before_provider_request") ?? [])
+        await handler({}, context);
+    },
     async providerResponse(status: number, headers: Record<string, string> = {}) {
       for (const handler of handlers.get("after_provider_response") ?? [])
         await handler({ status, headers }, context);
@@ -946,7 +951,7 @@ describe("best-effort rate-limit observations", () => {
   const scenarios = [
     { kind: "http_429", records: 1 },
     { kind: "missing_model", records: 1 },
-    { kind: "quota_switch", records: 4 },
+    { kind: "quota_switch", records: 3 },
     { kind: "zai_concurrency", records: 1 },
     { kind: "unknown", records: 1 },
     { kind: "unavailable", records: 3 },
@@ -1084,6 +1089,7 @@ describe("rate-limit session observations", () => {
       extension.context.hasUI = false;
       const startupAttempts = extension.selectedModels.length;
       extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerRequest();
       await extension.providerResponse(429, {
         "retry-after": "120",
         authorization: "secret-token",
@@ -1114,6 +1120,7 @@ describe("rate-limit session observations", () => {
     try {
       await extension.sessionStart("startup");
       extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerRequest();
       await extension.providerResponse(429, {
         "retry-after": "120",
         authorization: "secret-token",
@@ -1129,17 +1136,12 @@ describe("rate-limit session observations", () => {
       const entries = rateLimitEntries(extension);
       assert.deepEqual(
         entries.map((entry) => entry.data.event),
-        [
-          "http_429",
-          "assistant_error",
-          "fallback_started",
-          "fallback_finished",
-          "retryable_rewrite",
-        ],
+        ["http_429", "assistant_error", "fallback_started", "fallback_finished"],
       );
       assert.deepEqual(entries[1]?.data, {
         event: "assistant_error",
         messageModelKey: "commandcode/gpt-5.6-luna",
+        rateLimitedModelKey: "commandcode/gpt-5.6-luna",
         classification: "quota_exhausted",
         decision: "switch",
       });
@@ -1157,12 +1159,6 @@ describe("rate-limit session observations", () => {
         switchedTo: "zai/glm-5.2",
         outcome: "switched",
       });
-      assert.deepEqual(entries[4]?.data, {
-        event: "retryable_rewrite",
-        source: "assistant_error",
-        messageModelKey: "commandcode/gpt-5.6-luna",
-        rateLimitedModelKey: "commandcode/gpt-5.6-luna",
-      });
       assert.equal(JSON.stringify(entries).includes("secret-token"), false);
       assert.equal(extension.sentMessages.length, 0);
     } finally {
@@ -1170,15 +1166,15 @@ describe("rate-limit session observations", () => {
     }
   });
 
-  it("records the string classification before a rewrite without inventing an HTTP status", async () => {
+  it("records the string classification without inventing an HTTP status", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart("startup");
-      const replacement = await extension.messageEnd(quotaMessage);
+      await extension.messageEnd(quotaMessage);
       const entries = rateLimitEntries(extension);
       assert.deepEqual(
         entries.map((entry) => entry.data.event),
-        ["assistant_error", "fallback_started", "fallback_finished", "retryable_rewrite"],
+        ["assistant_error", "fallback_started", "fallback_finished"],
       );
       assert.deepEqual(entries[0]?.data, {
         event: "assistant_error",
@@ -1188,16 +1184,9 @@ describe("rate-limit session observations", () => {
       });
       assert.equal(entries[1]?.data.source, "assistant_error");
       assert.equal(entries[1]?.data.cooldownMs, 30 * 60_000);
-      assert.deepEqual(entries[3]?.data, {
-        event: "retryable_rewrite",
-        source: "assistant_error",
-        messageModelKey: "zai/glm-5.2",
-        rateLimitedModelKey: "zai/glm-5.2",
-      });
       for (const { data } of entries) assert.equal("status" in data, false);
       assert.equal(JSON.stringify(entries).includes("secret-token"), false);
       assert.equal(JSON.stringify(entries).includes("Weekly/Monthly"), false);
-      assert.equal(replacement.message.errorMessage.includes("secret-token"), false);
     } finally {
       extension.restore();
     }
@@ -1209,6 +1198,7 @@ describe("rate-limit session observations", () => {
       await extension.sessionStart("startup");
       const startupAttempts = extension.selectedModels.length;
       extension.context.model = { provider: "zai", id: "glm-5.2" };
+      await extension.providerRequest();
       await extension.providerResponse(429);
       const replacement = await extension.messageEnd({
         ...quotaMessage,
@@ -1222,6 +1212,7 @@ describe("rate-limit session observations", () => {
           {
             event: "assistant_error",
             messageModelKey: "zai/glm-5.2",
+            rateLimitedModelKey: "zai/glm-5.2",
             classification: "concurrency_limit",
             decision: "keep",
           },
@@ -1264,6 +1255,7 @@ describe("rate-limit session observations", () => {
     try {
       await extension.sessionStart("startup");
       extension.context.model = undefined;
+      await extension.providerRequest();
       await extension.providerResponse(429, { "retry-after": "120" });
       assert.deepEqual(
         rateLimitEntries(extension).map((entry) => entry.data),
@@ -1357,12 +1349,7 @@ describe("rate-limit session observations", () => {
             outcome: "switched",
           },
         );
-        assert.deepEqual(result, {
-          message: {
-            ...quotaMessage,
-            errorMessage: "429 rate limit error; already switched to a fallback model",
-          },
-        });
+        assert.equal(result, undefined);
         assert.deepEqual(extension.notificationEvents.at(-1), {
           message: `rate limited on zai/glm-5.2; switched to ${selectedModel.provider}/${selectedModel.id}`,
           level: "warning",
@@ -3031,10 +3018,11 @@ describe("provider ごとの同時実行枠", () => {
   function withRecentHistory(
     options: CaptureOptions = {},
     { ageMinutes = 59, headerOffsetMs = -1 }: { ageMinutes?: number; headerOffsetMs?: number } = {},
+    routingConfig = limitsConfig,
   ) {
     const recordedAt = Date.now() - ageMinutes * 60_000;
     const extension = captureAgentsExtension(
-      { config: limitsConfig },
+      { config: routingConfig },
       { slotStore: slotStore({ zai: true, commandcode: false }).store, ...options },
     );
     const reply = routingResponse(historyModel, recordedAt, {
@@ -3066,6 +3054,32 @@ describe("provider ごとの同時実行枠", () => {
       }
     },
   );
+
+  const sharedCandidates = limitsConfig.modes.standard!.middle!;
+  const switchHistoryConfig: AgentConfig = {
+    ...limitsConfig,
+    modes: { standard: { ...limitsConfig.modes.standard!, low: sharedCandidates } },
+    agents: {
+      ...limitsConfig.agents,
+      sameInstructions: { ...config.agents.manager!, class: "low" },
+    },
+  };
+
+  it("keeps eligible model history when switching both agent class and instructions", async () => {
+    const extension = withRecentHistory({}, {}, switchHistoryConfig);
+    try {
+      await extension.sessionStart();
+      await extension.input("before switch");
+      assert.deepEqual(extension.context.model, historyModel);
+      await extension.runCommand("worker");
+      await extension.input("after switch");
+      const prompt = await extension.beforeAgentStart();
+      assert.equal(prompt.sections.agent_instructions, "worker prompt");
+      assert.deepEqual(extension.context.model, historyModel);
+    } finally {
+      extension.restore();
+    }
+  });
 
   it("ignores a forked response at the header timestamp but prefers a later success in the fork", async () => {
     const extension = withRecentHistory({}, { headerOffsetMs: 0 });
@@ -3155,7 +3169,7 @@ describe("provider ごとの同時実行枠", () => {
       assert.deepEqual(extension.context.model, normalModel);
       checked.length = 0;
 
-      await extension.beforeAgentStart(undefined, "provider-error-retry");
+      await extension.beforeAgentStart(undefined, RUN_RESTART_MARKER);
       assert.deepEqual(checked, []);
       assert.deepEqual(extension.selectedModels, [normalModel]);
       assert.deepEqual(extension.context.model, normalModel);
@@ -3381,6 +3395,26 @@ describe("provider ごとの同時実行枠", () => {
       }
     },
   );
+
+  it("leaves input handling to run and does not reselect while restart blocks input", async () => {
+    const free = { zai: false, commandcode: true };
+    const { store, checked } = slotStore(free);
+    const extension = captureAgentsExtension({ config: limitsConfig }, { slotStore: store });
+    try {
+      await extension.sessionStart();
+      checked.length = 0;
+      free.zai = true;
+      free.commandcode = false;
+      onBlockedRunInput(extension.events, () => true);
+
+      await extension.preflightInput("Input during restart", "rpc");
+      assert.deepEqual(checked, []);
+      assert.deepEqual(extension.selectedModels, [historyModel]);
+      assert.deepEqual(extension.context.model, historyModel);
+    } finally {
+      extension.restore();
+    }
+  });
 
   it("reselects a model for a new turn after unavailable candidates return", async () => {
     const { store, checked } = slotStore({ zai: false, commandcode: true });
@@ -4354,10 +4388,7 @@ describe("mode routing boundaries", () => {
             level: "error",
           });
         } else {
-          assert.equal(
-            replacement.message.errorMessage,
-            "429 rate limit error; already switched to a fallback model",
-          );
+          assert.equal(replacement, undefined);
         }
       } finally {
         extension.restore();
@@ -4772,10 +4803,7 @@ describe("class 選択", () => {
         model: "gpt-5.6-luna",
         errorMessage: "insufficient_quota",
       });
-      assert.equal(
-        replacement.message.errorMessage,
-        "429 rate limit error; already switched to a fallback model",
-      );
+      assert.equal(replacement, undefined);
       assert.deepEqual(extension.selectedModels.at(-1), { provider: "zai", id: "glm-5.2" });
     } finally {
       extension.restore();
@@ -4929,7 +4957,7 @@ describe("利用枠切れによる切り替え", () => {
     );
   }
 
-  it("fallback 成功時は最終エラーを retryable に置換し、user message を送らない", async () => {
+  it("keeps the final error and does not send a user message after fallback", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
@@ -4941,11 +4969,7 @@ describe("利用枠切れによる切り替え", () => {
         model: "glm-5.2",
         errorMessage: quotaError,
       });
-      assert.equal(
-        replacement.message.errorMessage,
-        "429 rate limit error; already switched to a fallback model",
-      );
-      assert.equal(replacement.message.errorMessage.includes(quotaError), false);
+      assert.equal(replacement, undefined);
       assert.deepEqual(extension.selectedModels.at(-1), {
         provider: "commandcode",
         id: "gpt-5.6-luna",
@@ -4966,6 +4990,7 @@ describe("利用枠切れによる切り替え", () => {
       await extension.sessionStart();
       await extension.input("hello");
       extension.context.model = { provider: "zai", id: "glm-5.2" };
+      await extension.providerRequest();
       await extension.providerResponse(429, { "retry-after": "60" });
       assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
       assert.deepEqual(extension.notifications, ["agent model → zai/glm-5.2"]);
@@ -5015,7 +5040,7 @@ describe("利用枠切れによる切り替え", () => {
     }
   });
 
-  it("z-ai の quota 系エラー（1310）は fallback し、最終エラーから元のコードを除く", async () => {
+  it("switches models for Z.AI quota code 1310 without replacing the original error", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
@@ -5028,11 +5053,7 @@ describe("利用枠切れによる切り替え", () => {
         errorMessage:
           '{"error":{"code":"1310","message":"Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-01-01 00:00"}}',
       });
-      assert.equal(
-        replacement.message.errorMessage,
-        "429 rate limit error; already switched to a fallback model",
-      );
-      assert.equal(replacement.message.errorMessage.includes("1310"), false);
+      assert.equal(replacement, undefined);
       assert.deepEqual(extension.selectedModels.at(-1), {
         provider: "commandcode",
         id: "gpt-5.6-luna",
@@ -5043,27 +5064,50 @@ describe("利用枠切れによる切り替え", () => {
     }
   });
 
-  it("quota 系 in-band エラーはフォールバック後の置換文言で pi-ai の retryable 判定を満たす", async () => {
+  it("reports the applied quota destination without changing the error or sending a message", async () => {
+    const extension = captureAgentsExtension();
+    const quotaMessage = {
+      role: "assistant",
+      stopReason: "error",
+      provider: "zai",
+      model: "glm-5.2",
+      errorMessage: quotaError,
+    };
+    const routes: QuotaRoute[] = [];
+    extension.events.on(QUOTA_ROUTED_EVENT, (route) => routes.push(route as QuotaRoute));
+    try {
+      await extension.sessionStart();
+      const replacement = await extension.messageEnd(quotaMessage);
+      assert.equal(replacement, undefined);
+      assert.equal(routes.length, 1);
+      assert.equal(routes[0]?.failedMessage, quotaMessage);
+      assert.equal(routes[0]?.modelKey, "commandcode/gpt-5.6-luna");
+      assert.equal(routes[0]?.isCurrent(), true);
+      await extension.modelSelect("cycle");
+      assert.equal(routes[0]?.isCurrent(), false);
+      assert.deepEqual(extension.sentMessages, []);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("does not overwrite a manual model changed during the failed request", async () => {
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
-      await extension.input("hello");
-      const erroredMessage = {
+      await extension.providerRequest();
+      const handPicked = { provider: "manual", id: "picked" };
+      await extension.modelSelect("cycle", handPicked);
+      extension.context.model = handPicked;
+      await extension.messageEnd({
         role: "assistant",
         stopReason: "error",
         provider: "zai",
         model: "glm-5.2",
-        errorMessage: `OpenAI API error: 429 ${quotaError}, please check your plan and billing details.`,
-      };
-      // pi-ai の実パターン判定: 置換前の quota 系メッセージは再試行不可
-      assert.equal(isRetryableAssistantError(erroredMessage as never), false);
-
-      const replacement = await extension.messageEnd(erroredMessage);
-      const replacedErrorMessage: string = replacement.message.errorMessage;
-      assert.equal(replacedErrorMessage.includes(erroredMessage.errorMessage), false);
-      assert.equal(replacedErrorMessage.includes("insufficient_quota"), false);
-      // pi-ai の実パターン判定: 置換後のメッセージは再試行可能
-      assert.equal(isRetryableAssistantError(replacement.message), true);
+        errorMessage: quotaError,
+      });
+      assert.deepEqual(extension.context.model, handPicked);
+      assert.equal(fallbackStarts(extension).length, 1);
     } finally {
       extension.restore();
     }
@@ -5097,6 +5141,7 @@ describe("利用枠切れによる切り替え", () => {
     try {
       await extension.sessionStart();
       extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerRequest();
       await extension.providerResponse(429, { "retry-after": "120" });
       await extension.messageEnd({
         role: "assistant",
@@ -5117,8 +5162,30 @@ describe("利用枠切れによる切り替え", () => {
     try {
       await extension.sessionStart();
       extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerRequest();
       await extension.providerResponse(429, { "retry-after": "120" });
       await extension.turnEnd();
+      await extension.messageEnd({
+        role: "assistant",
+        stopReason: "error",
+        provider: "commandcode",
+        model: "gpt-5.6-luna",
+        errorMessage: quotaError,
+      });
+      assert.equal(fallbackStarts(extension)[0]!.data.cooldownMs, 30 * 60_000);
+    } finally {
+      extension.restore();
+    }
+  });
+
+  it("does not use the same model’s Retry-After from a previous request", async () => {
+    const extension = captureAgentsExtension();
+    try {
+      await extension.sessionStart();
+      extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerRequest();
+      await extension.providerResponse(429, { "retry-after": "120" });
+      await extension.providerRequest();
       await extension.messageEnd({
         role: "assistant",
         stopReason: "error",
@@ -5138,6 +5205,7 @@ describe("利用枠切れによる切り替え", () => {
       await extension.sessionStart();
       await extension.input("hello");
       extension.context.model = { provider: "zai", id: "glm-5.2" };
+      await extension.providerRequest();
       await extension.providerResponse(429, { "retry-after": "60" });
       await extension.messageEnd({
         role: "assistant",
@@ -5157,6 +5225,7 @@ describe("利用枠切れによる切り替え", () => {
     try {
       await extension.sessionStart();
       extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerRequest();
       await extension.providerResponse(429, { "retry-after": "120" });
       await extension.providerResponse(200);
       await extension.messageEnd({
@@ -5241,6 +5310,7 @@ describe("利用枠切れによる切り替え", () => {
       await extension.sessionStart();
       await extension.input("hello");
       extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerRequest();
       await extension.providerResponse(429);
       const replacement = await extension.messageEnd({
         role: "assistant",
@@ -5249,10 +5319,7 @@ describe("利用枠切れによる切り替え", () => {
         model: "gpt-5.6-luna",
         errorMessage: quotaError,
       });
-      assert.equal(
-        replacement.message.errorMessage,
-        "429 rate limit error; already switched to a fallback model",
-      );
+      assert.equal(replacement, undefined);
       assert.equal(fallbackStarts(extension).length, 1);
       assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.2" });
       assert.equal(extension.sentMessages.length, 0);
@@ -5267,6 +5334,7 @@ describe("利用枠切れによる切り替え", () => {
       await extension.sessionStart();
       await extension.input("hello");
       extension.context.model = { provider: "commandcode", id: "gpt-5.6-luna" };
+      await extension.providerRequest();
       await extension.providerResponse(429, { "retry-after": "120" });
       await extension.messageEnd({
         role: "assistant",

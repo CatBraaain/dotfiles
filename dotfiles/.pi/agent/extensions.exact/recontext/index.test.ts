@@ -10,7 +10,7 @@ import {
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { type SessionEntry, type CustomEntry } from "@earendil-works/pi-coding-agent";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "bun:test";
@@ -18,6 +18,7 @@ import {
   SessionManager,
   convertToLlm,
   createAgentSession,
+  createEventBus,
   DefaultResourceLoader,
   initTheme,
   ModelRuntime,
@@ -37,6 +38,8 @@ import {
   type ClassChangeResult,
 } from "../agents/class-change.ts";
 import agentsExtension from "../agents/index.ts";
+import runExtension from "../run/index.ts";
+import { onBlockedRunInput, RUN_RESTART_EVENT, type RunRestartRequest } from "../run/restart.ts";
 import { KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import recontextExtension from "./index";
 import { projectPendingMessages } from "./projection.ts";
@@ -69,6 +72,8 @@ function harness(manager = SessionManager.inMemory()) {
   const controller = new AbortController();
   const ctx = {
     sessionManager: manager,
+    model: { provider: "anthropic", id: "test" },
+    abort: () => controller.abort(),
     signal: controller.signal,
     hasUI: true,
     ui: {
@@ -83,6 +88,24 @@ function harness(manager = SessionManager.inMemory()) {
       },
     },
   };
+  const events = createEventBus();
+  const run = { accepting: false, blocked: false, requests: [] as RunRestartRequest[] };
+  events.on(CLASS_CHANGE_EVENT, (data) => {
+    const request = data as ClassChangeRequest;
+    emitted.push({
+      channel: CLASS_CHANGE_EVENT,
+      data: { class: request.class, source: request.source },
+    });
+    request.respond(classChange.complete());
+  });
+  events.on(RUN_RESTART_EVENT, (data) => {
+    const request = data as RunRestartRequest;
+    run.requests.push(request);
+    if (!run.accepting) return;
+    request.accepted = true;
+    request.context.abort();
+  });
+  onBlockedRunInput(events, () => run.blocked);
   recontextExtension({
     on(name: string, handler: never) {
       if (name === "input") input = handler;
@@ -97,13 +120,7 @@ function harness(manager = SessionManager.inMemory()) {
     sendUserMessage(text: string) {
       sent.push(text);
     },
-    events: {
-      emit(channel: string, data: unknown) {
-        const request = data as ClassChangeRequest;
-        emitted.push({ channel, data: { class: request.class, source: request.source } });
-        request.respond(classChange.complete());
-      },
-    },
+    events,
   } as never);
 
   async function request(
@@ -197,6 +214,7 @@ function harness(manager = SessionManager.inMemory()) {
     emitted,
     classChange,
     controller,
+    run,
     request,
     boundary,
     commit,
@@ -212,10 +230,15 @@ interface ProviderRequest {
   tools?: { name: string }[];
 }
 
-async function runtimeHarness(withAgents = false, unavailableModels: string[] = []) {
+async function runtimeHarness(
+  withAgents = false,
+  unavailableModels: string[] = [],
+  { withRun = withAgents } = {},
+) {
   const directory = mkdtempSync(join(tmpdir(), "handoff-runtime-"));
   mkdirSync(join(directory, ".git"));
   const requests: ProviderRequest[] = [];
+  const runStarts: string[] = [];
   const inputs: InputEvent[] = [];
   const selections: string[] = [];
   const notices: string[] = [];
@@ -382,7 +405,11 @@ async function runtimeHarness(withAgents = false, unavailableModels: string[] = 
           ]
         : []),
       recontextExtension,
+      ...(withRun ? [runExtension] : []),
       (pi) => {
+        pi.on("before_agent_start", (event) => {
+          runStarts.push(event.messageType);
+        });
         pi.events.on(CLASS_CHANGE_EVENT, (data) => {
           classChanges.push({ class: (data as ClassChangeRequest).class! });
         });
@@ -436,6 +463,7 @@ async function runtimeHarness(withAgents = false, unavailableModels: string[] = 
     requestHandoffClass = options.class;
     requestHandoffMode = options.mode;
     await session.prompt("request the phase transition", { source: "extension" });
+    await session.waitForIdle();
   }
   function dispose() {
     session.dispose();
@@ -445,6 +473,7 @@ async function runtimeHarness(withAgents = false, unavailableModels: string[] = 
     session,
     manager,
     requests,
+    runStarts,
     inputs,
     selections,
     notices,
@@ -639,11 +668,18 @@ describe("real AgentSession delivery with a memory fake provider", () => {
     }
   });
 
-  it("commits the replacement after its own class change instead of cancelling it", async () => {
+  it("continues a committed class handoff in one new run", async () => {
     const h = await runtimeHarness(true);
     try {
       await h.session.prompt("old user marker");
+      const before = h.requests.length;
+      const startsBefore = h.runStarts.length;
       await h.handoff({ class: "high" });
+      assert.deepEqual(
+        h.requests.slice(before).map((request) => request.model),
+        ["fake-model", "high-model"],
+      );
+      assert.deepEqual(h.runStarts.slice(startsBefore), ["user", "custom"]);
       const committed = h.manager.getEntries().filter(isHandoffEntry);
       assert.equal(committed.length, 1);
       assert.equal((committed[0]!.data as { count: number }).count, 1);
@@ -652,6 +688,22 @@ describe("real AgentSession delivery with a memory fake provider", () => {
       assert.doesNotMatch(continuation, /old user marker/);
       assert.match(continuation, /new phase marker/);
       assert.ok(!h.notices.some((message) => message.includes("session changed while waiting")));
+      assert.deepEqual(h.errors, []);
+    } finally {
+      h.dispose();
+    }
+  });
+  it("saves a changed-model handoff without sending when run is not loaded", async () => {
+    const h = await runtimeHarness(true, [], { withRun: false });
+    try {
+      await h.handoff({ class: "high" });
+      assert.equal(h.session.model?.id, "high-model");
+      assert.deepEqual(
+        h.requests.map((request) => request.model),
+        ["fake-model"],
+      );
+      assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 1);
+      assert.match(h.notices.at(-1)!, /run restart is unavailable/);
       assert.deepEqual(h.errors, []);
     } finally {
       h.dispose();
@@ -862,6 +914,14 @@ describe("handoff approval cycle", () => {
       assert.equal(h.selections.length, 0);
     });
   }
+  it("does not reset the counter for input blocked by run", async () => {
+    const h = harness();
+    h.commit(await h.boundary());
+    h.run.blocked = true;
+    const leafBeforeInput = h.manager.getLeafId();
+    h.user("rpc");
+    assert.equal(h.manager.getLeafId(), leafBeforeInput);
+  });
   it("does not reset on synthetic extension input or extension reload", async () => {
     const h = harness();
     h.commit(await h.boundary());
@@ -967,6 +1027,69 @@ describe("handoff class change", () => {
     assert.deepEqual(h.emitted, [
       { channel: CLASS_CHANGE_EVENT, data: { class: "high", source: "agent" } },
     ]);
+    assert.deepEqual(h.run.requests, []);
+  });
+
+  it("requests one restart and only accepts its own committed replacement on the active branch", async () => {
+    const h = harness();
+    h.run.accepting = true;
+    const root = h.manager.appendMessage({ role: "user", content: "root", timestamp: 1 });
+    h.classChange.complete = async () => {
+      h.ctx.model = { ...h.ctx.model, provider: "other-provider" };
+      h.manager.appendModelChange(h.ctx.model.provider, h.ctx.model.id);
+      return "applied";
+    };
+    const result = await h.boundary({}, { reason: "next", handoff: "next", class: "high" });
+    assert.equal(result?.continue, false);
+    assert.equal(h.run.requests.length, 1);
+    assert.equal(h.controller.signal.aborted, true);
+    assert.deepEqual(h.sent, []);
+    const request = h.run.requests[0]!;
+    assert.equal(request.isCommitted(request.context), false);
+    const replacementCommit = result?.entries?.find(
+      (entry) => entry.type === "custom" && entry.customType === "recontext-committed",
+    );
+    assert.ok(replacementCommit?.type === "custom");
+    const baseline = h.manager.getLeafId()!;
+    h.commit({ entries: result?.entries?.filter((entry) => entry !== replacementCommit) });
+    assert.equal(request.isCommitted(request.context), false);
+    h.manager.branch(baseline);
+    const counter = result?.entries?.at(-1);
+    assert.ok(counter?.type === "custom");
+    h.commit({ entries: result?.entries?.slice(0, -1) });
+    h.manager.appendCustomEntry(counter.customType, { requestId: "another-request" });
+    assert.equal(request.isCommitted(request.context), false);
+    h.manager.branch(baseline);
+    h.commit(result);
+    assert.equal(request.isCommitted(request.context), true);
+    const anotherSession = { ...request.context, sessionManager: SessionManager.inMemory() };
+    assert.equal(request.isCommitted(anotherSession), false);
+    h.manager.branch(root);
+    assert.equal(request.isCommitted(request.context), false);
+  });
+
+  it("does not restart when the active branch commit is missing from the session file", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "handoff-commit-"));
+    try {
+      const h = harness(SessionManager.create(directory, directory));
+      h.run.accepting = true;
+      h.classChange.complete = async () => {
+        h.ctx.model = { ...h.ctx.model, id: "other-model" };
+        return "applied";
+      };
+      const result = await h.boundary({}, { reason: "next", handoff: "next", class: "high" });
+      const file = h.manager.getSessionFile();
+      assert.ok(file);
+      const beforeCommit = readFileSync(file, "utf8");
+      h.commit(result);
+      const request = h.run.requests[0]!;
+      assert.equal(request.isCommitted(request.context), true);
+      writeFileSync(file, beforeCommit);
+      assert.ok(h.manager.getBranch().some(isHandoffEntry));
+      assert.equal(request.isCommitted(request.context), false);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("sends no class change event when the class parameter is omitted", async () => {

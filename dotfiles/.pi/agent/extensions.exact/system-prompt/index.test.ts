@@ -4,7 +4,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, it } from "bun:test";
 import {
+  createEventBus,
   ExtensionRunner,
+  SessionManager,
   type BuildSystemPromptOptions,
   type Extension,
   type NormalizedBuildSystemPromptOptions,
@@ -12,6 +14,7 @@ import {
 import YAML from "yaml";
 import systemPromptExtension from "./index.ts";
 import { normalizeBuildSystemPromptOptions } from "./builder.ts";
+import { getSessionVersions } from "./version.ts";
 
 const piPackageRootUrl = new URL("../", import.meta.resolve("@earendil-works/pi-coding-agent"));
 const oracle = await import(new URL("dist/core/system-prompt.js", piPackageRootUrl).href);
@@ -40,6 +43,8 @@ function captureHandlers(
   const handlers = new Map<string, Handler[]>();
   systemPromptExtension(
     {
+      events: createEventBus(),
+      registerCommand() {},
       on(event: string, handler: Handler) {
         const list = handlers.get(event) ?? [];
         list.push(handler);
@@ -69,13 +74,23 @@ function loadSystemPromptExtension(templatePath?: () => string): LoadedExtension
 }
 
 function runnerFor(extensions: Extension[]): ExtensionRunner {
-  return new ExtensionRunner(extensions, {} as never, "/w", {} as never, {} as never);
+  return new ExtensionRunner(
+    extensions,
+    {} as never,
+    "/w",
+    SessionManager.inMemory("/w"),
+    {} as never,
+  );
 }
 
 /** Dispatch every registered session_start handler with the given context. */
-async function dispatchSessionStart(loaded: LoadedExtension, ctx: unknown): Promise<void> {
+async function dispatchSessionStart(
+  loaded: LoadedExtension,
+  ctx: unknown,
+  reason: "new" | "reload" = "new",
+): Promise<void> {
   for (const handler of loaded.handlers.get("session_start") ?? []) {
-    await handler({ type: "session_start", reason: "new" }, ctx);
+    await handler({ type: "session_start", reason }, ctx);
   }
 }
 
@@ -130,6 +145,29 @@ describe("documentation asset environment", () => {
     const actualPaths = documentationPathNames.map((name) => process.env[name]);
     assert.deepEqual(actualPaths, inheritedPaths);
   });
+});
+
+it("keeps the refresh armed until the normal request reaches the send hook", async () => {
+  const handlers = captureHandlers();
+  const manager = SessionManager.inMemory("/w");
+  const versions = getSessionVersions(manager);
+  versions.refreshNextRun = true;
+  const ctx = { sessionManager: manager };
+  const start = { messageType: "user", systemPromptOptions: richOptions() };
+  const context = { messages: [{ role: "system", content: "Prompt", timestamp: 0 }] };
+  for (const handler of handlers.get("before_agent_start") ?? []) await handler(start, ctx);
+  for (const handler of handlers.get("context_with_system") ?? []) await handler(context, ctx);
+  assert.equal(versions.refreshNextRun, true);
+
+  for (const handler of handlers.get("before_provider_request") ?? []) {
+    await handler({ payload: {} }, { ...ctx, signal: AbortSignal.abort() });
+  }
+  assert.equal(versions.refreshNextRun, true);
+
+  for (const handler of handlers.get("before_provider_request") ?? []) {
+    await handler({ payload: {} }, ctx);
+  }
+  assert.equal(versions.refreshNextRun, false);
 });
 
 describe("native prompt options", () => {
@@ -207,6 +245,32 @@ describe("native prompt options", () => {
     assert.equal(rendered.sections.docs, "<docs>\nOther docs\n</docs>");
     assert.equal(rendered.sections.extra, "<extra>\nExtra\n</extra>");
     assert.equal(rendered.sections.preamble, "Canonical preamble pi");
+  });
+
+  it("builds each run from the current template when Pi reloads resources", async () => {
+    const root = "/tmp/work/dotfiles";
+    mkdirSync(root, { recursive: true });
+    const directory = mkdtempSync(join(root, "system-prompt-"));
+    const path = join(directory, "SYSTEM_PROMPT.yaml");
+    try {
+      writeFileSync(path, YAML.stringify({ sections }));
+      const loaded = loadSystemPromptExtension(() => path);
+      const runner = runnerFor([loaded.extension]);
+      const trigger = { messageType: "user", prompt: "Test" } as const;
+      await dispatchSessionStart(loaded, {});
+      const initial = await runner.emitBeforeAgentStart(trigger, richOptions());
+      assert.equal(initial.systemPromptOptions.customPrompt, "Canonical preamble pi");
+
+      writeFileSync(
+        path,
+        YAML.stringify({ sections: { ...sections, preamble: "Updated {{CWD}}" } }),
+      );
+      await dispatchSessionStart(loaded, {}, "reload");
+      const reloaded = await runner.emitBeforeAgentStart(trigger, richOptions());
+      assert.equal(reloaded.systemPromptOptions.customPrompt, "Updated /w");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("keeps explicitly blank sections and omits unavailable lists", async () => {

@@ -1,13 +1,30 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { getCurrentSystemMessage, type SystemMessage } from "@earendil-works/pi-ai";
 import type {
   ExtensionAPI,
   ExtensionContext,
   NormalizedBuildSystemPromptOptions,
 } from "@earendil-works/pi-coding-agent";
 import { getDocsPath, getExamplesPath, getReadmePath } from "@earendil-works/pi-coding-agent";
+import { getRunRestartMarker } from "../run/restart.ts";
 import { buildRuleLines } from "./builder.ts";
+import {
+  applyRecordedDescriptions,
+  clearRecordedDescriptions,
+  comparableTools,
+} from "./tool-descriptions.ts";
+import {
+  findReusableSystem,
+  getSessionVersions,
+  getSkillPaths,
+  isFinalFallbackPrompt,
+  recoverPromptOptions,
+  rememberSuccessfulVersion,
+  retainPromptOptions,
+  type SessionVersions,
+} from "./version.ts";
 import {
   buildRuntimeVariables,
   parseSystemPromptTemplate,
@@ -30,24 +47,93 @@ export default function systemPromptExtension(
   { templatePath = DEFAULT_TEMPLATE_PATH }: SystemPromptExtensionOptions = {},
 ): void {
   let customTemplate: SystemPromptTemplate | undefined;
+  let run:
+    | {
+        options: NormalizedBuildSystemPromptOptions;
+        skillPaths: string[];
+        refresh?: SessionVersions;
+        sent?: SystemMessage;
+      }
+    | undefined;
 
   pi.on("session_start", (_event, ctx) => {
     customTemplate = loadSystemPromptTemplate(ctx, templatePath());
   });
+  pi.registerCommand("refresh-system-prompt", {
+    description: "Use the latest system prompt and tool declarations in the next normal run",
+    async handler(_args, ctx) {
+      getSessionVersions(ctx.sessionManager).refreshNextRun = true;
+    },
+  });
   pi.on("before_agent_start", (event, ctx) => {
-    if (customTemplate === undefined) return;
+    clearRecordedDescriptions(pi);
     const options = event.systemPromptOptions;
-    try {
-      const { preamble, sections } = renderPromptOptions(customTemplate, options, ctx.model);
-      options.customPrompt = preamble;
-      options.sections = sections;
-    } catch (error) {
-      warn(
-        ctx,
-        `Cannot apply system prompt template: ${error instanceof Error ? error.message : String(error)}`,
-      );
+    if (customTemplate !== undefined) applyTemplate(customTemplate, options, ctx);
+
+    const skillPaths = getSkillPaths(options);
+    run = { options, skillPaths };
+    const versions = getSessionVersions(ctx.sessionManager);
+    if (options.forceSystemPrompt !== undefined) return;
+    if (versions.refreshNextRun) {
+      run.refresh = versions;
+      return;
+    }
+    if (options.hiddenTools.length > 0) return;
+    if (event.messageType === "custom" && event.message.customType === "agent-message") return;
+    const restart = event.messageType === "custom" && getRunRestartMarker(event.message);
+    if (restart ? restart.latestPrompt : isFinalFallbackPrompt(pi.events, ctx)) return;
+
+    const recorded = findReusableSystem(ctx, skillPaths);
+    if (!recorded) return;
+    const recovered = recoverPromptOptions(recorded);
+    if (!recovered) return;
+    const current = comparableTools(pi, options.selectedTools);
+    if (current && applyRecordedDescriptions(pi, current, recorded.toolsAdded ?? [])) {
+      retainPromptOptions(options, recovered, () => clearRecordedDescriptions(pi));
     }
   });
+  pi.on("context_with_system", (event) => {
+    const head = getCurrentSystemMessage(event.messages);
+    if (run && run.options.forceSystemPrompt === undefined) run.sent = head;
+    if (!head) return;
+    return { messages: [head, ...event.messages.filter((message) => message.role !== "system")] };
+  });
+  pi.on("before_provider_request", (_event, ctx) => {
+    if (!run?.sent || !run.refresh || ctx.signal?.aborted) return;
+    run.refresh.refreshNextRun = false;
+    run.refresh = undefined;
+  });
+  pi.on("turn_end", (event, ctx) => {
+    if (
+      run?.sent &&
+      run.options.hiddenTools.length === 0 &&
+      comparableTools(pi, run.options.selectedTools)
+    ) {
+      rememberSuccessfulVersion(ctx.sessionManager, event.messageEntryId, run.sent, run.skillPaths);
+    }
+    if (run) run.sent = undefined;
+  });
+  pi.on("agent_settled", () => {
+    run = undefined;
+    clearRecordedDescriptions(pi);
+  });
+}
+
+function applyTemplate(
+  template: SystemPromptTemplate,
+  options: NormalizedBuildSystemPromptOptions,
+  ctx: ExtensionContext,
+): void {
+  try {
+    const { preamble, sections } = renderPromptOptions(template, options, ctx.model);
+    options.customPrompt = preamble;
+    options.sections = sections;
+  } catch (error) {
+    warn(
+      ctx,
+      `Cannot apply system prompt template: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }
 
 interface ListSectionData {

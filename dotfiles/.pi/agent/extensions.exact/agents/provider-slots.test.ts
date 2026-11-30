@@ -34,7 +34,7 @@ import {
   seedConversation,
 } from "../recontext/test-fixture.ts";
 import { isQuotaExhaustedError } from "../shared/quota-exhaustion.ts";
-import { isConcurrencyError } from "../provider-error-retry/index.ts";
+import { isConcurrencyError } from "../run/classification.ts";
 import {
   openProviderSlotStore,
   slotPort,

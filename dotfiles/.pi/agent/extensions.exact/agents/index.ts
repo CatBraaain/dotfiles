@@ -43,7 +43,10 @@ import { STARTUP_MODEL_EVENT, type StartupModelUpdate } from "./startup-model.ts
 import { truncateErrorOutput } from "../shared/tool-text.ts";
 import { isQuotaExhaustedError } from "../shared/quota-exhaustion.ts";
 import { isZaiProvider } from "../shared/zai-concurrency.ts";
-import { isConcurrencyError } from "../provider-error-retry/index.ts";
+import { isConcurrencyError } from "../run/classification.ts";
+import { isRunInputBlocked } from "../run/restart.ts";
+import { QUOTA_ROUTED_EVENT, type QuotaRoute } from "../run/routing.ts";
+import { getLatestPromptSections, onFinalFallbackPrompt } from "../system-prompt/version.ts";
 import { parseUsageFacts, runUsage, scoreCandidates, type ProviderUsageFacts } from "./usage.ts";
 import { providerSlotStoreScope } from "./provider-concurrency.ts";
 import {
@@ -489,11 +492,6 @@ const UPDATE_THROTTLE_MS = 150;
 // 判定して kill する。tool 実行中は bash timeout 等ツール側の時間管理に任せ、
 // このタイマーを止める（静かな長時間コマンドの誤発火を防ぐ）。
 const STALL_TIMEOUT_MS = 15 * 60_000;
-
-// pi-ai の isRetryableAssistantError (utils/retry.js) が再試行可能と判定する文言にする。quota・課金系の
-// 元の文言が残ったまま再試行されると、pi 本体はそのメッセージを再試行不可と判定してターンがエラー終了する。
-const RATE_LIMIT_FALLBACK_APPLIED_MESSAGE =
-  "429 rate limit error; already switched to a fallback model";
 
 // テストが onUpdate のスロットリング用タイマーを差し替える出口。本番は標準の
 // setTimeout / Date.now を使う。
@@ -1318,6 +1316,7 @@ export default function agentsExtension(
   let manualSelectionVersion = 0;
   let selectionSource: SelectionSource = "auto";
   let pendingModelSwitch: { targetKey: string; manualOverride?: Model<Api> } | undefined;
+  let lastAutoSelection: { key: string; source: "class" | "final" } | undefined;
   let cooldowns = new Map<string, number>(); // modelKey -> expiry epoch ms
   // /class で切り替えた class。undefined は currentAgent の既定 class を使う（SPEC「class によるモデル選択」）。
   let currentClass: string | undefined;
@@ -1328,7 +1327,8 @@ export default function agentsExtension(
     published: boolean;
   }
   let startupModelLookup: StartupModelLookup | undefined;
-  const http429RetryAfterMs = new Map<string, number | null>();
+  let quotaResponse: { key: string; retryAfterMs: number | null } | undefined;
+  let quotaRequest: { key: string; selectionVersion: number } | undefined;
   let routingUsageDisabled = false;
 
   async function routeCandidates(
@@ -1537,7 +1537,10 @@ export default function agentsExtension(
       },
     });
     if (!isCurrent()) return { kind: "interrupted" };
-    if (normal) return { kind: "applied", key: normal };
+    if (normal) {
+      lastAutoSelection = { key: normal, source: "class" };
+      return { kind: "applied", key: normal };
+    }
 
     const model = findFinalFallbackModel(ctx);
     if (!model) {
@@ -1565,11 +1568,20 @@ export default function agentsExtension(
         `could not apply final fallback ${key} (check authentication and model configuration)`,
       );
     }
+    lastAutoSelection = { key, source: "final" };
     if (key !== previousKey && options.notifySwitch !== false && ctx.hasUI) {
       ctx.ui.notify(`agent model → ${key}`, "info");
     }
     return { kind: "applied", key };
   }
+
+  onFinalFallbackPrompt(pi.events, (ctx) => {
+    if (manual || !ctx.model) return false;
+    const key = modelKey(ctx.model);
+    if (lastAutoSelection?.key === key) return lastAutoSelection.source === "final";
+    const fallback = findFinalFallbackModel(ctx);
+    return fallback !== undefined && modelKey(fallback) === key;
+  });
 
   function notifyNoModel(ctx: ExtensionContext, level: "warning" | "error", reason: string): void {
     const className = effectiveClass(currentAgent) ?? "unknown";
@@ -1710,6 +1722,7 @@ export default function agentsExtension(
 
   pi.on("session_start", async (event, ctx) => {
     providerSlots.activate(ctx);
+    lastAutoSelection = undefined;
     if (event.reason === "reload") {
       // 設定を読み込み直す。手動選択状態・実効 class・cooldown は維持し、モデルは変更しない。
       const saved = takeSavedRoutingState();
@@ -1788,6 +1801,7 @@ export default function agentsExtension(
   }
 
   pi.on("input", async (event, ctx) => {
+    if (isRunInputBlocked(pi.events)) return;
     const submission = previewPromptSubmission(event, ctx);
     if (submission && (await submission) === "discard") return { action: "handled" };
     if (!manual && event.streamingBehavior === undefined && ctx.isIdle()) {
@@ -1811,12 +1825,13 @@ export default function agentsExtension(
     }
     const { systemPromptOptions } = event;
     providerSlots.ensure();
+    const sections = getLatestPromptSections(systemPromptOptions);
     const instructions = buildAgentInstructions(currentAgent, config);
     if (!instructions) {
-      delete systemPromptOptions.sections.agent_instructions;
+      delete sections.agent_instructions;
       return;
     }
-    systemPromptOptions.sections.agent_instructions = instructions;
+    sections.agent_instructions = instructions;
     if (systemPromptOptions.forceSystemPrompt !== undefined)
       return { systemPrompt: `${systemPromptOptions.forceSystemPrompt}\n\n${instructions}` };
   });
@@ -1834,6 +1849,7 @@ export default function agentsExtension(
     if (pendingModelSwitch) pendingModelSwitch.manualOverride = event.model;
     manualSelectionVersion += 1;
     manual = true;
+    lastAutoSelection = undefined;
     selectionSource = "manual";
     clearStartupModel();
     tuiHandle?.requestRender();
@@ -1853,6 +1869,7 @@ export default function agentsExtension(
     rateLimitedModelKey: string,
     cooldownMs: number,
     ctx: ExtensionContext,
+    isCurrent: () => boolean,
   ): Promise<ConversationModelResult> {
     recordCooldown(cooldowns, rateLimitedModelKey, cooldownMs, Date.now());
     const observation = { source: "assistant_error", rateLimitedModelKey };
@@ -1867,6 +1884,7 @@ export default function agentsExtension(
       const result = await applyConversationModel(ctx, {
         signal: ctx.signal,
         notifySwitch: false,
+        isCurrent,
       });
       const switchedTo = "key" in result ? result.key : null;
       recordRateLimitEvent({
@@ -1887,19 +1905,6 @@ export default function agentsExtension(
     }
   }
 
-  function makeFallbackAppliedMessage(
-    message: AssistantMessage,
-    rateLimitedModelKey: string,
-  ): AssistantMessage {
-    recordRateLimitEvent({
-      event: "retryable_rewrite",
-      source: "assistant_error",
-      messageModelKey: modelKey({ provider: message.provider, id: message.model }),
-      rateLimitedModelKey,
-    });
-    return { ...message, errorMessage: RATE_LIMIT_FALLBACK_APPLIED_MESSAGE };
-  }
-
   function classifyAssistantError(message: AssistantMessage): AssistantErrorClassification {
     if (isQuotaExhaustedError(message.errorMessage)) return "quota_exhausted";
     return isConcurrencyError(message.provider, message.errorMessage)
@@ -1907,11 +1912,17 @@ export default function agentsExtension(
       : "unknown";
   }
 
-  pi.on("after_provider_response", async (event, ctx) => {
-    if (event.status !== 429) {
-      http429RetryAfterMs.clear();
-      return;
-    }
+  pi.on("before_provider_request", (_event, ctx) => {
+    quotaResponse = undefined;
+    quotaRequest = ctx.model && {
+      key: modelKey(ctx.model),
+      selectionVersion: manualSelectionVersion,
+    };
+  });
+
+  pi.on("after_provider_response", (event, ctx) => {
+    quotaResponse = undefined;
+    if (event.status !== 429) return;
     const observation = {
       event: "http_429",
       status: event.status,
@@ -1922,11 +1933,17 @@ export default function agentsExtension(
       return;
     }
     recordRateLimitEvent({ ...observation, decision: "deferred" });
-    http429RetryAfterMs.set(modelKey(ctx.model), parseRetryAfter(event.headers["retry-after"]));
+    if (quotaRequest?.key === observation.modelKey) {
+      quotaResponse = {
+        key: quotaRequest.key,
+        retryAfterMs: parseRetryAfter(event.headers["retry-after"]),
+      };
+    }
   });
 
   pi.on("turn_end", async () => {
-    http429RetryAfterMs.clear();
+    quotaResponse = undefined;
+    quotaRequest = undefined;
   });
 
   pi.on("message_end", async (event, ctx) => {
@@ -1935,31 +1952,37 @@ export default function agentsExtension(
 
     const messageModelKey = modelKey({ provider: message.provider, id: message.model });
     const classification = classifyAssistantError(message);
-    if (classification !== "quota_exhausted") {
-      recordRateLimitEvent({
-        event: "assistant_error",
-        messageModelKey,
-        classification,
-        decision: "keep",
-      });
-      return;
-    }
-
-    recordRateLimitEvent({
+    const observedResponse = quotaResponse?.key === messageModelKey ? quotaResponse : undefined;
+    const observation = {
       event: "assistant_error",
       messageModelKey,
       classification,
-      decision: "switch",
-    });
+      ...(observedResponse && { rateLimitedModelKey: observedResponse.key }),
+    };
+    if (classification !== "quota_exhausted") {
+      recordRateLimitEvent({ ...observation, decision: "keep" });
+      return;
+    }
+
+    recordRateLimitEvent({ ...observation, decision: "switch" });
     const cooldownMs = isZaiProvider(message.provider)
       ? DEFAULT_COOLDOWN_MS
-      : (http429RetryAfterMs.get(messageModelKey) ?? DEFAULT_COOLDOWN_MS);
-    const result = await fallbackAfterQuotaExhaustion(messageModelKey, cooldownMs, ctx);
-    if (result.kind === "applied") {
+      : (observedResponse?.retryAfterMs ?? DEFAULT_COOLDOWN_MS);
+    const selectionVersion = quotaRequest?.selectionVersion ?? manualSelectionVersion;
+    const isCurrent = () => selectionVersion === manualSelectionVersion;
+    const result = await fallbackAfterQuotaExhaustion(messageModelKey, cooldownMs, ctx, isCurrent);
+    if (
+      result.kind === "applied" &&
+      isCurrent() &&
+      ctx.model &&
+      modelKey(ctx.model) === result.key
+    ) {
       if (ctx.hasUI) {
         ctx.ui.notify(`rate limited on ${messageModelKey}; switched to ${result.key}`, "warning");
       }
-      return { message: makeFallbackAppliedMessage(message, messageModelKey) };
+      const route: QuotaRoute = { failedMessage: message, modelKey: result.key, isCurrent };
+      pi.events.emit(QUOTA_ROUTED_EVENT, route);
+      return;
     }
 
     if (result.kind === "unavailable" && ctx.hasUI) {
@@ -2041,7 +2064,9 @@ export default function agentsExtension(
       className,
       isCurrent: handoff.isCurrent,
     });
-    return !!applied && !ctx.signal?.aborted && handoff.isOnRequestBranch();
+    if (!applied || ctx.signal?.aborted || !handoff.isOnRequestBranch()) return false;
+    lastAutoSelection = { key: applied, source: "class" };
+    return true;
   }
 
   async function applyMode(

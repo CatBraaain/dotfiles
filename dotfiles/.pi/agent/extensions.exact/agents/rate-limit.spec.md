@@ -7,12 +7,12 @@
 | 確認できたこと | 結果 |
 | --- | --- |
 | プロバイダの利用枠を使い切った | [利用枠切れによる切り替え](#利用枠切れによる切り替え)に従う |
-| 同時実行制限を受けた | モデルを維持し、[provider-error-retry](../provider-error-retry/SPEC.md#concurrency待機リトライ) の待機・再試行に委ねる |
-| HTTP 429 を受けたが、原因が判別できない | モデルを維持し、pi 本体が再試行できる場合だけ同じモデルで再試行する |
+| 同時実行制限を受けた | モデルを維持し、[retry の同時実行制限の規則](../run/SPEC.md#同時実行制限) に従う |
+| HTTP 429 を受けたが、原因が判別できない | モデルを維持し、[retry のエラー判定](../run/SPEC.md#エラーの判定) に従う |
 
 利用枠切れの証拠には、`insufficient_quota`、Z.AI の `1308`・`1310`（利用枠切れ）・`1113`（残高不足）、期間の利用上限や使用可能な残高を使い切ったと明示するエラーが含まれる。利用枠切れが確認できた場合は、同時実行制限の判定より優先する。
 
-HTTPステータス、`Retry-After`、`reset`・`rate limit`・`throttling` といった汎用の文言だけでは利用枠切れと判定しない。コンテキスト長・出力長の上限、リクエスト流量の制限、同時実行制限は利用枠切れに含めない。一過性の障害（5xx、`overloaded`、`service unavailable`、タイムアウト等）は pi本体の再試行に任せる。判定には失敗したリクエストに対応するエラーを使い、別のモデルの応答や、別リクエストのヘッダーに基づいて切り替えない。
+HTTPステータス、`Retry-After`、`reset`・`rate limit`・`throttling` といった汎用の文言だけでは利用枠切れと判定しない。コンテキスト長・出力長の上限、リクエスト流量の制限、同時実行制限は利用枠切れに含めない。一過性の障害は [retry のエラー判定](../run/SPEC.md#エラーの判定) に従う。判定には失敗したリクエストに対応するエラーを使い、別のモデルの応答や、別リクエストのヘッダーに基づいて切り替えない。
 
 利用枠切れで待機期間を決める際は、該当する失敗リクエストの `Retry-After` を次のように解釈する。Z.AI の利用枠切れは30分固定とする。
 
@@ -26,9 +26,7 @@ HTTPステータス、`Retry-After`、`reset`・`rate limit`・`throttling` と�
 
 利用枠切れとなったモデルを cooldown に入れ、実効mode・実効class 内の[通常候補](model-routing.spec.md#class-によるモデル選択)を試す。通常候補を適用できない場合は[最終フォールバック](model-routing.spec.md#最終フォールバック)を試す。手動状態でも同じ選択を行い、切り替え先を手動状態で維持する。自動状態で次のターンを始めるときは[セッション中のモデル維持](model-routing.spec.md#セッション中のモデル維持)に従う。
 
-通常候補・最終モデルのいずれかを適用できた場合は、`rate limited on <provider>/<model>; switched to <provider>/<model>` を warning で通知し、失敗した assistant メッセージを元のエラー文言を含まない再試行可能な文言へ差し替える。これは、quota・課金系の文言を pi 本体が再試行不可と判定する場合があるため。
-
-再試行の可否・回数・間隔は pi の `settings.retry` に従う。無効または上限に達した場合は、最終モデルを適用しても追加送信しない。再試行時は現在のユーザーメッセージを使い、履歴に重複記録せず、追加待機を入れない。
+通常候補・最終モデルのいずれかを適用できた場合は、`rate limited on <provider>/<model>; switched to <provider>/<model>` を warning で通知する。適用したモデルへの再試行は [retry の再試行規則](../run/SPEC.md#再試行先と上限) に従う。
 
 最終モデルも適用できない場合は、元のエラー結果を変更しない。UI では `rate limited on <provider>/<model>; no fallback available` と適用できなかった理由、元の失敗、メッセージの再送案内を error で通知する。
 
@@ -42,15 +40,14 @@ HTTPステータス、`Retry-After`、`reset`・`rate limit`・`throttling` と�
 | cooldownを設定してfallbackを開始 | `fallback_started` | `source: assistant_error`、`rateLimitedModelKey`、`cooldownMs`、`cooldownUntil` |
 | fallback処理を終了 | `fallback_finished` | 同じ `source`・元モデル、`switchedTo`（切替先またはnull）、`outcome`（`switched` / `unavailable` / `failed`） |
 | 最終assistantエラーを判定 | `assistant_error` | メッセージの `messageModelKey`、`classification`（利用枠切れ・同時実行制限・原因不明の区別）、`decision`（切り替えか維持か） |
-| 再試行可能な形式に書き換え | `retryable_rewrite` | `messageModelKey`、失敗したリクエストの `rateLimitedModelKey`、`source: assistant_error` |
 
 HTTP応答経路だけが実HTTP statusを持つ。最終assistantエラーの `classification` は実HTTP statusとは扱わない。HTTP由来の最終エラー処理では `rateLimitedModelKey` も保存し、メッセージのモデルと区別する。
 
-置換前は固定分類・構造化事実だけを記録し、生のerrorMessage、会話、payload、headers、URL、metadata、認証情報、自由文の失敗理由は複製しない。`fallback_finished` はモデル選択APIの結果、`retryable_rewrite` は変換の事実であり、本体の再試行の実行・成功を示さない。
+固定分類・構造化事実だけを記録し、生のerrorMessage、会話、payload、headers、URL、metadata、認証情報、自由文の失敗理由は複製しない。`fallback_finished` はモデルの適用結果であり、再試行の実行・成功を示さない。
 
 ### pi の再試行設定
 
-配布設定では、フォールバックに pi の agent-level retry を使い、provider-level retry は無効とする。`~/.pi/agent/settings.json` の該当部分は次のとおり。
+`run` 拡張の `retry` モジュールは pi と同じ再試行設定を参照する。配布設定では provider-level retry を無効とする。`~/.pi/agent/settings.json` の該当部分は次のとおり。
 
 ```json
 {

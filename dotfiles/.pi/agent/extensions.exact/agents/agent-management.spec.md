@@ -100,7 +100,7 @@ agents:
 
 ## エージェント別の指示文
 
-次の実行開始時に、選択中の agent の `systemPrompt` を pi の公開 API `systemPromptOptions` に渡す。切り替えだけでは指示文を記録しない。次の実行で内容が変われば、pi は通常の `role: system` メッセージに `agent_instructions` の差分を記録する。指示がなくなれば値を `null` として削除を記録し、内容が同じ場合は追記しない。
+次の実行開始時に、選択中の agent の `systemPrompt` を `agent_instructions` として pi の公開 API `systemPromptOptions` に渡す。切り替えだけでは指示文を記録しない。通常送信でどの指示文を送信・記録するかは、[system-prompt の版選択と記録](../system-prompt/SPEC.md#通常送信のプロンプトとツール宣言) に従う。
 
 別の拡張が先に送信用の全文を指定している場合は、通常の履歴とは別に、その全文にも agent の指示文を追記する。
 

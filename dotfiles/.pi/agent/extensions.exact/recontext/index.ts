@@ -5,9 +5,11 @@ import type {
   SessionEntry,
   TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
+import { readFileSync } from "node:fs";
 import { Type } from "typebox";
 import { requestClassChange } from "../agents/class-change.ts";
 import { requestMaxHandoff } from "../agents/max-handoff.ts";
+import { isRunInputBlocked, requestRunRestart } from "../run/restart.ts";
 import {
   captureContextBranch,
   createReplacement,
@@ -110,7 +112,7 @@ export default function recontextExtension(pi: ExtensionAPI): void {
     if (pending.drafts.length) return { entries: [...event.entries, ...pending.drafts] };
   });
   pi.on("input", (event) => {
-    if (event.source !== "extension") {
+    if (event.source !== "extension" && !isRunInputBlocked(pi.events)) {
       pi.appendEntry(STATE_TYPE, counterState(0));
     }
   });
@@ -330,6 +332,7 @@ export default function recontextExtension(pi: ExtensionAPI): void {
       );
     }
 
+    const previousModel = ctx.model;
     if (payload.mode === "max") {
       try {
         const result = await requestMaxHandoff(pi.events, {
@@ -376,6 +379,11 @@ export default function recontextExtension(pi: ExtensionAPI): void {
       baseline = captureContextBranch(ctx.sessionManager);
       if (!isCurrentRequest()) return;
     }
+    const selectedModel = ctx.model;
+    const modelChanged =
+      (payload.mode !== undefined || payload.class !== undefined) &&
+      (selectedModel?.provider !== previousModel?.provider ||
+        selectedModel?.id !== previousModel?.id);
     try {
       const targets = new Set(
         pending.entries
@@ -388,35 +396,85 @@ export default function recontextExtension(pi: ExtensionAPI): void {
         targets,
         payload.handoff,
       );
-      return {
-        entries: [
-          ...event.entries,
-          ...pending.drafts,
-          { type: "custom", customType: REPLACEMENT_STATE, data: replacement },
-          ...replacementEdits(replacement),
-          ...(replacement.anchorId === null
-            ? [
-                {
-                  type: "custom_message" as const,
-                  customType: "recontext-handoff",
-                  content: replacement.content,
-                  display: false,
-                },
-              ]
-            : []),
-          replacementCommitDraft(replacement),
-          {
-            type: "custom",
-            customType: STATE_TYPE,
-            data: { ...counterState(approvedByUser ? 0 : count + 1), requestId },
-          },
-        ],
-        continue: true,
-      };
+      const commit = replacementCommitDraft(replacement);
+      const entries: NonNullable<BoundaryResult["entries"]> = [
+        ...event.entries,
+        ...pending.drafts,
+        { type: "custom", customType: REPLACEMENT_STATE, data: replacement },
+        ...replacementEdits(replacement),
+        ...(replacement.anchorId === null
+          ? [
+              {
+                type: "custom_message" as const,
+                customType: "recontext-handoff",
+                content: replacement.content,
+                display: false,
+              },
+            ]
+          : []),
+        commit,
+        {
+          type: "custom",
+          customType: STATE_TYPE,
+          data: { ...counterState(approvedByUser ? 0 : count + 1), requestId },
+        },
+      ];
+      if (modelChanged) {
+        const accepted = requestRunRestart(pi.events, ctx, ({ sessionManager }) => {
+          if (sessionManager.getSessionId() !== baseline.sessionId) return false;
+          const activeBranch = sessionManager.getBranch();
+          const baselineIndex = activeBranch.findIndex((entry) => entry.id === baseline.leafId);
+          if (baselineIndex < 0) return false;
+          const committedEntries = activeBranch.slice(baselineIndex + 1);
+          const commitIndex = committedEntries.findIndex(
+            (entry) =>
+              entry.type === "custom" &&
+              commit.type === "custom" &&
+              entry.customType === commit.customType &&
+              entry.data === commit.data,
+          );
+          if (commitIndex < 0) return false;
+          const counter = committedEntries
+            .slice(commitIndex + 1)
+            .find(
+              (entry) =>
+                entry.type === "custom" &&
+                entry.customType === STATE_TYPE &&
+                isRecord(entry.data) &&
+                entry.data.requestId === requestId,
+            );
+          return (
+            !!counter && areEntriesSaved(sessionManager, committedEntries[commitIndex]!, counter)
+          );
+        });
+        if (!accepted) {
+          ctx.abort();
+          ctx.ui.notify(
+            "recontext: run restart is unavailable; handoff will not continue automatically",
+            "error",
+          );
+        }
+      }
+      return { entries, continue: !modelChanged };
     } catch (error) {
+      if (modelChanged && !ctx.signal?.aborted) ctx.abort();
       ctx.ui.notify(`recontext: replacement failed (${errorMessage(error)})`, "error");
       return;
     }
+  }
+}
+
+function areEntriesSaved(
+  manager: ExtensionContext["sessionManager"],
+  ...entries: SessionEntry[]
+): boolean {
+  const file = manager.getSessionFile();
+  if (!file) return true;
+  try {
+    const saved = readFileSync(file, "utf8");
+    return entries.every((entry) => saved.includes(`\n${JSON.stringify(entry)}\n`));
+  } catch {
+    return false;
   }
 }
 

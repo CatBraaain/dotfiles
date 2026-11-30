@@ -18,6 +18,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { installGuardrailsAPI, type GuardrailsAPI } from "../guardrails/api.ts";
 import { rewriteBashCommand } from "./rtk.ts";
+import { createGuardedDescriptionHook } from "../system-prompt/tool-descriptions.ts";
 
 const WORKER_ENTRYPOINT = fileURLToPath(new URL("./run-tools.ts", import.meta.url));
 
@@ -37,8 +38,9 @@ export default function toolsExtension(pi: ExtensionAPI, configPath?: string): v
     createLsTool(cwd),
     bash,
   ];
+  const prepareLoadout = createGuardedDescriptionHook(pi);
   for (const definition of definitions) {
-    registerGuardedTool(pi, definition, requireReady);
+    registerGuardedTool(pi, definition, requireReady, prepareLoadout);
   }
   if (process.platform === "win32") {
     pi.registerTool({
@@ -66,10 +68,12 @@ function registerGuardedTool(
   pi: ExtensionAPI,
   definition: ToolDefinition,
   requireReady: () => GuardrailsAPI,
+  prepareLoadout: ToolDefinition["prepareLoadout"],
 ): void {
   pi.registerTool({
     ...definition,
     description: TOOL_DESCRIPTIONS[definition.name] ?? definition.description,
+    prepareLoadout,
     ...(definition.name === "edit" ? { renderShell: "default" as const } : {}),
     async execute(id, params, signal, onUpdate, context) {
       const guardrails = requireReady();
