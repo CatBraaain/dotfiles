@@ -63,7 +63,9 @@ buildステージは、内部で次の順に処理する。
 | `just diff` / `just apply --dry-run` | build 後に差分を表示する。確認、home の更新、applyスクリプトの実行は行わない |
 | `just managed` | build を実行し、適用対象エントリの home相対パス一覧を表示する。home を変更しない |
 
-各 `just` レシピは対応する `bun dotfiles-manager <apply|diff|managed>` を呼び、`apply` はオプションを内部CLI へ渡す。`bun` はディレクトリパスを package.json の `main` で解決するため、エントリファイル名を明示せずに呼べる。内部CLI は各サブコマンドで後続操作より先に build を実行し、build に失敗すると後続操作を実行せず非0 で終了する。引数なし、不明なサブコマンド、余分な引数の場合は使用方法を表示して非0 で終了し、build は実行しない。`--ask`、`--dry-run`、`--yes` は `apply` 専用とする。`--ask` と `--dry-run` を併用した場合は不正な引数として扱う。`--yes` は既定の動作を変えない互換オプションである。
+各 `just` レシピは対応する `bun dotfiles-manager <apply|diff|managed>` を呼び、`apply` はオプションを内部CLI へ渡す。`bun` はディレクトリパスを `package.json` の `main` で解決するため、エントリファイル名を明示せずに呼べる。内部CLI は引数の検証、依存準備、build の順に実行する。いずれかに失敗すると後続処理を実行せず非0 で終了する。引数なし、不明なサブコマンド、余分な引数の場合は使用方法を表示する。`--ask`、`--dry-run`、`--yes` は `apply` 専用とする。`--ask` と `--dry-run` を併用した場合は不正な引数として扱う。`--yes` は既定の動作を変えない互換オプションである。
+
+依存準備では、`dotfiles-manager/node_modules/` があり、`dotfiles-manager/package.json` と `dotfiles-manager/bun.lock` の内容が前回のインストール成功時と一致する場合、インストールを省略する。それ以外の場合は、以前の成功記録を無効にし、`dotfiles-manager/node_modules/` があれば取り除いてから、`dotfiles-manager/` で `bun install --frozen-lockfile` を実行する。Bun のグローバルキャッシュは再利用する。依存の読み込みは準備の後に行う。インストールが成功したときだけ今回の内容を記録し、失敗時はエラーを stderr に表示する。
 
 内部CLI の `apply` は、`--dry-run` を指定しない場合、適用ステージの差分検知の所要時間と §差分表示 に従う差分を表示する。`--ask` では適用予定の追加・変更・種別不一致・削除のうち0でない件数に続けて `Apply? [y/N]` を stdout に表示し、標準入力から 1行を読む。回答の前後の空白を除いた値が大文字小文字を問わず `y` のときだけ、適用と applyスクリプトの実行へ進む。`y` 以外の回答、または標準入力が回答の前に終端に達したときは `apply aborted` を表示し、home を変更せずapplyスクリプトを実行せず、終了コード0 で終了する。`apply --dry-run` は適用ステージの代わりに diffステージを実行する。
 
@@ -91,7 +93,7 @@ diff / managedステージは開始時に `stage <name> start`、成功または
 
 内部CLI の経過時間はそれぞれの開始から数え、小数第2位までの秒数で表示する。適用ステージと `apply` 全体の経過時間には、確認プロンプトの表示から回答または標準入力の終端を受け取るまでの時間を含めない。ログは差分表示や `managed` のパス一覧と同じ stdout に現れる。失敗時のエラー表示先は stderr とする。不正な引数では build 前に非0で終了し、経過時間ログを表示しない。
 
-内部CLI はロックを取得せず、同一workspace・home の同時実行を排他しない。`src/build.ts`、export関数、`src/diff.ts` と `src/apply.ts` の直接CLI、単独フック、手動Git も同様に排他しない。
+内部CLI はロックを取得せず、同一workspace・home の同時実行を排他しない。依存準備は同一 workspace での単独実行を前提とする。`src/build.ts`、export関数、`src/diff.ts` と `src/apply.ts` の直接CLI、単独フック、手動Git も同様に排他しない。
 
 例えば `diff` が成功した場合のログは次の形式になる（差分表示は省略）。
 

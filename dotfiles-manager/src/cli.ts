@@ -1,14 +1,15 @@
 // Internal command entry point for the dotfiles manager.
+import { createHash } from "node:crypto";
+import { lstatSync } from "node:fs";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { ApplyHookLog, writeOutcome, writeTimedRow } from "./apply-log.ts";
-import { confirmApplyStdin, main as apply } from "./apply.ts";
-import { main as build } from "./build.ts";
-import { main as diff } from "./diff.ts";
 import { resolveWsl, type WslConnection } from "./wsl.ts";
 
 const usage = "usage: bun dotfiles-manager <apply [--ask | --dry-run] [--yes] | diff | managed>";
 const applyFlags = ["--ask", "--dry-run", "--yes"];
+const commandStartEnv = "DOTFILES_MANAGER_COMMAND_STARTED_AT";
 
 export async function main(
   args: readonly string[],
@@ -26,12 +27,35 @@ export async function main(
     throw new Error(usage);
   }
 
+  const started = commandStartTime();
+  let confirmationWaitMs = 0;
+  if (import.meta.main) {
+    try {
+      if (await installDependenciesIfNeeded()) {
+        return await Bun.spawn([process.execPath, import.meta.path, ...args], {
+          env: {
+            ...process.env,
+            [commandStartEnv]: `${process.pid}:${performance.timeOrigin + started}`,
+          },
+          stdin: "inherit",
+          stdout: "inherit",
+          stderr: "inherit",
+        }).exited;
+      }
+    } catch (error) {
+      logCommandOutcome(false);
+      throw error;
+    }
+  }
+  const [{ confirmApplyStdin, main: apply }, { main: diff }] = await Promise.all([
+    import("./apply.ts"),
+    import("./diff.ts"),
+  ]);
+
   const stage = isDryRun ? "diff" : command;
   const distRoot = join(root, "dist");
   const hookLog = command === "apply" ? new ApplyHookLog(distRoot) : undefined;
 
-  const started = performance.now();
-  let confirmationWaitMs = 0;
   // Resolved once here and shared with build, externals and the GitAlias hook
   // (spec: §Windows の WSL 接続); Linux/macOS resolve no connection.
   const connection = await resolveWsl(root);
@@ -84,12 +108,74 @@ export async function main(
   }
 }
 
+function commandStartTime(): number {
+  const now = performance.now();
+  if (!import.meta.main) return now;
+
+  const relaunchTiming = process.env[commandStartEnv];
+  delete process.env[commandStartEnv];
+  if (!relaunchTiming) return now;
+
+  const [parentPid, startedAt] = relaunchTiming.split(":");
+  const previousStart = Number(startedAt);
+  if (Number(parentPid) !== process.ppid || !Number.isFinite(previousStart) || previousStart <= 0) {
+    return now;
+  }
+  return Math.min(now, previousStart - performance.timeOrigin);
+}
+
+async function installDependenciesIfNeeded(): Promise<boolean> {
+  const managerRoot = resolve(import.meta.dir, "..");
+  const nodeModules = join(managerRoot, "node_modules");
+  const stampPath = join(nodeModules, ".bun-install-stamp");
+  const [manifest, lockfile] = await Promise.all([
+    readFile(join(managerRoot, "package.json")),
+    readFile(join(managerRoot, "bun.lock")),
+  ]);
+  const fingerprint = createHash("sha256")
+    .update(manifest)
+    .update("\0")
+    .update(lockfile)
+    .digest("hex");
+
+  const modulesStat = lstatSync(nodeModules, { throwIfNoEntry: false });
+  if (modulesStat?.isDirectory()) {
+    if ((await readInstallStamp(stampPath)) === fingerprint) return false;
+    await rm(stampPath, { force: true });
+  } else if (modulesStat && !modulesStat.isSymbolicLink()) {
+    throw new Error(`Expected a dependency directory: ${nodeModules}`);
+  }
+
+  await rm(nodeModules, { recursive: true, force: true });
+  const installer = Bun.spawn([process.execPath, "install", "--frozen-lockfile", "--silent"], {
+    cwd: managerRoot,
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "inherit",
+  });
+  const exitCode = await installer.exited;
+  if (exitCode !== 0) {
+    throw new Error(`bun install --frozen-lockfile failed in ${managerRoot} (exit ${exitCode})`);
+  }
+  await writeFile(stampPath, fingerprint);
+  return true;
+}
+
+async function readInstallStamp(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
 async function logBuild(
   root: string,
   homeRoot: string,
   wsl: WslConnection | undefined,
   hookLog?: ApplyHookLog,
 ): Promise<ReadonlySet<string>> {
+  const { main: build } = await import("./build.ts");
   const started = performance.now();
   console.log(hookLog ? "Build\n  Steps" : "[build] Started");
   try {
