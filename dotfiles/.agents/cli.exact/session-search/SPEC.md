@@ -119,7 +119,7 @@ sessionヘッダー・systemメッセージ・モデル変更・上表にないc
 ## 前提と依存
 
 - npm 依存を持たない。TypeScript + Bun の標準API とファイルシステムのみで動く。
-- `search` だけが `rg` に依存する。`list` / `show` は `rg` なしで動く。PATH 上の `rg` を使い、Windows では `rg.exe` を同じ名前で解決する。`rg` は各 OS の dotfiles インストール定義が導入する(Windows は winget の `BurntSushi.ripgrep.MSVC`)。
+- `search` だけが `rg` に依存する。`list` / `show` は `rg` なしで動く。PATH 上の `rg` を使い、Windows では `rg.exe` を同じ名前で解決する。`rg` は各 OS の dotfiles インストール定義が導入する(Windows は `windows.install.yaml` の GitHub release 定義で `~/.local/bin/rg.exe` を導入)。
 - セッション全体が巨大(17GB 級)でも、CLI 側で読み込むのは検索のヒット行、`list` / `show` の対象ファイルのみに限定する。検索の走査自体は `rg` が行う。
 
 ## テスト

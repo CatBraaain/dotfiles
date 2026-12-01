@@ -7,10 +7,9 @@ import {
   mkdirSync,
   openSync,
   readSync,
-  realpathSync,
+  readdirSync,
   renameSync,
   rmSync,
-  unlinkSync,
 } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -61,73 +60,25 @@ export function parseGitHubPackage(raw: unknown, label: string): GitHubPackage {
     throw new Error(`${label}.to is required when extract selects a ZIP member`);
   }
   const config = raw as GitHubPackage;
-  compileAssetPattern(asset, `${label}.asset`, "2.0.0");
+  compileVersionPattern(asset, `${label}.asset`, "2.0.0");
   if (config.tag_regex) compileTagPattern(config.tag_regex, `${label}.tag_regex`);
-  if (config.extract) validateArchiveMember(config.extract, `${label}.extract`);
+  if (config.extract) {
+    validateArchiveMember(config.extract, `${label}.extract`);
+    compileVersionPattern(config.extract, `${label}.extract`, "2.0.0");
+  }
   return config;
 }
 
 export async function installGitHubPackage(config: GitHubPackage, userHome: string): Promise<void> {
-  const target = resolveDestination(userHome, config.to ?? defaultDestination(config.repo));
-  const recordPath = `${target}.github-release.json`;
+  const link = resolveDestination(userHome, config.to ?? defaultDestination(config.repo));
   const alias = config.alias && resolveDestination(userHome, config.alias);
-  if (alias) checkAlias(target, recordPath, alias);
+  if (alias) assertAliasReplaceable(alias, link);
   const release = await resolveRelease(config);
   const asset = selectAsset(config, release);
-  const identity = {
-    repo: config.repo,
-    tag: release.tag,
-    asset: asset.name,
-    file: config.extract ?? null,
-  };
-  if (
-    lstatSync(target, { throwIfNoEntry: false })?.isFile() &&
-    (await matchesRecord(recordPath, target, identity))
-  ) {
-    if (alias && !checkAlias(target, recordPath, alias)) {
-      mkdirSync(dirname(alias), { recursive: true });
-      linkSync(target, alias);
-    }
-    return;
-  }
-
-  const targetDir = dirname(target);
-  mkdirSync(targetDir, { recursive: true });
-  const stagingDir = await mkdtemp(join(targetDir, ".github-release-"));
-  let keepStaging = false;
-  try {
-    const download = join(stagingDir, config.extract ? "release.zip" : "executable.exe");
-    await downloadAsset(asset, download);
-    const stagedExe = config.extract
-      ? extractExecutable(download, config.extract, stagingDir)
-      : download;
-    assertWindowsExecutable(stagedExe, asset.name);
-    const stagedRecord = join(stagingDir, "record.json");
-    await Bun.write(
-      stagedRecord,
-      JSON.stringify({ ...identity, sha256: await hashFile(stagedExe) }),
-    );
-    const aliasFile = alias
-      ? { path: alias, exists: checkAlias(target, recordPath, alias) }
-      : undefined;
-    replaceExecutable(stagedExe, target, aliasFile);
-    try {
-      renameSync(stagedRecord, recordPath);
-    } catch (error) {
-      console.warn(`Could not save GitHub release record ${recordPath}: ${error}`);
-    }
-  } catch (error) {
-    keepStaging = error instanceof ReplacementRollbackError;
-    throw error;
-  } finally {
-    if (!keepStaging) {
-      try {
-        rmSync(stagingDir, { recursive: true, force: true });
-      } catch (error) {
-        console.warn(`Could not clean up GitHub release staging directory ${stagingDir}: ${error}`);
-      }
-    }
-  }
+  const executable = await storeExecutable(config, release.tag, asset, basename(link), userHome);
+  linkExecutable(link, executable);
+  if (alias) linkExecutable(alias, executable);
+  removeOtherReleases(config.repo, release.tag, userHome);
 }
 
 function defaultDestination(repo: string): string {
@@ -141,100 +92,98 @@ function resolveDestination(userHome: string, path: string): string {
   return resolve(userHome, path.replace(/^~(?=[/\\])/, "."));
 }
 
-function destinationKey(path: string): string {
-  const destination = canonicalDestination(path);
-  return process.platform === "win32"
-    ? destination.replace(/[. ]+$/, "").toLowerCase()
-    : destination;
+function sameFile(left: string, right: string): boolean {
+  const leftStat = lstatSync(left, { bigint: true, throwIfNoEntry: false });
+  const rightStat = lstatSync(right, { bigint: true, throwIfNoEntry: false });
+  return (
+    !!leftStat?.isFile() &&
+    !!rightStat?.isFile() &&
+    leftStat.ino !== 0n &&
+    leftStat.ino === rightStat.ino &&
+    leftStat.dev === rightStat.dev
+  );
 }
 
-function canonicalDestination(path: string): string {
-  if (existsSync(path)) return realpathSync.native(path);
-  const parts = [basename(path)];
-  let parent = dirname(path);
-  while (!existsSync(parent)) {
-    const ancestor = dirname(parent);
-    if (parent === ancestor) break;
-    parts.unshift(basename(parent));
-    parent = ancestor;
-  }
-  return join(realpathSync.native(parent), ...parts);
+function pathKey(path: string): string {
+  return process.platform === "win32" ? path.replace(/[. ]+$/, "").toLowerCase() : path;
 }
 
-function checkAlias(target: string, recordPath: string, alias: string): boolean {
-  const aliasKey = destinationKey(alias);
-  if (aliasKey === destinationKey(target) || aliasKey === destinationKey(recordPath)) {
-    throw new Error(`Alias must differ from the executable and its release record: ${alias}`);
+function assertAliasReplaceable(alias: string, link: string): void {
+  if (pathKey(alias) === pathKey(link)) {
+    throw new Error(`Alias must differ from the executable: ${alias}`);
   }
-  const aliasStat = lstatSync(alias, { bigint: true, throwIfNoEntry: false });
-  if (!aliasStat) return false;
-  const targetStat = lstatSync(target, { bigint: true, throwIfNoEntry: false });
-  if (
-    aliasStat.isFile() &&
-    targetStat?.isFile() &&
-    aliasStat.nlink > 1n &&
-    aliasStat.ino !== 0n &&
-    aliasStat.ino === targetStat.ino &&
-    aliasStat.dev === targetStat.dev
-  ) {
-    return true;
-  }
-  throw new Error(`Alias already exists and does not link to ${target}: ${alias}`);
+  const aliasStat = lstatSync(alias, { throwIfNoEntry: false });
+  if (!aliasStat || aliasStat.isSymbolicLink() || sameFile(alias, link)) return;
+  throw new Error(`Alias already exists and is not a link: ${alias}`);
 }
 
-function replaceExecutable(
-  staged: string,
-  target: string,
-  alias: { path: string; exists: boolean } | undefined,
-): void {
-  if (!alias) {
-    renameSync(staged, target);
-    return;
-  }
-
-  if (!alias.exists) {
-    mkdirSync(dirname(alias.path), { recursive: true });
-    linkSync(staged, alias.path);
-    try {
-      renameSync(staged, target);
-    } catch (error) {
-      rollbackReplacement(error, staged, () => unlinkSync(alias.path));
-    }
-    return;
-  }
-
-  const previous = join(dirname(staged), "previous.exe");
-  const stagedAlias = join(dirname(staged), "alias.exe");
-  linkSync(target, previous);
-  linkSync(staged, stagedAlias);
-  renameSync(staged, target);
+async function storeExecutable(
+  config: GitHubPackage,
+  tag: string,
+  asset: Asset,
+  name: string,
+  userHome: string,
+): Promise<string> {
+  assertDirectoryName(tag, "release tag");
+  const directory = join(repositoryDirectory(userHome, config.repo), tag);
+  const executable = join(directory, name);
+  if (existsSync(executable)) return executable;
+  mkdirSync(directory, { recursive: true });
+  const stagingDirectory = await mkdtemp(join(directory, ".staging-"));
   try {
-    renameSync(stagedAlias, alias.path);
+    const download = join(stagingDirectory, config.extract ? "release.zip" : "executable.exe");
+    await downloadAsset(asset, download);
+    const staged = config.extract
+      ? extractExecutable(download, expandVersion(config.extract, versionOf(tag)), stagingDirectory)
+      : download;
+    assertWindowsExecutable(staged, asset.name);
+    renameSync(staged, executable);
+  } finally {
+    removeWhenNotInUse(stagingDirectory);
+  }
+  return executable;
+}
+
+function linkExecutable(link: string, executable: string): void {
+  if (sameFile(link, executable)) return;
+  mkdirSync(dirname(link), { recursive: true });
+  const staged = `${link}.${process.pid}.staging`;
+  removeWhenNotInUse(staged);
+  linkSync(executable, staged);
+  try {
+    renameSync(staged, link);
   } catch (error) {
-    rollbackReplacement(error, previous, () => renameSync(previous, target));
+    removeWhenNotInUse(staged);
+    throw error;
   }
 }
 
-class ReplacementRollbackError extends AggregateError {
-  constructor(error: unknown, rollbackError: unknown, preservedExecutable: string) {
-    super(
-      [error, rollbackError],
-      `Could not roll back the installation. The target and alias can differ until manual recovery. Executable kept at ${preservedExecutable}`,
-    );
+function removeOtherReleases(repo: string, keep: string, userHome: string): void {
+  const repoDirectory = repositoryDirectory(userHome, repo);
+  if (!existsSync(repoDirectory)) return;
+  for (const entry of readdirSync(repoDirectory, { withFileTypes: true })) {
+    if (entry.isDirectory() && entry.name !== keep) {
+      removeWhenNotInUse(join(repoDirectory, entry.name));
+    }
   }
 }
 
-function rollbackReplacement(
-  error: unknown,
-  preservedExecutable: string,
-  rollback: () => void,
-): never {
+function repositoryDirectory(userHome: string, repo: string): string {
+  return join(userHome, ".local", "opt", "github", ...repo.split("/"));
+}
+
+function removeWhenNotInUse(path: string): void {
   try {
-    rollback();
-  } catch (rollbackError) {
-    throw new ReplacementRollbackError(error, rollbackError, preservedExecutable);
+    rmSync(path, { recursive: true, force: true });
+  } catch {
+    // A running Windows executable can be renamed but not deleted; the copy goes away on the next run (https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-movefileexw).
   }
-  throw error;
+}
+
+function assertDirectoryName(name: string, label: string): void {
+  if (name === "." || name === ".." || /[. ]$|[\\:*?"<>|[\]\p{Cc}]/u.test(name)) {
+    throw new Error(`Unsupported ${label}: ${name}`);
+  }
 }
 
 function validateArchiveMember(path: string, label: string): void {
@@ -272,11 +221,15 @@ function compilePattern(
   }
 }
 
-function compileAssetPattern(pattern: string, label: string, version: string): RegExp {
+function compileVersionPattern(pattern: string, label: string, version: string): RegExp {
   return compilePattern(pattern, label, assetPatternVariable, (name) => {
     if (name !== "VERSION") throw new Error(`${label} has an unknown variable: ${name}`);
     return version;
   });
+}
+
+function expandVersion(pattern: string, version: string): string {
+  return pattern.replace(assetPatternVariable, () => version);
 }
 
 function compileTagPattern(pattern: string, label: string, releases?: readonly Release[]): RegExp {
@@ -368,7 +321,7 @@ function publishedRelease(value: unknown): Release | undefined {
 }
 
 function selectAsset(config: GitHubPackage, release: Release): Asset {
-  const pattern = compileAssetPattern(config.asset, "asset", versionOf(release.tag));
+  const pattern = compileVersionPattern(config.asset, "asset", versionOf(release.tag));
   const extension = config.extract ? /\.zip$/i : /\.exe$/i;
   const matches = release.assets.filter(
     (asset) =>
@@ -408,27 +361,6 @@ function selectAsset(config: GitHubPackage, release: Release): Asset {
     size: asset.size,
     digest: typeof asset.digest === "string" ? asset.digest : undefined,
   };
-}
-
-async function matchesRecord(
-  path: string,
-  target: string,
-  expected: Record<string, unknown>,
-): Promise<boolean> {
-  const recordFile = Bun.file(path);
-  if (!(await recordFile.exists())) return false;
-  let saved: unknown;
-  try {
-    saved = await recordFile.json();
-  } catch (error) {
-    if (error instanceof SyntaxError) return false;
-    throw error;
-  }
-  return (
-    isRecord(saved) &&
-    Object.entries(expected).every(([key, value]) => saved[key] === value) &&
-    saved.sha256 === (await hashFile(target))
-  );
 }
 
 async function hashFile(file: string): Promise<string> {

@@ -1,18 +1,26 @@
+necessary:
+  - github:
+      repo: oven-sh/bun
+      asset: '^bun-windows-x64\.zip$'
+      extract: bun-windows-x64/bun.exe
+      to: ~/.local/bin/bun.exe
+      alias: ~/.local/bin/bunx.exe
+  - github:
+      repo: casey/just
+      asset: '^just-{{VERSION}}-x86_64-pc-windows-msvc\.zip$'
+      extract: just.exe
+      to: ~/.local/bin/just.exe
+
 dev:
-  - winget: Oven-sh.Bun
   - winget: Microsoft.coreutils
   - winget:
       id: Docker.DockerDesktop
       args: [--no-upgrade]
   - winget: Git.Git
-  - winget: GitHub.cli
   - winget: gerardog.gsudo
-  - winget: Casey.Just
   - winget: OpenJS.NodeJS.LTS
   - winget: Microsoft.PowerShell
   - winget: Canonical.Ubuntu
-  - winget: astral-sh.uv
-  - winget: BurntSushi.ripgrep.MSVC
   - winget: Microsoft.VisualStudioCode
 
   - github:
@@ -30,6 +38,31 @@ dev:
       asset: '^psmux-v{{VERSION}}-windows-x64\.zip$'
       extract: tmux.exe
       to: ~/.local/bin/tmux.exe
+  - github:
+      repo: cli/cli
+      asset: '^gh_{{VERSION}}_windows_amd64\.zip$'
+      extract: bin/gh.exe
+      to: ~/.local/bin/gh.exe
+  - github:
+      repo: astral-sh/uv
+      asset: '^uv-x86_64-pc-windows-msvc\.zip$'
+      extract: uv.exe
+      to: ~/.local/bin/uv.exe
+  - github:
+      repo: astral-sh/uv
+      asset: '^uv-x86_64-pc-windows-msvc\.zip$'
+      extract: uvx.exe
+      to: ~/.local/bin/uvx.exe
+  - github:
+      repo: astral-sh/uv
+      asset: '^uv-x86_64-pc-windows-msvc\.zip$'
+      extract: uvw.exe
+      to: ~/.local/bin/uvw.exe
+  - github:
+      repo: BurntSushi/ripgrep
+      asset: '^ripgrep-{{VERSION}}-x86_64-pc-windows-msvc\.zip$'
+      extract: 'ripgrep-{{VERSION}}-x86_64-pc-windows-msvc/rg.exe'
+      to: ~/.local/bin/rg.exe
 
   - custom: pi
   - npm: "@playwright/cli@0.1.22"
@@ -54,7 +87,6 @@ work:
       id: Mozilla.Firefox
       args: [--no-upgrade]
   - winget: DuongDieuPhap.ImageGlass
-  - winget: RussellBanks.Komac
   - winget: LocalSend.LocalSend
   - winget: MPC-BE.MPC-BE
   - winget: M2Team.NanaZip
@@ -76,6 +108,10 @@ work:
   - github:
       repo: CatBraaain/wintasks
       asset: '^wintasks\.exe$'
+  - github:
+      repo: RussellBanks/Komac
+      asset: '^komac-{{VERSION}}-x86_64-pc-windows-msvc\.exe$'
+      to: ~/.local/bin/komac.exe
   - github:
       repo: AutoHotkey/AutoHotkey
       tag: v1.1.37.02

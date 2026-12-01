@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import {
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -94,7 +95,11 @@ const assetPrerelease = downloadable(
 );
 const directAsset = downloadable(direct.repo, "v3.0.0", "tool-3.0.0-windows-x64.exe", exePayload);
 
-function fixture(overrides: Record<string, () => Response> = {}, extractedMember?: Buffer) {
+function fixture(
+  overrides: Record<string, () => Response> = {},
+  extractedMember?: Buffer,
+  allowedMembers: readonly string[] = [],
+) {
   const userHome = mkdtempSync(join(tmpdir(), "github-installer fixture-"));
   const requests: string[] = [];
   const responses = new Map<string, () => Response>(
@@ -152,7 +157,9 @@ function fixture(overrides: Record<string, () => Response> = {}, extractedMember
       assert.ok(Array.isArray(args));
       const [command, flag, archive, separator, member] = args;
       assert.deepEqual([command, flag, separator], ["tar.exe", "-xOf", "--"]);
-      assert.ok(member === ahk1.extract || member === ahk2.extract);
+      assert.ok(
+        [ahk1.extract, ahk2.extract, ...allowedMembers].some((expected) => expected === member),
+      );
       assert.ok(archive && typeof options?.stdout === "number");
       writeSync(
         options.stdout,
@@ -196,12 +203,16 @@ const toolPath = ".local/bin/tool.exe";
 const aliasPath = ".local/bin/tool-alias.exe";
 const aliasedTool = { ...direct, alias: `~/${aliasPath}` };
 
-function assertHardLink(target: string, alias: string): void {
-  const targetStat = statSync(target, { bigint: true });
-  const aliasStat = statSync(alias, { bigint: true });
-  assert.ok(targetStat.nlink > 1n);
-  assert.equal(aliasStat.dev, targetStat.dev);
-  assert.equal(aliasStat.ino, targetStat.ino);
+function stored(repo: string, tag: string, name: string): string {
+  return `.local/opt/github/${repo}/${tag}/${name}`;
+}
+
+function assertLinkedTo(link: string, executable: string): void {
+  const linkStat = statSync(link, { bigint: true });
+  const executableStat = statSync(executable, { bigint: true });
+  assert.ok(linkStat.isFile() && linkStat.nlink > 1n, `${link} is not a hard link`);
+  assert.equal(linkStat.ino, executableStat.ino);
+  assert.equal(linkStat.dev, executableStat.dev);
 }
 
 test("installs to a home-relative path and links an absolute alias in a different folder", async () => {
@@ -209,8 +220,10 @@ test("installs to a home-relative path and links an absolute alias in a differen
   try {
     const alias = env.path("other folder/tool.exe");
     await env.install({ ...direct, to: `~/${toolPath}`, alias });
+    const executable = env.path(stored(direct.repo, "v3.0.0", "tool.exe"));
+    assertLinkedTo(env.path(toolPath), executable);
+    assertLinkedTo(alias, executable);
     assert.deepEqual(readFileSync(alias), exePayload);
-    assertHardLink(env.path(toolPath), alias);
   } finally {
     env.dispose();
   }
@@ -225,7 +238,7 @@ test("recreates a missing alias without downloading the executable again", async
     unlinkSync(alias);
     env.requests.length = 0;
     await env.install({ ...aliasedTool, to: target });
-    assertHardLink(target, alias);
+    assertLinkedTo(alias, env.path(stored(direct.repo, "v3.0.0", "tool.exe")));
     assert.deepEqual(env.requests, [directLatest]);
   } finally {
     env.dispose();
@@ -248,8 +261,8 @@ test("rejects an existing unrelated alias even if its bytes match", async () => 
   }
 });
 
-test.each([toolPath, `${toolPath}.github-release.json`])(
-  "rejects an alias that collides with an installation path: %s",
+test.each([toolPath, ".local/bin/../bin/tool.exe"])(
+  "rejects an alias that collides with the installation path: %s",
   async (alias) => {
     const env = fixture();
     try {
@@ -260,21 +273,6 @@ test.each([toolPath, `${toolPath}.github-release.json`])(
     }
   },
 );
-
-test("rejects an alias that reaches the release record through another directory name", async () => {
-  const env = fixture();
-  try {
-    const target = env.path(toolPath);
-    const junction = env.path("another name");
-    mkdirSync(dirname(target), { recursive: true });
-    symlinkSync(dirname(target), junction, "junction");
-    const alias = join(junction, `${basename(target)}.github-release.json`);
-    await assert.rejects(() => env.install({ ...direct, to: target, alias }), /Alias must differ/);
-    assert.deepEqual(env.requests, []);
-  } finally {
-    env.dispose();
-  }
-});
 
 const cwdRoot = parse(process.cwd()).root;
 test.skipIf(
@@ -291,11 +289,7 @@ test.skipIf(
   }
 });
 
-test.each([
-  "updates both names",
-  "rolls back a blocked alias",
-  "preserves backup when rollback fails",
-])("%s when deploying a new release with an alias", async (outcome) => {
+test("switches both links to the new release and removes the previous one", async () => {
   const oldPayload = Buffer.concat([exePayload, Buffer.from("previous executable")]);
   const oldAsset = downloadable(direct.repo, "v2.0.0", "tool-2.0.0-windows-x64.exe", oldPayload);
   let latest = release("v2.0.0", [oldAsset]);
@@ -303,55 +297,19 @@ test.each([
     [directLatest]: () => Response.json(latest),
     [oldAsset.browser_download_url]: () => new Response(oldPayload),
   });
-  const target = env.path(toolPath);
-  const alias = env.path(aliasPath);
-  const recordPath = `${target}.github-release.json`;
-  const rename = fs.renameSync;
   try {
     await env.install(aliasedTool);
-    const oldRecord = readFileSync(recordPath);
+    const link = env.path(toolPath);
+    const alias = env.path(aliasPath);
+    assertLinkedTo(alias, env.path(stored(direct.repo, "v2.0.0", "tool.exe")));
+
     latest = release("v3.0.0", [directAsset]);
-    if (outcome !== "updates both names") {
-      let backupPath: string | undefined;
-      let aliasBlocked = false;
-      const blockAlias = spyOn(fs, "renameSync").mockImplementation((from, to) => {
-        if (to === alias) {
-          aliasBlocked = true;
-          throw new Error("Alias is in use");
-        }
-        if (to === target && aliasBlocked && outcome === "preserves backup when rollback fails") {
-          backupPath = String(from);
-          throw new Error("Executable is in use during rollback");
-        }
-        rename(from, to);
-      });
-      try {
-        await assert.rejects(
-          () => env.install(aliasedTool),
-          (error: unknown) => {
-            const message = String(error);
-            if (!backupPath) assert.match(message, /Alias is in use/);
-            else assert.ok(message.includes(backupPath));
-            return true;
-          },
-        );
-      } finally {
-        blockAlias.mockRestore();
-      }
-      assert.deepEqual(readFileSync(recordPath), oldRecord);
-      assert.deepEqual(readFileSync(alias), oldPayload);
-      if (outcome === "preserves backup when rollback fails") {
-        assert.ok(backupPath);
-        assertHardLink(backupPath, alias);
-        assert.deepEqual(readFileSync(target), exePayload);
-        return;
-      }
-      assertHardLink(target, alias);
-    }
     await env.install(aliasedTool);
+    const executable = env.path(stored(direct.repo, "v3.0.0", "tool.exe"));
+    assertLinkedTo(link, executable);
+    assertLinkedTo(alias, executable);
     assert.deepEqual(readFileSync(alias), exePayload);
-    assertHardLink(target, alias);
-    assert.equal(JSON.parse(readFileSync(recordPath, "utf8")).tag, "v3.0.0");
+    assert.deepEqual(readdirSync(env.path(`.local/opt/github/${direct.repo}`)), ["v3.0.0"]);
   } finally {
     env.dispose();
   }
@@ -376,7 +334,7 @@ test.each([
   }
 });
 
-test("skips fetching an unchanged standalone binary recorded at the destination", async () => {
+test("skips fetching when the link already points at the stored release", async () => {
   const env = fixture();
   try {
     await env.install(direct);
@@ -388,23 +346,14 @@ test("skips fetching an unchanged standalone binary recorded at the destination"
   }
 });
 
-test("keeps the deployment record if replacing the executable fails", async () => {
-  const oldPayload = Buffer.concat([exePayload, Buffer.from("previous executable")]);
-  const oldAsset = downloadable(direct.repo, "v2.0.0", "tool-2.0.0-windows-x64.exe", oldPayload);
-  let latest = release("v2.0.0", [oldAsset]);
-  const env = fixture({
-    [directLatest]: () => Response.json(latest),
-    [oldAsset.browser_download_url]: () => new Response(oldPayload),
-  });
-  const target = env.path(".local/bin/tool.exe");
+test("leaves the link path untouched and no staged link behind when the replacement is refused", async () => {
+  const env = fixture();
+  const target = env.path(toolPath);
   const rename = fs.renameSync;
   try {
-    await env.install(direct);
-    const recordPath = `${target}.github-release.json`;
-    const oldRecord = readFileSync(recordPath);
-    latest = release("v3.0.0", [directAsset]);
+    seed(target, "previous executable");
     const blockReplacement = spyOn(fs, "renameSync").mockImplementation((from, to) => {
-      if (to === target) throw new Error("Executable is in use");
+      if (to === target) throw Object.assign(new Error("Executable is in use"), { code: "EPERM" });
       rename(from, to);
     });
     try {
@@ -412,8 +361,44 @@ test("keeps the deployment record if replacing the executable fails", async () =
     } finally {
       blockReplacement.mockRestore();
     }
-    assert.deepEqual(readFileSync(target), oldPayload);
-    assert.deepEqual(readFileSync(recordPath), oldRecord);
+    assert.equal(readFileSync(target, "utf8"), "previous executable");
+    assert.deepEqual(readdirSync(env.path(".local/bin")), ["tool.exe"]);
+  } finally {
+    env.dispose();
+  }
+});
+
+test("keeps the previous release while it is in use and removes it on the next run", async () => {
+  const oldPayload = Buffer.concat([exePayload, Buffer.from("previous executable")]);
+  const oldAsset = downloadable(direct.repo, "v2.0.0", "tool-2.0.0-windows-x64.exe", oldPayload);
+  let latest = release("v2.0.0", [oldAsset]);
+  const env = fixture({
+    [directLatest]: () => Response.json(latest),
+    [oldAsset.browser_download_url]: () => new Response(oldPayload),
+  });
+  const rm = fs.rmSync;
+  try {
+    await env.install(direct);
+    const previous = env.path(stored(direct.repo, "v2.0.0", "tool.exe"));
+    latest = release("v3.0.0", [directAsset]);
+    const blockRemoval = spyOn(fs, "rmSync").mockImplementation((path, options) => {
+      if (String(path) === dirname(previous)) {
+        throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+      }
+      rm(path, options);
+    });
+    try {
+      await env.install(direct);
+    } finally {
+      blockRemoval.mockRestore();
+    }
+    assert.deepEqual(readFileSync(env.path(toolPath)), exePayload);
+    assert.deepEqual(readFileSync(previous), oldPayload);
+
+    env.requests.length = 0;
+    await env.install(direct);
+    assert.equal(fs.existsSync(previous), false);
+    assert.deepEqual(env.requests, [directLatest]);
   } finally {
     env.dispose();
   }
@@ -558,7 +543,7 @@ test.each(["LATEST_MAJOR4_STABLE", "LATEST_MAJOR2_MINOR10_UNSTABLE"])(
   },
 );
 
-test("does not fetch the archive when the selected release matches the deployment record", async () => {
+test("does not fetch the archive when the link already points at the selected release", async () => {
   const env = fixture();
   try {
     await env.install(ahk2);
@@ -584,7 +569,7 @@ test("installs the exact release selected by the literal tag", async () => {
   }
 });
 
-test("does not fetch the archive again for a recorded pinned release", async () => {
+test("does not fetch the archive again for a stored pinned release", async () => {
   const env = fixture();
   try {
     await env.install(ahk1);
@@ -662,6 +647,36 @@ test("requires an explicit destination for an executable selected from a ZIP", (
   );
 });
 
+test("expands {{VERSION}} in the ZIP member path with the release tag", async () => {
+  const repo = "example/archive";
+  const version = "3.0.0";
+  const asset = downloadable(repo, `v${version}`, `tool-${version}-windows-x64.zip`, "zip");
+  const env = fixture(
+    {
+      [`https://api.github.com/repos/${repo}/releases/latest`]: () =>
+        Response.json(release(`v${version}`, [asset])),
+      [asset.browser_download_url]: () => new Response("zip"),
+    },
+    undefined,
+    [`tool-${version}-windows-x64/tool.exe`],
+  );
+  try {
+    await env.install({
+      repo,
+      asset: String.raw`^tool-{{VERSION}}-windows-x64\.zip$`,
+      extract: "tool-{{VERSION}}-windows-x64/tool.exe",
+      to: ".local/bin/tool.exe",
+    });
+    assert.ok(readFileSync(env.path(".local/bin/tool.exe")).includes("zip"));
+    assert.deepEqual(env.requests, [
+      `https://api.github.com/repos/${repo}/releases/latest`,
+      asset.browser_download_url,
+    ]);
+  } finally {
+    env.dispose();
+  }
+});
+
 test("validates regex patterns and their variables before requesting releases", () => {
   assert.throws(() => parseGitHubPackage({ repo: direct.repo }, "github"), /asset is required/);
   assert.throws(
@@ -679,6 +694,10 @@ test("validates regex patterns and their variables before requesting releases", 
   assert.throws(
     () => parseGitHubPackage({ ...direct, asset: "^{{LATEST}}$" }, "github"),
     /asset has an unknown variable: LATEST/,
+  );
+  assert.throws(
+    () => parseGitHubPackage({ ...direct, to: toolPath, extract: "{{LATEST}}/tool.exe" }, "github"),
+    /extract has an unknown variable: LATEST/,
   );
 });
 

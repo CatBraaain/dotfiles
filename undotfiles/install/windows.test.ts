@@ -63,10 +63,11 @@ const chromiumInstall = [
 const vitePlusInstall = [...npmInstall, "vite-plus"];
 const prettierInstall = [...npmInstall, "prettier"];
 const markdownTableInstall = [...npmInstall, "prettier-markdown-table"];
-const trafilaturaInstall = ["uv", "tool", "install", "trafilatura"];
-const uvUpdateShell = ["uv", "tool", "update-shell"];
+const userBinExe = (name: string) => join(homedir(), ".local", "bin", name);
+const trafilaturaInstall = [userBinExe("uv.exe"), "tool", "install", "trafilatura"];
+const uvUpdateShell = [userBinExe("uv.exe"), "tool", "update-shell"];
 const camoufoxDownload = [
-  "gh",
+  userBinExe("gh.exe"),
   "release",
   "download",
   "v158.0.1-beta.41",
@@ -80,11 +81,10 @@ function wingetInstall(packageIds: string, ...options: string[]): string[] {
   return ["winget", "install", ...packageIds.trim().split(/\s+/), ...options, "--source", "winget"];
 }
 
-const devBeforeDocker = "Oven-sh.Bun Microsoft.coreutils";
-const devAfterDocker = `Git.Git GitHub.cli gerardog.gsudo Casey.Just OpenJS.NodeJS.LTS
-  Microsoft.PowerShell Canonical.Ubuntu astral-sh.uv BurntSushi.ripgrep.MSVC
+const devBeforeDocker = "Microsoft.coreutils";
+const devAfterDocker = `Git.Git gerardog.gsudo OpenJS.NodeJS.LTS Microsoft.PowerShell Canonical.Ubuntu
   Microsoft.VisualStudioCode`;
-const workAfterFirefox = `DuongDieuPhap.ImageGlass RussellBanks.Komac LocalSend.LocalSend MPC-BE.MPC-BE
+const workAfterFirefox = `DuongDieuPhap.ImageGlass LocalSend.LocalSend MPC-BE.MPC-BE
   M2Team.NanaZip OpenWhispr.OpenWhispr ShareX.ShareX Rime.Weasel WinDirStat.WinDirStat
   Microsoft.WindowsTerminal ZedIndustries.Zed`;
 const personalAfterDiscord = `Rem0o.FanControl GIMP.GIMP.3 HaraldBoegeholz.h2testw ch.LosslessCut
@@ -98,6 +98,49 @@ const psmuxInstall = ["psmux.exe", "pmux.exe", "tmux.exe"].map((executable) =>
     to: `~/.local/bin/${executable}`,
   }),
 );
+const devGitHubInstalls = [
+  ...psmuxInstall,
+  githubInstaller({
+    repo: "cli/cli",
+    asset: String.raw`^gh_{{VERSION}}_windows_amd64\.zip$`,
+    extract: "bin/gh.exe",
+    to: "~/.local/bin/gh.exe",
+  }),
+  ...["uv.exe", "uvx.exe", "uvw.exe"].map((executable) =>
+    githubInstaller({
+      repo: "astral-sh/uv",
+      asset: String.raw`^uv-x86_64-pc-windows-msvc\.zip$`,
+      extract: executable,
+      to: `~/.local/bin/${executable}`,
+    }),
+  ),
+  githubInstaller({
+    repo: "BurntSushi/ripgrep",
+    asset: String.raw`^ripgrep-{{VERSION}}-x86_64-pc-windows-msvc\.zip$`,
+    extract: "ripgrep-{{VERSION}}-x86_64-pc-windows-msvc/rg.exe",
+    to: "~/.local/bin/rg.exe",
+  }),
+];
+const komacInstall = githubInstaller({
+  repo: "RussellBanks/Komac",
+  asset: String.raw`^komac-{{VERSION}}-x86_64-pc-windows-msvc\.exe$`,
+  to: "~/.local/bin/komac.exe",
+});
+const necessaryInstall = [
+  githubInstaller({
+    repo: "oven-sh/bun",
+    asset: String.raw`^bun-windows-x64\.zip$`,
+    extract: "bun-windows-x64/bun.exe",
+    to: "~/.local/bin/bun.exe",
+    alias: "~/.local/bin/bunx.exe",
+  }),
+  githubInstaller({
+    repo: "casey/just",
+    asset: String.raw`^just-{{VERSION}}-x86_64-pc-windows-msvc\.zip$`,
+    extract: "just.exe",
+    to: "~/.local/bin/just.exe",
+  }),
+];
 
 function windowsFixture(configText?: string, refreshedPath = "machine;user") {
   const appData = mkdtempSync(join(tmpdir(), "windows-installer-test-"));
@@ -258,11 +301,12 @@ test("dev installs only its selected packages after the elevation check and refr
     const { commands, npmPaths, errors, lookups } = await fixture.run("dev");
     assert.deepEqual(commands, [
       elevationCheck,
+      ...necessaryInstall,
       wingetInstall(devBeforeDocker),
       wingetInstall("Docker.DockerDesktop", "--no-upgrade"),
       wingetInstall(devAfterDocker),
       refreshPath,
-      ...psmuxInstall,
+      ...devGitHubInstalls,
       piInstall,
       piPrefixQuery,
       piBuild,
@@ -573,10 +617,10 @@ test.each(["work", "personal"] as const)(
     try {
       const camoufoxVersionFile = fixture.seedCamoufox();
       const nonDevExecutable = fixture.packageExe(
-        `RussellBanks.Komac_${wingetSourceId}`,
-        "komac.exe",
+        `LocalSend.LocalSend_${wingetSourceId}`,
+        "LocalSend.exe",
       );
-      const replacedLink = join(fixture.links, "komac.exe");
+      const replacedLink = join(fixture.links, "LocalSend.exe");
       writeFileSync(replacedLink, "previous file");
 
       const { commands, lookups, errors } = await fixture.run(profile, "winget");
@@ -601,9 +645,10 @@ test.each(["work", "personal"] as const)(
       }
       const installerCommands = [
         elevationCheck,
+        ...necessaryInstall,
         ...wingetCommands,
         refreshPath,
-        ...psmuxInstall,
+        ...devGitHubInstalls,
         piInstall,
         piPrefixQuery,
         piBuild,
@@ -622,6 +667,7 @@ test.each(["work", "personal"] as const)(
         }),
         githubInstaller({ repo: "CatBraaain/runx", asset: String.raw`^runx\.exe$` }),
         githubInstaller({ repo: "CatBraaain/wintasks", asset: String.raw`^wintasks\.exe$` }),
+        komacInstall,
         githubInstaller({
           repo: "AutoHotkey/AutoHotkey",
           tag: "v1.1.37.02",
@@ -647,7 +693,7 @@ test.each(["work", "personal"] as const)(
         { executable: "openserp", after: markdownTableInstall, path: "machine;user" },
       ]);
       assert.deepEqual(commands[installerCommands.length], [
-        "gh",
+        userBinExe("gh.exe"),
         "release",
         "view",
         "--repo",
@@ -699,6 +745,33 @@ personal: []
     }
   },
 );
+
+test("installs necessary entries first, in order, before the profile's WinGet batch", async () => {
+  const fixture = windowsFixture(`necessary:
+  - npm: first-tool
+  - winget: Test.Prerequisite
+  - npm: second-tool
+dev:
+  - winget: Test.App
+  - npm: next-tool
+work: []
+personal: []
+`);
+  try {
+    const { commands } = await fixture.run("dev");
+    assert.deepEqual(commands, [
+      elevationCheck,
+      [...npmInstall, "first-tool"],
+      wingetInstall("Test.Prerequisite"),
+      [...npmInstall, "second-tool"],
+      wingetInstall("Test.App"),
+      refreshPath,
+      [...npmInstall, "next-tool"],
+    ]);
+  } finally {
+    fixture.dispose();
+  }
+});
 
 test("relaunches the same installer with gsudo before running any installs", async () => {
   const stopped = new Error("parent process exited");
@@ -834,6 +907,7 @@ test.each([
   ["dev: []\nwork: []", /personal must be a list/],
   ["dev: []\nwork: {}\npersonal: []", /work must be a list/],
   ["dev: []\nwork: []\npersonal: []\nother: []", /Unknown .* profile: other/],
+  ["necessary: {}\ndev: []\nwork: []\npersonal: []", /necessary must be a list/],
   ["dev: []\nwork: []\npersonal: [{ custom: unknown }]", /unknown custom installer/],
 ])("rejects invalid profiles before external operations: %s", async (configText, error) => {
   const fixture = windowsFixture(configText);

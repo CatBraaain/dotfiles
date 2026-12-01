@@ -64,12 +64,22 @@ export async function installWindows(
   desktop = join(homedir(), "Desktop"),
   readConfig = () => Bun.file(configPath).text(),
 ): Promise<void> {
-  const entries = parseInstallEntries(await readConfig(), profile);
+  const { necessary, entries } = parseInstallEntries(await readConfig(), profile);
   if (process.env.Path !== undefined) process.env.Path = withoutUserBin(process.env.Path);
   if (!isElevated()) await selfElevate();
+  await installInOrder(necessary);
   installWingetPackages(entries.filter((entry) => entry.key === "winget"));
   refreshProcessPath();
+  await installInOrder(entries.filter((entry) => entry.key !== "winget"));
+
+  if (profile === "dev") return;
+  removeDesktopShortcuts(desktop);
+  linkWingetPackageExes();
+}
+
+async function installInOrder(entries: readonly InstallEntry[]): Promise<void> {
   for (const entry of entries) {
+    if (entry.key === "winget") installWingetPackages([entry]);
     if (entry.key === "npm") installNpmPackage(entry.name);
     if (entry.key === "github") {
       try {
@@ -87,10 +97,6 @@ export async function installWindows(
       }
     }
   }
-
-  if (profile === "dev") return;
-  removeDesktopShortcuts(desktop);
-  linkWingetPackageExes();
 }
 
 function selfElevate(): Promise<never> {
@@ -101,26 +107,35 @@ function selfElevate(): Promise<never> {
   return proc.exited.then((code) => process.exit(code ?? 1));
 }
 
-function parseInstallEntries(source: string, profile: InstallProfile): InstallEntry[] {
+function parseInstallEntries(
+  source: string,
+  profile: InstallProfile,
+): { necessary: InstallEntry[]; entries: InstallEntry[] } {
   if (typeof Bun.YAML?.parse !== "function") {
     throw new Error("Bun 1.2.21 or later is required to read windows.install.yaml.");
   }
   const config: unknown = Bun.YAML.parse(source);
   if (!isConfigMap(config)) throw new Error("windows.install.yaml must be a map");
   for (const key of Object.keys(config)) {
-    if (!profiles.some((name) => name === key))
+    if (key !== "necessary" && !profiles.some((name) => name === key))
       throw new Error(`Unknown windows.install.yaml profile: ${key}`);
   }
 
+  const necessary =
+    config.necessary === undefined ? [] : parseEntryList(config.necessary, "necessary");
   const lastProfile = profiles.indexOf(profile);
-  return profiles.flatMap((name, index) => {
-    const rawEntries = config[name];
-    if (!Array.isArray(rawEntries)) throw new Error(`windows.install.yaml ${name} must be a list`);
-    const entries = rawEntries.map((entry: unknown, position) =>
-      parseInstallEntry(entry, `windows.install.yaml ${name} entry ${position + 1}`),
-    );
-    return index <= lastProfile ? entries : [];
-  });
+  const entries = profiles
+    .map((name) => parseEntryList(config[name], name))
+    .slice(0, lastProfile + 1)
+    .flat();
+  return { necessary, entries };
+}
+
+function parseEntryList(rawEntries: unknown, list: string): InstallEntry[] {
+  if (!Array.isArray(rawEntries)) throw new Error(`windows.install.yaml ${list} must be a list`);
+  return rawEntries.map((entry: unknown, position) =>
+    parseInstallEntry(entry, `windows.install.yaml ${list} entry ${position + 1}`),
+  );
 }
 
 function parseInstallEntry(rawEntry: unknown, label: string): InstallEntry {
@@ -335,7 +350,7 @@ function runCmd(command: readonly string[], env?: NodeJS.ProcessEnv): void {
 
 function refreshProcessPath(): void {
   // winget updates the registry PATH, but a running process keeps the PATH
-  // snapshot from its start, so npm and gh installed above are unresolved
+  // snapshot from its start, so npm installed above are unresolved
   // until the registry values are re-read.
   const script =
     "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')";
@@ -358,9 +373,13 @@ function normalizePathEntry(entry: string): string {
     .toLowerCase();
 }
 
+function userBinExecutable(name: string): string {
+  return join(homedir(), ".local", "bin", name);
+}
+
 async function installTrafilatura(): Promise<void> {
-  run(["uv", "tool", "install", "trafilatura"]);
-  run(["uv", "tool", "update-shell"]);
+  run([userBinExecutable("uv.exe"), "tool", "install", "trafilatura"]);
+  run([userBinExecutable("uv.exe"), "tool", "update-shell"]);
 }
 
 const camoufoxVersion = { version: "158.0.1", release: "beta.41" };
@@ -388,7 +407,7 @@ export async function installCamoufox(appDataDir: string = localAppData()): Prom
   const browserDir = join(directory, "browser");
   try {
     run([
-      "gh",
+      userBinExecutable("gh.exe"),
       "release",
       "download",
       `v${camoufoxBuild}`,
@@ -468,7 +487,7 @@ async function installOpenSerp(): Promise<void> {
   const archive = join(directory, "openserp.tgz");
   try {
     run([
-      "gh",
+      userBinExecutable("gh.exe"),
       "release",
       "download",
       "--repo",
@@ -512,7 +531,7 @@ const rustDeskRepo = "rustdesk/rustdesk";
 async function installRustDesk(): Promise<void> {
   if (process.arch !== "x64") throw new Error("the RustDesk Windows installer supports x64 only");
   const tag = output([
-    "gh",
+    userBinExecutable("gh.exe"),
     "release",
     "view",
     "--repo",
@@ -527,7 +546,7 @@ async function installRustDesk(): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), "bootstrap-rustdesk-"));
   try {
     run([
-      "gh",
+      userBinExecutable("gh.exe"),
       "release",
       "download",
       tag,
