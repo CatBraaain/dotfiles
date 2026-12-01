@@ -369,6 +369,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     );
     this.historyRequested ||= added || newlySaved;
     this.latestWorkspaces = workspaces;
+    this.acknowledgeAnsweredSessions(previousWorkspaces, workspaces);
     this.registeredCwds = registered;
     if (registered.size === 0) {
       this.historySnapshot = [];
@@ -718,6 +719,20 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       this.deps.log?.error(
         `Failed to save open time for Pi session ${sessionId}: ${errorMessage(error)}`,
       );
+    }
+  }
+
+  private acknowledgeAnsweredSessions(
+    previous: readonly PiMuxWorkspace[],
+    current: readonly PiMuxWorkspace[],
+  ): void {
+    const statesBefore = new Map(
+      flattenPiMuxSessions(previous).map(({ id, state }) => [id, state] as const),
+    );
+    for (const { id, state, temporary } of flattenPiMuxSessions(current)) {
+      if (temporary || statesBefore.get(id) !== "waiting-user") continue;
+      if (state === "waiting-send" || state === "running")
+        void this.saveSessionOpen(id, Date.now());
     }
   }
 

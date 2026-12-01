@@ -564,7 +564,7 @@ describe("SessionWebviewProvider", () => {
       await tick(provider);
       expect(project).toHaveBeenCalledOnce();
 
-      markCompletion();
+      markCompletion(Date.now() + 1);
       await tick(provider);
       expect(row()).toMatchObject({ state: "waiting-user", hasUnread: true });
       expect(project).toHaveBeenCalledTimes(2);
@@ -831,7 +831,7 @@ describe("SessionWebviewProvider", () => {
       mocks.list.mockClear();
       phases.set(activeSessionId, "running");
       await tick(provider);
-      markCompletion();
+      markCompletion(Date.now() + 1);
       await tick(provider);
       await tick(provider);
       expect(mocks.list).toHaveBeenCalledTimes(3);
@@ -1242,7 +1242,7 @@ describe("SessionWebviewProvider", () => {
       phases.set(activeSessionId, "running");
       await vi.advanceTimersByTimeAsync(LIST_REFRESH_INTERVAL_MS);
       expect(row().state).toBe("running");
-      markCompletion();
+      markCompletion(Date.now() + 1);
       await vi.advanceTimersByTimeAsync(LIST_REFRESH_INTERVAL_MS);
       expect(row()).toMatchObject({ state: "waiting-user", hasUnread: true });
       expect(mocks.list).toHaveBeenCalledTimes(3);
@@ -1400,7 +1400,7 @@ describe("SessionWebviewProvider", () => {
       await tick(provider, 1);
       expect(row()).toMatchObject({ state: "running", displayName: "Live title" });
       expect(sentState().groups.some(({ cwd }) => cwd === "/new-empty")).toBe(true);
-      markCompletion();
+      markCompletion(Date.now() + 1);
       await tick(provider);
       expect(row()).toMatchObject({ state: "waiting-user", hasUnread: true });
       live.delete(activeSessionId);
@@ -1421,7 +1421,7 @@ describe("SessionWebviewProvider", () => {
       expect(mocks.history).not.toHaveBeenCalled();
       expect(webview.postMessage).toHaveBeenCalledOnce();
       expect(row()).toMatchObject({ state: "running", hasUnread: false });
-      markCompletion();
+      markCompletion(Date.now() + 1);
       webview.setVisible(true);
       expect(mocks.list).toHaveBeenCalledTimes(3);
       await finishRefresh(provider);
@@ -1636,7 +1636,7 @@ describe("SessionWebviewProvider", () => {
       } = await unreadFixture();
       await setPhase("running");
       runtimeMocks.list.mockRejectedValueOnce(new Error("offline"));
-      markCompletion();
+      markCompletion(Date.now() + 1);
       await tick(other);
       expect(row()).toMatchObject({ state: "running", hasUnread: false });
       await tick(other);
@@ -2377,7 +2377,8 @@ describe("SessionWebviewProvider", () => {
 
     it("hides a previous unread completion while a new run is active", async () => {
       const { complete, setPhase, row } = await unreadFixture();
-      await complete(completedAtMs);
+      vi.setSystemTime(completedAtMs);
+      await complete(completedAtMs - 1);
       expect(row().hasUnread).toBe(true);
       await setPhase("running");
       expect(row()).toMatchObject({ state: "running", hasUnread: false });
@@ -2387,11 +2388,32 @@ describe("SessionWebviewProvider", () => {
       expect(row().hasUnread).toBe(true);
     });
 
+    it.each(["waiting-send", "running"] as const)(
+      "reads the completion before a send observed as %s",
+      async (phase) => {
+        const { setPhase, complete, row } = await unreadFixture();
+        await complete(completedAtMs);
+        expect(row()).toMatchObject({ state: "waiting-user", hasUnread: true });
+
+        vi.setSystemTime(completedAtMs + 10);
+        await setPhase(phase);
+        expect(row()).toMatchObject({ state: phase, hasUnread: false });
+        expect([...sessionOpenState.saved.values()]).toEqual([completedAtMs + 10]);
+
+        await setPhase("waiting-user");
+        expect(row()).toMatchObject({ state: "waiting-user", hasUnread: false });
+
+        await complete(completedAtMs + 20);
+        expect(row()).toMatchObject({ state: "waiting-user", hasUnread: true });
+      },
+    );
+
     it.each([true, false])(
       "marks a run completed after opening as unread with the list visible=%s",
       async (visible) => {
         const { provider, webview, registry, terminal, setPhase, complete, row } =
           await unreadFixture();
+        vi.setSystemTime(completedAtMs - 2);
         await setPhase("running");
         vi.setSystemTime(completedAtMs - 1);
         await webview.receive({ type: "openSession", sessionId: activeSessionId });
@@ -2502,9 +2524,15 @@ describe("SessionWebviewProvider", () => {
     it.each(["waiting-user", "waiting-send"] as const)(
       "preserves unread through a transient pi-mux list failure in %s",
       async (state) => {
-        const { provider, mocks, complete, row, setPhase, webview } = await unreadFixture();
+        const { provider, mocks, complete, row, setPhase, webview, settlements } =
+          await unreadFixture();
         await complete(completedAtMs);
-        if (state === "waiting-send") await setPhase(state);
+        if (state === "waiting-send") {
+          vi.setSystemTime(completedAtMs + 1);
+          await setPhase(state);
+          settlements.set(activeSessionId, { atMs: completedAtMs + 2, aborted: false });
+          await provider.refresh();
+        }
         expect(row()).toMatchObject({ state, hasUnread: true });
 
         mocks.list.mockRejectedValueOnce(new Error("lookup failed"));
@@ -2514,7 +2542,7 @@ describe("SessionWebviewProvider", () => {
         await provider.refresh();
         expect(row()).toMatchObject({ state, hasUnread: true });
 
-        vi.setSystemTime(completedAtMs);
+        vi.setSystemTime(completedAtMs + 3);
         await webview.receive({ type: "openSession", sessionId: activeSessionId });
         expect(row()).toMatchObject({ state, hasUnread: false });
         await setPhase("waiting-user");

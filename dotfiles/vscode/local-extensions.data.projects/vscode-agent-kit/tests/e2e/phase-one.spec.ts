@@ -1757,8 +1757,9 @@ test(
       ]);
     };
 
-    await test.step("Publish a send delay over an unread live session", async () => {
+    await test.step("Read the completion before a send delay and show the spinner without Unread", async () => {
       showPhase("A", phases[2], true);
+      await expectPhase("A", { ...phases[2], hasUnread: true });
       setSendDelay(Date.now() + 60_000);
       const frame = await host.sessionFrame();
       const row = frame
@@ -1774,11 +1775,13 @@ test(
         .locator(`[data-row-session="${host.sessions.B.id}"] .session-timestamp`)
         .evaluate((timestamp) => getComputedStyle(timestamp).color);
       await expect(spinner).toHaveCSS("color", descriptionColor);
-      await expect(button).toHaveAccessibleDescription(/Waiting to send\s+Unread$/);
+      await expect(button).toHaveAccessibleDescription(/Waiting to send$/);
     });
 
-    await test.step("Clear the send delay and restore the unread bell", async () => {
+    await test.step("Keep the completion before the send read once the send delay clears", async () => {
       setSendDelay(null);
+      await expectPhase("A", phases[2]);
+      showPhase("A", phases[2], true);
       await expectPhase("A", { ...phases[2], hasUnread: true });
     });
 
