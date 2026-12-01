@@ -56,73 +56,9 @@ export async function startSession(
     };
   }
 
-  const result = await withLock(config, async () => {
-    prepareDirectory(config.directory);
-    if (operation.kind === "new") {
-      if (platform.windows || process.platform === "linux") InitialRequestFiles.sweep(config);
-      const preferred = await configuredSessionRoot(config);
-      if (preferred) rememberSessionRoot(config, preferred);
-    }
-    let temporaryTarget: string | undefined;
-    let bootstrap: WindowsBootstrap = "start";
-    if (operation.kind === "open" && operation.temporary) {
-      const selected = await resolveSaved(config, operation.id);
-      if (!selected.running && !selected.managed) temporaryTarget = operation.id;
-      if (platform.windows) bootstrap = selected.windowsBasis ?? "fresh";
-    }
-    const { failures, basis } = await startAndRestore(
-      config,
-      operation.kind === "restore",
-      temporaryTarget,
-      bootstrap,
-    );
-    if (operation.kind === "restore") return failures > 0 ? 2 : 0;
-    const management = basis ? windowsManagement(config) : undefined;
-    const target =
-      operation.kind === "open"
-        ? await openSaved(config, operation.id, operation.temporary ? "temporary" : "normal", basis)
-        : await createNew(config, operation.request, {
-            windowsBasis: basis,
-            onCreated: canAttachEarly ? attachOnLaunch : undefined,
-          });
-    if (management && basis) await management.assertLive(basis);
-    if (operation.kind === "open") {
-      try {
-        if (management && target.startup === "ready") {
-          if (!basis || !management.startupState(basis)?.restored)
-            throw new Error("Cannot verify the Windows pi-mux startup state");
-          if (management.startupState(basis)?.restoring.includes(target.id.toLowerCase()))
-            await management.clearRestoring(basis, target.id, windowsClaimLock(management));
-        }
-        if (!operation.temporary) await promoteSession(config, target.session, target.id);
-        await snapshotSessions(config, basis?.instance, "repair");
-      } catch (error) {
-        if (!(error instanceof SnapshotReadError))
-          throw new Error(`Cannot update open session ${operation.id}: ${errorMessage(error)}`);
-      }
-    }
-    try {
-      registerWorkspaces(config, [target.cwd]);
-    } catch (error) {
-      if (!(error instanceof SnapshotReadError)) throw error;
-      console.error(`pi-mux: workspace registration deferred: ${errorMessage(error)}`);
-    }
-    rememberSessionRoot(config, dirname(target.file));
-    if (management && basis) await management.assertLive(basis);
-    const clientPid = operation.kind === "new" ? operation.clientPid : undefined;
-    if (operation.detached || clientPid !== undefined) {
-      if (clientPid !== undefined) {
-        if (platform.windows) {
-          if (!management || !basis)
-            throw new Error("Missing Windows pi-mux management generation");
-          await switchWindowsNewClient(config, target, clientPid, management, basis);
-        } else await switchSession(config, target.id, clientPid);
-      }
-      printDetachedSession(config, target);
-      return 0;
-    }
-    return target;
-  }).catch(async (error: unknown) => {
+  const result = await withLock(config, () =>
+    secureSession(config, operation, canAttachEarly ? attachOnLaunch : undefined),
+  ).catch(async (error: unknown) => {
     try {
       if (earlyAttachment) await earlyAttachment.disconnect();
     } catch (cleanupError) {
@@ -131,8 +67,103 @@ export async function startSession(
     throw error;
   });
   if (typeof result === "number") return result;
+  const clientPid = operation.kind === "new" ? operation.clientPid : undefined;
+  if (operation.kind !== "restore" && (operation.detached || clientPid !== undefined)) {
+    printDetachedSession(config, result);
+    return 0;
+  }
   if (earlyAttachment) return await earlyAttachment.wait();
   return await attachClient(config, attachTarget(result)).exited;
+}
+
+export async function startDetachedSession(
+  config: Config,
+  {
+    cwd,
+    request,
+    signal,
+    canLaunch,
+  }: { cwd: string; request: string; signal: AbortSignal; canLaunch: () => boolean },
+): Promise<Pane | undefined> {
+  prepareDirectory(config.stateDirectory);
+  const operation: SessionStartOperation = { kind: "new", detached: true, cwd, request };
+  const callerCwd = process.cwd();
+  process.chdir(cwd);
+  try {
+    const outcome = await withLock(config, async () =>
+      isLaunchPermitted() ? secureSession(config, operation) : undefined,
+    );
+    return typeof outcome === "object" ? outcome : undefined;
+  } finally {
+    process.chdir(callerCwd);
+  }
+
+  function isLaunchPermitted(): boolean {
+    return !signal.aborted && canLaunch();
+  }
+}
+
+async function secureSession(
+  config: Config,
+  operation: SessionStartOperation,
+  onCreated?: (target: SessionTarget) => void,
+): Promise<Pane | number> {
+  prepareDirectory(config.directory);
+  if (operation.kind === "new") {
+    if (platform.windows || process.platform === "linux") InitialRequestFiles.sweep(config);
+    const preferred = await configuredSessionRoot(config);
+    if (preferred) rememberSessionRoot(config, preferred);
+  }
+  let temporaryTarget: string | undefined;
+  let bootstrap: WindowsBootstrap = "start";
+  if (operation.kind === "open" && operation.temporary) {
+    const selected = await resolveSaved(config, operation.id);
+    if (!selected.running && !selected.managed) temporaryTarget = operation.id;
+    if (platform.windows) bootstrap = selected.windowsBasis ?? "fresh";
+  }
+  const { failures, basis } = await startAndRestore(
+    config,
+    operation.kind === "restore",
+    temporaryTarget,
+    bootstrap,
+  );
+  if (operation.kind === "restore") return failures > 0 ? 2 : 0;
+  const management = basis ? windowsManagement(config) : undefined;
+  const target =
+    operation.kind === "open"
+      ? await openSaved(config, operation.id, operation.temporary ? "temporary" : "normal", basis)
+      : await createNew(config, operation.request, { windowsBasis: basis, onCreated });
+  if (management && basis) await management.assertLive(basis);
+  if (operation.kind === "open") {
+    try {
+      if (management && target.startup === "ready") {
+        if (!basis || !management.startupState(basis)?.restored)
+          throw new Error("Cannot verify the Windows pi-mux startup state");
+        if (management.startupState(basis)?.restoring.includes(target.id.toLowerCase()))
+          await management.clearRestoring(basis, target.id, windowsClaimLock(management));
+      }
+      if (!operation.temporary) await promoteSession(config, target.session, target.id);
+      await snapshotSessions(config, basis?.instance, "repair");
+    } catch (error) {
+      if (!(error instanceof SnapshotReadError))
+        throw new Error(`Cannot update open session ${operation.id}: ${errorMessage(error)}`);
+    }
+  }
+  try {
+    registerWorkspaces(config, [target.cwd]);
+  } catch (error) {
+    if (!(error instanceof SnapshotReadError)) throw error;
+    console.error(`pi-mux: workspace registration deferred: ${errorMessage(error)}`);
+  }
+  rememberSessionRoot(config, dirname(target.file));
+  if (management && basis) await management.assertLive(basis);
+  if (operation.kind === "new" && operation.clientPid !== undefined) {
+    if (platform.windows) {
+      if (!management || !basis) throw new Error("Missing Windows pi-mux management generation");
+      await switchWindowsNewClient(config, target, operation.clientPid, management, basis);
+    } else await switchSession(config, target.id, operation.clientPid);
+  }
+  return target;
 }
 
 export function printDetachedSession(config: TmuxConfig, target: Pane): void {

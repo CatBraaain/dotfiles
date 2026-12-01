@@ -71,18 +71,24 @@ type ReloadInventory = {
   replaced: Set<string>;
 };
 
-export async function reloadPanes(config: Config, onlyId?: string): Promise<number> {
+export async function reloadPanes(
+  config: Config,
+  onlyId?: string,
+  onRestored?: () => Promise<void>,
+): Promise<number> {
   InitialRequestFiles.sweep(config);
-  if (platform.windows) return await reloadWindowsPanes(config, onlyId);
+  if (platform.windows) return await reloadWindowsPanes(config, onlyId, onRestored);
   const original = await withLock(config, () => serverLifetime(config));
   if (!original) {
     if (onlyId !== undefined)
       throw new Error(`Cannot reload session ${onlyId}: the dedicated server is not running`);
-    return await withLock(config, async () => {
+    const exitCode = await withLock(config, async () => {
       if (await serverLifetime(config)) throw new Error("Dedicated server changed during reload");
       prepareDirectory(config.directory);
       return (await startAndRestore(config, true)).failures > 0 ? 2 : 0;
     });
+    await onRestored?.();
+    return exitCode;
   }
   if (!original.generation) throw new Error("Dedicated server has not been initialized by pi-mux");
   const initial = await withLock(config, async () => {

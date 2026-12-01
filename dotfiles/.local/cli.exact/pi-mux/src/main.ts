@@ -23,6 +23,12 @@ import { claimLinuxReload } from "./reload-environment";
 import { snapshotSessions } from "./restoration";
 import { registerWorkspaces } from "./restore-state";
 import { historySessions, readSessionMetadata } from "./saved-sessions";
+import {
+  ensureScheduler,
+  runSchedulerWorker,
+  SCHEDULER_WORKER_COMMAND,
+  stopSchedulerThen,
+} from "./scheduler-worker";
 import { serverLifecycle } from "./server-lifecycle";
 import { listWorkspaces } from "./session-list";
 import { sendSessionMessage, sendViewReceipt } from "./session-message";
@@ -48,6 +54,10 @@ export type { StateSource } from "./pane-state";
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
   try {
+    if (argv[0] === SCHEDULER_WORKER_COMMAND && argv.length === 2) {
+      await runSchedulerWorker(configuration(), argv[1]!);
+      return 0;
+    }
     const operation = parseOperation(argv);
     if (operation.kind === "help") {
       console.log(`Usage:
@@ -173,7 +183,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (!platform.windows && process.platform !== "linux")
         throw new Error("Exact session reopen requires Linux or Windows");
       const config = { ...configuration(), noStart: true } as const;
-      printDetachedSession(config, await openExactSession(config, operation.id, operation.file));
+      const target = await openExactSession(config, operation.id, operation.file);
+      await ensureScheduler(config);
+      printDetachedSession(config, target);
       return 0;
     }
     if (operation.kind === "inspect-dispatch-ticket") {
@@ -312,15 +324,22 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       throw new Error("Run stop from a terminal outside the dedicated tmux server");
     if (operation.kind === "restart") config.piCommand();
     prepareDirectory(config.stateDirectory);
-    if (operation.kind === "stop" || operation.kind === "restart")
-      return await serverLifecycle(config, operation);
-    if (operation.kind === "reload") return await reloadPanes(config, operation.id);
+    if (operation.kind === "stop")
+      return await stopSchedulerThen(config, () => serverLifecycle(config, operation));
+    if (operation.kind === "restart") {
+      const exitCode = await serverLifecycle(config, operation);
+      await ensureScheduler(config);
+      return exitCode;
+    }
+    if (operation.kind === "reload")
+      return await reloadPanes(config, operation.id, () => ensureScheduler(config));
     if (operation.kind === "snapshot") {
       return await withLock(config, async () => {
         await snapshotSessions(config, operation.generation);
         return 0;
       });
     }
+    await ensureScheduler(config);
     return await startSession(config, operation);
   } catch (error) {
     console.error(`pi-mux: ${error instanceof Error ? error.message : String(error)}`);

@@ -408,7 +408,11 @@ export function planWindowsReload(
   };
 }
 
-export async function reloadWindowsPanes(config: Config, onlyId?: string): Promise<number> {
+export async function reloadWindowsPanes(
+  config: Config,
+  onlyId?: string,
+  onRestored?: () => Promise<void>,
+): Promise<number> {
   const management = windowsManagement(config);
   const rights = management.createLaunchRights(windowsClaimLock(management));
   const initial = await withLock(config, async () => {
@@ -464,7 +468,10 @@ export async function reloadWindowsPanes(config: Config, onlyId?: string): Promi
       targetIds: new Set(plan.confirmed),
     };
   });
-  if (typeof initial === "number") return initial;
+  if (typeof initial === "number") {
+    await onRestored?.();
+    return initial;
+  }
 
   const progress: WindowsReloadProgress = {
     reloaded: new Set(),

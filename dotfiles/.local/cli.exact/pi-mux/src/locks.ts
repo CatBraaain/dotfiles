@@ -74,7 +74,7 @@ export async function withLock<T>(
   );
 }
 
-async function withLockKey<T>(
+export async function withLockKey<T>(
   resource: string,
   deadline: number,
   mode: "wait" | "try",
