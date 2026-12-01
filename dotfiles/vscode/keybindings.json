@@ -385,6 +385,14 @@
     "command": "editor.action.copyLinesDownAction"
   },
   {
+    "key": "ctrl+down",
+    "command": "workbench.action.terminal.sendSequence",
+    "when": "terminalFocus",
+    "args": {
+      "text": "\u001b[1;5B"
+    }
+  },
+  {
     "key": "ctrl+enter",
     "command": "-editor.action.insertLineAfter",
     "when": "editorTextFocus && !editorReadonly"
@@ -1353,6 +1361,14 @@
   {
     "key": "ctrl+tab",
     "command": "workbench.action.nextEditor"
+  },
+  {
+    "key": "ctrl+up",
+    "command": "workbench.action.terminal.sendSequence",
+    "when": "terminalFocus",
+    "args": {
+      "text": "\u001b[1;5A"
+    }
   },
   {
     "key": "ctrl+y",
