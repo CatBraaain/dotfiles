@@ -15,15 +15,19 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
+import * as githubReleaseInstaller from "./github-release-installer";
 import type { InstallProfile } from "./marking";
-import { installCamoufox, installWindows } from "./windows";
+import { installCamoufox, installWindows, prepareWindowsBootstrap } from "./windows";
 import { PI_LAUNCHER_NAME } from "./windows-pi";
 
 const wingetSourceId = "Microsoft.Winget.Source_8wekyb3d8bbwe";
-const elevationCheck = ["gsudo", "status", "IsElevated"];
-function githubInstaller(pkg: Record<string, string>): string[] {
+const gsudo = userBinExe("gsudo.exe");
+const elevationCheck = [gsudo, "status", "IsElevated"];
+function githubInstaller(
+  pkg: ReturnType<typeof githubReleaseInstaller.parseGitHubPackage>,
+): string[] {
   return [
-    "gsudo",
+    gsudo,
     "-i",
     "Medium",
     "-d",
@@ -63,7 +67,9 @@ const chromiumInstall = [
 const vitePlusInstall = [...npmInstall, "vite-plus"];
 const prettierInstall = [...npmInstall, "prettier"];
 const markdownTableInstall = [...npmInstall, "prettier-markdown-table"];
-const userBinExe = (name: string) => join(homedir(), ".local", "bin", name);
+function userBinExe(name: string): string {
+  return join(homedir(), ".local", "bin", name);
+}
 const trafilaturaInstall = [userBinExe("uv.exe"), "tool", "install", "trafilatura"];
 const uvUpdateShell = [userBinExe("uv.exe"), "tool", "update-shell"];
 const camoufoxDownload = [
@@ -82,63 +88,62 @@ function wingetInstall(packageIds: string, ...options: string[]): string[] {
 }
 
 const devBeforeDocker = "Microsoft.coreutils";
-const devAfterDocker = `Git.Git gerardog.gsudo OpenJS.NodeJS.LTS Microsoft.PowerShell Canonical.Ubuntu
+const devAfterDocker = `Git.Git OpenJS.NodeJS.LTS Microsoft.PowerShell Canonical.Ubuntu
   Microsoft.VisualStudioCode`;
 const workAfterFirefox = `DuongDieuPhap.ImageGlass LocalSend.LocalSend MPC-BE.MPC-BE
-  M2Team.NanaZip OpenWhispr.OpenWhispr ShareX.ShareX Rime.Weasel WinDirStat.WinDirStat
-  Microsoft.WindowsTerminal ZedIndustries.Zed`;
+  M2Team.NanaZip OpenWhispr.OpenWhispr ShareX.ShareX Rime.Weasel Microsoft.WindowsTerminal
+  ZedIndustries.Zed`;
 const personalAfterDiscord = `Rem0o.FanControl GIMP.GIMP.3 HaraldBoegeholz.h2testw ch.LosslessCut
   Mojang.MinecraftLauncher OBSProject.OBSStudio Guru3D.RTSS Meltytech.Shotcut Valve.Steam
   Devolutions.UniGetUI`;
-const psmuxInstall = ["psmux.exe", "pmux.exe", "tmux.exe"].map((executable) =>
+const devGitHubInstalls = [
   githubInstaller({
     repo: "psmux/psmux",
     asset: String.raw`^psmux-v{{VERSION}}-windows-x64\.zip$`,
-    extract: executable,
-    to: `~/.local/bin/${executable}`,
+    hardlinks: {
+      "~/.local/bin/psmux.exe": "psmux.exe",
+      "~/.local/bin/pmux.exe": "pmux.exe",
+      "~/.local/bin/tmux.exe": "tmux.exe",
+    },
   }),
-);
-const devGitHubInstalls = [
-  ...psmuxInstall,
   githubInstaller({
     repo: "cli/cli",
     asset: String.raw`^gh_{{VERSION}}_windows_amd64\.zip$`,
-    extract: "bin/gh.exe",
-    to: "~/.local/bin/gh.exe",
+    hardlinks: { "~/.local/bin/gh.exe": "bin/gh.exe" },
   }),
-  ...["uv.exe", "uvx.exe", "uvw.exe"].map((executable) =>
-    githubInstaller({
-      repo: "astral-sh/uv",
-      asset: String.raw`^uv-x86_64-pc-windows-msvc\.zip$`,
-      extract: executable,
-      to: `~/.local/bin/${executable}`,
-    }),
-  ),
+  githubInstaller({
+    repo: "astral-sh/uv",
+    asset: String.raw`^uv-x86_64-pc-windows-msvc\.zip$`,
+    hardlinks: {
+      "~/.local/bin/uv.exe": "uv.exe",
+      "~/.local/bin/uvx.exe": "uvx.exe",
+      "~/.local/bin/uvw.exe": "uvw.exe",
+    },
+  }),
   githubInstaller({
     repo: "BurntSushi/ripgrep",
     asset: String.raw`^ripgrep-{{VERSION}}-x86_64-pc-windows-msvc\.zip$`,
-    extract: "ripgrep-{{VERSION}}-x86_64-pc-windows-msvc/rg.exe",
-    to: "~/.local/bin/rg.exe",
+    hardlinks: { "~/.local/bin/rg.exe": "ripgrep-{{VERSION}}-x86_64-pc-windows-msvc/rg.exe" },
   }),
 ];
 const komacInstall = githubInstaller({
   repo: "RussellBanks/Komac",
   asset: String.raw`^komac-{{VERSION}}-x86_64-pc-windows-msvc\.exe$`,
-  to: "~/.local/bin/komac.exe",
+  hardlinks: { "~/.local/bin/komac.exe": "komac-{{VERSION}}-x86_64-pc-windows-msvc.exe" },
 });
 const necessaryInstall = [
   githubInstaller({
     repo: "oven-sh/bun",
     asset: String.raw`^bun-windows-x64\.zip$`,
-    extract: "bun-windows-x64/bun.exe",
-    to: "~/.local/bin/bun.exe",
-    alias: "~/.local/bin/bunx.exe",
+    hardlinks: {
+      "~/.local/bin/bun.exe": "bun-windows-x64/bun.exe",
+      "~/.local/bin/bunx.exe": "bun-windows-x64/bun.exe",
+    },
   }),
   githubInstaller({
     repo: "casey/just",
     asset: String.raw`^just-{{VERSION}}-x86_64-pc-windows-msvc\.zip$`,
-    extract: "just.exe",
-    to: "~/.local/bin/just.exe",
+    hardlinks: { "~/.local/bin/just.exe": "just.exe" },
   }),
 ];
 
@@ -573,8 +578,9 @@ personal: []
 test("excludes the user's GitHub binary directory before and after refreshing installer PATH", async () => {
   const userBin = win32.join(homedir(), ".local", "bin");
   const alternateUserBin = `${win32.dirname(userBin).toUpperCase()}\\.\\BIN`;
+  const githubPackage = { repo: "example/tool", asset: String.raw`^tool\.exe$` };
   const fixture = windowsFixture(
-    "dev: [{winget: Example.App}, {npm: example-tool}]\nwork: []\npersonal: []\n",
+    `dev: [{winget: Example.App}, {npm: example-tool}, {github: ${JSON.stringify(githubPackage)}}]\nwork: []\npersonal: []\n`,
     `machine;"${alternateUserBin}\\";user`,
   );
   const previousPath = process.env.Path;
@@ -586,11 +592,13 @@ test("excludes the user's GitHub binary directory before and after refreshing in
       wingetInstall("Example.App"),
       refreshPath,
       [...npmInstall, "example-tool"],
+      githubInstaller(githubPackage),
     ]);
     assert.deepEqual(commandPaths, [
       `system;${userBin}-other`,
       `system;${userBin}-other`,
       `system;${userBin}-other`,
+      "machine;user",
       "machine;user",
     ]);
   } finally {
@@ -660,10 +668,17 @@ test.each(["work", "personal"] as const)(
         trafilaturaInstall,
         uvUpdateShell,
         githubInstaller({
+          repo: "windirstat/windirstat",
+          asset: String.raw`^WinDirStat\.zip$`,
+          hardlinks: { "~/.local/bin/WinDirStat.exe": "x64/WinDirStat.exe" },
+        }),
+        githubInstaller({
           repo: "BluePointLilac/ContextMenuManager",
           asset: String.raw`^ContextMenuManager\.NET\.4\.0\.exe$`,
-          to: "~/.local/bin/ContextMenuManager.NET.4.0.exe",
-          alias: "~/.local/bin/ContextMenuManager.exe",
+          hardlinks: {
+            "~/.local/bin/ContextMenuManager.NET.4.0.exe": "ContextMenuManager.NET.4.0.exe",
+            "~/.local/bin/ContextMenuManager.exe": "ContextMenuManager.NET.4.0.exe",
+          },
         }),
         githubInstaller({ repo: "CatBraaain/runx", asset: String.raw`^runx\.exe$` }),
         githubInstaller({ repo: "CatBraaain/wintasks", asset: String.raw`^wintasks\.exe$` }),
@@ -672,16 +687,16 @@ test.each(["work", "personal"] as const)(
           repo: "AutoHotkey/AutoHotkey",
           tag: "v1.1.37.02",
           asset: String.raw`^AutoHotkey_{{VERSION}}\.zip$`,
-          extract: "AutoHotkeyU64.exe",
-          to: "~/.local/bin/AutoHotkey1.exe",
+          hardlinks: { "~/.local/bin/AutoHotkey1.exe": "AutoHotkeyU64.exe" },
         }),
         githubInstaller({
           repo: "AutoHotkey/AutoHotkey",
           tag_regex: "^{{LATEST_MAJOR2_STABLE}}$",
           asset: String.raw`^AutoHotkey_{{VERSION}}\.zip$`,
-          extract: "AutoHotkey64.exe",
-          to: "~/.local/bin/AutoHotkey2.exe",
-          alias: "~/.local/bin/AutoHotkey.exe",
+          hardlinks: {
+            "~/.local/bin/AutoHotkey2.exe": "AutoHotkey64.exe",
+            "~/.local/bin/AutoHotkey.exe": "AutoHotkey64.exe",
+          },
         }),
       ];
       assert.deepEqual(commands.slice(0, installerCommands.length), installerCommands);
@@ -773,6 +788,121 @@ personal: []
   }
 });
 
+test("prune CLI lists an empty cache and refuses an untracked deletion without installing", () => {
+  const userProfile = mkdtempSync(join(tmpdir(), "windows-prune-cli-"));
+  try {
+    const command = [process.execPath, join(import.meta.dir, "windows.ts"), "--prune-github"];
+    const env = { ...process.env, USERPROFILE: userProfile };
+    const listing = Bun.spawnSync(command, {
+      env,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    assert.equal(listing.exitCode, 0, listing.stderr.toString());
+    assert.match(listing.stdout.toString(), /No old GitHub cache entries/);
+
+    const deletion = Bun.spawnSync([...command, "--delete", "../untracked"], {
+      env,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    assert.notEqual(deletion.exitCode, 0);
+    assert.match(deletion.stderr.toString(), /not eligible for pruning/);
+    assert.deepEqual(readdirSync(userProfile), []);
+  } finally {
+    rmSync(userProfile, { recursive: true, force: true });
+  }
+});
+
+const bootstrapBun = {
+  repo: "oven-sh/bun",
+  asset: String.raw`^bun-windows-x64\.zip$`,
+  hardlinks: {
+    "~/.local/bin/bun.exe": "bun-windows-x64/bun.exe",
+    "~/.local/bin/bunx.exe": "bun-windows-x64/bun.exe",
+  },
+};
+const bootstrapGsudo = {
+  repo: "gerardog/gsudo",
+  asset: String.raw`^gsudo\.portable\.zip$`,
+  hardlinks: { "~/.local/bin/gsudo.exe": "x64/gsudo.exe" },
+};
+
+test.each([false, true])(
+  "prepares Bun and gsudo only (Bun already installed: %s)",
+  async (hasBun) => {
+    const install = spyOn(githubReleaseInstaller, "installGitHubPackage").mockResolvedValue(
+      undefined,
+    );
+    const previousUserProfile = process.env.USERPROFILE;
+    const userProfile = mkdtempSync(join(tmpdir(), "windows-bootstrap-"));
+    process.env.USERPROFILE = userProfile;
+    try {
+      if (hasBun) {
+        const bin = join(userProfile, ".local", "bin");
+        mkdirSync(bin, { recursive: true });
+        writeFileSync(join(bin, "bun.exe"), "existing executable");
+      }
+      await prepareWindowsBootstrap(
+        async () => `necessary:
+  - github: {repo: example/prerequisite, asset: '^prerequisite[.]exe$'}
+  - github: ${JSON.stringify(bootstrapGsudo)}
+  - npm: next-tool
+  - github: ${JSON.stringify(bootstrapBun)}
+`,
+      );
+      assert.deepEqual(
+        install.mock.calls,
+        (hasBun ? [bootstrapGsudo] : [bootstrapBun, bootstrapGsudo]).map((entry) => [
+          entry,
+          userProfile,
+        ]),
+      );
+    } finally {
+      if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = previousUserProfile;
+      install.mockRestore();
+      rmSync(userProfile, { recursive: true, force: true });
+    }
+  },
+);
+
+test.each([
+  [[bootstrapGsudo], /necessary must contain exactly one oven-sh\/bun entry/],
+  [
+    [bootstrapBun, bootstrapBun, bootstrapGsudo],
+    /necessary must contain exactly one oven-sh\/bun entry/,
+  ],
+  [[bootstrapBun], /necessary must contain exactly one gerardog\/gsudo entry/],
+  [
+    [{ ...bootstrapBun, hardlinks: { "~/.local/bin/bun.exe": "bun.exe" } }, bootstrapGsudo],
+    /oven-sh\/bun\.hardlinks must include ~\/\.local\/bin\/bunx\.exe/,
+  ],
+  [
+    [bootstrapBun, { ...bootstrapGsudo, hardlinks: { "~/.local/bin/other.exe": "fixture.exe" } }],
+    /gerardog\/gsudo\.hardlinks must include ~\/\.local\/bin\/gsudo\.exe/,
+  ],
+] as const)(
+  "rejects an unusable bootstrap definition before installing: %j",
+  async (packages, error) => {
+    const install = spyOn(githubReleaseInstaller, "installGitHubPackage").mockResolvedValue(
+      undefined,
+    );
+    try {
+      const necessary = JSON.stringify(packages.map((entry) => ({ github: entry })));
+      await assert.rejects(
+        prepareWindowsBootstrap(async () => `necessary: ${necessary}\n`),
+        error,
+      );
+      assert.equal(install.mock.calls.length, 0);
+    } finally {
+      install.mockRestore();
+    }
+  },
+);
+
 test("relaunches the same installer with gsudo before running any installs", async () => {
   const stopped = new Error("parent process exited");
   const check = spyOn(Bun, "spawnSync").mockImplementation((args) => {
@@ -780,7 +910,7 @@ test("relaunches the same installer with gsudo before running any installs", asy
     return { exitCode: 1 } as ReturnType<typeof Bun.spawnSync>;
   });
   const relaunch = spyOn(Bun, "spawn").mockImplementation((args) => {
-    assert.deepEqual(args, ["gsudo", "-d", process.execPath, join(import.meta.dir, "windows.ts")]);
+    assert.deepEqual(args, [gsudo, "-d", process.execPath, join(import.meta.dir, "windows.ts")]);
     return { exited: Promise.resolve(7) } as ReturnType<typeof Bun.spawn>;
   });
   const exit = spyOn(process, "exit").mockImplementation((code) => {

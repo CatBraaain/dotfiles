@@ -1,33 +1,41 @@
 import {
   closeSync,
-  existsSync,
   fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
 } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import {
+  deleteTrackedRelease,
+  hasOnlyUnlinkedFiles,
+  protectUnlinkedRelease,
+  recordLinkedRelease,
+  trackedReleases,
+  type TrackedRelease,
+} from "./github-release-prune.ts";
 
 type GitHubPackage = {
   repo: string;
   asset: string;
   tag?: string;
   tag_regex?: string;
-  extract?: string;
-  to?: string;
-  alias?: string;
+  hardlinks?: Record<string, string>;
 };
 
 type Release = { tag: string; assets: unknown[]; prerelease: boolean; publishedAtMs: number };
 type Asset = { name: string; downloadUrl: string; size: number; digest?: string };
+type Hardlink = { destination: string; member: string };
 
-const entryKeys = ["repo", "asset", "tag", "tag_regex", "extract", "to", "alias"] as const;
+const entryKeys = ["repo", "asset", "tag", "tag_regex", "hardlinks"] as const;
 const repoPattern = /^[a-z\d][a-z\d-]*\/[a-z\d_.-]+$/i;
 const assetPatternVariable = /\{\{([A-Z_]+)\}\}/g;
 const tagPatternVariable = /\{\{(LATEST_[^{}]*|[A-Z_]+)\}\}/g;
@@ -43,12 +51,12 @@ export function parseGitHubPackage(raw: unknown, label: string): GitHubPackage {
     if (!entryKeys.some((entryKey) => entryKey === key)) {
       throw new Error(`${label} has an unknown field: ${key}`);
     }
-    if (typeof value !== "string" || !value.trim()) {
+    if (key !== "hardlinks" && (typeof value !== "string" || !value.trim())) {
       throw new Error(`${label}.${key} must be a nonempty string`);
     }
   }
 
-  const { repo, asset, tag, tag_regex, extract, to } = raw;
+  const { repo, asset, tag, tag_regex, hardlinks } = raw;
   if (typeof repo !== "string" || !repoPattern.test(repo) || /\/(\.|\.\.)$/.test(repo)) {
     throw new Error(`${label}.repo must be a GitHub owner/repo`);
   }
@@ -56,33 +64,121 @@ export function parseGitHubPackage(raw: unknown, label: string): GitHubPackage {
   if (tag !== undefined && tag_regex !== undefined) {
     throw new Error(`${label}.tag and ${label}.tag_regex cannot be combined`);
   }
-  if (extract !== undefined && to === undefined) {
-    throw new Error(`${label}.to is required when extract selects a ZIP member`);
-  }
-  const config = raw as GitHubPackage;
   compileVersionPattern(asset, `${label}.asset`, "2.0.0");
-  if (config.tag_regex) compileTagPattern(config.tag_regex, `${label}.tag_regex`);
-  if (config.extract) {
-    validateArchiveMember(config.extract, `${label}.extract`);
-    compileVersionPattern(config.extract, `${label}.extract`, "2.0.0");
-  }
-  return config;
+  if (typeof tag_regex === "string") compileTagPattern(tag_regex, `${label}.tag_regex`);
+  if (hardlinks !== undefined) validateHardlinks(hardlinks, `${label}.hardlinks`);
+  return raw as GitHubPackage;
 }
 
 export async function installGitHubPackage(config: GitHubPackage, userHome: string): Promise<void> {
-  const link = resolveDestination(userHome, config.to ?? defaultDestination(config.repo));
-  const alias = config.alias && resolveDestination(userHome, config.alias);
-  if (alias) assertAliasReplaceable(alias, link);
-  const release = await resolveRelease(config);
-  const asset = selectAsset(config, release);
-  const executable = await storeExecutable(config, release.tag, asset, basename(link), userHome);
-  linkExecutable(link, executable);
-  if (alias) linkExecutable(alias, executable);
-  removeOtherReleases(config.repo, release.tag, userHome);
+  const store = githubStore(userHome);
+  const { release, asset, repoDirectory, directory } = await resolvePackage(config, store);
+  const links = resolveHardlinks(config, asset, release.tag, userHome);
+  assertLinkDestinations(links, store);
+  const stored = await storeAsset(asset, directory);
+  if (!links.length) {
+    protectUnlinkedRelease(directory);
+    return;
+  }
+  assertLinkDestinations(links, store);
+  publishHardlinks(links, directory, repoDirectory);
+  if (stored) {
+    recordLinkedRelease(directory, {
+      source: packageSource(config),
+      publishedAtMs: release.publishedAtMs,
+    });
+  }
 }
 
-function defaultDestination(repo: string): string {
-  return `.local/bin/${repo.split("/")[1]}.exe`;
+export async function pruneGitHubPackages(
+  configs: readonly GitHubPackage[],
+  userHome: string,
+  deleteId?: string,
+): Promise<string[]> {
+  const store = githubStore(userHome);
+  const candidates = new Map<string, { repo: string; entry: TrackedRelease }>();
+  for (const repoConfigs of Map.groupBy(configs, (config) => pathKey(config.repo)).values()) {
+    const { repo } = repoConfigs[0]!;
+    const sources = new Set(repoConfigs.map(packageSource));
+    const tracked = trackedReleases(store, repo).filter(
+      (entry) =>
+        (deleteId === undefined || entry.id === deleteId) && sources.has(entry.record.source),
+    );
+    if (!tracked.length) continue;
+
+    const currentDirectories = new Set<string>();
+    const installedReleases = new Map<string, number>();
+    for (const config of repoConfigs) {
+      const { release, asset, directory } = await resolvePackage(config, store);
+      currentDirectories.add(pathKey(directory));
+      if (
+        lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() &&
+        resolveHardlinks(config, asset, release.tag, userHome).length
+      ) {
+        installedReleases.set(packageSource(config), release.publishedAtMs);
+      }
+    }
+    for (const entry of tracked) {
+      const installed = installedReleases.get(entry.record.source);
+      if (
+        installed !== undefined &&
+        entry.record.publishedAtMs < installed &&
+        !currentDirectories.has(pathKey(entry.directory)) &&
+        hasOnlyUnlinkedFiles(entry.directory)
+      ) {
+        candidates.set(entry.id, { repo, entry });
+      }
+    }
+  }
+
+  if (deleteId === undefined) return [...candidates.keys()].sort();
+  const selected = candidates.get(deleteId);
+  if (!selected) throw new Error(`GitHub cache entry is not eligible for pruning: ${deleteId}`);
+  deleteTrackedRelease(store, selected.repo, selected.entry);
+  return [deleteId];
+}
+
+function githubStore(userHome: string): string {
+  return join(userHome, ".local", "opt", "github");
+}
+
+function packageSource(config: GitHubPackage): string {
+  return JSON.stringify([config.asset, config.tag ?? null, config.tag_regex ?? null]);
+}
+
+async function resolvePackage(config: GitHubPackage, store: string) {
+  const release = await resolveRelease(config);
+  const asset = selectAsset(config, release);
+  const releaseDirectory = release.tag.replaceAll("%", "%25").replaceAll("/", "%2F");
+  assertDirectoryName(releaseDirectory, "release tag");
+  assertDirectoryName(asset.name, "asset name");
+  const repoDirectory = join(store, ...config.repo.split("/"));
+  const directory = join(repoDirectory, releaseDirectory, asset.name);
+  return { release, asset, repoDirectory, directory };
+}
+
+function validateHardlinks(hardlinks: unknown, label: string): void {
+  if (!isRecord(hardlinks)) throw new Error(`${label} must be a map`);
+  for (const [destination, member] of Object.entries(hardlinks)) {
+    if (!destination.trim() || destination.includes("\0"))
+      throw new Error(`${label} has an invalid destination`);
+    if (typeof member !== "string") throw new Error(`${label}.${destination} must be a string`);
+    validateArchiveMember(expandVersion(member, "2.0.0"), `${label}.${destination}`);
+  }
+}
+
+function resolveHardlinks(
+  config: GitHubPackage,
+  asset: Asset,
+  tag: string,
+  userHome: string,
+): Hardlink[] {
+  const defaults = /\.exe$/i.test(asset.name) ? { [`.local/bin/${asset.name}`]: asset.name } : {};
+  return Object.entries(config.hardlinks ?? defaults).map(([destination, member]) => {
+    const expandedMember = config.hardlinks ? expandVersion(member, versionOf(tag)) : member;
+    validateArchiveMember(expandedMember, `hardlinks.${destination}`);
+    return { destination: resolveDestination(userHome, destination), member: expandedMember };
+  });
 }
 
 function resolveDestination(userHome: string, path: string): string {
@@ -108,95 +204,140 @@ function pathKey(path: string): string {
   return process.platform === "win32" ? path.replace(/[. ]+$/, "").toLowerCase() : path;
 }
 
-function assertAliasReplaceable(alias: string, link: string): void {
-  if (pathKey(alias) === pathKey(link)) {
-    throw new Error(`Alias must differ from the executable: ${alias}`);
+function directoryLocation(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || dirname(path) === path) throw error;
+    return join(directoryLocation(dirname(path)), basename(path));
   }
-  const aliasStat = lstatSync(alias, { throwIfNoEntry: false });
-  if (!aliasStat || aliasStat.isSymbolicLink() || sameFile(alias, link)) return;
-  throw new Error(`Alias already exists and is not a link: ${alias}`);
 }
 
-async function storeExecutable(
-  config: GitHubPackage,
-  tag: string,
-  asset: Asset,
-  name: string,
-  userHome: string,
-): Promise<string> {
-  assertDirectoryName(tag, "release tag");
-  const directory = join(repositoryDirectory(userHome, config.repo), tag);
-  const executable = join(directory, name);
-  if (existsSync(executable)) return executable;
-  mkdirSync(directory, { recursive: true });
-  const stagingDirectory = await mkdtemp(join(directory, ".staging-"));
-  try {
-    const download = join(stagingDirectory, config.extract ? "release.zip" : "executable.exe");
-    await downloadAsset(asset, download);
-    const staged = config.extract
-      ? extractExecutable(download, expandVersion(config.extract, versionOf(tag)), stagingDirectory)
-      : download;
-    assertWindowsExecutable(staged, asset.name);
-    renameSync(staged, executable);
-  } finally {
-    removeWhenNotInUse(stagingDirectory);
+function assertLinkDestinations(links: Hardlink[], store: string): void {
+  const storeKeys = [pathKey(store), pathKey(directoryLocation(store))];
+  const destinations = new Set<string>();
+  for (const { destination } of links) {
+    const resolved = join(directoryLocation(dirname(destination)), basename(destination));
+    const destinationKey = pathKey(resolved);
+    if (
+      storeKeys.some((key) => destinationKey === key || destinationKey.startsWith(`${key}${sep}`))
+    ) {
+      throw new Error(`Hardlink destination is inside the GitHub store: ${destination}`);
+    }
+    if (destinations.has(destinationKey)) throw new Error(`Duplicate hardlink: ${destination}`);
+    destinations.add(destinationKey);
   }
+}
+
+function publishHardlinks(links: Hardlink[], directory: string, repoDirectory: string): void {
+  const failures: string[] = [];
+  const byMember = Map.groupBy(links, ({ member }) => pathKey(member));
+  for (const memberLinks of byMember.values()) {
+    const { member } = memberLinks[0]!;
+    try {
+      const executable = validateExecutable(directory, member);
+      for (const { destination } of memberLinks)
+        assertLinkReplaceable(destination, executable, repoDirectory);
+      for (const { destination } of memberLinks) linkExecutable(destination, executable);
+    } catch (error) {
+      failures.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  if (failures.length) throw new Error(failures.join("; "));
+}
+
+function assertLinkReplaceable(path: string, executable: string, repoDirectory: string): void {
+  const existing = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!existing || existing.isSymbolicLink() || sameFile(path, executable)) return;
+  if (existing.isFile() && existing.nlink > 1n) {
+    const repoFiles = readdirSync(repoDirectory, { withFileTypes: true, recursive: true });
+    if (
+      repoFiles.some(
+        (entry) =>
+          entry.isFile() &&
+          /\.exe$/i.test(entry.name) &&
+          sameFile(path, join(entry.parentPath, entry.name)),
+      )
+    )
+      return;
+  }
+  throw new Error(`Hardlink destination is not managed by this GitHub package: ${path}`);
+}
+
+async function storeAsset(asset: Asset, directory: string): Promise<boolean> {
+  const isZip = /\.zip$/i.test(asset.name);
+  const existing = lstatSync(directory, { throwIfNoEntry: false });
+  if (existing) {
+    if (!existing.isDirectory()) throw new Error(`Invalid package directory: ${directory}`);
+    if (!isZip) validateExecutable(directory, asset.name);
+    return false;
+  }
+
+  const releaseDirectory = dirname(directory);
+  mkdirSync(releaseDirectory, { recursive: true });
+  const stagingDirectory = await mkdtemp(join(releaseDirectory, ".staging-"));
+  try {
+    const payload = join(stagingDirectory, "payload");
+    mkdirSync(payload);
+    const download = isZip ? join(stagingDirectory, "release.zip") : join(payload, asset.name);
+    await downloadAsset(asset, download);
+    if (isZip) extractZip(download, payload);
+    else validateExecutable(payload, asset.name);
+    if (lstatSync(directory, { throwIfNoEntry: false })) {
+      throw new Error(`Package directory already exists: ${directory}`);
+    }
+    renameSync(payload, directory);
+    return true;
+  } finally {
+    rmSync(stagingDirectory, { recursive: true, force: true });
+  }
+}
+
+function validateExecutable(directory: string, member: string): string {
+  const segments = member.split("/");
+  const executableName = segments.pop()!;
+  let parent = directory;
+  for (const segment of segments) {
+    parent = join(parent, segment);
+    if (!lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`Invalid executable path in package: ${join(directory, member)}`);
+    }
+  }
+  const executable = join(parent, executableName);
+  if (!lstatSync(executable, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(`Missing executable in package: ${executable}`);
+  }
+  assertWindowsExecutable(executable, executable);
   return executable;
 }
 
 function linkExecutable(link: string, executable: string): void {
   if (sameFile(link, executable)) return;
-  mkdirSync(dirname(link), { recursive: true });
-  const staged = `${link}.${process.pid}.staging`;
-  removeWhenNotInUse(staged);
-  linkSync(executable, staged);
+  const parent = dirname(link);
+  mkdirSync(parent, { recursive: true });
+  const stagingDirectory = mkdtempSync(join(parent, ".github-link-"));
   try {
+    const staged = join(stagingDirectory, basename(link));
+    linkSync(executable, staged);
     renameSync(staged, link);
-  } catch (error) {
-    removeWhenNotInUse(staged);
-    throw error;
-  }
-}
-
-function removeOtherReleases(repo: string, keep: string, userHome: string): void {
-  const repoDirectory = repositoryDirectory(userHome, repo);
-  if (!existsSync(repoDirectory)) return;
-  for (const entry of readdirSync(repoDirectory, { withFileTypes: true })) {
-    if (entry.isDirectory() && entry.name !== keep) {
-      removeWhenNotInUse(join(repoDirectory, entry.name));
-    }
-  }
-}
-
-function repositoryDirectory(userHome: string, repo: string): string {
-  return join(userHome, ".local", "opt", "github", ...repo.split("/"));
-}
-
-function removeWhenNotInUse(path: string): void {
-  try {
-    rmSync(path, { recursive: true, force: true });
-  } catch {
-    // A running Windows executable can be renamed but not deleted; the copy goes away on the next run (https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-movefileexw).
+  } finally {
+    rmSync(stagingDirectory, { recursive: true, force: true });
   }
 }
 
 function assertDirectoryName(name: string, label: string): void {
-  if (name === "." || name === ".." || /[. ]$|[\\:*?"<>|[\]\p{Cc}]/u.test(name)) {
-    throw new Error(`Unsupported ${label}: ${name}`);
-  }
+  if (isInvalidPathSegment(name)) throw new Error(`Unsupported ${label}: ${name}`);
+}
+
+const invalidPathSegment =
+  /[. ]$|[/\\:*?"<>|\p{Cc}]|^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:[. ]|$)/iu;
+
+function isInvalidPathSegment(name: string): boolean {
+  return !name || invalidPathSegment.test(name);
 }
 
 function validateArchiveMember(path: string, label: string): void {
-  const parts = path.split("/");
-  const isInvalid = parts.some(
-    (part) =>
-      !part ||
-      part === "." ||
-      part === ".." ||
-      /[. ]$|[\\:*?"<>|[\]\p{Cc}]/u.test(part) ||
-      /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:[. ]|$)/i.test(part),
-  );
-  if (isInvalid || !/\.exe$/i.test(path)) {
+  if (path.split("/").some(isInvalidPathSegment) || !/\.exe$/i.test(path)) {
     throw new Error(`${label} must be a relative .exe path with forward slashes`);
   }
 }
@@ -229,7 +370,10 @@ function compileVersionPattern(pattern: string, label: string, version: string):
 }
 
 function expandVersion(pattern: string, version: string): string {
-  return pattern.replace(assetPatternVariable, () => version);
+  return pattern.replace(assetPatternVariable, (_, name: string) => {
+    if (name !== "VERSION") throw new Error(`Unknown hardlinks variable: ${name}`);
+    return version;
+  });
 }
 
 function compileTagPattern(pattern: string, label: string, releases?: readonly Release[]): RegExp {
@@ -322,12 +466,11 @@ function publishedRelease(value: unknown): Release | undefined {
 
 function selectAsset(config: GitHubPackage, release: Release): Asset {
   const pattern = compileVersionPattern(config.asset, "asset", versionOf(release.tag));
-  const extension = config.extract ? /\.zip$/i : /\.exe$/i;
   const matches = release.assets.filter(
     (asset) =>
       isRecord(asset) &&
       typeof asset.name === "string" &&
-      extension.test(asset.name) &&
+      /\.(?:exe|zip)$/i.test(asset.name) &&
       pattern.test(asset.name),
   );
   const [asset] = matches;
@@ -383,23 +526,43 @@ async function downloadAsset(asset: Asset, path: string): Promise<void> {
   }
 }
 
-function extractExecutable(archive: string, member: string, stagingDir: string): string {
-  const extracted = join(stagingDir, "executable.exe");
-  const fd = openSync(extracted, "wx");
-  try {
-    const result = Bun.spawnSync(["tar.exe", "-xOf", archive, "--", member], {
-      stdin: "ignore",
-      stdout: fd,
+const expandZipScript = Buffer.from(
+  `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$payload = [Convert]::FromBase64String([Console]::In.ReadToEnd())
+$paths = [Text.Encoding]::UTF8.GetString($payload) | ConvertFrom-Json
+$zip = [IO.Compression.ZipFile]::OpenRead($paths.archive)
+try {
+    foreach ($entry in $zip.Entries) {
+        foreach ($segment in $entry.FullName.TrimEnd('/').Split('/')) {
+            if (!$segment -or $segment -match '${invalidPathSegment.source}') {
+                throw "Invalid ZIP path: $($entry.FullName)"
+            }
+        }
+    }
+} finally {
+    $zip.Dispose()
+}
+[IO.Compression.ZipFile]::ExtractToDirectory($paths.archive, $paths.directory)
+`,
+  "utf16le",
+).toString("base64");
+
+function extractZip(archive: string, directory: string): void {
+  const powershell = process.platform === "win32" ? "powershell" : "pwsh";
+  const result = Bun.spawnSync(
+    [powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", expandZipScript],
+    {
+      stdin: Buffer.from(Buffer.from(JSON.stringify({ archive, directory })).toString("base64")),
+      stdout: "ignore",
       stderr: "pipe",
       timeout: installTimeoutMs,
-    });
-    if (result.exitCode !== 0)
-      throw new Error(`Could not extract ${member}: ${result.stderr.toString().trim()}`);
-  } finally {
-    closeSync(fd);
+    },
+  );
+  if (result.exitCode !== 0) {
+    throw new Error(`Could not extract ZIP: ${result.stderr.toString().trim()}`);
   }
-  if (lstatSync(extracted).size === 0) throw new Error(`No executable content found in ${member}`);
-  return extracted;
 }
 
 function assertWindowsExecutable(path: string, assetName: string): void {

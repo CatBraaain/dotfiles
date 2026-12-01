@@ -20,12 +20,17 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, win32 } from "node:path";
-import { parseGitHubPackage } from "./github-release-installer.ts";
+import {
+  installGitHubPackage,
+  parseGitHubPackage,
+  pruneGitHubPackages,
+} from "./github-release-installer.ts";
 import { markingPath, readInstallProfile, type InstallProfile } from "./marking.ts";
 import { PI_LAUNCHER_NAME, PI_PACKAGE } from "./windows-pi.ts";
 
@@ -38,6 +43,10 @@ type InstallEntry =
   | ({ key: "custom"; name: string } & CustomInstaller);
 
 const configPath = join(import.meta.dir, "windows.install.yaml");
+const bunRepo = "oven-sh/bun";
+const bunExe = "bun.exe";
+const gsudoRepo = "gerardog/gsudo";
+const gsudoExe = "gsudo.exe";
 const profiles = ["dev", "work", "personal"] as const;
 const wingetPackageId = /^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)+$/i;
 const wingetVersion = /^[a-z0-9][a-z0-9.+_-]*$/i;
@@ -55,8 +64,73 @@ const customInstallers = new Map<string, CustomInstaller>([
 ]);
 
 async function main(): Promise<void> {
+  if (process.argv[2] === "--prepare-bootstrap") {
+    await prepareWindowsBootstrap();
+    return;
+  }
+  if (process.argv[2] === "--prune-github") {
+    await runGitHubPrune(process.argv.slice(3));
+    return;
+  }
   const profile = await readInstallProfile(() => Bun.file(markingPath).text());
   await installWindows(profile);
+}
+
+export async function prepareWindowsBootstrap(
+  readConfig = () => Bun.file(configPath).text(),
+): Promise<void> {
+  const necessary = parseNecessary(parseInstallConfig(await readConfig()));
+  const bun = bootstrapPackage(necessary, bunRepo, bunExe, "bunx.exe");
+  const gsudo = bootstrapPackage(necessary, gsudoRepo, gsudoExe);
+  const userHome = windowsUserHome();
+  const installedBun = statSync(join(userHome, ".local", "bin", bunExe), {
+    throwIfNoEntry: false,
+  });
+  if (!installedBun?.isFile()) await installGitHubPackage(bun, userHome);
+  await installGitHubPackage(gsudo, userHome);
+}
+
+function bootstrapPackage(entries: InstallEntry[], repo: string, ...executables: string[]) {
+  const [entry, duplicate] = entries.filter(
+    (entry) => entry.key === "github" && entry.package.repo.toLowerCase() === repo,
+  );
+  if (entry?.key !== "github" || duplicate) {
+    throw new Error(`windows.install.yaml necessary must contain exactly one ${repo} entry`);
+  }
+  for (const executable of executables) {
+    const destination = `~/.local/bin/${executable}`;
+    if (!Object.hasOwn(entry.package.hardlinks ?? {}, destination)) {
+      throw new Error(`windows.install.yaml ${repo}.hardlinks must include ${destination}`);
+    }
+  }
+  return entry.package;
+}
+
+async function runGitHubPrune(args: readonly string[]): Promise<void> {
+  let deleteId: string | undefined;
+  if (args.length) {
+    const [option, id] = args;
+    if (option !== "--delete" || !id?.trim() || args.length !== 2) {
+      throw new Error("Usage: bun undotfiles/install/windows.ts --prune-github [--delete <id>]");
+    }
+    deleteId = id;
+  }
+  const { necessary, entries } = parseInstallEntries(await Bun.file(configPath).text(), "personal");
+  const packages = [...necessary, ...entries].flatMap((entry) =>
+    entry.key === "github" ? [entry.package] : [],
+  );
+  const ids = await pruneGitHubPackages(packages, windowsUserHome(), deleteId);
+  if (deleteId !== undefined) console.log(`Deleted old GitHub cache entry: ${deleteId}`);
+  else if (ids.length) for (const id of ids) console.log(id);
+  else console.log("No old GitHub cache entries are eligible for pruning.");
+}
+
+function windowsUserHome(): string {
+  const userHome = process.env.USERPROFILE;
+  if (!userHome || !isAbsolute(userHome)) {
+    throw new Error("environment variable USERPROFILE must be an absolute path");
+  }
+  return userHome;
 }
 
 export async function installWindows(
@@ -67,7 +141,7 @@ export async function installWindows(
   const { necessary, entries } = parseInstallEntries(await readConfig(), profile);
   if (process.env.Path !== undefined) process.env.Path = withoutUserBin(process.env.Path);
   if (!isElevated()) await selfElevate();
-  await installInOrder(necessary);
+  await installInOrder(necessary.filter((entry) => !isGsudoEntry(entry)));
   installWingetPackages(entries.filter((entry) => entry.key === "winget"));
   refreshProcessPath();
   await installInOrder(entries.filter((entry) => entry.key !== "winget"));
@@ -75,6 +149,10 @@ export async function installWindows(
   if (profile === "dev") return;
   removeDesktopShortcuts(desktop);
   linkWingetPackageExes();
+}
+
+function isGsudoEntry(entry: InstallEntry): boolean {
+  return entry.key === "github" && entry.package.repo.toLowerCase() === gsudoRepo;
 }
 
 async function installInOrder(entries: readonly InstallEntry[]): Promise<void> {
@@ -100,7 +178,7 @@ async function installInOrder(entries: readonly InstallEntry[]): Promise<void> {
 }
 
 function selfElevate(): Promise<never> {
-  const proc = Bun.spawn(["gsudo", "-d", process.execPath, import.meta.path], {
+  const proc = Bun.spawn([userBinExecutable(gsudoExe), "-d", process.execPath, import.meta.path], {
     env: process.env,
     stdio: ["inherit", "inherit", "inherit"],
   });
@@ -111,6 +189,17 @@ function parseInstallEntries(
   source: string,
   profile: InstallProfile,
 ): { necessary: InstallEntry[]; entries: InstallEntry[] } {
+  const config = parseInstallConfig(source);
+  const necessary = parseNecessary(config);
+  const lastProfile = profiles.indexOf(profile);
+  const entries = profiles
+    .map((name) => parseEntryList(config[name], name))
+    .slice(0, lastProfile + 1)
+    .flat();
+  return { necessary, entries };
+}
+
+function parseInstallConfig(source: string): Record<string, unknown> {
   if (typeof Bun.YAML?.parse !== "function") {
     throw new Error("Bun 1.2.21 or later is required to read windows.install.yaml.");
   }
@@ -120,15 +209,11 @@ function parseInstallEntries(
     if (key !== "necessary" && !profiles.some((name) => name === key))
       throw new Error(`Unknown windows.install.yaml profile: ${key}`);
   }
+  return config;
+}
 
-  const necessary =
-    config.necessary === undefined ? [] : parseEntryList(config.necessary, "necessary");
-  const lastProfile = profiles.indexOf(profile);
-  const entries = profiles
-    .map((name) => parseEntryList(config[name], name))
-    .slice(0, lastProfile + 1)
-    .flat();
-  return { necessary, entries };
+function parseNecessary(config: Record<string, unknown>): InstallEntry[] {
+  return config.necessary === undefined ? [] : parseEntryList(config.necessary, "necessary");
 }
 
 function parseEntryList(rawEntries: unknown, list: string): InstallEntry[] {
@@ -513,7 +598,7 @@ async function installOpenSerp(): Promise<void> {
 function installGitHubAsUser(packageConfig: ReturnType<typeof parseGitHubPackage>): void {
   const payload = Buffer.from(JSON.stringify(packageConfig)).toString("base64url");
   run([
-    "gsudo",
+    userBinExecutable(gsudoExe),
     "-i",
     "Medium",
     "-d",
@@ -605,7 +690,7 @@ function linkWingetPackageExes(): void {
 
 function isElevated(): boolean {
   // `gsudo status IsElevated` exits with 0 when elevated, 1 otherwise.
-  const status = Bun.spawnSync(["gsudo", "status", "IsElevated"], {
+  const status = Bun.spawnSync([userBinExecutable(gsudoExe), "status", "IsElevated"], {
     env: process.env,
     stdout: "ignore",
     stderr: "ignore",

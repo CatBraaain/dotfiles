@@ -2,14 +2,19 @@ necessary:
   - github:
       repo: oven-sh/bun
       asset: '^bun-windows-x64\.zip$'
-      extract: bun-windows-x64/bun.exe
-      to: ~/.local/bin/bun.exe
-      alias: ~/.local/bin/bunx.exe
+      hardlinks:
+        ~/.local/bin/bun.exe: bun-windows-x64/bun.exe
+        ~/.local/bin/bunx.exe: bun-windows-x64/bun.exe
   - github:
       repo: casey/just
       asset: '^just-{{VERSION}}-x86_64-pc-windows-msvc\.zip$'
-      extract: just.exe
-      to: ~/.local/bin/just.exe
+      hardlinks:
+        ~/.local/bin/just.exe: just.exe
+  - github:
+      repo: gerardog/gsudo
+      asset: '^gsudo\.portable\.zip$'
+      hardlinks:
+        ~/.local/bin/gsudo.exe: x64/gsudo.exe
 
 dev:
   - winget: Microsoft.coreutils
@@ -17,7 +22,6 @@ dev:
       id: Docker.DockerDesktop
       args: [--no-upgrade]
   - winget: Git.Git
-  - winget: gerardog.gsudo
   - winget: OpenJS.NodeJS.LTS
   - winget: Microsoft.PowerShell
   - winget: Canonical.Ubuntu
@@ -26,43 +30,27 @@ dev:
   - github:
       repo: psmux/psmux
       asset: '^psmux-v{{VERSION}}-windows-x64\.zip$'
-      extract: psmux.exe
-      to: ~/.local/bin/psmux.exe
-  - github:
-      repo: psmux/psmux
-      asset: '^psmux-v{{VERSION}}-windows-x64\.zip$'
-      extract: pmux.exe
-      to: ~/.local/bin/pmux.exe
-  - github:
-      repo: psmux/psmux
-      asset: '^psmux-v{{VERSION}}-windows-x64\.zip$'
-      extract: tmux.exe
-      to: ~/.local/bin/tmux.exe
+      hardlinks:
+        ~/.local/bin/psmux.exe: psmux.exe
+        ~/.local/bin/pmux.exe: pmux.exe
+        ~/.local/bin/tmux.exe: tmux.exe
   - github:
       repo: cli/cli
       asset: '^gh_{{VERSION}}_windows_amd64\.zip$'
-      extract: bin/gh.exe
-      to: ~/.local/bin/gh.exe
+      hardlinks:
+        ~/.local/bin/gh.exe: bin/gh.exe
   - github:
       repo: astral-sh/uv
       asset: '^uv-x86_64-pc-windows-msvc\.zip$'
-      extract: uv.exe
-      to: ~/.local/bin/uv.exe
-  - github:
-      repo: astral-sh/uv
-      asset: '^uv-x86_64-pc-windows-msvc\.zip$'
-      extract: uvx.exe
-      to: ~/.local/bin/uvx.exe
-  - github:
-      repo: astral-sh/uv
-      asset: '^uv-x86_64-pc-windows-msvc\.zip$'
-      extract: uvw.exe
-      to: ~/.local/bin/uvw.exe
+      hardlinks:
+        ~/.local/bin/uv.exe: uv.exe
+        ~/.local/bin/uvx.exe: uvx.exe
+        ~/.local/bin/uvw.exe: uvw.exe
   - github:
       repo: BurntSushi/ripgrep
       asset: '^ripgrep-{{VERSION}}-x86_64-pc-windows-msvc\.zip$'
-      extract: 'ripgrep-{{VERSION}}-x86_64-pc-windows-msvc/rg.exe'
-      to: ~/.local/bin/rg.exe
+      hardlinks:
+        ~/.local/bin/rg.exe: ripgrep-{{VERSION}}-x86_64-pc-windows-msvc/rg.exe
 
   - custom: pi
   - npm: "@playwright/cli@0.1.22"
@@ -93,15 +81,20 @@ work:
   - winget: OpenWhispr.OpenWhispr
   - winget: ShareX.ShareX
   - winget: Rime.Weasel
-  - winget: WinDirStat.WinDirStat
   - winget: Microsoft.WindowsTerminal
   - winget: ZedIndustries.Zed
 
   - github:
+      repo: windirstat/windirstat
+      asset: '^WinDirStat\.zip$'
+      hardlinks:
+        ~/.local/bin/WinDirStat.exe: x64/WinDirStat.exe
+  - github:
       repo: BluePointLilac/ContextMenuManager
       asset: '^ContextMenuManager\.NET\.4\.0\.exe$'
-      to: ~/.local/bin/ContextMenuManager.NET.4.0.exe
-      alias: ~/.local/bin/ContextMenuManager.exe
+      hardlinks:
+        ~/.local/bin/ContextMenuManager.NET.4.0.exe: ContextMenuManager.NET.4.0.exe
+        ~/.local/bin/ContextMenuManager.exe: ContextMenuManager.NET.4.0.exe
   - github:
       repo: CatBraaain/runx
       asset: '^runx\.exe$'
@@ -111,20 +104,21 @@ work:
   - github:
       repo: RussellBanks/Komac
       asset: '^komac-{{VERSION}}-x86_64-pc-windows-msvc\.exe$'
-      to: ~/.local/bin/komac.exe
+      hardlinks:
+        ~/.local/bin/komac.exe: komac-{{VERSION}}-x86_64-pc-windows-msvc.exe
   - github:
       repo: AutoHotkey/AutoHotkey
       tag: v1.1.37.02
       asset: '^AutoHotkey_{{VERSION}}\.zip$'
-      extract: AutoHotkeyU64.exe
-      to: ~/.local/bin/AutoHotkey1.exe
+      hardlinks:
+        ~/.local/bin/AutoHotkey1.exe: AutoHotkeyU64.exe
   - github:
       repo: AutoHotkey/AutoHotkey
       tag_regex: "^{{LATEST_MAJOR2_STABLE}}$"
       asset: '^AutoHotkey_{{VERSION}}\.zip$'
-      extract: AutoHotkey64.exe
-      to: ~/.local/bin/AutoHotkey2.exe
-      alias: ~/.local/bin/AutoHotkey.exe
+      hardlinks:
+        ~/.local/bin/AutoHotkey2.exe: AutoHotkey64.exe
+        ~/.local/bin/AutoHotkey.exe: AutoHotkey64.exe
   - custom: rustdesk
 
 personal:
