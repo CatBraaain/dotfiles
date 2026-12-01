@@ -6,21 +6,36 @@ import type {
   SessionEntry,
   Theme,
 } from "@earendil-works/pi-coding-agent";
-import { basename, relative, resolve, sep, isAbsolute } from "node:path";
+import { homedir } from "node:os";
+import { basename, relative, resolve, sep, isAbsolute, join } from "node:path";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { STARTUP_MODEL_EVENT, type StartupModelUpdate } from "../agents/startup-model";
+import { cliExecutableName } from "../tools/cli.ts";
 
 const MIN_LINE_PADDING = 2;
 const ASSIGNMENT_POLL_INTERVAL_MS = 5000;
 const ASSIGNMENT_QUERY_TIMEOUT_MS = 5000;
 const SESSION_ID_PATTERN = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/i;
+const TICKET_ID_PATTERN = /^[0-9]{8}-[0-9]{6}(?:[-._][A-Za-z0-9][A-Za-z0-9._-]*)?$/;
+const TicketReferenceSchema = Type.Object({
+  project: Type.String({ minLength: 1 }),
+  id: Type.String({ minLength: 1 }),
+});
 const AssignmentSchema = Type.Object({
   worktrees: Type.Array(Type.String({ minLength: 1 })),
-  ticket: Type.Union([
-    Type.Object({ project: Type.String({ minLength: 1 }), id: Type.String({ minLength: 1 }) }),
-    Type.Null(),
+  ticket: Type.Union([TicketReferenceSchema, Type.Null()]),
+});
+const TicketStatusResponseSchema = Type.Object({
+  id: Type.String(),
+  status: Type.Union([
+    Type.Literal("draft"),
+    Type.Literal("open"),
+    Type.Literal("blocked"),
+    Type.Literal("locked"),
+    Type.Literal("closed"),
+    Type.Literal("cancelled"),
   ]),
 });
 
@@ -33,7 +48,12 @@ const StartupModelUpdateSchema = Type.Object({
   model: Type.Optional(Type.Object({ provider: ModelIdentityText, id: ModelIdentityText })),
 });
 
-type Assignments = Static<typeof AssignmentSchema>;
+type TicketReference = Static<typeof TicketReferenceSchema>;
+type TicketStatus = Static<typeof TicketStatusResponseSchema>["status"];
+type Assignments = {
+  worktrees: string[];
+  ticket: (TicketReference & { status?: TicketStatus }) | null;
+};
 type ModelIdentity = NonNullable<StartupModelUpdate["model"]>;
 
 export interface FooterModel {
@@ -232,7 +252,11 @@ function formatAssignmentFields(assignments: Assignments | undefined): string[] 
     const names = worktrees.map((path) => escapeAssignmentText(basename(path) || path));
     groups.push(`worktree: ${names.join(", ")}`);
   }
-  if (ticket) groups.push(`ticket: ${escapeAssignmentText(`${ticket.project}/${ticket.id}`)}`);
+  if (ticket) {
+    const reference = escapeAssignmentText(`${ticket.project}/${ticket.id}`);
+    const status = ticket.status ? ` (${ticket.status})` : "";
+    groups.push(`ticket: ${reference}${status}`);
+  }
   return groups;
 }
 
@@ -242,20 +266,48 @@ async function loadAssignments(
   cwd: string,
   signal: AbortSignal,
 ): Promise<Assignments | undefined> {
+  const response = await queryAssignmentJson(pi, "pi-mux", ["metadata", sessionId], cwd, signal);
+  if (signal.aborted || !Value.Check(AssignmentSchema, response)) return undefined;
+  const { worktrees, ticket } = response;
+  if (!worktrees.every((path) => isAbsolute(path) && !path.includes("\0"))) return undefined;
+  return { worktrees, ticket: ticket ? { project: ticket.project, id: ticket.id } : null };
+}
+
+async function loadTicketStatus(
+  pi: ExtensionAPI,
+  { project, id }: TicketReference,
+  cwd: string,
+  signal: AbortSignal,
+): Promise<TicketStatus | undefined> {
+  const isProjectName =
+    project !== "." && project !== ".." && !project.startsWith("-") && !/[/\\\0]/.test(project);
+  const isTicketId = id.length <= 252 && TICKET_ID_PATTERN.test(id);
+  if (!isProjectName || !isTicketId) return undefined;
+
+  const executable = join(homedir(), ".agents", "cli", cliExecutableName("ticket"));
+  const args = ["show", id, "--project", project, "--json"];
+  const response = await queryAssignmentJson(pi, executable, args, cwd, signal);
+  if (Value.Check(TicketStatusResponseSchema, response) && response.id === id)
+    return response.status;
+  return undefined;
+}
+
+async function queryAssignmentJson(
+  pi: ExtensionAPI,
+  command: string,
+  args: string[],
+  cwd: string,
+  signal: AbortSignal,
+): Promise<unknown> {
   try {
-    const result = await pi.exec("pi-mux", ["metadata", sessionId], {
+    const result = await pi.exec(command, args, {
       cwd,
       signal,
       timeout: ASSIGNMENT_QUERY_TIMEOUT_MS,
     });
     if (result.code !== 0 || result.killed || ("truncated" in result && result.truncated === true))
       return undefined;
-
-    const response: unknown = JSON.parse(result.stdout);
-    if (!Value.Check(AssignmentSchema, response)) return undefined;
-    if (!response.worktrees.every((path) => isAbsolute(path) && !path.includes("\0")))
-      return undefined;
-    return response;
+    return JSON.parse(result.stdout);
   } catch {
     return undefined;
   }
@@ -334,7 +386,8 @@ function installFooter(
   let assignments: Assignments | undefined;
   let startupModel = initialStartupModel;
   let requestRender: (() => void) | undefined;
-  let queryInFlight = false;
+  let assignmentsInFlight = false;
+  let ticketStatusInFlight = false;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
 
   ctx.ui.setFooter((tui, theme, footerData) => {
@@ -396,17 +449,43 @@ function installFooter(
   }
 
   async function refresh(): Promise<void> {
-    if (queryInFlight || controller.signal.aborted) return;
-    queryInFlight = true;
+    if (assignmentsInFlight || controller.signal.aborted) return;
+    assignmentsInFlight = true;
     try {
       const next = await loadAssignments(pi, sessionId, ctx.cwd, controller.signal);
-      if (!next || controller.signal.aborted || ctx.sessionManager.getSessionId() !== sessionId)
-        return;
-      const previousFields = formatAssignmentFields(assignments).join("\n");
-      assignments = next;
-      if (formatAssignmentFields(next).join("\n") !== previousFields) requestRender?.();
+      if (!next || !isCurrentSession()) return;
+
+      const previousTicket = assignments?.ticket;
+      const sameTicket =
+        previousTicket &&
+        next.ticket?.id === previousTicket.id &&
+        next.ticket.project === previousTicket.project;
+      const ticket = sameTicket ? previousTicket : next.ticket;
+      updateAssignments({ worktrees: next.worktrees, ticket });
+      if (ticket && !ticketStatusInFlight) void refreshTicketStatus(ticket);
     } finally {
-      queryInFlight = false;
+      assignmentsInFlight = false;
     }
+  }
+
+  async function refreshTicketStatus(ticket: TicketReference): Promise<void> {
+    ticketStatusInFlight = true;
+    try {
+      const status = await loadTicketStatus(pi, ticket, ctx.cwd, controller.signal);
+      if (!isCurrentSession() || assignments?.ticket !== ticket) return;
+      updateAssignments({ worktrees: assignments.worktrees, ticket: { ...ticket, status } });
+    } finally {
+      ticketStatusInFlight = false;
+    }
+  }
+
+  function isCurrentSession(): boolean {
+    return !controller.signal.aborted && ctx.sessionManager.getSessionId() === sessionId;
+  }
+
+  function updateAssignments(next: Assignments): void {
+    const previousFields = formatAssignmentFields(assignments).join("\n");
+    assignments = next;
+    if (formatAssignmentFields(next).join("\n") !== previousFields) requestRender?.();
   }
 }

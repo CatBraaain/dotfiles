@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import { afterEach, describe, it, mock, spyOn } from "bun:test";
@@ -141,6 +143,11 @@ type ExecResult = Awaited<ReturnType<ExtensionAPI["exec"]>>;
 
 const SESSION_ID = "12345678-1234-1234-1234-abcdefabcdef";
 const EMPTY_ASSIGNMENTS = { worktrees: [], ticket: null };
+const TICKET_ASSIGNMENT = {
+  worktrees: [],
+  ticket: { project: "ticket-project", id: "20260608-123456" },
+};
+const TICKET_LABEL = `ticket: ${TICKET_ASSIGNMENT.ticket.project}/${TICKET_ASSIGNMENT.ticket.id}`;
 
 function createFooterHarness(
   mode = "tui",
@@ -351,14 +358,13 @@ describe("extension lifecycle", () => {
     assert.match(harness.render()?.[0] ?? "", /  worktree: saved  /);
     assert.equal(harness.queries.length, 1);
 
-    const latest = { worktrees: [], ticket: { project: "project", id: "ticket" } };
     harness.poll();
-    harness.queries[1]!.complete(latest);
+    harness.queries[1]!.complete(assignmentResponse("latest"));
     await setImmediate();
-    assert.match(harness.render()?.[0] ?? "", /  ticket: project\/ticket  /);
+    assert.match(harness.render()?.[0] ?? "", /  worktree: latest  /);
 
     harness.poll();
-    harness.queries[2]!.complete(latest);
+    harness.queries[2]!.complete(assignmentResponse("latest"));
     await setImmediate();
     assert.equal(harness.renderRequests(), 2);
 
@@ -367,6 +373,113 @@ describe("extension lifecycle", () => {
     await setImmediate();
     assert.doesNotMatch(harness.render()?.[0] ?? "", /(?:worktree|ticket):/);
     assert.equal(harness.renderRequests(), 3);
+  });
+
+  it("updates the status of the assigned ticket on the existing polling cycle", async () => {
+    const harness = createFooterHarness();
+    const { id, project } = TICKET_ASSIGNMENT.ticket;
+    harness.emit("session_start");
+    harness.queries[0]!.complete(TICKET_ASSIGNMENT);
+    await setImmediate();
+
+    const statusQuery = harness.queries[1]!;
+    const executable = process.platform === "win32" ? "ticket.exe" : "ticket";
+    assert.equal(statusQuery.command, join(homedir(), ".agents", "cli", executable));
+    assert.deepEqual(statusQuery.args, ["show", id, "--project", project, "--json"]);
+    statusQuery.complete({ id, status: "open" });
+    await setImmediate();
+    assert.ok(harness.render()?.[0]?.includes(`${TICKET_LABEL} (open)`));
+
+    harness.poll();
+    harness.queries[2]!.complete(TICKET_ASSIGNMENT);
+    await setImmediate();
+    harness.queries[3]!.complete({ id, status: "closed" });
+    await setImmediate();
+    assert.ok(harness.render()?.[0]?.includes(`${TICKET_LABEL} (closed)`));
+    assert.equal(harness.renderRequests(), 3);
+  });
+
+  it("keeps updating assignments while their ticket status is pending", async () => {
+    const harness = createFooterHarness();
+    harness.emit("session_start");
+    harness.queries[0]!.complete(TICKET_ASSIGNMENT);
+    await setImmediate();
+    assert.ok(harness.render()?.[0]?.includes(`${TICKET_LABEL}  `));
+
+    harness.poll();
+    assert.equal(harness.queries[2]?.command, "pi-mux");
+    harness.queries[2]!.complete({ ...TICKET_ASSIGNMENT, worktrees: ["/worktrees/latest"] });
+    await setImmediate();
+    assert.ok(harness.render()?.[0]?.includes(`worktree: latest  ${TICKET_LABEL}`));
+    assert.equal(harness.queries.length, 3);
+
+    harness.poll();
+    harness.queries[3]!.complete(EMPTY_ASSIGNMENTS);
+    await setImmediate();
+    harness.queries[1]!.complete({ id: TICKET_ASSIGNMENT.ticket.id, status: "open" });
+    await setImmediate();
+    assert.doesNotMatch(harness.render()?.[0] ?? "", /(?:worktree|ticket):/);
+  });
+
+  it("drops only the status when the ticket store cannot return it", async () => {
+    const harness = createFooterHarness();
+    const metadata = { ...TICKET_ASSIGNMENT, worktrees: ["/worktrees/assigned"] };
+    harness.emit("session_start");
+    harness.queries[0]!.complete(metadata);
+    await setImmediate();
+    harness.queries[1]!.complete({ id: metadata.ticket.id, status: "locked" });
+    await setImmediate();
+    assert.ok(harness.render()?.[0]?.includes(`${TICKET_LABEL} (locked)`));
+
+    harness.poll();
+    harness.queries[2]!.complete(metadata);
+    await setImmediate();
+    harness.queries[3]!.resolve({ code: 1, killed: false, stdout: "", stderr: "ticket not found" });
+    await setImmediate();
+    const assignmentLine = harness.render()?.[0] ?? "";
+    assert.ok(assignmentLine.includes(`worktree: assigned  ${TICKET_LABEL}`));
+    assert.ok(!assignmentLine.includes(`${TICKET_LABEL} (`));
+    assert.equal(harness.renderRequests(), 3);
+  });
+
+  it.each([
+    { ...TICKET_ASSIGNMENT.ticket, project: "../project" },
+    { ...TICKET_ASSIGNMENT.ticket, id: "next" },
+  ])("does not run a ticket lookup for an invalid reference %j", async (ticket) => {
+    const harness = createFooterHarness();
+    harness.emit("session_start");
+    harness.queries[0]!.complete({ worktrees: [], ticket });
+    await setImmediate();
+    assert.equal(harness.queries.length, 1);
+    assert.ok(harness.render()?.[0]?.includes(`ticket: ${ticket.project}/${ticket.id}  `));
+  });
+
+  it.each<{ id: string; status: string }>([
+    { id: `${TICKET_ASSIGNMENT.ticket.id}-other`, status: "open" },
+    { id: TICKET_ASSIGNMENT.ticket.id, status: "invalid" },
+  ])("shows only the ticket reference for an unexpected ticket response %j", async (response) => {
+    const harness = createFooterHarness();
+    harness.emit("session_start");
+    harness.queries[0]!.complete(TICKET_ASSIGNMENT);
+    await setImmediate();
+    harness.queries[1]!.complete(response);
+    await setImmediate();
+    assert.ok(harness.render()?.[0]?.includes(`${TICKET_LABEL}  `));
+  });
+
+  it("ignores a ticket status that arrives after switching sessions", async () => {
+    const harness = createFooterHarness();
+    harness.emit("session_start");
+    harness.queries[0]!.complete(TICKET_ASSIGNMENT);
+    await setImmediate();
+    const pending = harness.queries[1]!;
+
+    harness.setSessionId("new-session");
+    harness.emit("session_start", { reason: "resume" });
+    assert.equal(pending.signal?.aborted, true);
+    pending.complete({ id: TICKET_ASSIGNMENT.ticket.id, status: "open" });
+    await setImmediate();
+    assert.doesNotMatch(harness.render()?.[0] ?? "", /ticket:/);
   });
 
   it("skips timer ticks while a query is pending", async () => {
