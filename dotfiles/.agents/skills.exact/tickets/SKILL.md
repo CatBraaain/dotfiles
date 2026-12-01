@@ -44,7 +44,7 @@ description: >-
 - 依頼と無関係に偶然見つけた問題、現在の依頼の目的・契約に影響しない独立した問題: review skill の重要度「中」以上のときだけ別チケットにする。「低」（typo、軽微な lint・format指摘、細かい改善提案など）は起票せず、報告や reviewワークファイルに参考として残す
 - user が後回しと判断した問題（「あとで直して」等）、現タスクの外で対処すべき懸念（spec乖離、性能懸念、設計上の疑問）: 関連性にかかわらず、review skill の重要度「中」以上のときだけ別チケットにする
 - 関連性や変更範囲の判断が曖昧なら user に確認する。user が対処不要と判断した問題は起票しない
-- 起票前に同じ `<project>/` の `open` または `draft` ticket を読み、重複があれば新規に起票せず既存ticket の本文に補足する
+- 起票前に「一覧」の検索で同じ `<project>/` の全status のticket を調べ、重複があれば新規に起票せず既存ticket の本文に補足する。`closed`・`cancelled` が該当したら実施記録・取り下げ理由を読み、起票要否を user に確認する
 - 本文には、後で対処する人が判断できる観測事実（場所・内容・出力）を残す。対処方針が決まっているときは対処内容も「要件」として書く
 - 起票・更新した ticket ID は完了報告で列挙する
 
@@ -94,7 +94,7 @@ description: >-
 
 `open` から `locked` を経由せず直接 `closed` にしてよい（外部要因で解消した場合など）。単純なstatus変更（`draft` から `open` 等）では本文を編集しない。自動解放や、対処を伴わない解消の `closed` には不要な追記をしない。
 
-着手はまずuser の承認を得る。agent が自ら選んだticket では、ticket ID・タイトル・内容の要約・考えている進め方を示して承認を求め、user が特定の ticket を明示した依頼なら依頼自体が承認にあたる。着手できる既存ticket は `draft` または `open` で、`after` が未設定か依存先が `closed` のものに限る。`draft` はユーザーが着手を明示した場合だけ選ぶ。承認後は、調査を含む作業を始める前に `ticket_set` で `locked` にし、重複着手を防ぐ。コード修正を伴う対処は、worktree規約に従いworktree と branch を作る。異常終了などで `locked` が残った場合は、user の指示に従って次の対応に合う状態へ変更する。
+着手はまずuser の承認を得る。agent が自ら選んだticket では、ticket ID・タイトル・内容の要約・考えている進め方を示して承認を求め、user が特定の ticket を明示した依頼なら依頼自体が承認にあたる。着手できる既存ticket は `draft` または `open` で、`after` が未設定か依存先が `closed` のものに限る。`draft` はユーザーが着手を明示した場合だけ選ぶ。承認後は、調査を含む作業を始める前に `ticket_set` で `locked` にし、重複着手を防ぐ。修正に入る前に「一覧」の検索で同じ `<project>/` の関連ticket を調べ、`closed`・`cancelled` があれば実施記録・取り下げ理由を読む。対応不要・取り下げ済みの判断とぶつかるときは、同じ対処の再発を防ぐため修正に入らず、関連ticket ID と根拠を示して user に確認する。コード修正を伴う対処は、worktree規約に従いworktree と branch を作る。異常終了などで `locked` が残った場合は、user の指示に従って次の対応に合う状態へ変更する。
 
 `ticket_set` で依存先を `closed` にすると、同一project内でその ID を `after` に持つ `blocked` ticket は自動で `open` に解放される。手動では解放しない。解放の確認は `ticket_list`（CLI: `ticket list --status blocked,open`）で候補を絞り、`ticket_show`（CLI: `ticket show <id>`）で `after` と status を読む。通常の一覧に `after` は表示されない。
 
@@ -115,6 +115,8 @@ Ticket の操作は ticket tools（`ticket_list` / `ticket_show` / `ticket_creat
 ## 一覧
 
 Ticket の一覧は `ticket_list` を使う。status絞り込みは `status` 引数、全project横断は `all` 引数で行う。tool が無い環境では CLI（`ticket list --status <s>[,<s>...] [--all]`）を使う。
+
+関連ticket の検索は、対象のファイルパス・コマンド名・機能名を語にして、ストアのmd を本文ごと検索する。`ticket_list` はstatus とproject でしか絞れず、件数が多いと出力が切れて見落とすため、一覧の目視で済ませない。例: `grep -il -E 'setup\.ps1|winget' ~/.agents/tickets/<project>/*.md`。該当は `ticket_show` で読む。
 
 ## fs tools 直接操作（ticket tools・CLI が使えない環境のみ）
 
