@@ -17,27 +17,17 @@ import { dirname, join } from "node:path";
 
 type Column = "a" | "i" | "u" | "e" | "o";
 
-// A derivation family: for every row in `rows`, and every suffix spelling in
-// `suffixes`, emit `rowKey + suffix` = `row[column] + smallKana`.
-type Family = {
-  rows: string[];
-  column: Column;
-  suffixes: Record<string, string>;
-  exclude?: string[];
-};
-
-type Conditional = {
-  from: string;
-  when_before: string[];
-  to: string;
+type RomajiRule = {
+  code: string;
+  kana: string;
+  trigger: "typing" | "convert";
 };
 
 type Declaration = {
   name: string;
   rows: Record<string, string[]>;
   singles: Record<string, string>;
-  families: Family[];
-  conditionals: Conditional[];
+  rules: RomajiRule[];
   postroma: { replace: Record<string, string> }[];
   keys: Record<string, string>;
 };
@@ -101,17 +91,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function expandWhenBefore(when: unknown, from: string, consonants: readonly string[]): string[] {
-  if (isRecord(when)) {
-    const excluded = when.consonants_except;
+  if (when instanceof Map) {
+    const excluded = when.get("consonants_except");
     if (
-      Object.keys(when).length !== 1 ||
+      when.size !== 1 ||
       !Array.isArray(excluded) ||
       excluded.some(
         (key) => key !== "$same" && (typeof key !== "string" || !consonants.includes(key)),
       )
     )
       throw new Error(
-        "zenkaku.data.yaml: conditionals.when_before mapping must contain only consonants_except, a list of single lowercase row keys or $same",
+        "zenkaku.data.yaml: rules.when_before mapping must contain only consonants_except, a list of single lowercase row keys or $same",
       );
     const excludeSame = excluded.includes("$same");
     return consonants.filter((key) => !excluded.includes(key) && !(excludeSame && key === from));
@@ -126,27 +116,106 @@ function expandWhenBefore(when: unknown, from: string, consonants: readonly stri
     )
   )
     throw new Error(
-      "zenkaku.data.yaml: conditionals.when_before must be a nonempty list of single lowercase letters, $same, or $convert, or a consonants_except mapping",
+      "zenkaku.data.yaml: rules.when_before must be a nonempty list of single lowercase letters, $same, or $convert, or a consonants_except mapping",
     );
   return (when as string[]).map((condition) => (condition === "$same" ? from : condition));
 }
 
-function resolveConditionalReplacement(
-  item: Record<string, unknown>,
-  row: readonly string[] | undefined,
-): string | undefined {
-  const hasColumn = Object.hasOwn(item, "column");
-  if (hasColumn === Object.hasOwn(item, "to"))
-    throw new Error("zenkaku.data.yaml: conditionals must specify exactly one of to or column");
-  const { column, to } = item;
+function parseRuleReplacement(
+  rule: Record<string, unknown>,
+): { columnIndex: number } | { to: string } {
+  const hasColumn = Object.hasOwn(rule, "column");
+  if (hasColumn === Object.hasOwn(rule, "to"))
+    throw new Error("zenkaku.data.yaml: rules must specify exactly one of to or column");
+  const { column, to } = rule;
   if (hasColumn) {
     if (typeof column !== "string" || !Object.hasOwn(COLUMN_INDEX, column))
-      throw new Error("zenkaku.data.yaml: conditionals.column must be a, i, u, e, or o");
-    return row?.[COLUMN_INDEX[column as Column]];
+      throw new Error("zenkaku.data.yaml: rules.column must be a, i, u, e, or o");
+    return { columnIndex: COLUMN_INDEX[column as Column] };
   }
   if (typeof to !== "string" || !to)
-    throw new Error("zenkaku.data.yaml: conditionals.to must be a nonempty string");
-  return to;
+    throw new Error("zenkaku.data.yaml: rules.to must be a nonempty string");
+  return { to };
+}
+
+function parseSuffixes(suffixes: unknown): [string, string][] {
+  const entries = suffixes instanceof Map ? [...suffixes] : undefined;
+  if (
+    !entries ||
+    entries.some(([suffix, kana]) => typeof suffix !== "string" || typeof kana !== "string")
+  )
+    throw new Error("zenkaku.data.yaml: rules.suffixes must be a mapping of spellings to strings");
+  return entries;
+}
+
+function parseExcludePatterns(exclude: unknown = []): RegExp[] {
+  if (!Array.isArray(exclude) || exclude.some((pattern) => typeof pattern !== "string"))
+    throw new Error(
+      "zenkaku.data.yaml: rules.exclude must be a list of regular expression strings",
+    );
+  return exclude.map((pattern: string) => {
+    try {
+      return new RegExp(pattern);
+    } catch {
+      throw new Error(
+        `zenkaku.data.yaml: rules.exclude has an invalid regular expression: ${pattern}`,
+      );
+    }
+  });
+}
+
+function expandRules(input: unknown, rows: Declaration["rows"]): RomajiRule[] {
+  if (!Array.isArray(input)) throw new Error("zenkaku.data.yaml: rules must be a list");
+  const fields = ["from", "to", "column", "suffixes", "exclude", "when_before"];
+  const consonants = Object.keys(rows).filter((key) => SINGLE_LETTER.test(key));
+  const rules: RomajiRule[] = [];
+  for (const mapping of input) {
+    if (!(mapping instanceof Map) || [...mapping.keys()].some((key) => !fields.includes(key)))
+      throw new Error("zenkaku.data.yaml: rules entries must be mappings with known fields");
+    const item: Record<string, unknown> = Object.fromEntries(mapping);
+    const hasSuffixes = Object.hasOwn(item, "suffixes");
+    if (hasSuffixes === Object.hasOwn(item, "when_before"))
+      throw new Error(
+        "zenkaku.data.yaml: rules must specify exactly one of suffixes or when_before",
+      );
+    if (!hasSuffixes && Object.hasOwn(item, "exclude"))
+      throw new Error("zenkaku.data.yaml: rules.exclude requires suffixes");
+
+    const sources = item.from;
+    if (
+      !Array.isArray(sources) ||
+      !sources.length ||
+      sources.some((from) => typeof from !== "string")
+    )
+      throw new Error("zenkaku.data.yaml: rules.from must be a nonempty list of strings");
+    if (!hasSuffixes && (sources as string[]).some((from) => !SINGLE_LETTER.test(from)))
+      throw new Error(
+        "zenkaku.data.yaml: rules.from must be a list of single lowercase letters with when_before",
+      );
+
+    const replacement = parseRuleReplacement(item);
+    const suffixes = hasSuffixes ? parseSuffixes(item.suffixes) : undefined;
+    const excludePatterns = parseExcludePatterns(item.exclude);
+    for (const from of sources as string[]) {
+      const base = "to" in replacement ? replacement.to : rows[from]?.[replacement.columnIndex];
+      if (suffixes) {
+        if (!base) continue;
+        for (const [suffix, kana] of suffixes) {
+          const code = from + suffix;
+          if (!excludePatterns.some((pattern) => pattern.test(code)))
+            rules.push({ code, kana: base + kana, trigger: "typing" });
+        }
+        continue;
+      }
+      const conditions = expandWhenBefore(item.when_before, from, consonants);
+      if (!base) continue;
+      for (const condition of conditions) {
+        if (condition === "$convert") rules.push({ code: from, kana: base, trigger: "convert" });
+        else rules.push({ code: from + condition, kana: base + condition, trigger: "typing" });
+      }
+    }
+  }
+  return rules;
 }
 
 // The keys field of the declaration: the mapping must cover its expected key
@@ -169,7 +238,7 @@ function validateKeys(data: unknown, expectedKeys: readonly string[]): Record<st
   return mapping;
 }
 
-function validateDeclaration(data: unknown): Declaration {
+function validateDeclaration(data: unknown, rawRules: unknown): Declaration {
   if (!isRecord(data)) throw new Error("zenkaku.data.yaml: expected a mapping");
 
   const requireString = (key: string): string => {
@@ -198,40 +267,11 @@ function validateDeclaration(data: unknown): Declaration {
     singles[key] = kana;
   }
 
-  if (!Array.isArray(data.families)) throw new Error("zenkaku.data.yaml: families must be a list");
-
-  if (data.prefixes !== undefined)
-    throw new Error("zenkaku.data.yaml: prefixes is not supported; use conditionals");
-  const conditionals: Declaration["conditionals"] = [];
-  if (!Array.isArray(data.conditionals))
-    throw new Error("zenkaku.data.yaml: conditionals must be a list");
-  const consonants = Object.keys(rows).filter((key) => SINGLE_LETTER.test(key));
-  for (const item of data.conditionals) {
-    if (
-      !isRecord(item) ||
-      Object.keys(item).some(
-        (key) => key !== "from" && key !== "when_before" && key !== "to" && key !== "column",
-      )
-    )
-      throw new Error(
-        "zenkaku.data.yaml: conditionals entries must be mappings of from, when_before, and either to or column",
-      );
-    const from = item.from;
-    if (
-      !Array.isArray(from) ||
-      from.length === 0 ||
-      from.some((letter) => typeof letter !== "string" || !SINGLE_LETTER.test(letter))
-    )
-      throw new Error(
-        "zenkaku.data.yaml: conditionals.from must be a nonempty list of single lowercase letters",
-      );
-    for (const letter of from as string[]) {
-      const whenBefore = expandWhenBefore(item.when_before, letter, consonants);
-      const replacement = resolveConditionalReplacement(item, rows[letter]);
-      if (replacement)
-        conditionals.push({ from: letter, when_before: whenBefore, to: replacement });
-    }
+  for (const key of ["families", "conditionals", "prefixes"]) {
+    if (Object.hasOwn(data, key))
+      throw new Error(`zenkaku.data.yaml: ${key} is not supported; use rules`);
   }
+  const rules = expandRules(rawRules, rows);
 
   const postroma: Declaration["postroma"] = [];
   if (!Array.isArray(data.postroma)) throw new Error("zenkaku.data.yaml: postroma must be a list");
@@ -255,8 +295,7 @@ function validateDeclaration(data: unknown): Declaration {
     name: requireString("name"),
     rows,
     singles,
-    families: data.families as Family[],
-    conditionals,
+    rules,
     postroma,
     keys,
   };
@@ -299,29 +338,8 @@ function buildEntries(decl: Declaration): Map<string, string> {
     }
   }
 
-  for (const family of decl.families) {
-    const excludePatterns = family.exclude?.map((pattern) => new RegExp(pattern));
-    for (const rowKey of family.rows) {
-      const row = decl.rows[rowKey];
-      // Families may retain references to rows no longer declared.
-      if (row === undefined) continue;
-      // A small-kana-only entry would leak out on an empty slot.
-      const base = row[COLUMN_INDEX[family.column]];
-      for (const [suffix, small] of Object.entries(family.suffixes)) {
-        const roma = `${rowKey}${suffix}`;
-        if (excludePatterns?.some((pattern) => pattern.test(roma))) continue;
-        if (base === "" || base === undefined) continue;
-        addGenerated(roma, base + small);
-      }
-    }
-  }
-
-  for (const { from, when_before, to } of decl.conditionals) {
-    for (const when of when_before) {
-      // $convert feeds the conversion-start mapping, not the dictionary.
-      if (when === "$convert") continue;
-      addGenerated(from + when, to + when);
-    }
+  for (const { code, kana, trigger } of decl.rules) {
+    if (trigger === "typing") addGenerated(code, kana);
   }
 
   return entries;
@@ -373,12 +391,12 @@ function luaString(value: string): string {
 // is a declaration error.
 function buildPending(decl: Declaration): Map<string, string> {
   const pending = new Map<string, string>();
-  for (const { from, when_before, to } of decl.conditionals) {
-    if (!when_before.includes("$convert")) continue;
-    const existing = pending.get(from);
-    if (existing !== undefined && existing !== to)
-      throw new Error(`conflicting convert mapping: "${from}" is "${existing}" and also "${to}"`);
-    pending.set(from, to);
+  for (const { code, kana, trigger } of decl.rules) {
+    if (trigger !== "convert") continue;
+    const existing = pending.get(code);
+    if (existing !== undefined && existing !== kana)
+      throw new Error(`conflicting convert mapping: "${code}" is "${existing}" and also "${kana}"`);
+    pending.set(code, kana);
   }
   return pending;
 }
@@ -430,9 +448,24 @@ function renderText(decl: Declaration): string {
   return lines.join("\n");
 }
 
+type YamlDocument = {
+  errors: Error[];
+  warnings: Error[];
+  get(key: string, keepScalar: true): YamlNode | undefined;
+  toJS(): unknown;
+};
+
+type YamlNode = {
+  toJS(document: YamlDocument, options: { mapAsMap: true }): unknown;
+};
+
 async function compile(outputPath: string, declarationPath = DECLARATION_PATH): Promise<void> {
-  const yaml = await loadModule<{ parse: (text: string) => unknown }>("yaml");
-  const declaration = validateDeclaration(yaml.parse(await readFile(declarationPath, "utf8")));
+  const yaml = await loadModule<{ parseDocument: (text: string) => YamlDocument }>("yaml");
+  const document = yaml.parseDocument(await readFile(declarationPath, "utf8"));
+  for (const warning of document.warnings) process.emitWarning(warning);
+  if (document.errors[0]) throw document.errors[0];
+  const rawRules = document.get("rules", true)?.toJS(document, { mapAsMap: true });
+  const declaration = validateDeclaration(document.toJS(), rawRules);
   const runtimeDir = join(dirname(outputPath), "lua/kagiroi");
   await mkdir(runtimeDir, { recursive: true });
   await writeFile(outputPath, renderDictionary(declaration));

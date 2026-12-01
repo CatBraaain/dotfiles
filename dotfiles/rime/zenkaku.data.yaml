@@ -34,24 +34,24 @@ singles:
   lwa: ゎ
   lka: ヵ
   lke: ヶ
-families:
-  - rows: [k, c, g, s, z, t, d, n, h, b, p, m, r]
+rules:
+  - from: [k, c, g, s, z, t, d, n, h, b, p, m, r]
     column: i
     suffixes: { ya: ゃ, yu: ゅ, yo: ょ, ha: ゃ, hu: ゅ, ho: ょ }
     exclude: ["nh.*", "hh.*", "dhu"]
-  - rows: [t, d]
+  - from: [t, d]
     column: e
     suffixes: { hi: ぃ }
-  - rows: [k, c, g, s, t]
+  - from: [k, c, g, s, t]
     column: i
     suffixes: { he: ぇ }
-  # - rows: [k, c, g, s, z, t, d, h, b, r]
+  # - from: [k, c, g, s, z, t, d, h, b, r]
   #   column: u
   #   suffixes: { wa: ぁ, wi: ぃ, we: ぇ, wo: ぉ }
-  # - rows: [k, c, g, s, z, t, d, h, b, r]
+  # - from: [k, c, g, s, z, t, d, h, b, r]
   #   column: o
   #   suffixes: { wu: ぅ }
-conditionals:
+
   - from: [l, k, c, g, s, z, t, d, h, b, p, y, r, w, q, f, j, v]
     when_before: [$same]
     to: っ
