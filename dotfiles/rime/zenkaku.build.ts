@@ -26,12 +26,8 @@ type Family = {
   exclude?: string[];
 };
 
-// A conditional mapping: when a letter from `from` is followed by one more
-// letter matching `when_before`, only the `from` letter turns into `to` and
-// the following letter stays. `$same` stands for the paired `from` letter
-// itself, `$convert` marks the Space/Henkan conversion-start boundary.
 type Conditional = {
-  from: string[];
+  from: string;
   when_before: string[];
   to: string;
 };
@@ -104,6 +100,55 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function expandWhenBefore(when: unknown, from: string, consonants: readonly string[]): string[] {
+  if (isRecord(when)) {
+    const excluded = when.consonants_except;
+    if (
+      Object.keys(when).length !== 1 ||
+      !Array.isArray(excluded) ||
+      excluded.some(
+        (key) => key !== "$same" && (typeof key !== "string" || !consonants.includes(key)),
+      )
+    )
+      throw new Error(
+        "zenkaku.data.yaml: conditionals.when_before mapping must contain only consonants_except, a list of single lowercase row keys or $same",
+      );
+    const excludeSame = excluded.includes("$same");
+    return consonants.filter((key) => !excluded.includes(key) && !(excludeSame && key === from));
+  }
+  if (
+    !Array.isArray(when) ||
+    when.length === 0 ||
+    when.some(
+      (condition) =>
+        typeof condition !== "string" ||
+        !(condition === "$same" || condition === "$convert" || SINGLE_LETTER.test(condition)),
+    )
+  )
+    throw new Error(
+      "zenkaku.data.yaml: conditionals.when_before must be a nonempty list of single lowercase letters, $same, or $convert, or a consonants_except mapping",
+    );
+  return (when as string[]).map((condition) => (condition === "$same" ? from : condition));
+}
+
+function resolveConditionalReplacement(
+  item: Record<string, unknown>,
+  row: readonly string[] | undefined,
+): string | undefined {
+  const hasColumn = Object.hasOwn(item, "column");
+  if (hasColumn === Object.hasOwn(item, "to"))
+    throw new Error("zenkaku.data.yaml: conditionals must specify exactly one of to or column");
+  const { column, to } = item;
+  if (hasColumn) {
+    if (typeof column !== "string" || !Object.hasOwn(COLUMN_INDEX, column))
+      throw new Error("zenkaku.data.yaml: conditionals.column must be a, i, u, e, or o");
+    return row?.[COLUMN_INDEX[column as Column]];
+  }
+  if (typeof to !== "string" || !to)
+    throw new Error("zenkaku.data.yaml: conditionals.to must be a nonempty string");
+  return to;
+}
+
 // The keys field of the declaration: the mapping must cover its expected key
 // set completely. A missing key would silently drop that key's text and an
 // unknown key would be dead data, so both are declaration errors.
@@ -160,17 +205,18 @@ function validateDeclaration(data: unknown): Declaration {
   const conditionals: Declaration["conditionals"] = [];
   if (!Array.isArray(data.conditionals))
     throw new Error("zenkaku.data.yaml: conditionals must be a list");
+  const consonants = Object.keys(rows).filter((key) => SINGLE_LETTER.test(key));
   for (const item of data.conditionals) {
     if (
       !isRecord(item) ||
-      Object.keys(item).some((key) => key !== "from" && key !== "when_before" && key !== "to")
+      Object.keys(item).some(
+        (key) => key !== "from" && key !== "when_before" && key !== "to" && key !== "column",
+      )
     )
       throw new Error(
-        "zenkaku.data.yaml: conditionals entries must be mappings of from, when_before, to",
+        "zenkaku.data.yaml: conditionals entries must be mappings of from, when_before, and either to or column",
       );
     const from = item.from;
-    const when = item.when_before;
-    const to = item.to;
     if (
       !Array.isArray(from) ||
       from.length === 0 ||
@@ -179,21 +225,12 @@ function validateDeclaration(data: unknown): Declaration {
       throw new Error(
         "zenkaku.data.yaml: conditionals.from must be a nonempty list of single lowercase letters",
       );
-    if (
-      !Array.isArray(when) ||
-      when.length === 0 ||
-      when.some(
-        (condition) =>
-          typeof condition !== "string" ||
-          !(condition === "$same" || condition === "$convert" || SINGLE_LETTER.test(condition)),
-      )
-    )
-      throw new Error(
-        "zenkaku.data.yaml: conditionals.when_before must be a nonempty list of single lowercase letters, $same, or $convert",
-      );
-    if (typeof to !== "string" || !to)
-      throw new Error("zenkaku.data.yaml: conditionals.to must be a nonempty string");
-    conditionals.push({ from: from as string[], when_before: when as string[], to });
+    for (const letter of from as string[]) {
+      const whenBefore = expandWhenBefore(item.when_before, letter, consonants);
+      const replacement = resolveConditionalReplacement(item, rows[letter]);
+      if (replacement)
+        conditionals.push({ from: letter, when_before: whenBefore, to: replacement });
+    }
   }
 
   const postroma: Declaration["postroma"] = [];
@@ -280,13 +317,10 @@ function buildEntries(decl: Declaration): Map<string, string> {
   }
 
   for (const { from, when_before, to } of decl.conditionals) {
-    for (const letter of from) {
-      for (const when of when_before) {
-        // $convert feeds the conversion-start mapping, not the dictionary.
-        if (when === "$convert") continue;
-        const next = when === "$same" ? letter : when;
-        addGenerated(letter + next, to + next);
-      }
+    for (const when of when_before) {
+      // $convert feeds the conversion-start mapping, not the dictionary.
+      if (when === "$convert") continue;
+      addGenerated(from + when, to + when);
     }
   }
 
@@ -341,14 +375,10 @@ function buildPending(decl: Declaration): Map<string, string> {
   const pending = new Map<string, string>();
   for (const { from, when_before, to } of decl.conditionals) {
     if (!when_before.includes("$convert")) continue;
-    for (const letter of from) {
-      const existing = pending.get(letter);
-      if (existing !== undefined && existing !== to)
-        throw new Error(
-          `conflicting convert mapping: "${letter}" is "${existing}" and also "${to}"`,
-        );
-      pending.set(letter, to);
-    }
+    const existing = pending.get(from);
+    if (existing !== undefined && existing !== to)
+      throw new Error(`conflicting convert mapping: "${from}" is "${existing}" and also "${to}"`);
+    pending.set(from, to);
   }
   return pending;
 }

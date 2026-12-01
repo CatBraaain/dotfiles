@@ -2520,11 +2520,11 @@ static void test_romanization_matches_declaration(void) {
         /* singles */
         {"who", "うぉ"},
         {"wyi", "ゐ"}, {"wye", "ゑ"},
-        {"ltu", "っ"}, {"lwa", "ゎ"},
+        {"ltu", "っ"}, {"lw", "lw"}, {"lwa", "ゎ"},
         {"lka", "ヵ"}, {"lke", "ヶ"},
         /* i-column + ya/yu/yo and the ha/hu/ho spellings, every family row
          * except the excluded nh and hh spellings */
-        {"kya", "きゃ"}, {"kyu", "きゅ"}, {"kyo", "きょ"},
+        {"ky", "ky"}, {"kya", "きゃ"}, {"kyu", "きゅ"}, {"kyo", "きょ"},
         {"kha", "きゃ"}, {"khu", "きゅ"}, {"kho", "きょ"},
         {"cya", "きゃ"}, {"cyu", "きゅ"}, {"cyo", "きょ"},
         {"cha", "きゃ"}, {"chu", "きゅ"}, {"cho", "きょ"},
@@ -2551,25 +2551,15 @@ static void test_romanization_matches_declaration(void) {
         {"thi", "てぃ"}, {"dhi", "でぃ"},
         {"khe", "きぇ"}, {"che", "きぇ"}, {"ghe", "ぎぇ"}, {"she", "しぇ"},
         {"the", "ちぇ"},
-        /* u-column + small a/i/e/o, and o-column + small u families */
-        {"kwa", "くぁ"}, {"kwi", "くぃ"}, {"kwe", "くぇ"}, {"kwo", "くぉ"},
-        {"cwa", "くぁ"}, {"cwi", "くぃ"}, {"cwe", "くぇ"}, {"cwo", "くぉ"},
-        {"gwa", "ぐぁ"}, {"gwi", "ぐぃ"}, {"gwe", "ぐぇ"}, {"gwo", "ぐぉ"},
-        {"swa", "すぁ"}, {"swi", "すぃ"}, {"swe", "すぇ"}, {"swo", "すぉ"},
-        {"zwa", "ずぁ"}, {"zwi", "ずぃ"}, {"zwe", "ずぇ"}, {"zwo", "ずぉ"},
-        {"twa", "つぁ"}, {"twi", "つぃ"}, {"twe", "つぇ"}, {"two", "つぉ"},
-        {"dwa", "づぁ"}, {"dwi", "づぃ"}, {"dwe", "づぇ"}, {"dwo", "づぉ"},
-        {"hwa", "ふぁ"}, {"hwi", "ふぃ"}, {"hwe", "ふぇ"}, {"hwo", "ふぉ"},
-        {"bwa", "ぶぁ"}, {"bwi", "ぶぃ"}, {"bwe", "ぶぇ"}, {"bwo", "ぶぉ"},
-        /* Character conditions map m before w to ん, so mwa/mwo read んわ/んを
-         * (dotfiles/rime/SPEC.md, "ローマ字の対応"). */
-        {"rwa", "るぁ"}, {"rwi", "るぃ"}, {"rwe", "るぇ"}, {"rwo", "るぉ"},
-        {"kwu", "こぅ"}, {"cwu", "こぅ"}, {"gwu", "ごぅ"}, {"swu", "そぅ"},
-        {"zwu", "ぞぅ"}, {"twu", "とぅ"}, {"dwu", "どぅ"},
-        {"hwu", "ほぅ"}, {"bwu", "ぼぅ"},
-        {"rwu", "ろぅ"},
         /* dhu beats the stock yoon spelling (ぢゅ) with the single */
         {"dhu", "でゅ"},
+        {"kw", "かw"}, {"kwa", "かわ"}, {"kwi", "かうぃ"}, {"kwe", "かうぇ"},
+        {"kwo", "かを"}, {"kwu", "かwう"}, {"gwa", "がわ"}, {"mwa", "んわ"},
+        {"wk", "わk"}, {"wx", "wx"},
+        {"wkrnai", "わからない"}, {"wakaranai", "わからない"},
+        {"tsu", "たす"}, {"tsa", "たさ"}, {"fya", "ふぁや"},
+        {"pwa", "ぱわ"}, {"pwi", "ぱうぃ"}, {"pwe", "ぱうぇ"},
+        {"pwo", "ぱを"}, {"pwu", "ぱwう"},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         fresh_session();
@@ -3111,11 +3101,10 @@ static void test_longest_declared_suffix_preserves_raw_prefix(void) {
         const char* input;
         const char* expected;
     } cases[] = {
-        {"fdsa", "fdさ"}, {"shi", "sひ"}, {"fdsha", "fdしゃ"},
-        {"fdnn", "fdん"}, {"fdnka", "fdんか"},
-        {"chi", "cひ"}, {"tsu", "tす"}, {"ltsu", "ltす"},
-        {"kyi", "kyい"}, {"kye", "kいぇ"}, {"wha", "wは"},
-        {"tsa", "tさ"}, {"dhe", "dへ"}, {"fya", "fや"},
+        {"xxsa", "xxさ"}, {"shi", "sひ"}, {"xxsha", "xxしゃ"},
+        {"xxnn", "xxん"}, {"xxnka", "xxんか"},
+        {"chi", "cひ"}, {"ltsu", "lたす"},
+        {"kyi", "kyい"}, {"kye", "kいぇ"}, {"wha", "wは"}, {"dhe", "dへ"},
         /* empty slots of zenkaku.data.yaml fall back to the longest declared
          * suffix instead of a mapping of their own
          * (dotfiles/rime/SPEC.md, "ローマ字の対応") */
@@ -3125,11 +3114,6 @@ static void test_longest_declared_suffix_preserves_raw_prefix(void) {
          * but typing still forms it: w completes the pending n, and the
          * empty-slot wu then leaves w raw before u */
         {"nwu", "んwう"},
-        /* pw* is not declared either (the p row left the u/o-column w
-         * families): wa/wi/we/wo still complete through the declared w
-         * row, while the empty-slot wu leaves pw raw before u */
-        {"pwa", "pわ"}, {"pwi", "pうぃ"}, {"pwe", "pうぇ"},
-        {"pwo", "pを"}, {"pwu", "pwう"},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         fresh_session();
@@ -3163,7 +3147,7 @@ static void test_sokuon_hatsuon_and_long_vowel(void) {
         {"tte", "って"}, {"ssha", "っしゃ"}, {"ttya", "っちゃ"},
         {"kkha", "っきゃ"},
         {"kkka", "っっか"},
-        {"tt", "っt"}, {"kk", "っk"}, {"kc", "っc"}, {"ck", "っk"},
+        {"tt", "っt"}, {"kk", "っk"}, {"ww", "っw"}, {"kc", "っc"}, {"ck", "っk"},
     };
     for (size_t i = 0; i < sizeof(sokuon) / sizeof(sokuon[0]); ++i) {
         fresh_session();
@@ -3195,7 +3179,7 @@ static void test_sokuon_hatsuon_and_long_vowel(void) {
         const char* input;
         const char* expected;
     } hatsuon[] = {
-        {"nka", "んか"}, {"nta", "んた"}, {"nja", "んじゃ"}, {"nha", "んは"},
+        {"nka", "んか"}, {"nta", "んた"}, {"nja", "んじゃ"}, {"nha", "んは"}, {"nx", "んx"},
         {"mka", "んか"}, {"mta", "んた"}, {"mk", "んk"}, {"mma", "んあ"},
         {"samba", "さんば"}, {"samma", "さんあ"}, {"mann", "まん"},
     };

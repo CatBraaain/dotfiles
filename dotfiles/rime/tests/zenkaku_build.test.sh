@@ -31,7 +31,10 @@ failures=0
 
 header="name: kagiroi_dotfiles_zenkaku_test
 rows:
+  \"\": [あ, い, う, え, お]
   k: [か, き, く, け, こ]
+  t: [た, \"\", つ, て, と]
+  ly: [ゃ, \"\", ゅ, \"\", ょ]
 singles:
   nn: ん
 families: []
@@ -123,7 +126,7 @@ assert_build_fails_with "C1 missing when_before" "conditionals.when_before must 
 
 make_fixture "conditionals:
   - { from: [k], when_before: [\$same] }"
-assert_build_fails_with "C1 missing to" "conditionals.to must be a nonempty string"
+assert_build_fails_with "C1 missing replacement" "must specify exactly one of to or column"
 
 make_fixture "conditionals:
   - { from: [K], when_before: [\$same], to: っ }"
@@ -131,7 +134,7 @@ assert_build_fails_with "C1 invalid from value" "conditionals.from must be a non
 
 make_fixture "conditionals:
   - { from: [k], when_before: [\$same], to: っ, note: x }"
-assert_build_fails_with "C1 unknown field" "must be mappings of from, when_before, to"
+assert_build_fails_with "C1 unknown field" "must be mappings of from, when_before, and either to or column"
 
 make_fixture "conditionals:
   - { from: [k], when_before: [\$other], to: っ }"
@@ -178,6 +181,56 @@ make_fixture "conditionals:
 assert_build_succeeds "C4 letter condition and convert combined"
 assert_line_count "C4 letter record from combined entry" "$output" $'^っk\tkk\t1$' 1
 assert_contains "C4 pending entry from combined entry" "$rules" '["k"] = "っ"'
+
+# ---------- C5: consonants_except ----------
+
+make_fixture "conditionals:
+  - { from: [k], when_before: { consonants_except: [k] }, to: か }"
+assert_build_succeeds "C5 expands the complement of the listed row keys"
+assert_line_count "C5 includes the remaining single-letter row" "$output" $'^かt\tkt\t1$' 1
+assert_not_contains "C5 omits the excluded row" "$output" $'\tkk\t'
+assert_not_contains "C5 omits the empty row key" "$output" $'\tk\t'
+assert_not_contains "C5 omits multiple-letter row keys" "$output" $'\tkly\t'
+assert_not_contains "C5 omits letters without a row" "$output" $'\tkx\t'
+
+make_fixture "conditionals:
+  - { from: [k], when_before: { consonants_except: [] }, to: か }"
+assert_build_succeeds "C5 empty exclusions are accepted"
+assert_line_count "C5 keeps every consonant without exclusions" "$output" $'^か[kt]\tk[kt]\t1$' 2
+
+for invalid in 'consonants_except: k' 'consonants_except: [x]' 'consonants_except: [1]' 'consonants_except: [k], extra: []'; do
+    make_fixture "conditionals:
+  - { from: [k], when_before: { $invalid }, to: か }"
+    assert_build_fails_with "C5 rejects $invalid" "when_before mapping must contain only consonants_except"
+done
+
+make_fixture "conditionals:
+  - { from: [k, t], when_before: { consonants_except: [\$same] }, column: a }"
+assert_build_succeeds "C5 expands same separately for each source row"
+assert_line_count "C5 k excludes k and uses its own column" "$output" $'^かt\tkt\t1$' 1
+assert_line_count "C5 t excludes t and uses its own column" "$output" $'^たk\ttk\t1$' 1
+assert_not_contains "C5 omits the k self-pair" "$output" $'\tkk\t'
+assert_not_contains "C5 omits the t self-pair" "$output" $'\ttt\t'
+
+# ---------- C6: conditional column replacement ----------
+
+make_fixture "conditionals:
+  - { from: [k, t, x], when_before: [\$convert, t], column: i }"
+assert_build_succeeds "C6 column replacement works with both conditions"
+assert_line_count "C6 emits the chosen vowel column" "$output" $'^きt\tkt\t1$' 1
+assert_contains "C6 uses the chosen vowel column for pending replacement" "$rules" '["k"] = "き"'
+assert_not_contains "C6 skips empty columns" "$output" $'\ttt\t'
+assert_not_contains "C6 skips pending entries for empty columns" "$rules" '["t"]'
+assert_not_contains "C6 skips missing rows" "$output" $'\txt\t'
+assert_not_contains "C6 skips pending entries for missing rows" "$rules" '["x"]'
+
+make_fixture "conditionals:
+  - { from: [k], when_before: [t], column: v }"
+assert_build_fails_with "C6 rejects unknown columns" "conditionals.column must be a, i, u, e, or o"
+
+make_fixture "conditionals:
+  - { from: [k], when_before: [t], to: か, column: a }"
+assert_build_fails_with "C6 rejects simultaneous to and column" "must specify exactly one of to or column"
 
 # ---------- keys: input error contract and completeness ----------
 

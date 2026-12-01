@@ -45,12 +45,12 @@ families:
   - rows: [k, c, g, s, t]
     column: i
     suffixes: { he: ぇ }
-  - rows: [k, c, g, s, z, t, d, h, b, r]
-    column: u
-    suffixes: { wa: ぁ, wi: ぃ, we: ぇ, wo: ぉ }
-  - rows: [k, c, g, s, z, t, d, h, b, r]
-    column: o
-    suffixes: { wu: ぅ }
+  # - rows: [k, c, g, s, z, t, d, h, b, r]
+  #   column: u
+  #   suffixes: { wa: ぁ, wi: ぃ, we: ぇ, wo: ぉ }
+  # - rows: [k, c, g, s, z, t, d, h, b, r]
+  #   column: o
+  #   suffixes: { wu: ぅ }
 conditionals:
   - from: [l, k, c, g, s, z, t, d, h, b, p, y, r, w, q, f, j, v]
     when_before: [$same]
@@ -63,6 +63,20 @@ conditionals:
   - from: [n, m]
     when_before: [$convert]
     to: ん
+
+  # Consonant shortcuts
+  - from: [l]
+    when_before: { consonants_except: [$same, k, t, w, y] }
+    column: a
+  - from: [k, c]
+    when_before: { consonants_except: [c, h, k, y] }
+    column: a
+  - from: [g, s, z, t, d, h, b, p, r, w]
+    when_before: { consonants_except: [$same, h, y] }
+    column: a
+  - from: [y, q, j, f, v]
+    when_before: { consonants_except: [$same] }
+    column: a
 postroma:
   - replace:
       んんあ: んな
