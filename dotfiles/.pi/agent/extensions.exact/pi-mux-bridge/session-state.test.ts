@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { createServer } from "node:net";
 import * as timers from "node:timers/promises";
 import { setImmediate } from "node:timers/promises";
-import { describe, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, it, spyOn, type Mock } from "bun:test";
 import {
   createEventBus,
   type ExtensionAPI,
@@ -36,10 +36,16 @@ function isStateCall(call: CommandCall): boolean {
   return call.file === "pi-mux" && call.args[0] === "state";
 }
 
+function isSendDelayCall(call: CommandCall): boolean {
+  return isStateCall(call) && call.args[2] === "--send-delay";
+}
+
 const WAIT_TIMEOUT_MS = 5_000;
+const SEND_DELAY_HOLD_MS = 5_000;
 
 class FakeTmuxServer {
   readonly commands: CommandCall[] = [];
+  readonly sendDelays: (number | null)[] = [];
   readonly responses: Partial<Record<string, KeywordResponse>> = {};
   private pendingCount = 0;
   private readonly paneOptions = new Map<string, string>();
@@ -63,11 +69,13 @@ class FakeTmuxServer {
     this.pendingCount++;
     try {
       this.commands.push({ file, args });
+      if (isSendDelayCall({ file, args })) this.sendDelays.push(JSON.parse(args[3]!));
       const keyword = file === "pi-mux" ? "state" : args[2]!;
       const custom = this.responses[keyword]?.(file, args);
       if (custom) return await custom;
       if (keyword === "display-message") return completedResult(this.verifiedFieldsLine());
       if (keyword === "state") {
+        if (args.includes("--send-delay")) return completedResult("");
         const source = JSON.parse(args[args.indexOf("--source") + 1]!);
         if (args.includes("--clear")) this.paneOptions.delete(source.pane);
         else
@@ -106,9 +114,9 @@ async function finishEventLoopTurn(): Promise<void> {
 }
 
 async function waitFor(label: string, predicate: () => boolean): Promise<void> {
-  const deadline = Date.now() + WAIT_TIMEOUT_MS;
+  const deadline = performance.now() + WAIT_TIMEOUT_MS;
   while (!predicate()) {
-    if (Date.now() > deadline) assert.fail(`timeout waiting for ${label}`);
+    if (performance.now() > deadline) assert.fail(`timeout waiting for ${label}`);
     await setImmediate();
   }
 }
@@ -398,7 +406,11 @@ describe("sessionStateExtension in top-level sessions", () => {
       await waitFor("send-delay notification", () => notifications.length === 1);
       assert.equal(h.server.paneOptionOf("%0"), stateOptionValue(h.sessionId, "waiting-user"));
 
-      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: h.sessionId, deadlineMs: null });
+      h.events.emit(SEND_DELAY_STATUS_EVENT, {
+        sessionId: h.sessionId,
+        deadlineMs: null,
+        outcome: "discard",
+      });
       await h.emit("agent_start");
       await waitFor(
         "running while send-delay publication is blocked",
@@ -406,7 +418,7 @@ describe("sessionStateExtension in top-level sessions", () => {
       );
       release.resolve();
       await waitFor("send-delay clear", () => notifications.length === 2);
-      assert.deepEqual(notifications, [deadlineMs, null]);
+      assert.deepEqual(notifications, [deadlineMs + SEND_DELAY_HOLD_MS, null]);
       assert.deepEqual(
         h.server.commands
           .filter(({ args }) => args[2] === "--send-delay")
@@ -559,6 +571,168 @@ describe("sessionStateExtension in top-level sessions", () => {
       assert.equal(harness.server.commands.filter((call) => isStateCall(call)).length, 0);
     } finally {
       await harness.close();
+    }
+  });
+});
+
+describe("session-state send-delay hold", () => {
+  const previewStartedAtMs = 1_700_000_000_000;
+  const deadlineMs = previewStartedAtMs + 2_500;
+  let clock: Mock<typeof Date.now>;
+
+  beforeEach(() => {
+    clock = spyOn(Date, "now").mockReturnValue(previewStartedAtMs);
+  });
+  afterEach(() => {
+    clock.mockRestore();
+  });
+
+  async function startWithWaitingUser(h: ExtensionHarness): Promise<void> {
+    await h.emit("session_start");
+    await waitFor(
+      "initial waiting-user phase",
+      () => h.server.paneOptionOf("%0") === stateOptionValue(h.sessionId, "waiting-user"),
+    );
+  }
+
+  it("publishes the extended deadline before automatic send without publishing again at send", async () => {
+    const h = await createExtensionHarness();
+    try {
+      await startWithWaitingUser(h);
+      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: h.sessionId, deadlineMs });
+      await finishEventLoopTurn();
+      assert.deepEqual(h.server.sendDelays, [deadlineMs + SEND_DELAY_HOLD_MS]);
+
+      clock.mockReturnValue(deadlineMs);
+      h.events.emit(SEND_DELAY_STATUS_EVENT, {
+        sessionId: h.sessionId,
+        deadlineMs: null,
+        outcome: "send",
+      });
+      await finishEventLoopTurn();
+      assert.deepEqual(h.server.sendDelays, [deadlineMs + SEND_DELAY_HOLD_MS]);
+      assert.ok(h.server.sendDelays[0]! > Date.now());
+      assert.equal(h.server.paneOptionOf("%0"), stateOptionValue(h.sessionId, "waiting-user"));
+    } finally {
+      await h.close();
+    }
+  });
+
+  it.each([
+    ["discard", { outcome: "discard" }],
+    ["missing outcome", {}],
+    ["invalid outcome", { outcome: "unexpected" }],
+  ] as const)("clears the send-delay notification immediately for %s", async (_label, ending) => {
+    const h = await createExtensionHarness();
+    try {
+      await startWithWaitingUser(h);
+      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: h.sessionId, deadlineMs });
+      await waitFor("send-delay start", () => h.server.sendDelays.length === 1);
+
+      h.events.emit(SEND_DELAY_STATUS_EVENT, {
+        sessionId: h.sessionId,
+        deadlineMs: null,
+        ...ending,
+      });
+      await finishEventLoopTurn();
+      assert.deepEqual(h.server.sendDelays, [deadlineMs + SEND_DELAY_HOLD_MS, null]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("clears the send-delay only after running is successfully published", async () => {
+    const h = await createExtensionHarness();
+    const release = Promise.withResolvers<void>();
+    try {
+      await startWithWaitingUser(h);
+      h.server.responses.state = (_file, args) =>
+        args[2] === "running" ? release.promise.then(() => completedResult("")) : undefined;
+      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: h.sessionId, deadlineMs });
+      await waitFor("send-delay start", () => h.server.sendDelays.length === 1);
+      h.events.emit(SEND_DELAY_STATUS_EVENT, {
+        sessionId: h.sessionId,
+        deadlineMs: null,
+        outcome: "send",
+      });
+
+      await h.emit("agent_start");
+      await waitFor("running CLI started", () =>
+        h.server.commands.some((call) => isStateCall(call) && call.args[2] === "running"),
+      );
+      await finishEventLoopTurn();
+      assert.deepEqual(h.server.sendDelays, [deadlineMs + SEND_DELAY_HOLD_MS]);
+
+      release.resolve();
+      await waitFor("send-delay cleared after running", () => h.server.sendDelays.length === 2);
+      assert.deepEqual(h.server.sendDelays, [deadlineMs + SEND_DELAY_HOLD_MS, null]);
+    } finally {
+      release.resolve();
+      await h.close();
+    }
+  });
+
+  it("drops a queued extended deadline from the previous generation", async () => {
+    const h = await createExtensionHarness();
+    const release = Promise.withResolvers<void>();
+    try {
+      await startWithWaitingUser(h);
+      h.server.responses.state = (file, args) =>
+        isSendDelayCall({ file, args }) && args[3] === "null"
+          ? release.promise.then(() => completedResult(""))
+          : undefined;
+      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: h.sessionId, deadlineMs });
+      await waitFor("first send-delay start", () => h.server.sendDelays.length === 1);
+      h.events.emit(SEND_DELAY_STATUS_EVENT, {
+        sessionId: h.sessionId,
+        deadlineMs: null,
+        outcome: "discard",
+      });
+      await waitFor("first send-delay clear in flight", () => h.server.sendDelays.length === 2);
+      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: h.sessionId, deadlineMs });
+
+      h.sessionId = "s2";
+      await h.emit("session_start", { reason: "resume" });
+      release.resolve();
+      await waitFor(
+        "replacement published and previous generation cleared",
+        () =>
+          h.server.sendDelays.length >= 3 &&
+          h.server.paneOptionOf("%0") === stateOptionValue(h.sessionId, "waiting-user"),
+      );
+      await finishEventLoopTurn();
+      assert.deepEqual(h.server.sendDelays, [deadlineMs + SEND_DELAY_HOLD_MS, null, null]);
+    } finally {
+      release.resolve();
+      await h.close();
+    }
+  });
+
+  it.each([
+    ["running", "agent_start"],
+    ["waiting-approval", "ui_prompt_start"],
+  ] as const)("clears on automatic send if %s is already published", async (state, event) => {
+    const h = await createExtensionHarness();
+    try {
+      await startWithWaitingUser(h);
+      await h.emit(event);
+      await waitFor(
+        `published ${state}`,
+        () => h.server.paneOptionOf("%0") === stateOptionValue(h.sessionId, state),
+      );
+      await finishEventLoopTurn();
+      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: h.sessionId, deadlineMs });
+      await waitFor("send-delay start", () => h.server.sendDelays.length === 1);
+
+      h.events.emit(SEND_DELAY_STATUS_EVENT, {
+        sessionId: h.sessionId,
+        deadlineMs: null,
+        outcome: "send",
+      });
+      await finishEventLoopTurn();
+      assert.deepEqual(h.server.sendDelays, [deadlineMs + SEND_DELAY_HOLD_MS, null]);
+    } finally {
+      await h.close();
     }
   });
 });

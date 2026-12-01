@@ -17,6 +17,7 @@ import {
 const TMUX_COMMAND_TIMEOUT_MS = 1_000;
 const INITIAL_RECOVERY_RETRY_INTERVAL_MS = 1_000;
 const WINDOWS_MAX_RECOVERY_RETRY_INTERVAL_MS = 30_000;
+const SEND_DELAY_HOLD_MS = 5_000;
 const PUBLICATION_PROCESS_KEY = Symbol.for("pi.session-state.publication-process");
 const LAST_RUN_ENTRY_TYPE = "pi-mux-last-run";
 
@@ -98,6 +99,11 @@ export function registerSessionState(pi: ExtensionAPI): void {
       .catch(() => {});
   }
 
+  function clearSendDelay(gen: PublicationGeneration): void {
+    gen.sendDelayDeadline = null;
+    publishSendDelay(gen, null);
+  }
+
   function scheduleStatePublication(
     state: SessionState,
     title: string | null = generation?.title ?? null,
@@ -131,6 +137,8 @@ export function registerSessionState(pi: ExtensionAPI): void {
           if (recovery === "aborted") return;
           if (recovery === "retry") continue;
           gen.lastPublished = snapshot;
+          if (gen.sendDelayDeadline != null && snapshot.state !== "waiting-user")
+            clearSendDelay(gen);
         }
       } finally {
         gen.pending--;
@@ -150,15 +158,26 @@ export function registerSessionState(pi: ExtensionAPI): void {
     )
       return;
     const { deadlineMs } = event;
+    if (deadlineMs === null) {
+      const outcome = "outcome" in event ? event.outcome : undefined;
+      const publishedState = gen.lastPublished?.state;
+      if (
+        outcome !== "send" ||
+        publishedState === "running" ||
+        publishedState === "waiting-approval"
+      )
+        clearSendDelay(gen);
+      return;
+    }
     if (
-      deadlineMs !== null &&
-      (typeof deadlineMs !== "number" ||
-        !Number.isSafeInteger(deadlineMs) ||
-        deadlineMs <= Date.now())
+      typeof deadlineMs !== "number" ||
+      !Number.isSafeInteger(deadlineMs) ||
+      deadlineMs <= Date.now() ||
+      deadlineMs > Number.MAX_SAFE_INTEGER - SEND_DELAY_HOLD_MS
     )
       return;
-    gen.sendDelayDeadline = deadlineMs;
-    publishSendDelay(gen, deadlineMs);
+    gen.sendDelayDeadline = deadlineMs + SEND_DELAY_HOLD_MS;
+    publishSendDelay(gen, gen.sendDelayDeadline);
   });
 
   pi.on("session_start", (_event, ctx) => {

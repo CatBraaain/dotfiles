@@ -15,7 +15,7 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 
-import type { SendDelayStatus } from "./status.ts";
+import type { SendDelayOutcome, SendDelayStatus } from "./status.ts";
 
 const WIDGET_KEY = "send-delay";
 const SEND_DELAY_MS = 2500;
@@ -24,8 +24,7 @@ const PREVIEW_HEIGHT_FRACTION = 1 / 3;
 
 const LOADER_STATUS_OVERHEAD = 4;
 
-type SubmissionDecision = "send" | "discard";
-type StartPreview = (text: string, sessionId: string) => Promise<SubmissionDecision>;
+type StartPreview = (text: string, sessionId: string) => Promise<SendDelayOutcome>;
 
 const PREVIEW_REGISTRY_KEY = Symbol.for("dotfiles.send-delay.previews.v1");
 const shared = globalThis as typeof globalThis & {
@@ -44,9 +43,9 @@ export function registerPromptPreview(
       let active: ReturnType<typeof createPendingPreview> | undefined;
       previews.set(ui, (text, sessionId) => {
         active?.finish("discard");
-        const preview = createPendingPreview(text, ui, tui, theme, () => {
+        const preview = createPendingPreview(text, ui, tui, theme, (outcome) => {
           active = undefined;
-          onStatus({ sessionId, deadlineMs: null });
+          onStatus({ sessionId, deadlineMs: null, outcome });
           tui.requestRender();
         });
         active = preview;
@@ -69,7 +68,7 @@ export function registerPromptPreview(
 export function previewPromptSubmission(
   event: Pick<InputEvent, "source" | "streamingBehavior" | "text">,
   ctx: Pick<ExtensionContext, "mode" | "isIdle" | "ui" | "sessionManager">,
-): Promise<SubmissionDecision> | undefined {
+): Promise<SendDelayOutcome> | undefined {
   if (
     event.source !== "interactive" ||
     ctx.mode !== "tui" ||
@@ -86,10 +85,10 @@ function createPendingPreview(
   ui: ExtensionUIContext,
   tui: TUI,
   theme: Theme,
-  onFinish: () => void,
+  onFinish: (outcome: SendDelayOutcome) => void,
 ) {
   const startedAtMs = performance.now();
-  const { promise, resolve } = Promise.withResolvers<SubmissionDecision>();
+  const { promise, resolve } = Promise.withResolvers<SendDelayOutcome>();
   const body = new Text(terminalSafeText(stripTerminalSequences(text)), 0, 0);
   const loader = new Loader(
     tui,
@@ -123,17 +122,17 @@ function createPendingPreview(
     return { consume: true };
   }
 
-  function finish(decision: SubmissionDecision) {
+  function finish(outcome: SendDelayOutcome) {
     if (finished) return;
     finished = true;
-    resolve(decision);
+    resolve(outcome);
     clearTimeout(deadline);
     clearInterval(countdown);
     loader.stop();
     try {
       unsubscribe();
     } finally {
-      onFinish();
+      onFinish(outcome);
     }
   }
 

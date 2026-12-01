@@ -144,32 +144,51 @@ describe("send-delay", () => {
     jest.useRealTimers();
   });
 
-  it.each(["automatic send", "escape", "widget removal"] as const)(
-    "publishes send-delay status until %s",
-    async (ending) => {
-      const harness = createHarness();
-      const startedAt = Date.now();
-      const pending = harness.start("private prompt");
-      assert.deepEqual(harness.statusEvents, [
-        {
-          channel: SEND_DELAY_STATUS_EVENT,
-          data: { sessionId: harness.sessionId, deadlineMs: startedAt + DELAY_MS },
-        },
-      ]);
+  it.each([
+    ["automatic send", "send"],
+    ["escape", "discard"],
+    ["widget removal", "discard"],
+  ] as const)("publishes send-delay status until %s", async (ending, outcome) => {
+    const harness = createHarness();
+    const startedAt = Date.now();
+    const pending = harness.start("private prompt");
+    assert.deepEqual(harness.statusEvents, [
+      {
+        channel: SEND_DELAY_STATUS_EVENT,
+        data: { sessionId: harness.sessionId, deadlineMs: startedAt + DELAY_MS },
+      },
+    ]);
 
-      if (ending === "automatic send") jest.advanceTimersByTime(DELAY_MS);
-      else if (ending === "escape") harness.press(ESC);
-      else harness.removeWidget();
+    if (ending === "automatic send") jest.advanceTimersByTime(DELAY_MS);
+    else if (ending === "escape") harness.press(ESC);
+    else harness.removeWidget();
 
-      await pending;
-      assert.deepEqual(harness.statusEvents.slice(1), [
-        {
-          channel: SEND_DELAY_STATUS_EVENT,
-          data: { sessionId: harness.sessionId, deadlineMs: null },
-        },
-      ]);
-    },
-  );
+    await pending;
+    assert.deepEqual(harness.statusEvents.slice(1), [
+      {
+        channel: SEND_DELAY_STATUS_EVENT,
+        data: { sessionId: harness.sessionId, deadlineMs: null, outcome },
+      },
+    ]);
+  });
+
+  it("discards the replaced preview when a second prompt is submitted", async () => {
+    const harness = createHarness();
+    const first = harness.start("first prompt");
+    const second = harness.start("second prompt");
+    assert.equal(await first, "discard");
+    const startedAt = Date.now();
+    assert.deepEqual(
+      harness.statusEvents.map(({ data }) => data),
+      [
+        { sessionId: harness.sessionId, deadlineMs: startedAt + DELAY_MS },
+        { sessionId: harness.sessionId, deadlineMs: null, outcome: "discard" },
+        { sessionId: harness.sessionId, deadlineMs: startedAt + DELAY_MS },
+      ],
+    );
+    harness.press(ESC);
+    assert.equal(await second, "discard");
+  });
 
   it("keeps its initial position and renders no rows outside the wait", async () => {
     const harness = createHarness();
