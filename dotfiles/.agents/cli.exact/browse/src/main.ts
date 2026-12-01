@@ -19,13 +19,15 @@ import { loginTwitter } from "./twitter-auth";
 import { fetchJson, formatSearchMarkdown, searchJson } from "./output";
 import { searchOne } from "./search";
 import {
+  CAMOUFOX_RESTART_SUBCOMMAND,
   camoufoxServerPort,
   restartCamoufoxServer,
   restartInFlight,
+  restartServers,
   runCamoufoxServer,
   showCamoufoxDisplay,
-  startCamoufoxServer,
-  stopCamoufoxServer,
+  startServers,
+  stopServers,
   waitForRestartToFinish,
 } from "./server";
 import { emitJson, fail, selfRunArgv, usageFail } from "./util";
@@ -199,6 +201,10 @@ async function main(): Promise<void> {
     case "server":
       await serverCommand(rest);
       break;
+    case CAMOUFOX_RESTART_SUBCOMMAND:
+      if (args[0] !== LOCKED_SUBCOMMAND) usageFail(USAGE);
+      await restartCamoufoxServer();
+      break;
     case "display":
       await displayCommand(rest);
       break;
@@ -280,13 +286,13 @@ async function displayCommand(argv: string[]): Promise<void> {
 function serverCommand(argv: string[]): Promise<void> {
   const [action, ...extra] = argv;
   if (extra.length > 0) usageFail(SERVER_USAGE);
-  if (action === "start") return startCamoufoxServer();
+  if (action === "start") return startServers();
   if (action === "stop" || action === "restart") return runAfterDrainingRenderSlots(action);
   usageFail(SERVER_USAGE);
 }
 
 async function runAfterDrainingRenderSlots(action: "stop" | "restart"): Promise<void> {
-  const run = action === "stop" ? stopCamoufoxServer : restartCamoufoxServer;
+  const run = action === "stop" ? stopServers : restartServers;
   if (process.platform === "win32" || process.argv[2] === LOCKED_SUBCOMMAND) return run();
   const lock = withLockCli();
   if (lock === undefined) return run();

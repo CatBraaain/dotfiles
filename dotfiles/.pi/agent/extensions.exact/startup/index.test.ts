@@ -3,7 +3,7 @@ import { describe, it } from "bun:test";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import startupExtension, { startupExecutablePath, type SpawnFn } from "./index";
+import startupExtension, { piServersExecutablePath, type SpawnFn } from "./index";
 
 interface FakeChild {
   errorListener: (() => void) | undefined;
@@ -72,26 +72,29 @@ async function startSession(
 }
 
 describe("スクリプトのパス", () => {
-  it("POSIX では .agents/cli/startup を指す", () => {
+  it("POSIX では .agents/cli/pi-servers を指す", () => {
     const home = join(homedir(), "test home");
-    assert.equal(startupExecutablePath(home, "linux"), join(home, ".agents", "cli", "startup"));
+    assert.equal(
+      piServersExecutablePath(home, "linux"),
+      join(home, ".agents", "cli", "pi-servers"),
+    );
   });
 
-  it("windows では .agents/cli/startup.exe を指す", () => {
+  it("windows では .agents/cli/pi-servers.exe を指す", () => {
     assert.equal(
-      startupExecutablePath("C:\\Users\\u", "win32"),
-      join("C:\\Users\\u", ".agents", "cli", "startup.exe"),
+      piServersExecutablePath("C:\\Users\\u", "win32"),
+      join("C:\\Users\\u", ".agents", "cli", "pi-servers.exe"),
     );
   });
 });
 
 describe("spawn 条件", () => {
-  it("reason が startup のとき startup スクリプトを引数なしで spawn する", async () => {
+  it("reason が startup のとき pi-servers スクリプトを引数なしで spawn する", async () => {
     const { spawnProcess, calls } = recordingSpawn(fakeChild());
     await startSession(spawnProcess, "startup");
     assert.deepEqual(
       calls.map(({ command, args }) => [command, args]),
-      [[startupExecutablePath(), []]],
+      [[piServersExecutablePath(), []]],
     );
   });
 

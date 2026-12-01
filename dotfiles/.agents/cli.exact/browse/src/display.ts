@@ -1,18 +1,16 @@
 import { $ } from "bun";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readlinkSync,
-} from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import net from "node:net";
 import { endianness } from "node:os";
 import { dirname, join } from "node:path";
 import { stateDir } from "./config";
+import {
+  linuxProcessArgs,
+  linuxProcessComm,
+  linuxSocketInodes,
+  readLinuxListeners,
+} from "./linux-process";
 import { delay } from "./util";
 
 export const DISPLAY_NUMBER = 99;
@@ -20,7 +18,6 @@ const VNC_PORT = 5900;
 const VNC_START_TIMEOUT_MS = 5_000;
 const VNC_START_POLL_MS = 100;
 const VNC_REQUEST_TIMEOUT_MS = 2_000;
-const LINUX_TCP_LISTEN_STATE = "0A";
 const XVFB_SCREEN = "1920x1080x24";
 
 export function resolveHeadless(
@@ -54,7 +51,7 @@ function x11vncArgs(displayNumber: number = DISPLAY_NUMBER, port: number = VNC_P
 
 export async function showVnc(hasHeadedBrowser: () => boolean): Promise<void> {
   if (process.platform === "linux") {
-    let pid: string;
+    let pid: number;
     if (await portIsOpen(VNC_PORT)) {
       pid = queryVncPid();
     } else {
@@ -75,16 +72,16 @@ export function hideVnc(): void {
   sendVncRequest("disconnect:all");
 }
 
-function queryVncPid(): string {
+function queryVncPid(): number {
   const response = runX11vnc(["-Q", "pid"]).trim();
   const pid = /^aro=pid:([1-9]\d*)$/.exec(response)?.[1];
   if (!pid) throw new Error("Cannot identify the x11vnc process");
-  return pid;
+  return Number(pid);
 }
 
-function hasLocalVncListeners(pid: string): boolean {
+export function hasLocalVncListeners(pid: number): boolean {
   const proc = `/proc/${pid}`;
-  if (readFileSync(`${proc}/comm`, "utf8").trim() !== "x11vnc") return false;
+  if (linuxProcessComm(pid) !== "x11vnc") return false;
   const inodes = linuxSocketInodes(`${proc}/fd`);
   const portHex = VNC_PORT.toString(16).toUpperCase();
   const littleEndian = endianness() === "LE";
@@ -101,45 +98,6 @@ function hasLocalVncListeners(pid: string): boolean {
     listeners4.every((address) => address === expected4) &&
     listeners6.every((address) => address === expected6)
   );
-}
-
-function linuxSocketInodes(fdDir: string): Set<string> {
-  const inodes = new Set<string>();
-  for (const fd of readdirSync(fdDir)) {
-    try {
-      const inode = /^socket:\[(\d+)\]$/.exec(readlinkSync(join(fdDir, fd)))?.[1];
-      if (inode) inodes.add(inode);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
-  return inodes;
-}
-
-function readLinuxListeners(
-  table: string,
-  inodes: Set<string>,
-  options: { allowMissing?: boolean } = {},
-): string[] {
-  let contents: string;
-  try {
-    contents = readFileSync(table, "utf8");
-  } catch (error) {
-    if (options.allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-  return contents
-    .split("\n")
-    .slice(1)
-    .flatMap((line) => {
-      const fields = line.trim().split(/\s+/);
-      const localAddress = fields[1];
-      const state = fields[3];
-      const inode = fields[9];
-      return localAddress && state === LINUX_TCP_LISTEN_STATE && inode && inodes.has(inode)
-        ? [localAddress]
-        : [];
-    });
 }
 
 function sendVncRequest(request: string): void {
@@ -166,7 +124,7 @@ function runX11vnc(args: string[]): string {
   );
 }
 
-async function startVncForHandoff(): Promise<string> {
+async function startVncForHandoff(): Promise<number> {
   const executable = Bun.which("x11vnc", { PATH: process.env.PATH });
   if (!executable) throw new Error("x11vnc not on PATH");
   const child = spawnX11vnc(executable);
@@ -247,8 +205,10 @@ function xvfbIsUp(): boolean {
   try {
     const pid = readFileSync(`/tmp/.X${DISPLAY_NUMBER}-lock`, "utf8").trim();
     if (!/^[1-9]\d*$/.test(pid)) return false;
-    if (readFileSync(`/proc/${pid}/comm`, "utf8").trim() !== "Xvfb") return false;
-    return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").includes(`:${DISPLAY_NUMBER}`);
+    return (
+      linuxProcessComm(Number(pid)) === "Xvfb" &&
+      linuxProcessArgs(Number(pid)).includes(`:${DISPLAY_NUMBER}`)
+    );
   } catch {
     return false;
   }

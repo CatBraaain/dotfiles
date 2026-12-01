@@ -22,9 +22,9 @@ usage: browse search "<query>" [--lang <code>] [--json]
 - Twitter のタイムライン・検索・リプライ取得は同梱の Pythonスクリプト `scripts/twikit_client.py`（twiforkパッケージ）に依存し、`uv run --no-project` で起動する。cookie は `<XDG_CACHE_HOME または ~/.cache>/pi/web-search/twitter-cookies.json` に保存する
 - GitHub API は `GITHUB_TOKEN` または `GH_TOKEN` 環境変数があれば認証付きで呼ぶ。discussions の GraphQL は token が必須で、無いときは GitHub backend が失敗する
 - `OPENSERP_BASE_URL` / `CAMOUFOX_BASE_URL` 環境変数で接続先を変更できる
-- openserp の `/ready` が起動前の確認で成功した場合は、そのサーバーを使う。それ以外は `openserp serve --quiet --log_level error` をバックグラウンド起動し、250ms間隔で `/ready` を確認する。serve の stderr は破棄する。
+- openserp の `/ready` が起動前の確認で成功した場合は、そのサーバーを使う。それ以外は `openserp serve -a <host> -p <port> --quiet --log_level error`（`<host>`・`<port>` は `OPENSERP_BASE_URL` の authority）をバックグラウンド起動し、250ms間隔で `/ready` を確認する。serve の stderr は破棄する。
 - `/ready` が15秒の期限までに成功しなければ、起動時のエラーや子プロセスの異常終了を観測した場合はその原因（エラー内容、終了コード、またはシグナル）を表示する。それ以外は応答待ちタイムアウトとして報告する。
-- camoufox server は `browse` 自身の内部サーバーモード（`browse __server <ポート番号>`。usage には出ない）として起動し、machine の shutdown かプロセスの kill まで動き続ける。server が未接続のときは `browse server start` をバックグラウンド起動し、websocket接続（1接続1秒上限）で healthy を判定し、250ms間隔で再プローブして15秒で断念する
+- camoufox server は `browse` 自身の内部サーバーモード（`browse __server <ポート番号>`。usage には出ない）として起動し、`browse server stop` / `browse server restart` かプロセスの kill まで動き続ける。server が未接続のときは `browse server start` をバックグラウンド起動し、websocket接続（1接続1秒上限）で healthy を判定し、250ms間隔で再プローブして15秒で断念する
 - camoufox server と `browse server start` のログは `<XDG_CACHE_HOME または ~/.cache>/pi/web-search/` 配下の `camoufox-server.log` へ、Xvfb と x11vnc の出力は同じディレクトリの `xvfb.log`・`x11vnc.log` へ追記する
 - camoufox server は起動引数に待受ポート番号を持つ。`CAMOUFOX_BASE_URL` のポートを使い、省略時は `ws:` が80、`wss:` が443とする。ポート0は拒否する。PID ファイルの読み書きは行わない。新規起動の判定・停止・再起動・自動復旧では、同じ OS 上で同じユーザー・同じ実行ファイル・同じポート番号のローカルサーバーを探す。ホストやパスが異なっても、同じポート番号で複数台を管理することはできない。Windows は PowerShell のプロセス情報、Linux は `pgrep` と `/proc` を使う
 - Windows の camoufox server は、選択したインストール先の `version.json` から対応バージョンを確認し、実行ファイルが存在することを確認してから起動する。メタデータや実行ファイルが欠落している場合、またはバージョンが未対応の場合は、理由をサーバーログに出して異常終了する。Camoufox 本体の自動ダウンロードやインストール先の削除は行わない。
@@ -66,7 +66,7 @@ usage: browse search "<query>" [--lang <code>] [--json]
 | --- | --- |
 | server起動待ち・セッションclose・restartロック競合時の再起動完了待ち | 15秒 |
 | server起動からの render復旧再起動の申請抑制期間 | 30秒 |
-| `browse server stop` / `browse server restart` の最初の終了要求後の待機 | 10秒 |
+| server 群の各対象の最初の終了要求後の待機（`browse server stop` / `browse server restart`） | 10秒 |
 | ページopen・ナビゲーション・DOM取得 | 30秒 |
 | 直接接続による描画で、ナビゲーションが `DOMContentLoaded` に到達した後 | `load` を最大5秒待ち、完了または待ち時間の満了後に challenge 検出待ちへ進む。描画全体の上限の内側で待つ |
 | Linux で `~/.agents/cli/with-lock` を使っており、render中に他の実行の server再起動が始まったとき | 実行中の render は再起動を待たず実行を継続する（再起動側が renderスロットの解放を待つため、実行中render が再起動の完了を待つ循環待ちは起きない） |
@@ -108,36 +108,50 @@ flowchart TD
 
 server の復旧を伴う再試行は1コマンド全体で1回までとする。詳細な timeout、stderr、JSON出力は各コマンドの表に従う。
 
+## server 群
+
+pi が使う server は machine 単位で動き、`browse server start` / `stop` / `restart` が次の4つを起動・停止する。各 server の稼働判定・起動・停止の方法はこの表で定め、subcommand の条件と終了コードは後続の節に従う。camoufox server と openserp を priming 対象と呼ぶ。
+
+| server | 稼働判定 | 起動 | 停止 |
+| --- | --- | --- | --- |
+| camoufox server | WebSocket 接続が成功する | priming 対象。`browse server start` が `browse __server <ポート番号>` を detached で起動する | 待受ポートで特定したプロセスと同一であることを確認して SIGTERM → 10秒待つ → SIGKILL → 2秒待つ |
+| openserp | `GET /ready` が 2xx | priming 対象。「前提と依存」の openserp 起動規則に従い detached で起動する。`openserp` が PATH に無ければ起動を省略して成功とする | 待受ポートの listener プロセスを特定し（Linux は `/proc`、Windows は PowerShell）、同一であることを確認して SIGTERM → 10秒待つ → SIGKILL → 2秒待つ（Windows は camoufox server と同じ終了要求の手法）。対象がいなければ何もしない。`openserp` が PATH に無ければ対象から外す |
+| `Xvfb :99` | ディスプレイの socket（`/tmp/.X11-unix/X99`。ファイルシステムsocket または Linux abstract socket）がある | priming 対象外。headed の camoufox server が依存として起動する | comm が `Xvfb` で引数に `:99` を含むプロセスを特定して SIGTERM → 10秒待つ → SIGKILL → 2秒待つ。Linux のみ。Windows では対象から外す |
+| x11vnc | localhost:5900 への TCP 接続と `/proc/<pid>/comm` | priming 対象外。`browse display show` / `browse login twitter` が起動する | PID を特定して SIGTERM → 10秒待つ → SIGKILL → 2秒待つ。Linux のみ。Windows では対象から外す |
+
 ## `browse server start`
 
-camoufox server の起動を保証する冪等なサブコマンド。CLI内部（search / fetch の server確保）と共通startup script の priming の両方が、このサブコマンドを detached に起動する。
+priming 対象（camoufox server と openserp）の起動を保証する冪等なサブコマンド。camoufox server を先に、次に openserp を準備する。CLI内部（search / fetch の server確保）と共通startup script の priming の両方が、このサブコマンドを detached に起動する。
 
 | 条件・状態 | 操作 | 結果 |
 | --- | --- | --- |
-| camoufox server が起動済み（websocket接続が成功する） | 実行 | 何もせず終了コード0 で終わる |
+| camoufox server が起動済み（websocket接続が成功する） | 実行 | 何もせず openserp の準備へ進む |
 | 設定先が応答せず、Linux・Windows で同じポートに対応するローカルサーバーが1件見つかった | 実行 | 追加起動せず、設定先への WebSocket 接続が成功するまで待つ |
-| 設定先が応答せず、起動対象がいない | 実行 | 内部サーバーモードをバックグラウンド起動し、WebSocket 接続が成功するまで 250ms間隔で待ち、終了コード0 で終わる |
-| 待ちが 15秒に達した | 実行 | エラー1行を stderr へ出力し、終了コード1 で終わる |
+| 設定先が応答せず、起動対象がいない | 実行 | 内部サーバーモードをバックグラウンド起動し、WebSocket 接続が成功するまで 250ms間隔で待つ |
+| camoufox server の待ちが 15秒に達した | 実行 | エラー1行を stderr へ出力し、終了コード1 で終わる（openserp は準備しない） |
 | 起動に失敗したserver がポートを占有している | 実行 | 2番目以降の server はポート衝突で終了する（先の server が serve を続けるため無害） |
+| `openserp` が PATH に無い | 実行 | openserp を起動せず、終了コード0 で終わる |
+| `openserp` が PATH にあり、`/ready` が 2xx を返す | 実行 | 何も起動せず、終了コード0 で終わる |
+| `openserp` が PATH にあり、`/ready` が 15秒の期限までに成功しない | 実行 | エラー1行を stderr へ出力し、終了コード1 で終わる |
 
 ## `browse server stop`
 
-設定されたポートのローカル camoufox server を停止する。探索で特定したプロセスと同一であることを確認してから終了を要求する。最初の待機で終了しなければ、同じプロセスに再度終了を要求し、最大2秒待つ。後続の起動は [`browse server start`](#browse-server-start) の既存の呼び出し経路に従う。
+[server 群](#server-群)の4つすべてを、依存の逆順（x11vnc → camoufox server → `Xvfb :99` → openserp）で停止する。各対象は稼働していなければ何もしない。停止の全体を「前提と依存」の排他規則で restartロックと renderスロット4つを獲得してから行う。後続の起動は [`browse server start`](#browse-server-start) に従う。
 
 | 条件・状態 | 結果 |
 | --- | --- |
-| 対象を停止した、または対象がいない | 起動し直さず、終了コード0 で終わる |
-| 候補が複数ある、探索に失敗した、または対象の終了を確認できない | エラー1行を stderr へ出力し、終了コード1 で終わる |
-| プロセス探索に対応していない環境で実行した | 非対応のエラー1行を stderr へ出力し、終了コード1 で終わる |
+| 全対象の停止に成功した、または停止対象がいない | 起動し直さず、終了コード0 で終わる |
+| 1つの対象の停止に失敗した（候補が複数ある、探索に失敗した、対象の終了を確認できないなど） | 残りの対象も停止してから、失敗した対象と理由をまとめたエラー1行を stderr へ出力し、終了コード1 で終わる |
+| プロセス探索に対応していない環境で実行した | 対応していない対象の分を失敗として扱い、同じ形式のエラー1行を stderr へ出力し、終了コード1 で終わる |
 
 ## `browse server restart`
 
-hangしたcamoufox server の復旧用に、[`browse server stop`](#browse-server-stop) と同じ方法で対象を停止して起動し直す。
+hangしたserver の復旧用に、[`browse server stop`](#browse-server-stop) と同じ方法で [server 群](#server-群)を停止して起動し直す。
 
 | 条件・状態 | 操作 | 結果 |
 | --- | --- | --- |
-| 停止後、または停止対象なし | 起動 | 設定先が応答していなければ起動する。今回起動した子プロセスが待受開始を通知し、WebSocket が応答するまで待つ |
-| 候補が複数ある、探索・停止に失敗した、または設定先が既に応答する | エラー | 別のプロセスは停止せず、エラー1行を stderr に出力して終了コード1で終わる |
+| 停止に成功した、または停止対象なし | 起動 | [`browse server start`](#browse-server-start) と同じ起動を行う |
+| 停止に失敗した | エラー | 起動せず、`browse server stop` と同じエラー1行を stderr に出力して終了コード1で終わる |
 
 ## `browse login twitter`
 
@@ -156,7 +170,7 @@ hangしたcamoufox server の復旧用に、[`browse server stop`](#browse-serve
 
 Xvfb `:99` 上の headed browser を VNC で人間へ引き継ぐための接続受付を切り替える。ブラウザ、ページ、cookie、playwright-cliセッションは再起動しない。headless browser そのものを headed に変更する操作ではない。Windows は未対応の案内を stderr に1行出し、VNC を操作せず終了コード0 で終わる。下表は Windows 以外に適用する。
 
-x11vnc の待受先は localhost のポート5900 に限定し、起動時は接続を拒否する。x11vnc は `display show` や `login twitter` の終了後も稼働し、後続の `display show` / `display hide` で制御できる。
+x11vnc の待受先は localhost のポート5900 に限定し、起動時は接続を拒否する。x11vnc は `display show` や `login twitter` の終了後も稼働し、後続の `display show` / `display hide` で制御でき、[`browse server stop`](#browse-server-stop) / [`browse server restart`](#browse-server-restart) で停止する。
 
 | 条件・状態 | 操作 | 結果 |
 | --- | --- | --- |
@@ -196,7 +210,7 @@ server の実行環境は環境変数で上書きできる:
 
 fingerprint生成に使うcamoufox-js は、`~/.pi/agent` 配下から解決する。
 
-server は SIGINT / SIGTERM を受け取ったとき、browser server を closeし、終了コード0 で終わる。稼働中の Xvfb と x11vnc はこの時点で停止しない。
+server は SIGINT / SIGTERM を受け取ったとき、browser server を closeし、終了コード0 で終わる。この終了は server 単体のもので、稼働中の Xvfb と x11vnc はこの時点で停止しない。Xvfb と x11vnc を含む停止は [`browse server stop`](#browse-server-stop) が行う。
 
 ## `browse search "<query>"`
 

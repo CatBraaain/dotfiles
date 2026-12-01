@@ -11,21 +11,21 @@ export type SpawnFn = (
 ) => ChildProcess;
 
 // Shared priming executable deployed from
-// dotfiles/.agents/cli.exact/startup/src/main.ts (behavior contract:
-// dotfiles/.agents/cli.exact/startup/SPEC.md).
-export function startupExecutablePath(
+// dotfiles/.agents/cli.exact/pi-servers/src/main.ts (behavior contract:
+// dotfiles/.agents/cli.exact/pi-servers/SPEC.md).
+export function piServersExecutablePath(
   home: string = homedir(),
   platform: NodeJS.Platform = process.platform,
 ): string {
   const suffix = platform === "win32" ? ".exe" : "";
-  return join(home, ".agents", "cli", `startup${suffix}`);
+  return join(home, ".agents", "cli", `pi-servers${suffix}`);
 }
 
 export default function startupExtension(pi: ExtensionAPI, spawnProcess: SpawnFn = spawn): void {
   pi.on("session_start", async (event, ctx) => {
     if (event.reason !== "startup" || !ctx.hasUI) return;
     try {
-      const child = spawnProcess(startupExecutablePath(), [], {
+      const child = spawnProcess(piServersExecutablePath(), [], {
         detached: true,
         stdio: "ignore",
       });

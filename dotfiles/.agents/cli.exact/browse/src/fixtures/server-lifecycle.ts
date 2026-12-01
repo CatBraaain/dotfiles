@@ -2,10 +2,10 @@ import { mock, spyOn } from "bun:test";
 import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 import * as nodeModule from "node:module";
-import { homedir } from "node:os";
+import { endianness, homedir } from "node:os";
 import * as display from "../display";
-import { openLinuxProcess } from "../linux-process";
-import { delimiter, join } from "node:path";
+import * as linuxProcess from "../linux-process";
+import { basename, delimiter, join } from "node:path";
 import * as util from "../util";
 import { writeNpmPlaywrightFixture } from "./npm-playwright";
 
@@ -13,7 +13,12 @@ const scenario = process.argv[2]!;
 const withLockPath = join(homedir(), ".agents", "cli", "with-lock");
 const isNativeWindows = process.platform === "win32";
 const isInternal = scenario.startsWith("internal") || scenario.startsWith("windows-internal");
-if (scenario.startsWith("windows-") || scenario === "openserp-windows-missing") {
+const isServerGroup = scenario.startsWith("group-");
+if (
+  scenario.startsWith("windows-") ||
+  scenario === "openserp-windows-missing" ||
+  scenario === "group-windows-stop"
+) {
   Object.defineProperty(process, "platform", { value: "win32" });
 }
 const events: unknown[][] = [];
@@ -21,6 +26,7 @@ const signals: { deadline: number; controller: AbortController }[] = [];
 const port = "9378";
 let now = 0;
 let probes = 0;
+let httpProbes = 0;
 let openedTarget = false;
 const liveTargets = [
   "start-port-in-use",
@@ -31,14 +37,73 @@ const liveTargets = [
   "stop-raced",
   "stop-other-executable",
   "recover-cooldown",
+  "group-stop",
+  "group-stop-hung-camoufox",
+  "group-stop-foreign",
+  "group-stop-no-openserp",
+  "group-restart",
+  "group-restart-hung-camoufox",
+  "group-windows-stop",
 ].includes(scenario);
 const alive = new Set(liveTargets ? [41001] : []);
 if (scenario === "stop-duplicate" || scenario === "start-duplicate") {
   alive.add(41001);
   alive.add(41002);
 }
+
+// Helper processes (spec: server 群) visible through the /proc fixture.
+const XVFB_PID = 41004;
+const OPENSERP_PID = 41005;
+const X11VNC_PID = 41006;
+const OPEN_SERP_PORT = "7000";
+const littleEndian = endianness() === "LE";
+const loopback4 = littleEndian ? "0100007F" : "7F000001";
+const loopback6 = littleEndian
+  ? "00000000000000000000000001000000"
+  : "00000000000000000000000000000001";
+const helperScenarios = [
+  "group-stop",
+  "group-stop-hung-camoufox",
+  "group-stop-foreign",
+  "group-stop-no-openserp",
+  "group-restart",
+  "group-restart-hung-camoufox",
+  "group-windows-stop",
+];
+const foreign = scenario === "group-stop-foreign";
+const helpers = new Map<number, { comm: string; args: string[]; fds: Map<string, string> }>();
+if (helperScenarios.includes(scenario)) {
+  helpers.set(XVFB_PID, {
+    comm: "Xvfb",
+    args: ["Xvfb", foreign ? ":100" : ":99", "-screen", "0", "1920x1080x24"],
+    fds: new Map(),
+  });
+  helpers.set(OPENSERP_PID, {
+    comm: "openserp",
+    args: ["openserp", "serve", "-a", "127.0.0.1", "-p", OPEN_SERP_PORT],
+    fds: new Map([[`/proc/${OPENSERP_PID}/fd/3`, "socket:[201]"]]),
+  });
+  helpers.set(X11VNC_PID, {
+    comm: "x11vnc",
+    args: ["x11vnc", "-display", ":99", "-localhost", "-rfbport", "5900"],
+    fds: new Map([
+      [`/proc/${X11VNC_PID}/fd/3`, "socket:[301]"],
+      [`/proc/${X11VNC_PID}/fd/4`, "socket:[302]"],
+    ]),
+  });
+  alive.add(XVFB_PID);
+  alive.add(OPENSERP_PID);
+  alive.add(X11VNC_PID);
+}
+const openserpPortHex = foreign ? "1B59" : Number(OPEN_SERP_PORT).toString(16).toUpperCase();
+const vncPortHex = foreign ? "170D" : "170C";
+const tcpTable =
+  `header\n 0: ${loopback4}:${openserpPortHex} 00000000:0000 0A 0:0 0:0 0 100 0 201\n` +
+  ` 1: ${loopback4}:${vncPortHex} 00000000:0000 0A 0:0 0:0 0 100 0 301\n`;
+const tcp6Table = `header\n 0: ${loopback6}:${vncPortHex} 00000000000000000000000000000000:0000 0A 0:0 0:0 0 100 0 302\n`;
 const nativeRead = fs.readFileSync;
 const nativeReadlink = fs.readlinkSync;
+const nativeReadDir = fs.readdirSync;
 const nativeStat = fs.statSync;
 const nativeExistsSync = fs.existsSync;
 const nativeSetTimeout = setTimeout;
@@ -49,6 +114,7 @@ if (scenario === "websocket-timeout") {
     return nativeSetTimeout(callback, 0);
   }) as typeof setTimeout;
 }
+const nativeWhich = Bun.which.bind(Bun);
 const nativeRequire = nodeModule.createRequire(import.meta.url);
 if (isInternal && process.platform === "win32") {
   const prefix = join(process.cwd(), "npm prefix");
@@ -66,10 +132,15 @@ if (isInternal && process.platform === "win32") {
   } else {
     spyOn(Bun, "which").mockReturnValue(shim);
   }
-} else if (isInternal) {
-  spyOn(Bun, "which").mockImplementation((command) => {
-    events.push(["which", command]);
-    return command === "playwright-cli" ? process.execPath : null;
+} else {
+  const openserpMissing = ["group-stop-no-openserp", "group-start-no-openserp"].includes(scenario);
+  spyOn(Bun, "which").mockImplementation((command, options) => {
+    if (isInternal) {
+      events.push(["which", command]);
+      return command === "playwright-cli" ? process.execPath : null;
+    }
+    if (command === "openserp") return openserpMissing ? null : "/fixture/openserp";
+    return nativeWhich(command, options);
   });
 }
 
@@ -83,8 +154,11 @@ spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
 spyOn(process, "kill").mockImplementation((pid, signal) => {
   events.push(["kill", pid, signal, now]);
   if (!alive.has(pid)) throw Object.assign(new Error("gone"), { code: "ESRCH" });
-  const exitsOnTerm = scenario === "term-exit";
-  if ((signal === "SIGKILL" && scenario !== "stop-hung") || (signal === "SIGTERM" && exitsOnTerm)) {
+  const hungCamoufox =
+    pid === 41001 && (scenario === "stop-hung" || scenario.includes("hung-camoufox"));
+  const exitsOnTerm =
+    helpers.has(pid) || (pid === 41001 && (scenario === "term-exit" || isServerGroup));
+  if (!hungCamoufox && (signal === "SIGKILL" || (signal === "SIGTERM" && exitsOnTerm))) {
     alive.delete(pid);
   }
   return true;
@@ -99,20 +173,30 @@ mock.module("../windows-process", () => ({
     if (scenario === "windows-recover-cooldown") {
       return [{ pid: 41001, identity: "fixture", startedAtMs: now }];
     }
-    return [...alive].map((pid) => ({ pid, identity: "fixture" }));
+    return [...alive]
+      .filter((pid) => !helpers.has(pid))
+      .map((pid) => ({ pid, identity: "fixture" }));
   },
-  stopWindowsProcess: () => {
+  findWindowsPortListeners: (imageName: string, port: string) => {
+    events.push(["find-windows-port-listeners", imageName, port]);
+    return scenario === "group-windows-stop" ? [{ pid: OPENSERP_PID, identity: "fixture" }] : [];
+  },
+  stopWindowsProcess: (pid: number) => {
     if (scenario === "windows-stop-failed") {
       throw new Error("Cannot terminate the Windows Camoufox server");
     }
     if (scenario === "windows-stop-timeout") {
       throw new Error("Could not confirm the Windows Camoufox server exited");
     }
-    throw new Error("Unexpected Windows process stop in this fixture");
+    if (scenario !== "group-windows-stop") {
+      throw new Error("Unexpected Windows process stop in this fixture");
+    }
+    events.push(["stop-windows-process", pid]);
   },
 }));
 mock.module("../linux-process", () => ({
-  openLinuxProcess: (pid: number): ReturnType<typeof openLinuxProcess> => {
+  ...linuxProcess,
+  openLinuxProcess: (pid: number): ReturnType<typeof linuxProcess.openLinuxProcess> => {
     openedTarget = true;
     return {
       send(signal) {
@@ -140,20 +224,46 @@ mock.module("node:fs", () => ({
     path === withLockPath ? scenario !== "recover-no-lock" : nativeExistsSync(path),
   statSync: (path: string, options?: fs.StatOptions) =>
     path.startsWith("/proc/") ? { uid: process.geteuid?.() } : nativeStat(path, options),
+  readdirSync: (path: string, options?: unknown) => {
+    if (path === "/proc") return ["self", String(process.pid), ...alive, "41003"];
+    const helper = helpers.get(Number(path.split("/")[2]));
+    if (path.endsWith("/fd") && helper) {
+      return [...helper.fds.keys()].map((fd) => basename(fd));
+    }
+    if (path.startsWith("/proc/")) return [];
+    return nativeReadDir(path, options as never);
+  },
   readlinkSync: (path: string) => {
     if (!path.startsWith("/proc/")) return nativeReadlink(path);
+    for (const helper of helpers.values()) {
+      const target = helper.fds.get(path);
+      if (target !== undefined) return target;
+    }
+    if (helpers.has(Number(path.split("/")[2]))) {
+      throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    }
     return scenario === "stop-other-executable"
       ? "/usr/bin/tail"
       : fs.realpathSync(process.execPath);
   },
   readFileSync: (path: fs.PathOrFileDescriptor, options?: unknown) => {
-    if (String(path).startsWith("/proc/")) {
-      const pid = Number(String(path).split("/")[2]);
-      if (pid !== 41003 && !alive.has(pid))
+    const pathText = String(path);
+    if (pathText === "/proc/net/tcp") return tcpTable;
+    if (pathText === "/proc/net/tcp6") return tcp6Table;
+    if (pathText.startsWith("/proc/")) {
+      const [, , pidText, ...rest] = pathText.split("/");
+      const pid = Number(pidText);
+      if (pid !== 41003 && !alive.has(pid)) {
         throw Object.assign(new Error("gone"), { code: "ENOENT" });
+      }
+      const helper = helpers.get(pid);
+      if (rest.join("/") === "comm" && helper) return helper.comm + "\n";
+      if (rest.join("/") === "cmdline" && helper) return helper.args.join("\0") + "\0";
+      if (rest.join("/") === "net/tcp") return tcpTable;
+      if (rest.join("/") === "net/tcp6") return tcp6Table;
       const reused =
         (scenario === "stop-reused" && now >= 100) || (scenario === "stop-raced" && openedTarget);
-      if (String(path).endsWith("/stat")) {
+      if (rest.join("/") === "stat") {
         const fields = ["S", ...Array(18).fill("0"), reused ? "1235" : "1234"];
         return pid + " (browse) " + fields.join(" ");
       }
@@ -278,17 +388,24 @@ const {
   recoverCamoufoxServer,
   camoufoxServerHealthy,
   restartCamoufoxServer,
+  restartServers,
   runCamoufoxServer,
+  startServers,
+  stopServers,
 } = await import("../server");
 let error: string | undefined;
 let healthy: boolean | undefined;
-if (scenario.startsWith("openserp")) {
+if (scenario.startsWith("openserp") || isServerGroup) {
   globalThis.fetch = (async (input: unknown) => {
     events.push(["http-probe", String(input), now]);
     probes++;
+    httpProbes++;
     const ready =
       scenario === "openserp-existing" ||
-      ((scenario === "openserp" || scenario === "openserp-missing-but-ready") && probes >= 3);
+      (["openserp", "openserp-missing-but-ready", "group-start", "group-restart"].includes(
+        scenario,
+      ) &&
+        httpProbes >= 3);
     return new Response("", { status: ready ? 200 : 503 });
   }) as typeof fetch;
 }
@@ -301,6 +418,12 @@ try {
     healthy = await camoufoxServerHealthy("ws://fixture.invalid/", AbortSignal.timeout(15000));
   } else if (scenario.startsWith("openserp")) {
     await ensureOpenserpServer(AbortSignal.timeout(15000));
+  } else if (scenario.startsWith("group-restart")) {
+    await restartServers();
+  } else if (scenario.startsWith("group-start")) {
+    await startServers();
+  } else if (scenario.startsWith("group-")) {
+    await stopServers();
   } else if (scenario.startsWith("recover-") || scenario.startsWith("windows-recover-")) {
     await recoverCamoufoxServer();
   } else if (scenario.startsWith("stop-")) {

@@ -7,6 +7,7 @@ import net from "node:net";
 import { basename } from "node:path";
 import * as camoufox from "../camoufox";
 import { withLockCli } from "../config";
+import * as linuxProcess from "../linux-process";
 import * as server from "../server";
 import * as util from "../util";
 import { vncProcFixture } from "./vnc-listener";
@@ -14,6 +15,14 @@ import { vncProcFixture } from "./vnc-listener";
 const scenario = process.env.BROWSE_FIXTURE_SCENARIO ?? "success";
 const fixturePlatform = process.env.BROWSE_FIXTURE_PLATFORM;
 if (fixturePlatform) Object.defineProperty(process, "platform", { value: fixturePlatform });
+const nativeWhich = Bun.which.bind(Bun);
+spyOn(Bun, "which").mockImplementation((command, options) =>
+  command === "openserp"
+    ? scenario === "openserp-on-path"
+      ? "/fixture/openserp.exe"
+      : null
+    : nativeWhich(command, options),
+);
 
 if (scenario === "display-control") {
   const { fdDir, fds, files } = vncProcFixture(scenario);
@@ -59,7 +68,11 @@ mock.module("node:child_process", () => ({
     if (command === "x11vnc" && scenario === "display-control") {
       return nativeSpawnSync(command, args, options);
     }
-    if (scenario === "lock-spawn-enoent" && command === "pgrep") return { status: 1 };
+    // The real `server stop` sweeps for a local Camoufox server with pgrep;
+    // a CLI test must never match the host's own server.
+    if (command === "pgrep") {
+      return scenario === "stop-failed" ? { status: 2, stderr: "search failed" } : { status: 1 };
+    }
     if (process.platform !== "linux" || command !== withLockCli()) {
       throw new Error(`unexpected process: ${command}`);
     }
@@ -91,11 +104,20 @@ mock.module("node:child_process", () => ({
     return nativeSpawnSync(command, childArgs, options);
   },
 }));
+// The Linux helper scan behind `server stop` (x11vnc, Xvfb :99, openserp) must
+// never match the host's own processes from a CLI test.
+mock.module("../linux-process", () => ({ ...linuxProcess, linuxSameUserPids: () => [] }));
 if (fixturePlatform === "win32") {
   mock.module("../windows-process", () => ({
     findWindowsServerProcesses: (_argv: readonly string[], _mode: string, port: string) => {
       trace({ event: "find-windows-server", port });
       return scenario === "stop-none" ? [] : [{ pid: 41001, identity: "fixture", startedAtMs: 1 }];
+    },
+    findWindowsPortListeners: (imageName: string, port: string) => {
+      trace({ event: "find-windows-port-listener", imageName, port });
+      return scenario === "openserp-on-path"
+        ? [{ pid: 41005, identity: "openserp-fixture", startedAtMs: 1 }]
+        : [];
     },
     stopWindowsProcess: (pid: number, identity: string) => {
       trace({ event: "stop-windows-process", targetPid: pid, identity });
@@ -111,7 +133,9 @@ mock.module("../server", () => ({
     trace({ event: "ensure-camoufox-server" });
     throw new Error("unexpected Camoufox server access");
   },
-  ensureOpenserpServer: async () => {},
+  ensureOpenserpServer: async () => {
+    trace({ event: "ensure-openserp" });
+  },
   startCamoufoxServer: async () => {
     trace({ event: "start" });
     if (scenario === "start-timeout") throw new Error("camoufox server not ready at fixture");

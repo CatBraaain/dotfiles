@@ -1,4 +1,6 @@
-import { isAbsolute } from "node:path";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import type { Operation } from "./cli-arguments";
 import { type Config, prepareDirectory, type TmuxConfig } from "./configuration";
 import { windowsClaimLock, withLock } from "./locks";
@@ -16,6 +18,7 @@ import { setRestoringSessions, snapshotSessions, startAndRestore } from "./resto
 import { readSnapshot, uniqueCandidates, writeSnapshot } from "./restore-state";
 import { confirmedMissingSessionIds } from "./saved-sessions";
 import {
+  errorMessage,
   isRecord,
   type ManagedSession,
   type Pane,
@@ -267,11 +270,16 @@ async function windowsServerLifecycle(config: Config, operation: ServerOperation
       );
       if (!stoppedPanes) return undefined;
       if (operation.kind === "stop") {
+        await stopMachineServers(config);
         if (original) await pruneStoppedEmptySessions(config, original.instance, stoppedPanes);
         return 0;
       }
       prepareDirectory(config.directory);
-      return (await startAndRestore(config, true, undefined, "fresh")).failures > 0 ? 2 : 0;
+      if (!original)
+        return (await startAndRestore(config, true, undefined, "fresh")).failures > 0 ? 2 : 0;
+      return await restoreAfterMachineServerStop(config, () =>
+        startAndRestore(config, true, undefined, "fresh"),
+      );
     });
     if (result !== undefined) return result;
     await Bun.sleep(POLL_INTERVAL_MS);
@@ -399,6 +407,39 @@ async function pruneStoppedEmptySessions(config: TmuxConfig, generation: string,
   writeSnapshot(config, { ...snapshot, sessions });
 }
 
+async function stopMachineServers(config: Config): Promise<void> {
+  const piServers = join(
+    homedir(),
+    ".agents",
+    "cli",
+    platform.windows ? "pi-servers.exe" : "pi-servers",
+  );
+  if (!existsSync(piServers)) return;
+  const child = Bun.spawn([piServers, "stop"], {
+    env: config.env,
+    stdin: "ignore",
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  const exitCode = await child.exited;
+  if (exitCode !== 0) throw new Error(`pi-servers stop failed with exit code ${exitCode}`);
+}
+
+async function restoreAfterMachineServerStop(
+  config: Config,
+  restore: () => Promise<{ failures: number }>,
+): Promise<number> {
+  let machineServersStopped = true;
+  try {
+    await stopMachineServers(config);
+  } catch (error) {
+    machineServersStopped = false;
+    console.error(`pi-mux: ${errorMessage(error)}`);
+  }
+  if ((await restore()).failures > 0) return 2;
+  return machineServersStopped ? 0 : 1;
+}
+
 export async function serverLifecycle(config: Config, operation: ServerOperation): Promise<number> {
   if (platform.windows) return await windowsServerLifecycle(config, operation);
   const original = await withLock(config, () => serverLifetime(config));
@@ -477,11 +518,12 @@ export async function serverLifecycle(config: Config, operation: ServerOperation
       if (await serverLifetime(config))
         throw new Error(`Dedicated server did not remain stopped during ${operation.kind}`);
       if (operation.kind === "stop") {
+        await stopMachineServers(config);
         await pruneStoppedEmptySessions(config, original.generation, panes);
         return 0;
       }
       prepareDirectory(config.directory);
-      return (await startAndRestore(config, true)).failures > 0 ? 2 : 0;
+      return await restoreAfterMachineServerStop(config, () => startAndRestore(config, true));
     });
     if (result !== undefined) return result;
     await Bun.sleep(POLL_INTERVAL_MS);

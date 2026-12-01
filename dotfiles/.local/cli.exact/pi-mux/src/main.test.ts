@@ -3632,6 +3632,37 @@ function addUnmanagedSession(fixture: SessionFixture, name: string, state: strin
   return id;
 }
 
+function installPiServers(
+  fixture: SessionFixture,
+  { exitCode = 0, stderr = "" }: { exitCode?: number; stderr?: string } = {},
+): string {
+  const log = join(fixture.directory, "pi-servers-calls.log");
+  const piServers = join(fixture.directory, "home/.agents/cli/pi-servers");
+  mkdirSync(dirname(piServers), { recursive: true });
+  writeFileSync(
+    piServers,
+    [
+      "#!/bin/sh",
+      `tmux -S ${JSON.stringify(fixture.socket)} display-message -p "#{pid}" >/dev/null 2>&1`,
+      `printf '%s exit=%s\\n' "$*" "$?" >> ${JSON.stringify(log)}`,
+      ...(stderr ? [`printf '%s\\n' ${JSON.stringify(stderr)} >&2`] : []),
+      `exit ${exitCode}`,
+      "",
+    ].join("\n"),
+    { mode: 0o700 },
+  );
+  return log;
+}
+
+function dedicatedServerIsStopped(fixture: SessionFixture): boolean {
+  const server = spawnSync(
+    realTmux!,
+    ["-N", "-S", fixture.socket, "display-message", "-p", "#{pid}"],
+    { env: fixture.env, encoding: "utf8", timeout: 10_000 },
+  );
+  return server.status === 1;
+}
+
 function startReload(fixture: SessionFixture, args: string[] = [], preload?: string) {
   const options = preload ? ["--preload", preload] : [];
   return Bun.spawn([process.execPath, "run", ...options, source, "reload", ...args], {
@@ -5174,6 +5205,90 @@ describe("stop", () => {
     },
     20_000,
   );
+
+  it.skipIf(process.platform !== "linux").each([
+    ["stop", "waiting-user", []],
+    ["stop --force", "running", ["--force"]],
+  ] as const)(
+    "runs pi-servers stop after the dedicated server stops (%s)",
+    async (_command, state, flags) => {
+      const fixture = new SessionFixture();
+      try {
+        prepareManagedPi(fixture);
+        const id = addManagedSession(fixture, "target", state);
+        const log = installPiServers(fixture);
+        const result = fixture.run(["stop", ...flags]);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(readFileSync(log, "utf8"), "stop exit=1\n");
+        assert.equal(dedicatedServerIsStopped(fixture), true);
+        assert.deepEqual(restoreDocument(fixture).workspaces, [
+          { cwd: fixture.cwd, sessions: [id] },
+        ]);
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "fails after stopping the dedicated server when pi-servers stop fails",
+    async () => {
+      const fixture = new SessionFixture();
+      try {
+        prepareManagedPi(fixture);
+        addManagedSession(fixture, "target", "waiting-user");
+        installPiServers(fixture, { exitCode: 1, stderr: "pi-servers: cannot stop a server" });
+        const result = fixture.run(["stop"]);
+        assert.equal(result.status, 1);
+        assert.equal(
+          result.stderr,
+          "pi-servers: cannot stop a server\npi-mux: pi-servers stop failed with exit code 1\n",
+        );
+        assert.equal(dedicatedServerIsStopped(fixture), true);
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "succeeds without running pi-servers when it is not installed",
+    async () => {
+      const fixture = new SessionFixture();
+      try {
+        prepareManagedPi(fixture);
+        addManagedSession(fixture, "target", "waiting-user");
+        assert.equal(existsSync(join(fixture.directory, "home/.agents/cli")), false);
+        const result = fixture.run(["stop"]);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stderr, "");
+        assert.equal(dedicatedServerIsStopped(fixture), true);
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "does not run pi-servers stop when the dedicated server is absent",
+    async () => {
+      const fixture = new SessionFixture();
+      try {
+        prepareManagedPi(fixture);
+        const log = installPiServers(fixture);
+        const result = fixture.run(["stop"]);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(existsSync(log), false);
+        assert.equal(existsSync(fixture.socket), false);
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    20_000,
+  );
 });
 
 describe("restart", () => {
@@ -5315,6 +5430,79 @@ describe("restart", () => {
       assert.equal(result.status, 2, result.stderr);
       assert.match(result.stderr, new RegExp(id));
       assert.deepEqual(restoreDocument(fixture).workspaces, [{ cwd: fixture.cwd, sessions: [id] }]);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("runs pi-servers stop before starting the new server", async () => {
+    const fixture = new SessionFixture();
+    try {
+      prepareManagedPi(fixture);
+      const id = addManagedSession(fixture, "target", "waiting-user");
+      const previousPid = fixture.tmux(["display-message", "-p", "#{pid}"]);
+      const log = installPiServers(fixture);
+      const result = fixture.run(["restart"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(readFileSync(log, "utf8"), "stop exit=1\n");
+      assert.notEqual(fixture.tmux(["display-message", "-p", "#{pid}"]), previousPid);
+      const launched = JSON.parse(
+        readFileSync(join(fixture.directory, "launches.jsonl"), "utf8").trim(),
+      );
+      assert.equal(launched.id, id);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("restores the conversation and exits 1 when pi-servers stop fails", async () => {
+    const fixture = new SessionFixture();
+    try {
+      prepareManagedPi(fixture);
+      const id = addManagedSession(fixture, "target", "waiting-user");
+      installPiServers(fixture, { exitCode: 1, stderr: "pi-servers: cannot stop a server" });
+      const result = fixture.run(["restart"]);
+      assert.equal(result.status, 1);
+      assert.equal(
+        result.stderr,
+        "pi-servers: cannot stop a server\npi-mux: pi-servers stop failed with exit code 1\n",
+      );
+      const launched = JSON.parse(
+        readFileSync(join(fixture.directory, "launches.jsonl"), "utf8").trim(),
+      );
+      assert.equal(launched.id, id);
+      assert.deepEqual(restoreDocument(fixture).workspaces, [{ cwd: fixture.cwd, sessions: [id] }]);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("exits 2 when the restoration fails even if pi-servers stop failed", async () => {
+    const fixture = new SessionFixture();
+    try {
+      prepareManagedPi(fixture);
+      const id = addManagedSession(fixture, "target", "waiting-user");
+      writeFileSync(join(fixture.directory, "bin/pi"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+      installPiServers(fixture, { exitCode: 1 });
+      const result = fixture.run(["restart"]);
+      assert.equal(result.status, 2, result.stderr);
+      assert.match(result.stderr, new RegExp(id));
+      assert.match(result.stderr, /pi-servers stop failed with exit code 1/);
+      assert.deepEqual(restoreDocument(fixture).workspaces, [{ cwd: fixture.cwd, sessions: [id] }]);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("does not run pi-servers stop when the dedicated server is absent", async () => {
+    const fixture = new SessionFixture();
+    try {
+      prepareManagedPi(fixture);
+      const log = installPiServers(fixture);
+      const result = fixture.run(["restart"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(existsSync(log), false);
+      assert.equal(existsSync(fixture.socket), true);
     } finally {
       await fixture.cleanup();
     }

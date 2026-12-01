@@ -1,6 +1,6 @@
 # startup拡張機能Spec
 
-pi 起動時の準備を行う実行ファイルを detached で呼ぶ。自動更新と検索サービスの先行起動は [startup CLI の仕様](../../../../.agents/cli.exact/startup/SPEC.md) に従う。
+pi 起動時の準備を行う実行ファイルを detached で呼ぶ。自動更新と検索サービスの先行起動は [pi-servers CLI の仕様](../../../../.agents/cli.exact/pi-servers/SPEC.md) に従う。
 
 ## 起動条件
 
@@ -10,7 +10,7 @@ pi 起動時の準備を行う実行ファイルを detached で呼ぶ。自動�
 
 | 項目 | 契約 |
 | --- | --- |
-| コマンド | `startupExecutablePath()` = `~/.agents/cli/startup`（windows は `startup.exe`）。直接実行する |
+| コマンド | `piServersExecutablePath()` = `~/.agents/cli/pi-servers`（windows は `pi-servers.exe`）。直接実行する |
 | 引数 | なし |
 | `detached` | `true`（pi終了後も子プロセスが生きる） |
 | `stdio` | `"ignore"` |

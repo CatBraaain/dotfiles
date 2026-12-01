@@ -226,7 +226,7 @@ describe("CLI output and failure contract", () => {
   });
 
   it.skipIf(process.platform !== "linux")(
-    "restarts once through the public command without with-lock",
+    "stops and then starts the server group through the public restart without with-lock",
     () => {
       const result = runCli(["server", "restart"], { HOME: noLockHome });
       assert.equal(result.code, 0, result.stderr);
@@ -234,14 +234,34 @@ describe("CLI output and failure contract", () => {
       assert.equal(result.stderr, "");
       assert.deepEqual(
         result.events.map(({ command, event }) => command ?? event),
-        ["restart"],
+        ["pgrep", "start"],
       );
     },
   );
 
-  for (const [action, directCall] of [
-    ["stop", "pgrep"],
-    ["restart", "restart"],
+  it("skips openserp when starting the server group without it on PATH", () => {
+    const result = runCli(["server", "start"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.deepEqual(
+      result.events.map(({ event }) => event),
+      ["start"],
+    );
+  });
+
+  it("ensures openserp after camoufox when it is on PATH", () => {
+    const result = runCli(["server", "start"], { BROWSE_FIXTURE_SCENARIO: "openserp-on-path" });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.deepEqual(
+      result.events.map(({ event }) => event),
+      ["start", "ensure-openserp"],
+    );
+  });
+
+  for (const [action, laterCalls] of [
+    ["stop", []],
+    ["restart", ["start"]],
   ] as const) {
     it.skipIf(process.platform !== "linux")(
       `runs server ${action} directly when starting with-lock returns ENOENT`,
@@ -251,11 +271,27 @@ describe("CLI output and failure contract", () => {
         assert.equal(result.stderr, "");
         assert.deepEqual(
           result.events.map(({ command, event }) => command ?? event),
-          [withLockPath, directCall],
+          [withLockPath, "pgrep", ...laterCalls],
         );
       },
     );
   }
+
+  it("prints every failed stop target on one stderr line and exits 1 without starting", () => {
+    for (const action of ["stop", "restart"]) {
+      const result = runCli(["server", action], { BROWSE_FIXTURE_SCENARIO: "stop-failed" });
+      assert.equal(result.code, 1);
+      assert.equal(result.stdout, "");
+      assert.equal(
+        result.stderr,
+        "server stop failed: camoufox server: Cannot find local Camoufox processes: pgrep: search failed\n",
+      );
+      assert.deepEqual(
+        result.events.map(({ command, event }) => command ?? event),
+        [withLockPath, "pgrep"],
+      );
+    }
+  });
 
   it.skipIf(process.platform !== "linux")(
     "drains the restart lock and every render slot through with-lock before restarting",
@@ -278,7 +314,9 @@ describe("CLI output and failure contract", () => {
         ],
       );
       assert.deepEqual(lockCalls[0].args.slice(-3), ["__locked", "server", "restart"]);
-      assert.equal(result.events.filter((event) => event.event === "restart").length, 1);
+      const pgrepIndex = result.events.findIndex((event) => event.command === "pgrep");
+      const startIndex = result.events.findIndex((event) => event.event === "start");
+      assert.ok(pgrepIndex >= 0 && startIndex > pgrepIndex);
     },
   );
 
@@ -455,14 +493,14 @@ describe("Windows CLI contract", () => {
     });
   }
 
-  it("restarts once without with-lock", () => {
+  it("stops and restarts the Windows server without with-lock", () => {
     const result = runCli(["server", "restart"], windowsPlatform);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.stdout, "");
     assert.equal(result.stderr, "");
     assert.deepEqual(
       result.events.map(({ command, event }) => command ?? event),
-      ["restart"],
+      ["find-windows-server", "stop-windows-process", "start"],
     );
   });
 });
@@ -512,25 +550,55 @@ describe("CLI server stop contract", () => {
     );
   });
 
+  it("stops the openserp port listener on Windows without looking for Xvfb or x11vnc", () => {
+    const result = runCli(["server", "stop"], {
+      ...windows,
+      BROWSE_FIXTURE_SCENARIO: "openserp-on-path",
+    });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.deepEqual(
+      result.events.map(({ pid: _pid, ...event }) => event),
+      [
+        { event: "find-windows-server", port },
+        { event: "stop-windows-process", targetPid: 41001, identity: "fixture" },
+        {
+          event: "find-windows-port-listener",
+          imageName: "openserp.exe",
+          port: "7000",
+        },
+        {
+          event: "stop-windows-process",
+          targetPid: 41005,
+          identity: "openserp-fixture",
+        },
+      ],
+    );
+  });
+
   it("reports failure if Windows cannot confirm the server exited", () => {
     const result = runCli(["server", "stop"], {
       ...windows,
       BROWSE_FIXTURE_SCENARIO: "stop-failed",
     });
     assert.equal(result.code, 1);
-    assert.equal(result.stderr, "Could not confirm the Windows Camoufox server exited\n");
+    assert.equal(
+      result.stderr,
+      "server stop failed: camoufox server: Could not confirm the Windows Camoufox server exited\n",
+    );
     assert.ok(!result.events.some(({ command }) => command === withLockPath));
   });
 
-  it("reports the shared process discovery error outside Linux and Windows", () => {
+  it("reports every unsupported target outside Linux and Windows", () => {
     const result = runCli(["server", "stop"], {
       BROWSE_FIXTURE_PLATFORM: "darwin",
       CAMOUFOX_BASE_URL: serverUrl,
+      BROWSE_FIXTURE_SCENARIO: "openserp-on-path",
     });
     assert.equal(result.code, 1);
     assert.equal(
       result.stderr,
-      "Camoufox process discovery is only supported on Linux and Windows\n",
+      "server stop failed: camoufox server: Camoufox process discovery is only supported on Linux and Windows; openserp: openserp process discovery is only supported on Linux and Windows\n",
     );
     assert.deepEqual(result.events, []);
   });
@@ -675,14 +743,14 @@ describe.skipIf(process.platform !== "linux")("CLI four-slot coordination", () =
         assert.equal(output.fallbacks?.[0]?.backend, "RSS");
       }
       const completed = events();
-      const restartIndex = completed.findIndex((event) => event.event === "restart");
+      const startIndex = completed.findIndex((event) => event.event === "start");
       assert.equal(completed.filter((event) => event.event === "begin").length, 5);
       assert.equal(
-        completed.slice(0, restartIndex).filter((event) => event.event === "end").length,
+        completed.slice(0, startIndex).filter((event) => event.event === "end").length,
         4,
       );
       assert.ok(
-        restartIndex <
+        startIndex <
           completed.findIndex(
             (event) => event.event === "begin" && event.url === "https://example.com/fifth",
           ),

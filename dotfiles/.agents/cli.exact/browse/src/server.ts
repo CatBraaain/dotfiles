@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   CAMOUFOX_DEFAULT_BASE_URL,
@@ -31,11 +31,32 @@ import {
   WEBSOCKET_HEALTH_TIMEOUT_MS,
   withLockCli,
 } from "./config";
-import { ensureDisplay, ensureX11vnc, DISPLAY_NUMBER, resolveHeadless, showVnc } from "./display";
-import { openLinuxProcess } from "./linux-process";
+import {
+  DISPLAY_NUMBER,
+  ensureDisplay,
+  ensureX11vnc,
+  hasLocalVncListeners,
+  resolveHeadless,
+  showVnc,
+} from "./display";
+import {
+  isProcessGone,
+  linuxListenInodes,
+  linuxProcessArgs,
+  linuxProcessComm,
+  linuxSameUserPids,
+  linuxSocketInodes,
+  openLinuxProcess,
+} from "./linux-process";
 import { loadCliPlaywrightCore } from "./playwright-cli";
 import { delay, selfRunArgv, selfRunPath } from "./util";
-import { findWindowsServerProcesses, stopWindowsProcess } from "./windows-process";
+import {
+  findWindowsPortListeners,
+  findWindowsServerProcesses,
+  stopWindowsProcess,
+} from "./windows-process";
+
+export const CAMOUFOX_RESTART_SUBCOMMAND = "__restart-camoufox";
 
 // Spec: camoufox server のヘルスチェックは websocket 接続が成功するかで判定。
 // 1 接続試行は 1 秒で打ち切り（half-open socket 対策）。
@@ -110,6 +131,117 @@ export async function stopCamoufoxServer(): Promise<void> {
   if (target) await stopServerProcess(target, port);
 }
 
+// --- machine-scoped server group (spec: server 群) ---
+
+// Spec: `browse server start` は priming 対象（camoufox server と openserp）の
+// 起動を保証する冪等なサブコマンド。openserp は PATH に無ければ省略する。
+export async function startServers(): Promise<void> {
+  await startCamoufoxServer();
+  if (openserpExecutable()) {
+    await ensureOpenserpServer(AbortSignal.timeout(SERVER_WAIT_TIMEOUT_MS));
+  }
+}
+
+// Spec: `browse server stop` は server 群を依存の逆順で止める。1つでも失敗したら
+// 残りの対象も止め、失敗理由をまとめて 1 つのエラーにする（終了コード 1）。
+export async function stopServers(): Promise<void> {
+  const failures: string[] = [];
+  for (const target of stopTargets()) {
+    try {
+      await target.stop();
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      failures.push(`${target.name}: ${reason.replace(/\s+/g, " ")}`);
+    }
+  }
+  if (failures.length > 0) throw new Error("server stop failed: " + failures.join("; "));
+}
+
+// Spec: `browse server restart` は `server stop` と同じ停止をしてから `server start`
+// と同じ起動をする。停止に失敗したら起動しない。
+export async function restartServers(): Promise<void> {
+  await stopServers();
+  await startServers();
+}
+
+interface StopTarget {
+  readonly name: string;
+  readonly stop: () => Promise<void>;
+}
+
+// Linux 以外では Xvfb と x11vnc を対象から外し、openserp が PATH に無ければ
+// openserp を対象から外す。
+function stopTargets(): StopTarget[] {
+  const targets: StopTarget[] = [];
+  if (process.platform === "linux") targets.push({ name: "x11vnc", stop: stopX11vnc });
+  targets.push({ name: "camoufox server", stop: stopCamoufoxServer });
+  if (process.platform === "linux") targets.push({ name: "Xvfb :99", stop: stopXvfb });
+  const openserp = openserpExecutable();
+  if (openserp) targets.push({ name: "openserp", stop: () => stopOpenserpServer(openserp) });
+  return targets;
+}
+
+function openserpExecutable(): string | undefined {
+  return Bun.which("openserp") ?? undefined;
+}
+
+async function stopX11vnc(): Promise<void> {
+  for (const pid of findLinuxHelperPids(isX11vnc)) {
+    await stopLinuxProcess(pid, () => isX11vnc(pid), "x11vnc");
+  }
+}
+
+function isX11vnc(pid: number): boolean {
+  return linuxProcessComm(pid) === "x11vnc" && hasLocalVncListeners(pid);
+}
+
+async function stopXvfb(): Promise<void> {
+  for (const pid of findLinuxHelperPids(isXvfbOnDisplay)) {
+    await stopLinuxProcess(pid, () => isXvfbOnDisplay(pid), "Xvfb :99");
+  }
+}
+
+function isXvfbOnDisplay(pid: number): boolean {
+  return linuxProcessComm(pid) === "Xvfb" && linuxProcessArgs(pid).includes(`:${DISPLAY_NUMBER}`);
+}
+
+async function stopOpenserpServer(executable: string): Promise<void> {
+  if (process.platform !== "linux" && process.platform !== "win32") {
+    throw new Error("openserp process discovery is only supported on Linux and Windows");
+  }
+  const { port } = new URL(openserpBaseUrl());
+  if (process.platform === "win32") {
+    for (const target of findWindowsPortListeners(basename(executable), port)) {
+      stopWindowsProcess(target.pid, target.identity, SERVER_STOP_TIMEOUT_MS, "openserp");
+    }
+    return;
+  }
+  const listenInodes = linuxListenInodes(Number(port));
+  const isListener = (pid: number): boolean => isOpenserpListener(pid, listenInodes);
+  for (const pid of findLinuxHelperPids(isListener)) {
+    await stopLinuxProcess(pid, () => isListener(pid), "openserp");
+  }
+}
+
+function isOpenserpListener(pid: number, listenInodes: Set<string>): boolean {
+  if (linuxProcessComm(pid) !== "openserp") return false;
+  for (const inode of linuxSocketInodes(`/proc/${pid}/fd`)) {
+    if (listenInodes.has(inode)) return true;
+  }
+  return false;
+}
+
+function findLinuxHelperPids(isHelper: (pid: number) => boolean): number[] {
+  return linuxSameUserPids().filter((pid) => {
+    try {
+      return isHelper(pid);
+    } catch (error) {
+      if (isProcessGone(error)) return false;
+      throw error;
+    }
+  });
+}
+
 // --- render-recovery restart arbitration ---
 
 // Spec: render 復旧に伴う server 再起動は restart ロックで仲裁する。restart ロック
@@ -130,8 +262,9 @@ function tryRunRecoveryRestart(): RecoveryRestartOutcome {
     if (slot === mySlot) continue;
     args.push(lock, join(stateDirPath, slotLockFile(slot)));
   }
-  // The re-entered `__locked server restart` runs the restart body directly.
-  args.push(...selfRunArgv, LOCKED_SUBCOMMAND, "server", "restart");
+  // The re-entered `__locked __restart-camoufox` runs the camoufox-only restart
+  // body directly; the public `server restart` stops the whole server group.
+  args.push(...selfRunArgv, LOCKED_SUBCOMMAND, CAMOUFOX_RESTART_SUBCOMMAND);
   const result = spawnSync(lock, args, { stdio: "inherit", env: process.env });
   if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return "no-lock";
   if (result.status === LOCK_CONFLICT_EXIT_CODE) return "lost";
@@ -487,12 +620,26 @@ async function stopServerProcess(target: ServerProcess, port: string): Promise<v
     stopWindowsProcess(target.pid, target.identity, SERVER_STOP_TIMEOUT_MS);
     return;
   }
-  const handle = openLinuxProcess(target.pid);
+  await stopLinuxProcess(
+    target.pid,
+    () => linuxProcessIdentity(target.pid, port) === target.identity,
+    "Camoufox server",
+  );
+}
+
+// SIGTERM, wait up to SERVER_STOP_TIMEOUT_MS, SIGKILL, wait 2s. The pidfd pins
+// the process, so the identity is re-checked once right after opening it.
+async function stopLinuxProcess(
+  pid: number,
+  isSameProcess: () => boolean,
+  name: string,
+): Promise<void> {
+  const handle = openLinuxProcess(pid, name);
   if (!handle) return;
   try {
-    if (linuxProcessIdentity(target.pid, port) !== target.identity) {
+    if (!isConfirmedLinuxProcess(isSameProcess)) {
       if (handle.hasExited()) return;
-      throw new Error("Cannot confirm the Linux Camoufox process identity");
+      throw new Error(`Cannot confirm the Linux ${name} process identity`);
     }
 
     handle.send("SIGTERM");
@@ -503,9 +650,18 @@ async function stopServerProcess(target: ServerProcess, port: string): Promise<v
     handle.send("SIGKILL");
     const killDeadline = Date.now() + 2_000;
     while (Date.now() < killDeadline && !handle.hasExited()) await delay(50);
-    if (!handle.hasExited()) throw new Error("Camoufox server did not stop");
+    if (!handle.hasExited()) throw new Error(`${name} did not stop`);
   } finally {
     handle.close();
+  }
+}
+
+function isConfirmedLinuxProcess(isSameProcess: () => boolean): boolean {
+  try {
+    return isSameProcess();
+  } catch (error) {
+    if (isProcessGone(error)) return false;
+    throw error;
   }
 }
 
@@ -529,12 +685,11 @@ function hasLocalHeadedCamoufox(): boolean {
 
 function linuxBrowserUsesXvfb(pid: number): boolean {
   try {
-    const args = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+    const args = linuxProcessArgs(pid);
     if (!args.includes("-juggler-pipe") || args.includes("-headless")) return false;
     return linuxProcessEnv(pid, "DISPLAY") === `:${DISPLAY_NUMBER}`;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ESRCH") return false;
+    if (isProcessGone(error)) return false;
     throw error;
   }
 }
@@ -585,8 +740,7 @@ function linuxProcessIdentity(pid: number, port: string): string | undefined {
     if (statSync(proc).uid !== process.geteuid?.()) return undefined;
     const identity = linuxProcessStartTicks(proc);
     if (!identity) return undefined;
-    const args = readFileSync(proc + "/cmdline", "utf8").split("\0");
-    if (args.at(-1) === "") args.pop();
+    const args = linuxProcessArgs(pid);
     if (
       args.length !== selfRunArgv.length + 2 ||
       args.at(-2) !== SERVER_SUBCOMMAND ||

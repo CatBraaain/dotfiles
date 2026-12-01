@@ -198,6 +198,158 @@ describe.skipIf(process.platform === "win32")("server restart contract", () => {
   }
 });
 
+describe.skipIf(process.platform !== "linux")("server group stop contract", () => {
+  const XVFB_PID = 41004;
+  const OPENSERP_PID = 41005;
+  const X11VNC_PID = 41006;
+  const kills = (report: Report) =>
+    report.events.filter(([name]) => name === "kill").map((event) => event.slice(0, 3));
+
+  it("stops every server in reverse dependency order after a SIGTERM each", () => {
+    const report = runServer("group-stop");
+    assert.equal(report.error, undefined);
+    assert.deepEqual(kills(report), [
+      ["kill", X11VNC_PID, "SIGTERM"],
+      ["kill", 41001, "SIGTERM"],
+      ["kill", XVFB_PID, "SIGTERM"],
+      ["kill", OPENSERP_PID, "SIGTERM"],
+    ]);
+  });
+
+  it("identifies openserp by its listening port and Xvfb by :99, ignoring other ports and displays", () => {
+    const report = runServer("group-stop-foreign");
+    assert.equal(report.error, undefined);
+    assert.deepEqual(kills(report), [["kill", 41001, "SIGTERM"]]);
+  });
+
+  it("excludes openserp from the targets when it is not on PATH", () => {
+    const report = runServer("group-stop-no-openserp");
+    assert.equal(report.error, undefined);
+    assert.deepEqual(kills(report), [
+      ["kill", X11VNC_PID, "SIGTERM"],
+      ["kill", 41001, "SIGTERM"],
+      ["kill", XVFB_PID, "SIGTERM"],
+    ]);
+  });
+
+  it("still stops the remaining servers and reports a hung camoufox server as the reason", () => {
+    const report = runServer("group-stop-hung-camoufox");
+    assert.equal(
+      report.error,
+      "Error: server stop failed: camoufox server: Camoufox server did not stop",
+    );
+    assert.deepEqual(kills(report), [
+      ["kill", X11VNC_PID, "SIGTERM"],
+      ["kill", 41001, "SIGTERM"],
+      ["kill", 41001, "SIGKILL"],
+      ["kill", XVFB_PID, "SIGTERM"],
+      ["kill", OPENSERP_PID, "SIGTERM"],
+    ]);
+    assert.deepEqual(
+      report.events
+        .filter(([name, , , at]) => name === "kill" && at > 0)
+        .map((event) => event.slice(0, 4)),
+      [
+        ["kill", 41001, "SIGKILL", 10000],
+        ["kill", XVFB_PID, "SIGTERM", 12000],
+        ["kill", OPENSERP_PID, "SIGTERM", 12000],
+      ],
+    );
+  });
+
+  it("succeeds without signaling when no server is running", () => {
+    const report = runServer("group-stop-none");
+    assert.equal(report.error, undefined);
+    assert.deepEqual(kills(report), []);
+  });
+
+  it("stops the Windows server and the openserp port listener only, never Xvfb or x11vnc", () => {
+    const report = runServer("group-windows-stop");
+    assert.equal(report.error, undefined);
+    assert.deepEqual(kills(report), []);
+    assert.deepEqual(
+      report.events.filter(([name]) => name === "find-windows-port-listeners"),
+      [["find-windows-port-listeners", "openserp", "7000"]],
+    );
+    assert.deepEqual(
+      report.events.filter(([name]) => name === "stop-windows-process").map((event) => event[1]),
+      [41001, OPENSERP_PID],
+    );
+    assert.ok(
+      !report.events.some(([name, command]) => name === "spawnSync" && command === "pgrep"),
+    );
+  });
+});
+
+describe("server group start contract", () => {
+  const spawns = (report: Report) => report.events.filter(([name]) => name === "spawn");
+
+  it("ensures camoufox first and then openserp when it is on PATH", () => {
+    const report = runServer("group-start");
+    assert.equal(report.error, undefined);
+    const launches = spawns(report);
+    assert.equal(launches.length, 2);
+    assert.deepEqual(launches[0]?.[2].slice(-2), ["__server", "9378"]);
+    assert.equal(launches[1]?.[1], "openserp");
+    assert.deepEqual(launches[1]?.[2], [
+      "serve",
+      "-a",
+      "127.0.0.1",
+      "-p",
+      "7000",
+      "--quiet",
+      "--log_level",
+      "error",
+    ]);
+    const probes = report.events.filter(([name]) => name === "probe" || name === "http-probe");
+    assert.deepEqual(
+      probes.map(([name]) => name),
+      ["probe", "probe", "probe", "http-probe", "http-probe", "http-probe"],
+    );
+    assert.deepEqual(
+      report.events.filter(([name]) => name === "timeout"),
+      [
+        ["timeout", 15000],
+        ["timeout", 15000],
+      ],
+    );
+  });
+
+  it("skips openserp when it is not on PATH", () => {
+    const report = runServer("group-start-no-openserp");
+    assert.equal(report.error, undefined);
+    const launches = spawns(report);
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0]?.[2].at(-2), "__server");
+    assert.ok(!report.events.some(([name]) => name === "http-probe"));
+  });
+});
+
+describe.skipIf(process.platform !== "linux")("server group restart contract", () => {
+  it("stops every server before starting camoufox and openserp", () => {
+    const report = runServer("group-restart");
+    assert.equal(report.error, undefined);
+    const names = report.events.map(([name]) => name);
+    const lastKill = names.findLastIndex((name) => name === "kill");
+    const firstSpawn = names.findIndex((name) => name === "spawn");
+    assert.equal(report.events.filter(([name]) => name === "kill").length, 4);
+    assert.ok(lastKill >= 0 && firstSpawn > lastKill);
+    assert.deepEqual(
+      report.events.filter(([name]) => name === "spawn").map((event) => event[1]),
+      [process.execPath, "openserp"],
+    );
+  });
+
+  it("does not start any server when the stop fails", () => {
+    const report = runServer("group-restart-hung-camoufox");
+    assert.equal(
+      report.error,
+      "Error: server stop failed: camoufox server: Camoufox server did not stop",
+    );
+    assert.ok(!report.events.some(([name]) => name === "spawn" || name === "http-probe"));
+  });
+});
+
 describe("Windows restart failures", () => {
   for (const [scenario, error] of [
     ["windows-stop-failed", /Cannot terminate the Windows Camoufox server/],
@@ -263,7 +415,7 @@ describe.skipIf(process.platform !== "linux")("server stop contract", () => {
 
   it("fails without signaling if the selected identity changes before signaling", () => {
     const report = runServer("stop-raced");
-    assert.match(report.error!, /Cannot confirm the Linux Camoufox process identity/);
+    assert.match(report.error!, /Cannot confirm the Linux Camoufox server process identity/);
     assert.equal(
       report.events.some(([name]) => name === "kill"),
       false,
@@ -548,7 +700,7 @@ describe("bootstrap and recovery timing", () => {
         "browse-slot-1.lock",
         "browse-slot-3.lock",
       ]);
-      assert.deepEqual(lock[2].slice(-3), ["__locked", "server", "restart"]);
+      assert.deepEqual(lock[2].slice(-2), ["__locked", "__restart-camoufox"]);
       assert.equal(report.events.filter(([name]) => name === "probe").length, 0);
     },
   );

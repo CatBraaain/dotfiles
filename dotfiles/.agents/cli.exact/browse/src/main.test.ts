@@ -113,7 +113,9 @@ function runBrowse(
   const displayFixture = args[0] === "display";
   const preloadArgs = displayFixture
     ? ["--preload", join(import.meta.dir, "fixtures/cli-environment.ts")]
-    : [];
+    : args[0] === "server"
+      ? ["--preload", join(import.meta.dir, "fixtures/cli-without-helpers.ts")]
+      : [];
   const result = spawnSync(process.execPath, [...preloadArgs, browseProjectDir, ...args], {
     encoding: "utf8",
     env: {
@@ -141,15 +143,26 @@ function runBrowseAsync(
   projectDir = browseProjectDir,
 ): Promise<CommandResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [projectDir, ...args], {
-      env: {
-        ...process.env,
-        ...extraEnv,
-        PATH: `${binDir}:${process.env["PATH"] ?? ""}`,
-        X11VNC_LOG: logPath,
+    const child = spawn(
+      process.execPath,
+      args[0] === "server"
+        ? [
+            "--preload",
+            join(projectDir, "src", "fixtures", "cli-without-helpers.ts"),
+            projectDir,
+            ...args,
+          ]
+        : [projectDir, ...args],
+      {
+        env: {
+          ...process.env,
+          ...extraEnv,
+          PATH: `${binDir}:${process.env["PATH"] ?? ""}`,
+          X11VNC_LOG: logPath,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
       },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    );
     let stdout = "";
     let stderr = "";
     child.stdout?.on("data", (chunk) => {

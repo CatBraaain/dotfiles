@@ -21,18 +21,19 @@ const CLEAN_EXIT = { exitCode: 0, stdout: "", stderr: "" };
 const UPDATE_TASK_ARG = "update";
 const UPDATE_LOCK_PIPE = "\\\\.\\pipe\\pi-update";
 const LOG_ARGS = 'printf "%s\\n" "$@" >> "$PROBE_LOG"\n';
+const STUB_STDOUT_LINE = "stub-ran";
 const STUB_MAX_WAIT_SECONDS = 30;
-const STARTUP_PROCESS_TIMEOUT_MS = 5000;
-const STARTUP_TEST_TIMEOUT_MS = 10_000;
+const PI_SERVERS_PROCESS_TIMEOUT_MS = 5000;
+const PI_SERVERS_TEST_TIMEOUT_MS = 10_000;
 const WINDOWS_UPDATE_TEST_TIMEOUT_MS = 30_000;
 
 let windowsStubDir: string | undefined;
 
 if (isWindows) {
   beforeAll(async () => {
-    windowsStubDir = mkdtempSync(join(tmpdir(), "startup-windows-stubs-"));
+    windowsStubDir = mkdtempSync(join(tmpdir(), "pi-servers-windows-stubs-"));
     mkdirSync(join(windowsStubDir, "dist"));
-    const provided = process.env.STARTUP_ARGV_STUB_BIN;
+    const provided = process.env.PI_SERVERS_ARGV_STUB_BIN;
     if (provided) {
       copyFileSync(provided, windowsStubPath(windowsStubDir));
       return;
@@ -41,7 +42,10 @@ if (isWindows) {
     writeFileSync(
       source,
       'import { appendFileSync } from "node:fs";\n' +
-        'appendFileSync(process.env.PROBE_LOG!, process.argv.slice(2).join("\\n") + "\\n");\n',
+        'appendFileSync(process.env.PROBE_LOG!, process.argv.slice(2).join("\\n") + "\\n");\n' +
+        `process.stdout.write("${STUB_STDOUT_LINE}\\n");\n` +
+        'if (process.env.STUB_STDERR) process.stderr.write(process.env.STUB_STDERR + "\\n");\n' +
+        'process.exitCode = Number(process.env.STUB_EXIT_CODE ?? "0");\n',
     );
     const build = Bun.spawn(
       [
@@ -63,80 +67,32 @@ if (isWindows) {
   });
 }
 
-const cases = [
-  { status: 200, launches: false, label: "skips openserp when /ready returns 200" },
-  { status: 299, launches: false, label: "skips openserp when /ready returns 299" },
-  { status: 300, launches: true, label: "launches openserp when /ready returns 300" },
-  {
-    status: 302,
-    launches: true,
-    label: "launches openserp when /ready returns 302 without following the redirect",
-  },
-  { status: 404, launches: true, label: "launches openserp when /ready returns 404" },
-  { status: 503, launches: true, label: "launches openserp when /ready returns 503" },
-];
-
-for (const { status, launches, label } of cases) {
-  test(
-    label,
-    async () => {
-      const home = mkdtempSync(join(tmpdir(), "startup-health-"));
-      const bin = join(home, "bin");
-      const spawnLog = join(home, "spawn.log");
-      mkdirSync(bin, { recursive: true });
-      installArgvStub(join(bin, "openserp"));
-
-      const requests: string[] = [];
-      const server = Bun.serve({
-        hostname: "127.0.0.1",
-        port: 0,
-        fetch(request) {
-          const pathname = new URL(request.url).pathname;
-          requests.push(pathname);
-          return new Response(null, {
-            status: pathname === "/ready" ? status : 200,
-            headers: { Location: "/ready-target" },
-          });
-        },
-      });
-
-      try {
-        const result = await runScript({
-          HOME: home,
-          PATH: bin,
-          TMPDIR: home,
-          OPENSERP_BASE_URL: `http://127.0.0.1:${server.port}`,
-          PROBE_LOG: spawnLog,
-        });
-        assert.deepEqual(result, CLEAN_EXIT);
-        assert.deepEqual(requests, ["/ready"]);
-
-        if (!launches) {
-          await assertNothingLogged(spawnLog);
-          return;
-        }
-
-        const expectedArgs = ["serve", "-a", "127.0.0.1", "-p", String(server.port), "--quiet"];
-        const stubArgs = await waitForLogLines(spawnLog, expectedArgs.length);
-        assert.deepEqual(stubArgs, expectedArgs);
-      } finally {
-        server.stop(true);
-        removeTestDirectory(home);
-      }
-    },
-    STARTUP_TEST_TIMEOUT_MS,
-  );
-}
-
-function getStartupCommand(args: string[]): string[] {
-  if (process.env.STARTUP_BIN) return [process.env.STARTUP_BIN, ...args];
+function getPiServersCommand(args: string[]): string[] {
+  if (process.env.PI_SERVERS_BIN) return [process.env.PI_SERVERS_BIN, ...args];
   return [process.execPath, join(import.meta.dir, "main.ts"), ...args];
 }
 
 function writeBrowseStub(home: string): void {
   const cliDir = join(home, ".agents", "cli");
   mkdirSync(cliDir, { recursive: true });
-  installArgvStub(join(cliDir, "browse"));
+  if (isWindows) {
+    installArgvStub(join(cliDir, "browse"));
+    return;
+  }
+  writeShStub(join(cliDir, "browse"), `${LOG_ARGS}echo ${STUB_STDOUT_LINE}\n`);
+}
+
+function writeBrowseStopStub(home: string): void {
+  const cliDir = join(home, ".agents", "cli");
+  mkdirSync(cliDir, { recursive: true });
+  if (isWindows) {
+    installArgvStub(join(cliDir, "browse"));
+    return;
+  }
+  writeShStub(
+    join(cliDir, "browse"),
+    `${LOG_ARGS}printf "%s\\n" "$STUB_STDERR" >&2\nexit "\${STUB_EXIT_CODE:-0}"\n`,
+  );
 }
 
 async function runScript(
@@ -147,7 +103,7 @@ async function runScript(
   stdout: string;
   stderr: string;
 }> {
-  const child = Bun.spawn(getStartupCommand(args), {
+  const child = Bun.spawn(getPiServersCommand(args), {
     cwd: env.HOME,
     env: {
       ...(isWindows ? { SystemRoot: process.env.SystemRoot, USERPROFILE: env.HOME } : {}),
@@ -155,7 +111,7 @@ async function runScript(
     },
     stdout: "pipe",
     stderr: "pipe",
-    timeout: STARTUP_PROCESS_TIMEOUT_MS,
+    timeout: PI_SERVERS_PROCESS_TIMEOUT_MS,
   });
   const [exitCode, stdout, stderr] = await Promise.all([
     child.exited,
@@ -166,15 +122,15 @@ async function runScript(
 }
 
 test(
-  "launches browse server start when the camoufox port is closed",
+  "launches browse server start when browse exists",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "startup-camoufox-"));
+    const home = mkdtempSync(join(tmpdir(), "pi-servers-browse-"));
     const spawnLog = join(home, "spawn.log");
     writeBrowseStub(home);
 
-    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
-    const camoufoxPort = probe.port;
-    probe.stop(true);
+    const serverLog = join(home, "pi", "web-search", "camoufox-server.log");
+    mkdirSync(dirname(serverLog), { recursive: true });
+    writeFileSync(serverLog, "existing\n");
 
     try {
       const result = await runScript({
@@ -182,45 +138,124 @@ test(
         PATH: home,
         TMPDIR: home,
         XDG_CACHE_HOME: home,
-        CAMOUFOX_BASE_URL: `ws://127.0.0.1:${camoufoxPort}/camoufox`,
         PROBE_LOG: spawnLog,
       });
+      assert.deepEqual(result, CLEAN_EXIT);
+      assert.deepEqual(await waitForLogLines(spawnLog, 2), ["server", "start"]);
+      assert.deepEqual(await waitForLogLines(serverLog, 2), ["existing", STUB_STDOUT_LINE]);
+    } finally {
+      removeTestDirectory(home);
+    }
+  },
+  PI_SERVERS_TEST_TIMEOUT_MS,
+);
+
+test(
+  "does not launch browse server start when browse is missing",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "pi-servers-browse-"));
+    const spawnLog = join(home, "spawn.log");
+
+    try {
+      const result = await runScript({
+        HOME: home,
+        PATH: home,
+        TMPDIR: home,
+        XDG_CACHE_HOME: home,
+        PROBE_LOG: spawnLog,
+      });
+      assert.deepEqual(result, CLEAN_EXIT);
+      await assertNothingLogged(spawnLog);
+    } finally {
+      removeTestDirectory(home);
+    }
+  },
+  PI_SERVERS_TEST_TIMEOUT_MS,
+);
+
+test(
+  "launches browse server start when start is explicit",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "pi-servers-browse-"));
+    const spawnLog = join(home, "spawn.log");
+    writeBrowseStub(home);
+    try {
+      const result = await runScript(
+        {
+          HOME: home,
+          PATH: home,
+          TMPDIR: home,
+          XDG_CACHE_HOME: home,
+          PROBE_LOG: spawnLog,
+        },
+        ["start"],
+      );
       assert.deepEqual(result, CLEAN_EXIT);
       assert.deepEqual(await waitForLogLines(spawnLog, 2), ["server", "start"]);
     } finally {
       removeTestDirectory(home);
     }
   },
-  STARTUP_TEST_TIMEOUT_MS,
+  PI_SERVERS_TEST_TIMEOUT_MS,
 );
 
-test(
-  "skips browse server start when the camoufox port is open",
-  async () => {
-    const home = mkdtempSync(join(tmpdir(), "startup-camoufox-"));
-    const spawnLog = join(home, "spawn.log");
-    writeBrowseStub(home);
+test("passes browse server stop exit code and waits for completion", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-servers-stop-"));
+  const spawnLog = join(home, "spawn.log");
+  writeBrowseStopStub(home);
+  try {
+    const result = await runScript(
+      { HOME: home, PATH: home, PROBE_LOG: spawnLog, STUB_EXIT_CODE: "3" },
+      ["stop"],
+    );
+    assert.equal(result.exitCode, 3);
+    assert.deepEqual(readLogLines(spawnLog), ["server", "stop"]);
+  } finally {
+    removeTestDirectory(home);
+  }
+});
 
-    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
+test("does not launch browse server stop when browse is missing", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-servers-stop-"));
+  const spawnLog = join(home, "spawn.log");
+  try {
+    const result = await runScript({ HOME: home, PATH: home, PROBE_LOG: spawnLog }, ["stop"]);
+    assert.deepEqual(result, CLEAN_EXIT);
+    await assertNothingLogged(spawnLog);
+  } finally {
+    removeTestDirectory(home);
+  }
+});
 
-    try {
-      const result = await runScript({
-        HOME: home,
-        PATH: home,
-        TMPDIR: home,
-        XDG_CACHE_HOME: home,
-        CAMOUFOX_BASE_URL: `ws://127.0.0.1:${server.port}/camoufox`,
-        PROBE_LOG: spawnLog,
-      });
-      assert.deepEqual(result, CLEAN_EXIT);
-      await assertNothingLogged(spawnLog);
-    } finally {
-      server.stop(true);
-      removeTestDirectory(home);
-    }
-  },
-  STARTUP_TEST_TIMEOUT_MS,
-);
+test("passes browse server stop stderr through unchanged", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-servers-stop-"));
+  const spawnLog = join(home, "spawn.log");
+  writeBrowseStopStub(home);
+  try {
+    const result = await runScript(
+      { HOME: home, PATH: home, PROBE_LOG: spawnLog, STUB_STDERR: "stop-error" },
+      ["stop"],
+    );
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.stderr, "stop-error\n");
+  } finally {
+    removeTestDirectory(home);
+  }
+});
+
+test("prints usage and exits 1 for an unknown argument", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-servers-invalid-"));
+  try {
+    const result = await runScript({ HOME: home, PATH: home }, ["invalid"]);
+    assert.deepEqual(result, {
+      exitCode: 1,
+      stdout: "",
+      stderr: "usage: pi-servers [start | stop]\n",
+    });
+  } finally {
+    removeTestDirectory(home);
+  }
+});
 
 posixTest("runs with-lock -n <name> pi update --all when with-lock is installed", async () => {
   const fixture = createShStubHome({ "bin/pi": LOG_ARGS, ".agents/cli/with-lock": LOG_ARGS });
@@ -332,7 +367,7 @@ function createShStubHome(stubs: Record<string, string>): {
   env: Record<string, string>;
   spawnLog: string;
 } {
-  const home = mkdtempSync(join(tmpdir(), "startup-update-"));
+  const home = mkdtempSync(join(tmpdir(), "pi-servers-update-"));
   const bin = join(home, "bin");
   const spawnLog = join(home, "spawn.log");
   mkdirSync(bin, { recursive: true });
@@ -355,11 +390,6 @@ function writeShStub(path: string, body: string): void {
 }
 
 function installArgvStub(path: string): string {
-  if (!isWindows) {
-    writeShStub(path, LOG_ARGS);
-    return path;
-  }
-
   assert.ok(windowsStubDir);
   const exePath = `${path}.exe`;
   copyFileSync(windowsStubPath(windowsStubDir), exePath);
@@ -412,7 +442,7 @@ function createPiUpdateFixture(): {
 } {
   const node = Bun.which("node.exe");
   assert.ok(node, "Node.js is required for Windows update tests");
-  const home = mkdtempSync(join(tmpdir(), "startup-update-"));
+  const home = mkdtempSync(join(tmpdir(), "pi-servers-update-"));
   const bin = join(home, "bin");
   const spawnLog = join(home, "spawn.log");
   const releaseFile = join(home, "release");
