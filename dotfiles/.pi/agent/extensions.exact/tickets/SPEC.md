@@ -16,7 +16,7 @@ extensions.exact/tickets/
 ```
 
 - `index.ts` は、tool登録、tool引数から CLI引数へのマッピング（`buildListArgs` / `buildShowArgs` / `buildCreateArgs` / `buildSetArgs` / `buildEditArgs`）、CLI実行、JSON引数追加（`appendJsonFlag`）、runner型 `TicketCliRunner`、description と promptSnippet の組み立て（`ticketToolDescriptions` / `ticketToolPromptSnippets`）を exportする
-- `index.test.ts` は上記export と登録tool の実行経路を検証する。CLI実行は stub CLI と登録Bashのテスト用context で検証し、実際の ticket CLI は呼ばない
+- `index.test.ts` は上記export と登録tool の実行経路を検証する。CLI呼び出しの引数と結果を、登録Bashのないcontext と専用のテスト実行ファイルで検証する
 
 ## 登録tool
 
@@ -34,20 +34,22 @@ extensions.exact/tickets/
 
 | tool・入力 | CLIへの変換・起動前の検証 |
 | --- | --- |
-| 共通 | セッションcwdをCLIのcwdに渡す。`project` 指定時は `--project` に渡す |
+| 共通 | セッションcwdはproject の既定値を解決するデータとしてCLIに渡す。`project` 指定時は `--project` に渡す |
 | `ticket_list` | `status` をCLIのstatus指定に、`all` を全project指定に変換する。空のstatus配列は未指定として渡す。`--json` を付ける |
 | `ticket_show` | `selector` を位置引数に渡し、省略時はCLIの既定に従う |
 | `ticket_create` | `title`・`body`・`status`・`after` のうち渡されたkeyだけをCLIのJSON引数に含める |
 | `ticket_set` | `status`・`after` のうち渡されたkeyだけをCLIのJSON引数に含める。両方未指定ならCLIを起動せず失敗する |
 | `ticket_edit` | schemaで空の `old` を起動前に拒否する。`old` と `new` は `--` の後にliteralな位置引数として渡す |
 
-`ticket_set` と `ticket_edit` のselectorも位置引数に渡し、省略時はCLIの既定に従う。
+`ticket_show`・`ticket_set`・`ticket_edit` のselectorは、指定時に `--` の後ろの位置引数として渡す。省略時はCLIの既定に従う。オプションの値は一つの引数として渡し、モデル入力からオプションやサブコマンドは追加しない。
 
 ## 実行と中断
 
-5つのtoolのCLI実行は、実行時contextの `ctx.executeTool("bash", ...)` を使い、その時点の登録Bashによるコマンド承認とサンドボックスの対象とする。引数・cwdのliteral変換、分離出力と長文の完全回収は [Tools仕様](../tools/SPEC.md#cliの引数と結果回収) に従う。
+5つのtoolは、配置済みの絶対パスの `ticket`（Windows は `ticket.exe`）を、対応する固定サブコマンドでシェルなしで起動する。登録Bashの有無に依存しない。子プロセスの作業ディレクトリは実行ファイルの配置先とし、セッションcwdから環境や実行ファイルを読み込まない。
 
-Bashツールが未登録、実行時contextが失効、実行が拒否またはキャンセルされた場合はtool failureとして返す。登録Bashを経由しない直接起動には切り替えない。toolの中断を登録Bashへ伝え、CLI実行と出力回収を中断する。
+stdout・stderrを別々に回収し、CLIの終了と両方の出力の回収が終わってから結果を返す。回収上限は両方を合わせ、pi SDK の `exec` 既定と同じく、256 MiB とランタイムの文字列長上限の小さい方とする。超過したらCLIに中断を伝え、部分出力を返さない。
+
+中断済みなら起動しない。子プロセスの起動が確認でき、中断されていない場合だけ、stdin でCLIに開始許可を送る。中断時は stdin を閉じ、CLIの終了を待ってtool failureとする。開始許可を送る前の中断ではストアは変更されない。許可を送った後の中断では、すでに開始した書込みが確定する場合がある。ツール固有の実行時間制限は設けない。
 
 ## 結果とエラー
 

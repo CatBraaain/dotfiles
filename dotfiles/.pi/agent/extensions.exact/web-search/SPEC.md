@@ -1,6 +1,6 @@
 # web-search拡張機能Spec
 
-pi に **Web検索** と **URL取得** の2つのツールを追加する。実際の検索・フェッチの振る舞いは `dotfiles/.agents/cli.exact/` の `browse` CLIコマンド（spec: `dotfiles/.agents/cli.exact/browse/SPEC.md`。以下 **CLI spec**）が持つ。この拡張は登録済みbashツール経由で CLI の search / fetchサブコマンドを起動し、tool の入出力への変換のみを行う薄いラッパーである。
+pi に **Web検索** と **URL取得** の2つのツールを追加する。この仕様はツールの入出力と起動時の制約を定める。検索・取得の動作は [`browse` CLI の仕様](../../../../.agents/cli.exact/browse/SPEC.md)（以下 **CLI spec**）に従う。
 
 ## ツール一覧
 
@@ -11,27 +11,23 @@ pi に **Web検索** と **URL取得** の2つのツールを追加する。実�
 
 ## 実行
 
-各ツールの execute は実行時contextの `ctx.executeTool("bash", ...)` で現在登録されたbashツールを呼び、コンパイル済みの `browse` 実行ファイルの完了を待つ。実行ファイルパスと全引数をshellの単一引数として安全に引用する。bashのoverride、コマンド承認、sandbox、tool hooks はnested APIに従う。bashを利用できない場合も直接起動へ切り替えない。
+各ツールは、セッションの作業ディレクトリを使い、pi のプロセス環境を継承して、配置済みの `browse` をシェルなしで起動する。登録 Bash を経由せず、pi と同じユーザー権限で動作する。実行ファイルの配置は「CLI実行ファイルのパス解決」に従い、ツール入力では変更できない。
 
-| ツール | CLI引数 |
+| ツール | CLI 引数 |
 | --- | --- |
-| web_search | `search` `<query>`（`--lang <lang>` は lang指定時のみ）`--json` |
-| web_fetch | `fetch` `<url>` `--json` |
+| `web_search` | `search` `<query>`（lang 指定時は `--lang` と `<lang>`）`--json` |
+| `web_fetch` | `fetch` `<url>` `--json` |
 
-tool呼び出しの中断（abort signal）はnested bashへ伝える。各bash呼び出しの実行時間の上限は300秒とし、プロセス停止は登録bashの契約に従う。stdoutとstderrは分離して回収し、stderrの診断が成功時のJSONに混入しないようにする。
+入力は個別の引数として渡す。NUL を含む引数は起動前に拒否する。URL の扱いは CLI spec に従う。
 
-Bashの出力が切り詰められた場合のパス検証と全量回収は [Tools仕様](../tools/SPEC.md#cliの引数と結果回収) に従う。全量の回収と検証が完了した場合だけ、回収したCLI出力を本文とdetailsへ変換する。
+stdout と stderr は分けて回収する。実行時間の上限は300秒、回収する出力の上限はストリームごとに64 MiB とする。中断・期限超過・出力上限超過では起動した子プロセスを停止し、部分出力を成功として扱わない。
 
-| CLI の終了 | tool の結果 |
+| CLI の結果 | ツールの結果 |
 | --- | --- |
-| 終了コード0 | stdout を JSON として解釈し、本文と details へ変換する（§出力変換） |
-| 終了コード0以外 | toolエラー。stderr を1行目からそのままエラーメッセージとする |
-| 終了コード0以外でstderr空 | toolエラー。`<CLI名> exited with code <code>`。シグナル終了もshellが返す終了コードで表示する |
-| bash失敗・承認拒否・中断・タイムアウト | toolエラー。`<CLI名>: <原因>` |
-| bashの構造化出力が欠落・不正、切り詰め時の保存先が欠落・不正、分割回収の失敗・再切り詰め・不完全な回収、回収フレームが不正 | toolエラー。部分出力を成功として扱わない |
-| stdout が JSON でない | toolエラー。`<CLI名>: CLI stdout is not JSON` |
-
-エラー時も TUI の結果行に失敗を表示するため、throw の前に `onUpdate` でエラーdetails を通知する。
+| 正常終了で stdout が JSON | 本文と details へ変換する（§出力変換） |
+| 非ゼロ終了 | stderr をエラーメッセージにする。stderr が空なら `<CLI名> exited with code <code>` |
+| 起動失敗・中断・期限超過・シグナル終了・出力上限超過 | 原因をツールエラーとして返す |
+| stdout が JSON でない | ツールエラー。`<CLI名>: CLI stdout is not JSON` |
 
 ## 出力変換
 
@@ -53,11 +49,7 @@ backend の順序とフォールバック、challenge / captcha再試行、タ�
 
 環境変数 `OPENSERP_BASE_URL` / `CAMOUFOX_BASE_URL` は子プロセスへ継承され、CLI側の規則（CLI spec「前提と依存」）で解釈される。
 
-## camoufox server の配置
-
-camoufox server は `browse` CLI に内蔵され、`browse server start` サブコマンドが起動する。search / fetch の実行時に server が未接続なら CLI自身が `browse server start` をバックグラウンド起動し、共通の startup script（`~/.agents/cli/startup`）も先行起動する。この拡張は server本体を同梱しない。
-
-### camoufox の表示モード（Xvfb headed と x11vnc）
+## camoufox の表示モード（Xvfb headed と x11vnc）
 
 camoufox server の表示モード（Linux既定の Xvfb `:99` 上の headed と x11vnc による人間への画面引き取り、`CAMOUFOX_HEADLESS`）、server実行環境の上書き（`CAMOUFOX_EXECUTABLE_PATH`・`CAMOUFOX_PLAYWRIGHT_CORE`）、SIGINT / SIGTERM終了時の後始末は、CLI spec「camoufox server のモード」節の正本に従う。この拡張は表示モードに独自の振る舞いを持たず、関連する環境変数も特に設定しない。
 
@@ -69,7 +61,7 @@ camoufox server の表示モード（Linux既定の Xvfb `:99` 上の headed と
 
 ## 表示（TUI）
 
-ツールの表示（コール行・結果行）は chat-renderer 拡張が単一で担う。表示仕様の正本は `../chat-renderer/SPEC.md` を参照。本拡張は `details` と本文の生成だけを行い、失敗時も `onUpdate` でエラーdetails を通知して結果行に失敗を表示できるようにする。
+ツールの表示（コール行・結果行）は chat-renderer 拡張が担う。表示形式は [chat-renderer の仕様](../chat-renderer/SPEC.md) に従う。失敗時は `onUpdate` と最終結果の両方でエラー details を渡す。
 
 ## 環境変数
 

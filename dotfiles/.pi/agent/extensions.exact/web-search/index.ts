@@ -1,11 +1,11 @@
-// Thin pi wrapper that adapts tool input and output to the `browse` CLI.
-
-import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { basename, dirname, join } from "node:path";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { addAbortListener } from "node:events";
+import { basename, dirname, join, win32 } from "node:path";
+import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { cliExecutableName, CliFailure, runCliViaBash } from "../tools/cli.ts";
-import type { CliResult, CliResponse } from "../tools/cli.ts";
+
 export type WebToolDetails = {
   engine?: string;
   backend?: string;
@@ -30,46 +30,127 @@ export function browseCliDir(
 }
 
 export function browseScript(env: Record<string, string | undefined> = process.env): string {
-  return join(browseCliDir(env), cliExecutableName("browse"));
+  const executable = process.platform === "win32" ? "browse.exe" : "browse";
+  return join(browseCliDir(env), executable);
 }
 
-// --- registered bash execution ---
+const WEB_CLI_TIMEOUT_MS = 300_000;
+const WEB_CLI_MAX_STREAM_BYTES = 64 * 1024 * 1024;
+const TASKKILL_TIMEOUT_MS = 5_000;
 
-export type WebCliResult = CliResult & { bash: CliResponse };
+type BrowseOperation = "search" | "fetch";
 
-export const WEB_CLI_TIMEOUT_MS = 300_000;
+async function stopBrowseProcessTree(child: ChildProcess): Promise<boolean> {
+  const pid = child.pid;
+  if (pid === undefined) return false;
 
-type WebCliContext = Pick<ExtensionToolContext, "executeTool">;
-
-export async function runWebCli(
-  ctx: WebCliContext,
-  executable: string,
-  args: readonly string[],
-  signal?: AbortSignal,
-): Promise<WebCliResult> {
-  const outcome = await runCliViaBash({
-    context: ctx,
-    params: { executable, args, timeout: WEB_CLI_TIMEOUT_MS / 1000 },
-    signal,
-  });
-  if (outcome.status !== "completed") {
-    const error =
-      outcome.status === "aborted"
-        ? new Error(`Registered bash aborted: ${String(outcome.reason)}`, { cause: outcome.reason })
-        : outcome.error;
-    if (outcome.result && outcome.isError !== undefined)
-      throw new CliFailure(
-        error instanceof Error ? error.message : String(error),
-        { result: outcome.result, isError: outcome.isError },
-        outcome.status === "aborted" ? { reason: outcome.reason } : { error: outcome.error },
-      );
-    if (outcome.status === "aborted")
-      throw new CliFailure(`Registered bash aborted: ${String(outcome.reason)}`, undefined, {
-        reason: outcome.reason,
-      });
-    throw error;
+  if (process.platform !== "win32") {
+    try {
+      return process.kill(-pid, "SIGKILL");
+    } catch {
+      return child.kill("SIGKILL");
+    }
   }
-  return { ...outcome.cli, bash: { result: outcome.result, isError: outcome.isError } };
+
+  if (child.exitCode !== null || child.signalCode !== null) return false;
+  const systemRoot = process.env.SystemRoot ?? "";
+  const windowsDir = /^[A-Za-z]:[\\/]/.test(systemRoot) ? systemRoot : "C:\\Windows";
+  const taskkill = win32.join(windowsDir, "System32", "taskkill.exe");
+  return new Promise((resolve) => {
+    execFile(
+      taskkill,
+      ["/F", "/T", "/PID", String(pid)],
+      {
+        timeout: TASKKILL_TIMEOUT_MS,
+        killSignal: "SIGKILL",
+        windowsHide: true,
+      },
+      (error) => resolve(!error || child.kill("SIGKILL")),
+    );
+  });
+}
+
+function captureOutput(stream: Readable, onOverflow: () => void): () => string {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  stream.on("data", (chunk: Buffer) => {
+    if (bytes + chunk.length > WEB_CLI_MAX_STREAM_BYTES) {
+      onOverflow();
+      return;
+    }
+    chunks.push(chunk);
+    bytes += chunk.length;
+  });
+  return () => Buffer.concat(chunks, bytes).toString("utf8");
+}
+
+async function readBrowseStdout(
+  operation: BrowseOperation,
+  args: string[],
+  cwd: string,
+  deps: WebCliDeps,
+  signal: AbortSignal | undefined,
+): Promise<string> {
+  const label = `web-${operation}`;
+  if (signal?.aborted) throw new Error(`${label}: CLI aborted`);
+  if (args.some((arg) => arg.includes("\0"))) {
+    throw new Error(`${label}: CLI argument contains a NUL byte`);
+  }
+
+  const deadline = AbortSignal.timeout(WEB_CLI_TIMEOUT_MS);
+  const executionSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const abortError = () => new Error(`${label}: CLI ${signal?.aborted ? "aborted" : "timed out"}`);
+  const startError = (cause: unknown) =>
+    new Error(`${label}: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  let child;
+  try {
+    child = spawn(browseScript(deps.env), [operation, ...args, "--json"], {
+      cwd,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+  } catch (cause) {
+    throw startError(cause);
+  }
+
+  let abortListener: Disposable | undefined;
+  try {
+    return await new Promise<string>((resolve, reject) => {
+      const closed = Promise.withResolvers<void>();
+      let stopping = false;
+      const stop = (failure: Error) => {
+        if (stopping) return;
+        stopping = true;
+        void stopBrowseProcessTree(child)
+          .finally(() => {
+            child.stdout.destroy();
+            child.stderr.destroy();
+          })
+          .then((signalled) => (signalled ? closed.promise : undefined))
+          .then(() => reject(failure), reject);
+      };
+      const onOverflow = () => stop(new Error(`${label}: CLI output exceeded the size limit`));
+      const readStdout = captureOutput(child.stdout, onOverflow);
+      const readStderr = captureOutput(child.stderr, onOverflow);
+
+      child.on("error", (cause) => {
+        if (!stopping) reject(startError(cause));
+      });
+      child.once("close", (code, exitSignal) => {
+        closed.resolve();
+        if (stopping) return;
+        if (executionSignal.aborted) return stop(abortError());
+        if (exitSignal) reject(new Error(`${label} terminated by signal ${exitSignal}`));
+        else if (code !== 0)
+          reject(new Error(readStderr().trim() || `${label} exited with code ${code}`));
+        else resolve(readStdout());
+      });
+      abortListener = addAbortListener(executionSignal, () => stop(abortError()));
+    });
+  } finally {
+    abortListener?.[Symbol.dispose]();
+  }
 }
 
 export type WebCliDeps = {
@@ -104,36 +185,11 @@ interface FetchCliJson {
   }>;
 }
 
-async function runCliJson<T>(
-  kind: "web-search" | "web-fetch",
-  args: readonly string[],
-  deps: WebCliDeps,
-  signal: AbortSignal | undefined,
-  ctx: WebCliContext,
-): Promise<T> {
-  const subcommand = kind === "web-search" ? "search" : "fetch";
-  const executable = browseScript(deps.env ?? process.env);
-  let result: WebCliResult;
+function parseCliJson<T>(operation: BrowseOperation, stdout: string): T {
   try {
-    result = await runWebCli(ctx, executable, [subcommand, ...args], signal);
-  } catch (error) {
-    if (error instanceof CliFailure) error.message = `${kind}: ${error.message}`;
-    throw error;
-  }
-  if (result.code !== 0) {
-    // The CLI reports failures as a single stderr line (plus an optional
-    // recovery hint on the next line), so stderr is the error message.
-    const message =
-      result.stderr.trim() ||
-      (result.code === null
-        ? `${kind} terminated by signal`
-        : `${kind} exited with code ${result.code}`);
-    throw new CliFailure(message, result.bash);
-  }
-  try {
-    return JSON.parse(result.stdout) as T;
+    return JSON.parse(stdout) as T;
   } catch {
-    throw new CliFailure(`${kind}: CLI stdout is not JSON`, result.bash);
+    throw new Error(`web-${operation}: CLI stdout is not JSON`);
   }
 }
 
@@ -162,8 +218,13 @@ export function formatSearchText(json: SearchCliJson): string {
   return [metaLine, ...blocks].join("\n\n");
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function webToolFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  return {
+    content: [{ type: "text" as const, text: message }],
+    details: { error: message } satisfies WebToolDetails,
+    isError: true,
+  };
 }
 
 const searchParameters = Type.Object({
@@ -183,25 +244,19 @@ export default function (pi: ExtensionAPI, deps: WebCliDeps = {}) {
     description: "1つの検索クエリでウェブを検索する。",
     parameters: searchParameters,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const args = [params.query, ...(params.lang ? ["--lang", params.lang] : []), "--json"];
+      const args = [params.query, ...(params.lang ? ["--lang", params.lang] : [])];
       try {
-        const json = await runCliJson<SearchCliJson>("web-search", args, deps, signal, ctx);
+        const stdout = await readBrowseStdout("search", args, ctx.cwd, deps, signal);
+        const json = parseCliJson<SearchCliJson>("search", stdout);
         const text = formatSearchText(json);
         return {
           content: [{ type: "text", text }],
           details: { engine: json.engine, tookMs: json.tookMs } satisfies WebToolDetails,
         };
       } catch (error) {
-        if (error instanceof CliFailure) {
-          const failure = error.toolResult;
-          onUpdate?.({
-            ...failure,
-            details: { ...(failure.details as object), error: errorMessage(error) },
-          });
-          return failure;
-        }
-        onUpdate?.({ content: [], details: { error: errorMessage(error) } });
-        throw error;
+        const failure = webToolFailure(error);
+        onUpdate?.(failure);
+        return failure;
       }
     },
   });
@@ -213,13 +268,8 @@ export default function (pi: ExtensionAPI, deps: WebCliDeps = {}) {
     parameters: fetchParameters,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       try {
-        const json = await runCliJson<FetchCliJson>(
-          "web-fetch",
-          [params.url, "--json"],
-          deps,
-          signal,
-          ctx,
-        );
+        const stdout = await readBrowseStdout("fetch", [params.url], ctx.cwd, deps, signal);
+        const json = parseCliJson<FetchCliJson>("fetch", stdout);
         const details: WebToolDetails = { backend: json.backend, tookMs: json.tookMs };
         if (json.title) details.title = json.title;
         if (json.fallbacks?.length) {
@@ -229,16 +279,9 @@ export default function (pi: ExtensionAPI, deps: WebCliDeps = {}) {
         }
         return { content: [{ type: "text", text: json.body }], details };
       } catch (error) {
-        if (error instanceof CliFailure) {
-          const failure = error.toolResult;
-          onUpdate?.({
-            ...failure,
-            details: { ...(failure.details as object), error: errorMessage(error) },
-          });
-          return failure;
-        }
-        onUpdate?.({ content: [], details: { error: errorMessage(error) } });
-        throw error;
+        const failure = webToolFailure(error);
+        onUpdate?.(failure);
+        return failure;
       }
     },
   });

@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { afterEach, describe, it } from "bun:test";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { afterAll, beforeAll, describe, it } from "bun:test";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-  createBashTool,
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
   type ExtensionToolContext,
@@ -43,7 +42,7 @@ interface CapturedTool {
     params: Record<string, unknown>,
     signal: AbortSignal | undefined,
     onUpdate: undefined,
-    ctx: Pick<ExtensionToolContext, "cwd" | "executeTool">,
+    ctx: Pick<ExtensionToolContext, "cwd">,
   ) => Promise<ToolResult>;
 }
 
@@ -132,15 +131,20 @@ describe("ticket_show args", () => {
   });
 
   it("builds show args with the selector", () => {
-    assert.deepEqual(buildShowArgs({ selector: "20260101-000000" }), ["show", "20260101-000000"]);
+    assert.deepEqual(buildShowArgs({ selector: "20260101-000000" }), [
+      "show",
+      "--",
+      "20260101-000000",
+    ]);
   });
 
   it("appends --project when given", () => {
     assert.deepEqual(buildShowArgs({ selector: "abc", project: "proj" }), [
       "show",
-      "abc",
       "--project",
       "proj",
+      "--",
+      "abc",
     ]);
   });
 });
@@ -193,16 +197,18 @@ describe("ticket_set args", () => {
   it("combines selector, after, and project in CLI order", () => {
     assert.deepEqual(buildSetArgs({ selector: "abc", after: null, project: "proj" }), [
       "set",
-      "abc",
-      '{"after":null}',
       "--project",
       "proj",
+      "--",
+      "abc",
+      '{"after":null}',
     ]);
   });
 
   it("serializes status and after together with the explicit-status rule left to the CLI", () => {
     assert.deepEqual(buildSetArgs({ selector: "abc", status: "open", after: "20260101-000000" }), [
       "set",
+      "--",
       "abc",
       '{"status":"open","after":"20260101-000000"}',
     ]);
@@ -223,13 +229,13 @@ describe("ticket_edit args", () => {
     ]);
   });
 
-  it("places project and selector before the option terminator", () => {
+  it("places the project flag before and the selector after the option terminator", () => {
     assert.deepEqual(buildEditArgs({ selector: "abc", old: "a", new: "b", project: "proj" }), [
       "edit",
       "--project",
       "proj",
-      "abc",
       "--",
+      "abc",
       "a",
       "b",
     ]);
@@ -238,8 +244,8 @@ describe("ticket_edit args", () => {
   it("passes an empty new through (deletion)", () => {
     assert.deepEqual(buildEditArgs({ selector: "abc", old: "a", new: "" }), [
       "edit",
-      "abc",
       "--",
+      "abc",
       "a",
       "",
     ]);
@@ -521,7 +527,7 @@ describe("ticket tool results", () => {
     const result = await exec(findTool(captureTools(fake), "ticket_show"), { selector: "a" });
     assert.deepEqual(
       fake.calls.map((call) => call.args),
-      [["show", "a"]],
+      [["show", "--", "a"]],
     );
     assert.deepEqual(result.content, [{ type: "text", text: SHOW_TEXT }]);
     assert.equal(result.details, undefined);
@@ -650,108 +656,97 @@ describe("ticket tool results", () => {
   });
 });
 
-function cliFrame(stdout = "", stderr = "", code = 0): string {
-  return [
-    "PI_CLI_V1:" + code,
-    Buffer.from(stdout).toString("base64"),
-    Buffer.from(stderr).toString("base64"),
-    "PI_CLI_END",
-    "",
-  ].join("\n");
-}
-
-function bashOutcome(output: string, overrides: Record<string, unknown> = {}) {
-  return {
-    toolCall: { type: "toolCall" as const, id: "nested", name: "bash", arguments: {} },
-    isError: false,
-    result: {
-      content: [{ type: "text" as const, text: output }],
-      details: {},
-      structuredContent: { output, truncated: false, exit_code: 0, ...overrides },
-    },
-  };
-}
-
 const toolCases: Array<[string, Record<string, unknown>, string[]]> = [
   [
     "ticket_list",
     { project: "p ' \"\n$HOME", status: ["open", "closed"], all: true },
     ["list", "--all", "--status", "open,closed", "--project", "p ' \"\n$HOME", "--json"],
   ],
-  ["ticket_show", { selector: "a'\n$(id)" }, ["show", "a'\n$(id)"]],
+  ["ticket_show", { selector: "--json" }, ["show", "--", "--json"]],
   [
     "ticket_create",
-    { title: "t'\n`id`", body: "", after: "a" },
-    ["create", JSON.stringify({ title: "t'\n`id`", after: "a", body: "" })],
+    { title: '日本語 "quote"\n$HOME', body: "", after: "a" },
+    ["create", JSON.stringify({ title: '日本語 "quote"\n$HOME', after: "a", body: "" })],
   ],
-  ["ticket_set", { selector: "a", after: null }, ["set", "a", '{"after":null}']],
-  ["ticket_edit", { old: "-- '\n$(id);", new: "" }, ["edit", "--", "-- '\n$(id);", ""]],
+  ["ticket_set", { selector: "--all", after: null }, ["set", "--", "--all", '{"after":null}']],
+  [
+    "ticket_edit",
+    { selector: "--", old: "--project", new: "" },
+    ["edit", "--", "--", "--project", ""],
+  ],
 ];
 
-describe("registered Bash ticket routing", () => {
-  for (const [name, params] of toolCases) {
-    it("routes " + name + " through the current registered Bash without a timeout", async () => {
-      const signal = new AbortController().signal;
-      const stdout = name === "ticket_list" ? ALL_LIST_JSON : " \noutput\n\n";
-      const text = name === "ticket_list" ? ALL_LIST_TEXT : stdout;
-      const calls: string[] = [];
-      const ctx = {
-        cwd: "/tmp/session '\n$(id)",
-        async executeTool(toolName: string, args: unknown, options?: { signal?: AbortSignal }) {
-          assert.equal(toolName, "bash");
-          assert.equal(options?.signal, signal);
-          assert.equal(Object.hasOwn(args as object, "timeout"), false);
-          const command = (args as { command: string }).command;
-          assert.match(command, /cd -- /);
-          const executable = process.platform === "win32" ? "ticket.exe" : "ticket";
-          assert.ok(command.includes(`/.agents/cli/${executable}'`));
-          calls.push(command);
-          return bashOutcome(cliFrame(stdout));
-        },
-      };
-      const result = await findTool(captureTools(), name).execute!(
-        "call",
-        params,
-        signal,
-        undefined,
-        ctx,
-      );
-      assert.deepEqual(result.content, [{ type: "text", text }]);
-      assert.equal(calls.length, 1);
-    });
+describe("shell-free deployed ticket routing", () => {
+  let home: string;
+  let executable: string;
+  let sessionCwd: string;
 
-    for (const reason of [
-      "Unknown tool: bash",
-      "Command denied by user",
-      "Session context is no longer active",
-    ]) {
-      it("fails " + name + " without fallback: " + reason, async () => {
-        let calls = 0;
-        const original = { ...bashOutcome(reason), isError: true };
-        const ctx = {
-          cwd: SESSION_CWD,
-          async executeTool() {
-            calls++;
-            return original;
-          },
-        };
-        const result = await findTool(captureTools(), name).execute!(
-          "call",
-          params,
-          undefined,
-          undefined,
-          ctx,
-        );
-        assert.equal(result.isError, true);
-        assert.equal(result.content[0]!.text, reason);
-        assert.strictEqual(
-          (result.details as { bash: { result: unknown } }).bash.result,
-          original.result,
-        );
-        assert.equal((result.details as { bash: { isError: boolean } }).bash.isError, true);
-        assert.equal(calls, 1);
+  beforeAll(async () => {
+    home = await mkdtemp(join(tmpdir(), "ticket-fixture-"));
+    const cliDirectory = join(home, ".agents", "cli");
+    sessionCwd = join(home, "session 日本語 space");
+    await mkdir(cliDirectory, { recursive: true });
+    await mkdir(sessionCwd);
+    executable = join(cliDirectory, process.platform === "win32" ? "ticket.exe" : "ticket");
+    const script = join(home, "fixture.ts");
+    await writeFile(
+      script,
+      [
+        'import { join } from "node:path";',
+        'import { homedir } from "node:os";',
+        "const args = process.argv.slice(2);",
+        "switch (args[0]) {",
+        '  case "bytes": process.stdout.write(" \\n日本語  \\n\\n"); break;',
+        '  case "failed": process.stderr.write("unsafe ticket store entry  \\n\\n"); process.exit(1); break;',
+        '  case "silent": process.exit(2); break;',
+        '  case "overflow": process.stdout.write("1234567"); process.stderr.write("1234567");',
+        '  case "wait": { for await (const _chunk of process.stdin) {}',
+        '    await Bun.write(join(homedir(), args[0] + ".done"), "completed"); break; }',
+        '  case "large": process.stdout.write("日本語\\n".repeat(150_000)); break;',
+        "  default:",
+        '    await Bun.write(join(homedir(), "record.json"), JSON.stringify({ cwd: process.cwd(), args }));',
+        '    console.log(args[0] === "list" ? ' +
+          JSON.stringify(ALL_LIST_JSON) +
+          ' : "fixture output");',
+        "}",
+      ].join("\n"),
+    );
+    const build = Bun.spawnSync(
+      [process.execPath, "build", "--compile", script, "--outfile", executable],
+      {
+        cwd: home,
+        env: { ...process.env, HOME: home, USERPROFILE: home },
+      },
+    );
+    assert.equal(build.exitCode, 0, build.stderr.toString());
+  }, 30_000);
+
+  afterAll(async () => {
+    if (home) await rm(home, { recursive: true, force: true });
+  });
+
+  for (const [name, params, expected] of toolCases) {
+    it("runs " + name + " with only the fixed command and literal values", async () => {
+      const [command, ...args] = expected;
+      const result = await findTool(captureTools({ homeDirectory: home }), name).execute!(
+        "call",
+        { ...params, executable: "other", cwd: "other", env: { PATH: "other" } },
+        undefined,
+        undefined,
+        { cwd: sessionCwd },
+      );
+      assert.deepEqual(result.content, [
+        {
+          type: "text",
+          text: name === "ticket_list" ? ALL_LIST_TEXT : "fixture output\n",
+        },
+      ]);
+      const record = JSON.parse(await readFile(join(home, "record.json"), "utf8"));
+      assert.deepEqual(record, {
+        cwd: dirname(executable),
+        args: [command, "--session-cwd", sessionCwd, ...args],
       });
-    }
+    });
   }
 
   it("keeps ticket writes sequential and reads parallel", () => {
@@ -764,284 +759,80 @@ describe("registered Bash ticket routing", () => {
     }
   });
 
-  for (const name of ["ticket_list", "ticket_show"]) {
-    it("preserves complete multi-MiB JSON details for " + name, async () => {
-      const body = "日本語\n".repeat(150_000);
-      const json =
-        name === "ticket_list" ? [{ ...LIST_ENTRY, title: "日本語".repeat(150_000) }] : { body };
-      const jsonCall = name === "ticket_list" ? 1 : 2;
-      const output = cliFrame(JSON.stringify(json));
-      const signal = new AbortController().signal;
-      const calls: string[] = [];
-      const ctx = {
-        cwd: SESSION_CWD,
-        async executeTool(toolName: string, args: unknown, options?: { signal?: AbortSignal }) {
-          assert.equal(toolName, "bash");
-          assert.equal(options?.signal, signal);
-          assert.equal(Object.hasOwn(args as object, "timeout"), false);
-          const command = (args as { command: string }).command;
-          calls.push(command);
-          if (calls.length < jsonCall) return bashOutcome(cliFrame(body));
-          if (calls.length === jsonCall) {
-            assert.match(command, /'--json'/);
-            return bashOutcome("partial", { truncated: true, full_output_path: "/tmp/output" });
-          }
-          if (calls.length === jsonCall + 1) return bashOutcome(String(output.length));
-          const chunk = calls.length - jsonCall - 2;
-          return bashOutcome(output.slice(chunk * 524_288, (chunk + 1) * 524_288));
-        },
-      };
-      const result = await findTool(captureTools(), name).execute!(
-        "call",
-        {},
-        signal,
-        undefined,
-        ctx,
-      );
-      assert.deepEqual(result.details, json);
-      assert.match(result.content[0]!.text, /Output truncated/);
-      assert.ok(Buffer.byteLength(result.content[0]!.text) <= DEFAULT_MAX_BYTES);
-      assert.ok(result.content[0]!.text.split("\n").length <= DEFAULT_MAX_LINES);
-      assert.equal(calls.length, jsonCall + 1 + Math.ceil(output.length / 524_288));
-    });
+  it("keeps stdout bytes and trailing whitespace intact across output chunks", async () => {
+    assert.equal(await spawnTicketCli(executable, ["bytes"]), " \n日本語  \n\n");
+    assert.equal(await spawnTicketCli(executable, ["large"]), "日本語\n".repeat(150_000));
+  });
 
-    it("fails " + name + " if the JSON request is denied or malformed", async () => {
-      for (const response of [
-        { ...bashOutcome("denied"), isError: true },
-        bashOutcome(cliFrame("{bad")),
-      ]) {
-        let calls = 0;
-        const ctx = {
-          cwd: SESSION_CWD,
-          async executeTool() {
-            calls++;
-            if (name === "ticket_show" && calls === 1)
-              return bashOutcome(cliFrame("line\n".repeat(2_100)));
-            return response;
-          },
-        };
-        const pending = findTool(captureTools(), name).execute!(
-          "call",
-          {},
-          undefined,
-          undefined,
-          ctx,
-        );
-        if (response.isError) {
-          const result = await pending;
-          assert.equal(result.isError, true);
-          assert.strictEqual(
-            (result.details as { bash: { result: unknown } }).bash.result,
-            response.result,
-          );
-        } else await assert.rejects(pending);
-        assert.equal(calls, name === "ticket_list" ? 1 : 2);
-      }
-    });
+  it("rejects combined output over the cap after the child finishes", async () => {
+    const text = " \n日本語  \n\n";
+    assert.equal(
+      await spawnTicketCli(executable, ["bytes"], undefined, {
+        maxOutputBytes: Buffer.byteLength(text),
+      }),
+      text,
+    );
+    await assert.rejects(
+      spawnTicketCli(executable, ["overflow"], undefined, { home, maxOutputBytes: 10 }),
+      /output exceeded the capture limit/,
+    );
+    assert.equal(await readFile(join(home, "overflow.done"), "utf8"), "completed");
+  });
 
-    it("stops " + name + " when cancellation arrives during output handling", async () => {
+  it("preserves a CLI rejection and only removes one trailing newline", async () => {
+    const deps: TicketsExtensionDeps = { runCli: () => spawnTicketCli(executable, ["failed"]) };
+    const result = await exec(findTool(captureTools(deps), "ticket_show"), {});
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.content, [{ type: "text", text: "unsafe ticket store entry  \n" }]);
+    assert.deepEqual(result.details, { code: 1 });
+  });
+
+  it("reports a nonzero exit without stderr and a missing executable", async () => {
+    await assert.rejects(spawnTicketCli(executable, ["silent"]), /ticket exited with code 2/);
+    await assert.rejects(spawnTicketCli(join(home, "missing"), ["bytes"]), { code: "ENOENT" });
+  });
+
+  it("does not create a ticket when the real compiled CLI is cancelled at launch", async () => {
+    const isolatedHome = join(home, "real-cli");
+    const deployedDirectory = join(isolatedHome, ".agents", "cli");
+    const cwd = join(isolatedHome, "projects", "demo");
+    await mkdir(deployedDirectory, { recursive: true });
+    await mkdir(cwd, { recursive: true });
+    const binary = join(deployedDirectory, process.platform === "win32" ? "ticket.exe" : "ticket");
+    const source = join(import.meta.dir, "../../../../.agents/cli.exact/ticket/src/main.ts");
+    const build = Bun.spawnSync(
+      [process.execPath, "build", "--compile", source, "--outfile", binary],
+      {
+        cwd: isolatedHome,
+        env: { ...process.env, HOME: isolatedHome, USERPROFILE: isolatedHome },
+      },
+    );
+    assert.equal(build.exitCode, 0, build.stderr.toString());
+    const create = findTool(captureTools({ homeDirectory: isolatedHome }), "ticket_create");
+    const params = { title: "before start", project: "demo" };
+    for (let attempt = 0; attempt < 3; attempt++) {
       const controller = new AbortController();
-      let calls = 0;
-      const stdout = name === "ticket_list" ? LIST_JSON : "line\n".repeat(2_100);
-      const frame = cliFrame(stdout);
-      const output = bashOutcome(frame);
-      Object.defineProperty(output.result, "structuredContent", {
-        get() {
-          controller.abort();
-          return { output: frame, truncated: false, exit_code: 0 };
-        },
-      });
-      const ctx = {
-        cwd: SESSION_CWD,
-        async executeTool() {
-          calls++;
-          return output;
-        },
-      };
-      const result = await findTool(captureTools(), name).execute!(
-        "call",
-        {},
-        controller.signal,
-        undefined,
-        ctx,
-      );
+      const pending = create.execute!("call", params, controller.signal, undefined, { cwd });
+      controller.abort();
+      const result = await pending;
       assert.equal(result.isError, true);
       assert.match(result.content[0]!.text, /aborted/);
-      assert.strictEqual(
-        (result.details as { bash: { result: unknown } }).bash.result,
-        output.result,
-      );
-      assert.strictEqual((result.details as { reason: unknown }).reason, controller.signal.reason);
-      assert.equal(calls, 1);
-    });
-  }
-});
-
-describe("ticket CLI through an actual Bash implementation", () => {
-  const stubDirs: string[] = [];
-  const cwd = tmpdir();
-  const bashTool = createBashTool(cwd);
-  const ctx = {
-    cwd,
-    async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
-      assert.equal(name, "bash");
-      const result = await bashTool.execute("nested", args as never, options?.signal);
-      return { ...bashOutcome(""), result, isError: result.isError ?? false };
-    },
-  };
-
-  async function installStub(script: string): Promise<string> {
-    const fixtureRoot = process.platform === "win32" ? cwd : "/tmp/work/dotfiles";
-    await mkdir(fixtureRoot, { recursive: true });
-    const dir = await mkdtemp(join(fixtureRoot, "ticket 日本語 cli'-"));
-    stubDirs.push(dir);
-    const path = join(dir, "ticket stub'");
-    await writeFile(path, `#!/usr/bin/env bun\n${script}`);
-    await chmod(path, 0o755);
-    return path;
-  }
-
-  afterEach(async () => {
-    for (const dir of stubDirs.splice(0)) await rm(dir, { recursive: true, force: true });
-  });
-
-  for (const [name, params, expectedArgs] of toolCases) {
-    it("preserves arguments and cwd for " + name, async () => {
-      const cliPath = await installStub(
-        `await Bun.write("received.json", JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }));
-console.log(${JSON.stringify(name === "ticket_list" ? ALL_LIST_JSON : "output")});`,
-      );
-      const cwd = dirname(cliPath);
-      const deps: TicketsExtensionDeps = {
-        runCli(args, sessionCwd, signal, toolCtx) {
-          return spawnTicketCli(args, sessionCwd, signal, toolCtx, { cliPath });
-        },
-      };
-      await findTool(captureTools(deps), name).execute!("call", params, undefined, undefined, {
-        ...ctx,
-        cwd,
-      });
-      const received = JSON.parse(await readFile(join(cwd, "received.json"), "utf8"));
-      assert.deepEqual(received.argv, expectedArgs);
-      assert.equal(received.cwd, cwd);
-    });
-  }
-
-  it("preserves stdout whitespace and trailing newlines", async () => {
-    const cliPath = await installStub('process.stdout.write(" \\nbody  \\n\\n");');
-    const stdout = await spawnTicketCli(["show"], cwd, undefined, ctx, { cliPath });
-    assert.equal(stdout, " \nbody  \n\n");
-  });
-
-  it("removes only one trailing newline from CLI error text", async () => {
-    const cliPath = await installStub(
-      'process.stderr.write("error: body  \\n\\n"); process.exit(1);',
-    );
-    await assert.rejects(
-      spawnTicketCli(["edit"], cwd, undefined, ctx, { cliPath }),
-      new Error("error: body  \n"),
-    );
-  });
-
-  it("reports an exit code when stderr is empty", async () => {
-    const cliPath = await installStub("process.exit(2);");
-    await assert.rejects(
-      spawnTicketCli(["list"], cwd, undefined, ctx, { cliPath }),
-      /ticket exited with code 2/,
-    );
-  });
-
-  it("fails when the executable is absent", async () => {
-    await assert.rejects(
-      spawnTicketCli(["list"], cwd, undefined, ctx, { cliPath: join(cwd, "absent-ticket-cli") }),
-      /No such file/,
-    );
-  });
-
-  it("fails without launching the CLI when cwd does not exist", async () => {
-    const cliPath = await installStub('console.log("must not succeed");');
-    await assert.rejects(
-      spawnTicketCli(["list"], "/nonexistent/session", undefined, ctx, { cliPath }),
-      /cd:.*No such file/,
-    );
-  });
-
-  it("cancels an active CLI through Bash", async () => {
-    const cliPath = await installStub("setTimeout(() => {}, 60000);");
-    await assert.rejects(
-      spawnTicketCli(["list"], cwd, AbortSignal.timeout(100), ctx, { cliPath }),
-      /aborted/,
-    );
-  });
-
-  it("retains complete large JSON details through actual Bash output recovery", async () => {
-    const cliPath = await installStub(
-      'const body = "日本語\\n".repeat(150000); process.stdout.write(process.argv.includes("--json") ? JSON.stringify({ body }) : body);',
-    );
-    const deps: TicketsExtensionDeps = {
-      runCli(args, cwd, signal, toolCtx) {
-        return spawnTicketCli(args, cwd, signal, toolCtx, { cliPath });
-      },
-    };
-    const result = await findTool(captureTools(deps), "ticket_show").execute!(
-      "call",
-      {},
-      undefined,
-      undefined,
-      ctx,
-    );
-    assert.deepEqual(result.details, { body: "日本語\n".repeat(150_000) });
-    assert.match(result.content[0]!.text, /Output truncated/);
-  });
-});
-
-describe("public ticket failure diagnostics", () => {
-  for (const [name, params] of toolCases)
-    for (const outer of [false, true]) {
-      it(`retains ${name} Bash details and inner/outer errors ${outer}`, async () => {
-        const response = {
-          ...bashOutcome("denied"),
-          isError: outer,
-          result: {
-            content: [{ type: "text" as const, text: "denied" }],
-            isError: !outer,
-            details: { evidence: "original" },
-            structuredContent: {
-              output: "denied",
-              exit_code: 2,
-              truncated: false,
-              full_output_path: "/tmp/original",
-            },
-          },
-        };
-        const result = await findTool(captureTools(), name).execute!(
-          "failure",
-          params,
-          undefined,
-          undefined,
-          {
-            cwd: SESSION_CWD,
-            async executeTool() {
-              return response;
-            },
-          },
-        );
-        assert.equal(result.isError, true);
-        const details = result.details as { bash: { result: unknown; isError: boolean } };
-        assert.strictEqual(details.bash.result, response.result);
-        assert.equal(details.bash.isError, outer);
-      });
+      await assert.rejects(readdir(join(isolatedHome, ".agents", "tickets")), { code: "ENOENT" });
     }
-  it("keeps SDK exception identity at the registered tool", async () => {
-    const failure = new Error("Expired SDK context");
+    const result = await create.execute!("allowed", params, undefined, undefined, { cwd });
+    assert.match(result.content[0]!.text, /^created /);
+  }, 30_000);
+
+  it("returns cancellation as an error both before launch and during execution", async () => {
+    const controller = new AbortController();
+    const reason = new Error("cancelled");
+    const started = spawnTicketCli(executable, ["wait"], controller.signal, { home });
+    controller.abort(reason);
+    await assert.rejects(started, /aborted/);
+    assert.equal(await readFile(join(home, "wait.done"), "utf8"), "completed");
     await assert.rejects(
-      findTool(captureTools(), "ticket_list").execute!("throw", {}, undefined, undefined, {
-        cwd: SESSION_CWD,
-        async executeTool() {
-          throw failure;
-        },
-      }),
-      (error) => error === failure,
+      spawnTicketCli(join(home, "missing"), ["bytes"], controller.signal),
+      /aborted/,
     );
   });
 });

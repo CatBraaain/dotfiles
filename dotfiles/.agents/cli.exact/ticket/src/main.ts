@@ -3,22 +3,23 @@
 // Deployed as a single compiled executable at `~/.agents/cli/ticket`
 // (cli.build.ts), so no runtime dependencies are required.
 
-import { $ } from "bun";
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
 import {
-  link,
-  mkdir,
-  open,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  stat,
-  writeFile,
-} from "node:fs/promises";
+  accessSync,
+  closeSync,
+  constants,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  rmdirSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { open } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join, relative } from "node:path";
+import { basename, delimiter, isAbsolute, join, relative } from "node:path";
 import {
   dispatchOne,
   DISPATCH_USAGE,
@@ -34,10 +35,17 @@ import {
   type TicketSnapshot,
   workerCommand,
 } from "./dispatch";
+import {
+  isCollision,
+  isMissing,
+  isStoreName,
+  readStoreFile,
+  renameStoreFile,
+  StoreDirectory,
+  validateStoreFile,
+} from "./store";
 
 const MAX_PROJECT_LOOKUP_BYTES = 1_048_576;
-const MAX_CONCURRENT_TICKET_READS = 16;
-const INITIAL_TICKET_PREFIX_BYTES = 1024;
 const MAX_NEXT_READ_ATTEMPTS = 2;
 const FRONTMATTER_CLOSING = "\n---\n";
 const TICKET_TITLE = /^# (.+)$/m;
@@ -54,6 +62,7 @@ const USAGE = `usage: ticket list [-s|--status <s>[,<s>...]] [-p|--project <proj
        ${DISPATCH_USAGE}`;
 
 interface Flags {
+  sessionCwd?: string;
   project?: string;
   all: boolean;
   json: boolean;
@@ -80,9 +89,8 @@ interface Ticket extends TicketSummary {
   content: string;
 }
 
-type SelectableTicket = TicketState & { content?: string };
 type TicketPrefix = "frontmatter" | "summary";
-type TicketReader<T> = (location: TicketLocation, isRegularFile: boolean) => Promise<T>;
+type TicketReader<T> = (location: TicketLocation, dir: StoreDirectory) => T;
 
 interface Issue {
   file: string;
@@ -126,6 +134,30 @@ const ALLOWED_FLAGS: Record<string, { all?: boolean; statuses?: boolean; json?: 
 };
 
 const storeRoot = () => join(homedir(), ".agents", "tickets");
+let isDedicatedTool = false;
+const toolAbort = new AbortController();
+const TOOL_START_BYTE = 0x53;
+
+function waitForToolStart(): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let started = false;
+    const abort = () => {
+      toolAbort.abort();
+      if (!started) reject(toolAbort.signal.reason);
+    };
+    process.stdin.once("end", abort);
+    process.stdin.once("error", abort);
+    process.stdin.on("data", (chunk: Buffer) => {
+      if (started || chunk.length !== 1 || chunk[0] !== TOOL_START_BYTE) {
+        abort();
+        return;
+      }
+      started = true;
+      resolve();
+    });
+    process.stdin.resume();
+  });
+}
 
 function fail(message: string): never {
   throw new TicketError(1, message);
@@ -180,21 +212,33 @@ function validateStatus(status: string): Status {
 }
 
 function validateProject(project: string): string {
-  if (
-    !project ||
-    project === "." ||
-    project === ".." ||
-    project.includes("/") ||
-    project.includes("\\") ||
-    project.includes("\0")
-  ) {
-    fail(`invalid project: ${project}`);
-  }
+  if (!isStoreName(project)) fail("invalid project: " + project);
   return project;
 }
 
 function projectDir(project: string): string {
   return join(storeRoot(), validateProject(project));
+}
+
+async function withStoreDirectory<T>(
+  create: boolean,
+  operation: (root: StoreDirectory) => T | Promise<T>,
+): Promise<T> {
+  toolAbort.signal.throwIfAborted();
+  using home = StoreDirectory.trustedHome(homedir());
+  using agents = home.child(".agents", create);
+  using root = agents.child("tickets", create);
+  if (isDedicatedTool) root.restrictLinuxAccess();
+  return await operation(root);
+}
+
+function openProject(root: StoreDirectory, project: string, create = false): StoreDirectory {
+  try {
+    return root.child(validateProject(project), create);
+  } catch (error) {
+    if (isMissing(error)) fail("project not found: " + projectDir(project));
+    throw error;
+  }
 }
 
 function frontmatterIssue(content: string): string | null {
@@ -256,125 +300,93 @@ function hasCompleteTicketPrefix(content: string, prefix: TicketPrefix): boolean
   return title !== null && title.index + title[0].length < body.length;
 }
 
-async function readTicketPrefix(path: string, prefix: TicketPrefix): Promise<string> {
-  const file = Bun.file(path);
-  for (let prefixBytes = INITIAL_TICKET_PREFIX_BYTES; ; prefixBytes *= 2) {
-    const bytes = await file.slice(0, prefixBytes).arrayBuffer();
-    const content = Buffer.from(bytes).toString("utf8");
-    if (bytes.byteLength < prefixBytes || hasCompleteTicketPrefix(content, prefix)) return content;
-  }
-}
-
-async function readFullTicket(location: TicketLocation): Promise<Ticket> {
-  return parseTicket(location, await readFile(location.path, "utf8"));
-}
-
-async function readTicketSummary(
+function readTicketPrefix(
   location: TicketLocation,
-  isRegularFile: boolean,
-): Promise<TicketSummary> {
-  const content = isRegularFile
-    ? await readTicketPrefix(location.path, "summary")
-    : await readFile(location.path, "utf8");
+  dir: StoreDirectory,
+  prefix: TicketPrefix,
+): string {
+  return readStoreFile(dir, basename(location.path), (content) =>
+    hasCompleteTicketPrefix(content, prefix),
+  );
+}
+
+function readFullTicket(location: TicketLocation, dir: StoreDirectory): Ticket {
+  return parseTicket(location, readStoreFile(dir, basename(location.path)));
+}
+
+function readTicketSummary(location: TicketLocation, dir: StoreDirectory): TicketSummary {
+  const content = readTicketPrefix(location, dir, "summary");
   const { state, body } = parseTicketFrontmatter(location, content);
   return { ...state, title: ticketTitle(body, state.id) };
 }
 
-async function readSelectableTicket(
-  location: TicketLocation,
-  isRegularFile: boolean,
-): Promise<SelectableTicket> {
-  if (!isRegularFile) {
-    const content = await readFile(location.path, "utf8");
-    const { state } = parseTicketFrontmatter(location, content);
-    return { ...state, content };
-  }
-  const content = await readTicketPrefix(location.path, "frontmatter");
+function readSelectableTicket(location: TicketLocation, dir: StoreDirectory): TicketState {
+  const content = readTicketPrefix(location, dir, "frontmatter");
   return parseTicketFrontmatter(location, content).state;
 }
 
-const ticketReadLanes = Array.from({ length: MAX_CONCURRENT_TICKET_READS }, () =>
-  Promise.resolve(),
-);
-let nextTicketReadLane = 0;
-
-function queueTicketRead<T>(read: () => Promise<T>): Promise<T> {
-  const lane = nextTicketReadLane;
-  nextTicketReadLane = (lane + 1) % ticketReadLanes.length;
-  const result = ticketReadLanes[lane]!.then(read);
-  ticketReadLanes[lane] = result.then(
-    () => {},
-    () => {},
-  );
-  return result;
+async function withTicketProject<T>(
+  project: string,
+  operation: (dir: StoreDirectory) => T | Promise<T>,
+  create = false,
+): Promise<T> {
+  let openedRoot = false;
+  try {
+    return await withStoreDirectory(create, async (root) => {
+      openedRoot = true;
+      using dir = openProject(root, project, create);
+      return await operation(dir);
+    });
+  } catch (error) {
+    if (!openedRoot && isMissing(error)) fail("project not found: " + projectDir(project));
+    throw error;
+  }
 }
 
 function loadTickets(project: string, collect?: Issue[]): Promise<Ticket[]> {
-  return scanTickets(project, readFullTicket, collect);
+  return withTicketProject(project, (dir) => scanTickets(dir, project, readFullTicket, collect));
 }
 
-async function scanTickets<T>(
+function scanTickets<T>(
+  dir: StoreDirectory,
   project: string,
   readTicket: TicketReader<T>,
   collect?: Issue[],
-): Promise<T[]> {
-  const dir = projectDir(project);
-  const directory = await readdir(dir, { withFileTypes: true }).catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") fail(`project not found: ${dir}`);
-      throw error;
-    },
-  );
-  const entries = directory
-    .filter(({ name }) => name.endsWith(".md"))
-    .sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+): T[] {
+  const names = readdirSync(dir.path())
+    .filter((name) => name.endsWith(".md"))
+    .sort();
   const tickets: T[] = [];
-  for (let first = 0; first < entries.length;) {
-    let nextBatchStart = first + 1;
-    if (entries[first]!.isFile()) {
-      const limit = first + MAX_CONCURRENT_TICKET_READS;
-      while (nextBatchStart < limit && entries[nextBatchStart]?.isFile()) nextBatchStart++;
-    }
-    const batch = entries.slice(first, nextBatchStart);
-    const locations = batch.map(({ name }) => ({
-      id: name.slice(0, -3),
-      path: join(dir, name),
-      project,
-    }));
-    const reads = await Promise.allSettled(
-      locations.map((location, index) =>
-        queueTicketRead(() => readTicket(location, batch[index]!.isFile())),
-      ),
-    );
-    for (const [index, read] of reads.entries()) {
-      if (read.status === "fulfilled") {
-        tickets.push(read.value);
-        continue;
-      }
-      const error: unknown = read.reason;
+  for (const name of names) {
+    const location = { id: name.slice(0, -3), path: join(projectDir(project), name), project };
+    try {
+      tickets.push(readTicket(location, dir));
+    } catch (error) {
       if (!collect || !(error instanceof TicketError)) throw error;
       collect.push({
-        file: relative(storeRoot(), locations[index]!.path),
+        file: relative(storeRoot(), location.path),
         kind: error.message.includes("invalid status") ? "invalid-status" : "invalid-frontmatter",
         detail: error.message.split(": ").at(-1)!,
       });
     }
-    first = nextBatchStart;
   }
   return tickets;
 }
 
+function projectsIn(root: StoreDirectory): string[] {
+  return readdirSync(root.path(), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => validateProject(entry.name))
+    .sort();
+}
+
 async function allProjects({ allowMissing = false } = {}): Promise<string[]> {
   try {
-    const entries = await readdir(storeRoot(), { withFileTypes: true });
-    return entries
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name)
-      .sort();
+    return await withStoreDirectory(false, projectsIn);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+    if (isMissing(error)) {
       if (allowMissing) return [];
-      fail(`ticket store not found: ${storeRoot()}`);
+      fail("ticket store not found: " + storeRoot());
     }
     throw error;
   }
@@ -421,28 +433,69 @@ function ticketJson(ticket: TicketSummary, withProject: boolean): Record<string,
   return json;
 }
 
-async function defaultProject(): Promise<string> {
-  const cwd = process.cwd();
-  const stdout = Buffer.alloc(MAX_PROJECT_LOOKUP_BYTES + 1);
-  let mainProject: string | undefined;
-  try {
-    const { exitCode } = await $`git worktree list --porcelain > ${stdout}`
-      .cwd(cwd)
-      .quiet()
-      .nothrow();
-    const bytesWritten = stdout.indexOf(0);
-    if (exitCode === 0 && bytesWritten !== -1) {
-      const mainPath = stdout.toString("utf8", 0, bytesWritten).match(/^worktree (.+)$/m)?.[1];
-      if (mainPath !== undefined) mainProject = validateProject(basename(mainPath.trim()));
+function gitExecutable(): string | undefined {
+  const isWindows = process.platform === "win32";
+  const name = isWindows ? "git.exe" : "git";
+  const paths = isDedicatedTool
+    ? isWindows
+      ? [process.env.ProgramW6432, process.env.ProgramFiles, process.env["ProgramFiles(x86)"]]
+          .filter((path): path is string => path !== undefined && isAbsolute(path))
+          .flatMap((path) =>
+            ["ucrt64", "mingw64", "mingw32"].map((layout) => join(path, "Git", layout, "bin")),
+          )
+      : ["/usr/bin"]
+    : (process.env.PATH ?? "").split(delimiter).filter(isAbsolute);
+  for (const path of paths) {
+    const executable = join(path, name);
+    try {
+      accessSync(executable, constants.X_OK);
+      if (statSync(executable).isFile()) return executable;
+    } catch {
+      continue;
     }
-  } catch {
-    mainProject = undefined;
   }
-  return mainProject ?? validateProject(basename(cwd));
+  return undefined;
 }
 
-async function resolveProject(flags: Pick<Flags, "project">): Promise<string> {
-  return flags.project === undefined ? defaultProject() : validateProject(flags.project);
+async function defaultProject(cwd: string): Promise<string> {
+  const git = gitExecutable();
+  try {
+    if (git) {
+      const child = Bun.spawn([git, "-C", cwd, "worktree", "list", "--porcelain"], {
+        maxBuffer: MAX_PROJECT_LOOKUP_BYTES + 1,
+        env: isDedicatedTool ? { ...process.env, GIT_OPTIONAL_LOCKS: "0" } : process.env,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "ignore",
+        signal: toolAbort.signal,
+        killSignal: "SIGKILL",
+        windowsHide: true,
+      });
+      const [stdout, exitCode] = await Promise.allSettled([
+        new Response(child.stdout).text(),
+        child.exited,
+      ]);
+      toolAbort.signal.throwIfAborted();
+      if (
+        exitCode.status === "fulfilled" &&
+        exitCode.value === 0 &&
+        stdout.status === "fulfilled" &&
+        Buffer.byteLength(stdout.value) <= MAX_PROJECT_LOOKUP_BYTES
+      ) {
+        const mainPath = stdout.value.match(/^worktree (.+)$/m)?.[1];
+        if (mainPath !== undefined) return validateProject(basename(mainPath.trim()));
+      }
+    }
+  } catch {
+    toolAbort.signal.throwIfAborted();
+  }
+  return validateProject(basename(cwd));
+}
+
+async function resolveProject(flags: Pick<Flags, "project" | "sessionCwd">): Promise<string> {
+  return flags.project === undefined
+    ? defaultProject(flags.sessionCwd ?? process.cwd())
+    : validateProject(flags.project);
 }
 
 function timestamp(date: Date): string {
@@ -496,111 +549,183 @@ function linkedStatus(target: Ticket, patch: FrontmatterPatch): Status {
   return target.status === "blocked" ? "open" : target.status;
 }
 
-async function acquireProjectLock(dir: string): Promise<() => Promise<void>> {
-  const path = join(dir, ".ticket.lock");
-  const deadline = Date.now() + 5_000;
-  while (true) {
+const LOCK_NAME = ".ticket.lock";
+const JOURNAL_NAME = ".ticket-transaction.json";
+const LOCK_WAIT_MS = 5_000;
+const LOCK_POLL_MS = 10;
+
+async function acquireProjectLock(dir: StoreDirectory): Promise<void> {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    toolAbort.signal.throwIfAborted();
     try {
-      await mkdir(path);
-      return async () => rm(path, { recursive: true, force: true });
+      mkdirSync(dir.path(LOCK_NAME), { mode: 0o700 });
+      return;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (Date.now() >= deadline) fail(`timed out waiting for ticket store lock: ${dir}`);
-      await Bun.sleep(10);
+      if (!isCollision(error)) throw error;
+      const entry = lstatSync(dir.path(LOCK_NAME), { throwIfNoEntry: false });
+      if (!entry) continue;
+      if (!entry.isDirectory()) fail("unsafe ticket store lock: " + dir.displayPath);
+      if (Date.now() >= deadline)
+        fail("timed out waiting for ticket store lock: " + dir.displayPath);
     }
+    await Bun.sleep(LOCK_POLL_MS);
   }
 }
 
-async function recoverTransaction(dir: string): Promise<void> {
-  const path = join(dir, ".ticket-transaction.json");
-  let journal: TransactionJournal;
+function removeFile(dir: StoreDirectory, name: string): void {
   try {
-    journal = JSON.parse(await readFile(path, "utf8")) as TransactionJournal;
+    unlinkSync(dir.path(name));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    if (!isMissing(error)) throw error;
+  }
+}
+
+function writeTemporaryFile(dir: StoreDirectory, content: string): string {
+  const name = ".ticket-tmp-" + process.pid + "-" + randomUUID();
+  const fd = openSync(dir.path(name), "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, content);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    removeFile(dir, name);
     throw error;
   }
-  if (journal.state === "prepared") {
-    for (const change of journal.changes) await writeFile(change.path, change.oldContent);
+  return name;
+}
+
+function publishFile(dir: StoreDirectory, name: string, content: string, replace: boolean): void {
+  const temporary = writeTemporaryFile(dir, content);
+  try {
+    if (replace) validateStoreFile(dir, name);
+    renameStoreFile(dir, temporary, name, replace);
+  } finally {
+    removeFile(dir, temporary);
   }
-  await rm(path, { force: true });
+}
+
+function recoverTransaction(dir: StoreDirectory, project: string): void {
+  let raw: string;
+  try {
+    raw = readStoreFile(dir, JOURNAL_NAME);
+  } catch (error) {
+    if (isMissing(error)) return;
+    throw error;
+  }
+
+  const journal = JSON.parse(raw) as Partial<TransactionJournal> | null;
+  if (
+    !journal ||
+    !["prepared", "committed"].includes(journal.state ?? "") ||
+    !Array.isArray(journal.changes)
+  ) {
+    fail("invalid ticket transaction journal");
+  }
+  const seen = new Set<string>();
+  for (const change of journal.changes) {
+    if (!change || typeof change.path !== "string" || typeof change.oldContent !== "string") {
+      fail("invalid ticket transaction journal entry");
+    }
+    const name = basename(change.path);
+    const key = process.platform === "win32" ? name.toLowerCase() : name;
+    if (
+      !name.endsWith(".md") ||
+      !isStoreName(name) ||
+      change.path !== join(projectDir(project), name) ||
+      seen.has(key)
+    ) {
+      fail("unsafe ticket transaction journal entry: " + change.path);
+    }
+    validateStoreFile(dir, name);
+    parseTicket({ id: name.slice(0, -3), path: change.path, project }, change.oldContent);
+    seen.add(key);
+  }
+  if (journal.state === "prepared") {
+    for (const { path, oldContent } of journal.changes) {
+      publishFile(dir, basename(path), oldContent, true);
+    }
+  }
+  removeFile(dir, JOURNAL_NAME);
 }
 
 function injectTestFailure(step: string): void {
-  if (process.env.TICKET_TEST_FAIL_STEP?.split(",").includes(step)) {
-    throw new Error(`injected I/O failure at ${step}`);
+  if (!isDedicatedTool && process.env.TICKET_TEST_FAIL_STEP?.split(",").includes(step)) {
+    throw new Error("injected I/O failure at " + step);
   }
 }
 
-async function applyChanges(dir: string, changes: TransactionChange[]): Promise<void> {
+function applyChanges(dir: StoreDirectory, changes: TransactionChange[]): void {
   const changed = changes.filter((change) => change.oldContent !== change.newContent);
   if (changed.length === 0) return;
-  const journalPath = join(dir, ".ticket-transaction.json");
   const journal: TransactionJournal = {
     state: "prepared",
     changes: changed.map(({ path, oldContent }) => ({ path, oldContent })),
   };
-  const tempPaths: string[] = [];
+  publishFile(dir, JOURNAL_NAME, JSON.stringify(journal), false);
+  const tempNames: string[] = [];
   const renamed: TransactionChange[] = [];
   try {
-    await writeFile(journalPath, JSON.stringify(journal), { flag: "wx" });
-    for (const change of changed) {
-      const tempPath = `${change.path}.ticket-${process.pid}-${randomUUID()}`;
-      tempPaths.push(tempPath);
-      await writeFile(tempPath, change.newContent, { flag: "wx" });
-    }
+    for (const change of changed) tempNames.push(writeTemporaryFile(dir, change.newContent));
     for (const [index, change] of changed.entries()) {
-      injectTestFailure(`rename:${index}`);
-      await rename(tempPaths[index]!, change.path);
+      injectTestFailure("rename:" + index);
+      const name = basename(change.path);
+      validateStoreFile(dir, name);
+      renameStoreFile(dir, tempNames[index]!, name, true);
       renamed.push(change);
     }
-    await writeFile(
-      journalPath,
-      JSON.stringify({ ...journal, state: "committed" } satisfies TransactionJournal),
-    );
-    await rm(journalPath);
+    publishFile(dir, JOURNAL_NAME, JSON.stringify({ ...journal, state: "committed" }), true);
   } catch (error) {
     for (const [index, change] of renamed.reverse().entries()) {
-      injectTestFailure(`rollback:${index}`);
-      await writeFile(change.path, change.oldContent);
+      injectTestFailure("rollback:" + index);
+      publishFile(dir, basename(change.path), change.oldContent, true);
     }
     throw error;
   } finally {
-    await Promise.all(tempPaths.map((path) => rm(path, { force: true })));
+    for (const name of tempNames) removeFile(dir, name);
   }
+  removeFile(dir, JOURNAL_NAME);
 }
 
 async function withProjectWrite<T>(
   project: string,
-  operation: (dir: string) => Promise<T>,
+  operation: (dir: StoreDirectory) => T,
   createProject = false,
 ): Promise<T> {
-  const dir = projectDir(project);
-  if (createProject) await mkdir(dir, { recursive: true });
-  else {
-    try {
-      await readdir(dir);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") fail(`project not found: ${dir}`);
-      throw error;
-    }
-  }
-  const release = await acquireProjectLock(dir);
-  try {
-    await recoverTransaction(dir);
-    return await operation(dir);
-  } finally {
-    await release();
-  }
+  return withTicketProject(
+    project,
+    async (dir) => {
+      await acquireProjectLock(dir);
+      try {
+        toolAbort.signal.throwIfAborted();
+        recoverTransaction(dir, project);
+        return operation(dir);
+      } finally {
+        rmdirSync(dir.path(LOCK_NAME));
+      }
+    },
+    createProject,
+  );
 }
 
 async function listCommand(positional: string[], flags: Flags): Promise<void> {
   if (positional.length > 0) usageFail();
   for (const status of flags.statuses) validateStatus(status);
-  const projects = flags.all ? await allProjects() : [await resolveProject(flags)];
-  const tickets = (
-    await Promise.all(projects.map((project) => scanTickets(project, readTicketSummary)))
-  ).flat();
+  const project = flags.all ? undefined : await resolveProject(flags);
+  const tickets =
+    project === undefined
+      ? await withStoreDirectory(false, (root) =>
+          projectsIn(root).flatMap((name) => {
+            using dir = openProject(root, name);
+            return scanTickets(dir, name, readTicketSummary);
+          }),
+        ).catch((error) => {
+          if (isMissing(error)) fail("ticket store not found: " + storeRoot());
+          throw error;
+        })
+      : await withTicketProject(project, (dir) => scanTickets(dir, project, readTicketSummary));
   const filtered =
     flags.statuses.length > 0
       ? tickets.filter((ticket) => flags.statuses.includes(ticket.status))
@@ -656,13 +781,16 @@ async function statsCommand(positional: string[], flags: Flags): Promise<void> {
   }
 }
 
-async function readShownTicket(project: string, selector: string | undefined): Promise<Ticket> {
+function readShownTicket(
+  dir: StoreDirectory,
+  project: string,
+  selector: string | undefined,
+): Ticket {
   const selectsNext = selector === undefined || selector === "next";
   for (let attempt = 0; attempt < MAX_NEXT_READ_ATTEMPTS; attempt++) {
-    const tickets = await scanTickets(project, readSelectableTicket);
+    const tickets = scanTickets(dir, project, readSelectableTicket);
     const selected = resolveSelector(tickets, selector);
-    const content = selected.content ?? (await readFile(selected.path, "utf8"));
-    const ticket = parseTicket(selected, content);
+    const ticket = readFullTicket(selected, dir);
     const selectionChanged = selected.status !== ticket.status || selected.after !== ticket.after;
     if (!selectsNext || !selectionChanged) return ticket;
   }
@@ -672,7 +800,9 @@ async function readShownTicket(project: string, selector: string | undefined): P
 async function showCommand(positional: string[], flags: Flags): Promise<void> {
   if (positional.length > 1) usageFail();
   const project = await resolveProject(flags);
-  const ticket = await readShownTicket(project, positional[0]);
+  const ticket = await withTicketProject(project, (dir) =>
+    readShownTicket(dir, project, positional[0]),
+  );
   if (flags.json) return output({ ...ticketJson(ticket, false), body: ticket.body });
   // write (not console.log) so the body keeps its exact trailing whitespace,
   // which ticket_edit's literal matching depends on.
@@ -715,15 +845,16 @@ async function createCommand(positional: string[], flags: Flags): Promise<void> 
   const input = parseCreateInput(positional[0]);
   const project = await resolveProject(flags);
   const cwd = projectCwd(project);
-  const projectEntry = await stat(cwd).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") fail(`project directory not found: ${cwd}`);
+  try {
+    if (!statSync(cwd).isDirectory()) fail("not a project directory: " + cwd);
+  } catch (error) {
+    if (isMissing(error)) fail("project directory not found: " + cwd);
     throw error;
-  });
-  if (!projectEntry.isDirectory()) fail(`not a project directory: ${cwd}`);
+  }
   const ticket = await withProjectWrite(
     project,
-    async (dir) => {
-      const tickets = await loadTickets(project);
+    (dir) => {
+      const tickets = scanTickets(dir, project, readFullTicket);
       let after: string | null = null;
       if (input.after !== undefined && input.after !== null) {
         const dependency = resolveAfter(tickets, input.after);
@@ -744,12 +875,11 @@ async function createCommand(positional: string[], flags: Flags): Promise<void> 
       let date = new Date();
       while (true) {
         const id = timestamp(date);
-        const path = join(dir, `${id}.md`);
-        const temporaryPath = join(dir, `.ticket-new-${process.pid}-${randomUUID()}`);
+        const name = id + ".md";
+        const path = join(projectDir(project), name);
         try {
-          const content = `${frontmatter}\n\n${body}`;
-          await writeFile(temporaryPath, content, { flag: "wx" });
-          await link(temporaryPath, path);
+          const content = frontmatter + "\n\n" + body;
+          publishFile(dir, name, content, false);
           return {
             id,
             status,
@@ -761,10 +891,8 @@ async function createCommand(positional: string[], flags: Flags): Promise<void> 
             content,
           } satisfies Ticket;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+          if (!isCollision(error)) throw error;
           date = new Date(date.getTime() + 1_000);
-        } finally {
-          await rm(temporaryPath, { force: true });
         }
       }
     },
@@ -802,8 +930,8 @@ async function setCommand(positional: string[], flags: Flags): Promise<void> {
     positional.length === 1 ? [undefined, positional[0]!] : [positional[0]!, positional[1]!];
   const patch = parseSetInput(jsonArg);
   const project = await resolveProject(flags);
-  const updated = await withProjectWrite(project, async (dir) => {
-    const tickets = await loadTickets(project);
+  const updated = await withProjectWrite(project, (dir) => {
+    const tickets = scanTickets(dir, project, readFullTicket);
     const target = resolveSelector(tickets, selector);
     const byId = new Map(tickets.map((ticket) => [ticket.id, ticket] as const));
     let after = patch.after;
@@ -832,7 +960,7 @@ async function setCommand(positional: string[], flags: Flags): Promise<void> {
         });
       }
     }
-    await applyChanges(dir, changes);
+    applyChanges(dir, changes);
     return {
       ...target,
       status: nextStatus,
@@ -854,8 +982,8 @@ async function editCommand(positional: string[], flags: Flags): Promise<void> {
       : [positional[0]!, positional[1]!, positional[2]!];
   if (!old || replacement === undefined) usageFail();
   const project = await resolveProject(flags);
-  const updated = await withProjectWrite(project, async (dir) => {
-    const target = resolveSelector(await loadTickets(project), selector);
+  const updated = await withProjectWrite(project, (dir) => {
+    const target = resolveSelector(scanTickets(dir, project, readFullTicket), selector);
     let matches = 0;
     let cursor = target.body.indexOf(old);
     while (cursor >= 0) {
@@ -869,9 +997,7 @@ async function editCommand(positional: string[], flags: Flags): Promise<void> {
     const body = target.body.replace(old, () => replacement);
     const { frontmatter } = splitFrontmatter(target.content);
     const content = `${frontmatter}\n---\n${body}`;
-    await applyChanges(dir, [
-      { path: target.path, oldContent: target.content, newContent: content },
-    ]);
+    applyChanges(dir, [{ path: target.path, oldContent: target.content, newContent: content }]);
     return { ...target, body, content, title: body.match(/^# (.+)$/m)?.[1]?.trim() ?? target.id };
   });
   if (flags.json) output(ticketJson(updated, false));
@@ -949,7 +1075,24 @@ function hasJsonFlag(argv: string[]): boolean {
 }
 
 async function main(): Promise<void> {
-  const [command = "", ...argv] = process.argv.slice(2);
+  const [command = "", ...rawArgs] = process.argv.slice(2);
+  const dedicatedCommands = ["list", "show", "create", "set", "edit"];
+  let argv = rawArgs;
+  let sessionCwd: string | undefined;
+  if (rawArgs[0] === "--session-cwd") {
+    if (
+      !dedicatedCommands.includes(command) ||
+      rawArgs[1] === undefined ||
+      !isAbsolute(rawArgs[1])
+    ) {
+      usageFail();
+    }
+    sessionCwd = rawArgs[1];
+    isDedicatedTool = true;
+    if (process.env.TICKET_ABORT_PIPE === "1") await waitForToolStart();
+    if (!statSync(sessionCwd).isDirectory()) fail("not a session directory: " + sessionCwd);
+    argv = rawArgs.slice(2);
+  }
   if (command === "dispatch" && argv.length === 1 && argv[0] === "--help") {
     console.log(`usage: ${DISPATCH_USAGE}
 
@@ -1082,6 +1225,7 @@ status --json shows whether the dispatcher is running, its settings, and which p
     });
   }
   const { flags, positional } = parseArgs(argv, command);
+  flags.sessionCwd = sessionCwd;
   switch (command) {
     case "list":
       return listCommand(positional, flags);
@@ -1116,4 +1260,14 @@ try {
   if (jsonMode) output({ error: errorMessage });
   console.error(errorMessage);
   process.exitCode = failure.code;
+} finally {
+  if (isDedicatedTool && process.env.TICKET_ABORT_PIPE === "1") {
+    process.stdin.destroy();
+    await Promise.all(
+      [process.stdout, process.stderr].map(
+        (stream) => new Promise<void>((resolve) => stream.write("", () => resolve())),
+      ),
+    );
+    process.exit();
+  }
 }

@@ -1,5 +1,7 @@
+import { constants as bufferConstants } from "node:buffer";
+import { spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
@@ -10,7 +12,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
-import { cliExecutableName, CliFailure, runCliViaBash } from "../tools/cli.ts";
 
 // --- tool parameter schemas (argument names match ticket/SPEC.md) ---
 
@@ -151,11 +152,8 @@ export function buildListArgs(params: TicketListParams): string[] {
 }
 
 export function buildShowArgs(params: TicketShowParams): string[] {
-  return [
-    "show",
-    ...(params.selector !== undefined ? [params.selector] : []),
-    ...projectFlag(params.project),
-  ];
+  const selector = params.selector === undefined ? [] : ["--", params.selector];
+  return ["show", ...projectFlag(params.project), ...selector];
 }
 
 // The CLI takes a single JSON object argument; only the given keys are sent.
@@ -175,14 +173,14 @@ export function buildSetArgs(params: TicketSetParams): string[] {
   const payload: Record<string, unknown> = {};
   if (params.status !== undefined) payload.status = params.status;
   if (params.after !== undefined) payload.after = params.after;
-  const selector = params.selector !== undefined ? [params.selector] : [];
-  return ["set", ...selector, JSON.stringify(payload), ...projectFlag(params.project)];
+  const selector = params.selector === undefined ? [] : ["--", params.selector];
+  return ["set", ...projectFlag(params.project), ...selector, JSON.stringify(payload)];
 }
 
 export function buildEditArgs(params: TicketEditParams): string[] {
   if (params.old === "") throw new Error("ticket_edit: old must be a non-empty string");
   const selector = params.selector !== undefined ? [params.selector] : [];
-  return ["edit", ...projectFlag(params.project), ...selector, "--", params.old, params.new];
+  return ["edit", ...projectFlag(params.project), "--", ...selector, params.old, params.new];
 }
 
 // --- tool descriptions / prompt snippets (SPEC: 共通の振る舞い + per-tool notes) ---
@@ -284,80 +282,147 @@ export type TicketCliRunner = (
   args: string[],
   cwd: string,
   signal: AbortSignal | undefined,
-  ctx: Pick<ExtensionToolContext, "executeTool">,
 ) => Promise<string>;
 
-function ticketCliPath(): string {
-  return join(homedir(), ".agents", "cli", cliExecutableName("ticket"));
+const MAX_CLI_OUTPUT_BYTES = Math.min(256 * 1024 * 1024, bufferConstants.MAX_STRING_LENGTH);
+const TICKET_START_BYTE = Buffer.of(0x53);
+
+function ticketCliPath(home: string): string {
+  const name = process.platform === "win32" ? "ticket.exe" : "ticket";
+  return join(home, ".agents", "cli", name);
 }
 
-export interface SpawnTicketCliDeps {
-  cliPath?: string;
+class TicketCliFailure extends Error {
+  constructor(
+    message: string,
+    readonly details: { code?: number; reason?: unknown } = {},
+  ) {
+    super(message);
+  }
+
+  get toolResult() {
+    return {
+      content: [{ type: "text" as const, text: this.message }],
+      isError: true,
+      details: this.details,
+    };
+  }
 }
 
-// Adds --json before the option terminator so the terminator's positional
-// arguments stay literal (SPEC: the -- rule in ticket/SPEC.md).
+function abortFailure(signal: AbortSignal): TicketCliFailure {
+  return new TicketCliFailure("ticket execution aborted", { reason: signal.reason });
+}
+
 export function appendJsonFlag(args: string[]): string[] {
   const terminator = args.indexOf("--");
   if (terminator === -1) return [...args, "--json"];
   return [...args.slice(0, terminator), "--json", ...args.slice(terminator)];
 }
 
-export async function spawnTicketCli(
+export function spawnTicketCli(
+  executable: string,
   args: string[],
-  cwd: string,
-  signal: AbortSignal | undefined,
-  ctx: Pick<ExtensionToolContext, "executeTool">,
-  deps: SpawnTicketCliDeps = {},
+  signal?: AbortSignal,
+  { home = homedir(), maxOutputBytes = MAX_CLI_OUTPUT_BYTES } = {},
 ): Promise<string> {
-  const outcome = await runCliViaBash({
-    context: ctx,
-    params: { executable: deps.cliPath ?? ticketCliPath(), args, cwd },
-    signal,
+  if (signal?.aborted) return Promise.reject(abortFailure(signal));
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(executable, args, {
+      cwd: dirname(executable),
+      env: {
+        HOME: home,
+        USERPROFILE: home,
+        SYSTEMROOT: process.env.SYSTEMROOT,
+        ProgramW6432: process.env.ProgramW6432,
+        ProgramFiles: process.env.ProgramFiles,
+        "ProgramFiles(x86)": process.env["ProgramFiles(x86)"],
+        TICKET_ABORT_PIPE: "1",
+      },
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let bytes = 0;
+    let failure: Error | undefined;
+
+    function stop(error: Error): void {
+      if (failure) return;
+      failure = error;
+      stdout.length = 0;
+      stderr.length = 0;
+      child.stdin.end();
+    }
+
+    function collect(chunks: Buffer[]) {
+      return (chunk: Buffer) => {
+        if (failure) return;
+        bytes += chunk.length;
+        if (bytes > maxOutputBytes) {
+          stop(new TicketCliFailure("ticket CLI output exceeded the capture limit"));
+          return;
+        }
+        chunks.push(chunk);
+      };
+    }
+
+    const abort = () => stop(abortFailure(signal!));
+    child.stdin.on("error", () => {});
+    child.once("spawn", () => {
+      if (!failure && !signal?.aborted) child.stdin.write(TICKET_START_BYTE);
+    });
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    child.stdout.on("data", collect(stdout));
+    child.stderr.on("data", collect(stderr));
+    child.stdout.on("error", stop);
+    child.stderr.on("error", stop);
+    child.on("error", (error) => {
+      failure ??= error;
+    });
+    child.once("close", (code, exitSignal) => {
+      signal?.removeEventListener("abort", abort);
+      if (failure) return reject(failure);
+      if (code !== 0) {
+        const diagnostic = Buffer.concat(stderr).toString("utf8").replace(/\n$/, "");
+        const termination = exitSignal === null ? "code " + code : "signal " + exitSignal;
+        return reject(
+          new TicketCliFailure(diagnostic || "ticket exited with " + termination, {
+            code: code ?? undefined,
+          }),
+        );
+      }
+      resolve(Buffer.concat(stdout).toString("utf8"));
+    });
   });
-  if (outcome.status !== "completed") {
-    const error =
-      outcome.status === "aborted"
-        ? new Error(`Registered bash aborted: ${String(outcome.reason)}`, { cause: outcome.reason })
-        : outcome.error;
-    if (outcome.result && outcome.isError !== undefined)
-      throw new CliFailure(
-        error instanceof Error ? error.message : String(error),
-        { result: outcome.result, isError: outcome.isError },
-        outcome.status === "aborted" ? { reason: outcome.reason } : { error: outcome.error },
-      );
-    if (outcome.status === "aborted")
-      throw new CliFailure(`Registered bash aborted: ${String(outcome.reason)}`, undefined, {
-        reason: outcome.reason,
-      });
-    throw error;
-  }
-  const result = outcome.cli!;
-  if (result.code !== 0) {
-    throw new CliFailure(
-      result.stderr.replace(/\n$/, "") || `ticket exited with code ${result.code}`,
-      outcome,
-    );
-  }
-  return result.stdout;
+}
+
+function deployedTicketRunner(home: string): TicketCliRunner {
+  const executable = ticketCliPath(home);
+  return ([command, ...args], cwd, signal) => {
+    if (!command) throw new Error("Missing ticket command");
+    return spawnTicketCli(executable, [command, "--session-cwd", cwd, ...args], signal, { home });
+  };
 }
 
 // --- extension ---
 
 export interface TicketsExtensionDeps {
-  /** Replaces the CLI runner for the deployed executable. */
+  homeDirectory?: string;
   runCli?: TicketCliRunner;
 }
 
 export default function ticketsExtension(pi: ExtensionAPI, deps: TicketsExtensionDeps = {}): void {
-  const runCli: TicketCliRunner = deps.runCli ?? spawnTicketCli;
+  const runCli = deps.runCli ?? deployedTicketRunner(deps.homeDirectory ?? homedir());
 
   async function runTicket(
     args: string[],
     ctx: ExtensionToolContext,
     signal: AbortSignal | undefined,
   ): Promise<string> {
-    return runCli(args, ctx.cwd, signal, ctx);
+    return runCli(args, ctx.cwd, signal);
   }
 
   async function runTicketJson(
@@ -365,7 +430,7 @@ export default function ticketsExtension(pi: ExtensionAPI, deps: TicketsExtensio
     ctx: ExtensionToolContext,
     signal: AbortSignal | undefined,
   ): Promise<unknown> {
-    return JSON.parse(await runCli(appendJsonFlag(args), ctx.cwd, signal, ctx)) as unknown;
+    return JSON.parse(await runTicket(appendJsonFlag(args), ctx, signal)) as unknown;
   }
 
   pi.registerTool({
@@ -404,7 +469,7 @@ export default function ticketsExtension(pi: ExtensionAPI, deps: TicketsExtensio
           details: result.truncated ? entries : undefined,
         };
       } catch (error) {
-        if (error instanceof CliFailure) return error.toolResult;
+        if (error instanceof TicketCliFailure) return error.toolResult;
         throw error;
       }
     },
@@ -428,7 +493,7 @@ export default function ticketsExtension(pi: ExtensionAPI, deps: TicketsExtensio
           details: result.truncated ? await runTicketJson(args, ctx, signal) : undefined,
         };
       } catch (error) {
-        if (error instanceof CliFailure) return error.toolResult;
+        if (error instanceof TicketCliFailure) return error.toolResult;
         throw error;
       }
     },
@@ -448,7 +513,7 @@ export default function ticketsExtension(pi: ExtensionAPI, deps: TicketsExtensio
           details: undefined,
         };
       } catch (error) {
-        if (error instanceof CliFailure) return error.toolResult;
+        if (error instanceof TicketCliFailure) return error.toolResult;
         throw error;
       }
     },
@@ -468,7 +533,7 @@ export default function ticketsExtension(pi: ExtensionAPI, deps: TicketsExtensio
           details: undefined,
         };
       } catch (error) {
-        if (error instanceof CliFailure) return error.toolResult;
+        if (error instanceof TicketCliFailure) return error.toolResult;
         throw error;
       }
     },
@@ -488,7 +553,7 @@ export default function ticketsExtension(pi: ExtensionAPI, deps: TicketsExtensio
           details: undefined,
         };
       } catch (error) {
-        if (error instanceof CliFailure) return error.toolResult;
+        if (error instanceof TicketCliFailure) return error.toolResult;
         throw error;
       }
     },

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "bun:test";
-import { constants } from "node:fs";
-import { mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { renameStoreFile, StoreDirectory, validateStoreFile } from "./store";
 
 // The CLI project dir (the source tree compiled by cli.build.ts; the same
 // sources that run as the deployed `~/.agents/cli/ticket` executable).
@@ -536,6 +536,11 @@ describe("ticket CLI", () => {
       tickets.map((ticket) => ticket.id),
       [id],
     );
+    if (process.platform === "linux") {
+      const dedicated = runTool(home, ["list", "--json"], subworktree);
+      assert.equal(dedicated.code, 0, dedicated.stderr);
+      assert.deepEqual(JSON.parse(dedicated.stdout), tickets);
+    }
   });
 
   it("uses the cwd project and lists locked tickets", async () => {
@@ -764,63 +769,6 @@ describe("ticket CLI", () => {
     });
   });
 
-  it.skipIf(process.platform === "win32")(
-    "selects again if the next ticket is closed between the scan and its full read",
-    async () => {
-      const home = await ticketHome();
-      const project = "demo";
-      const store = join(home, ".agents", "tickets", project);
-      await mkdir(store, { recursive: true });
-      const firstPath = ticketPath(home, project, "a");
-      const nextPath = ticketPath(home, project, "b");
-      const gatePath = ticketPath(home, project, "z");
-      const closedTicket = "---\nstatus: closed\n---\n# Closed\n";
-      await writeFile(firstPath, "---\nstatus: open\n---\n# First\n");
-      await writeFile(nextPath, "---\nstatus: open\n---\n# Second\n");
-      await writeFile(firstPath + ".new", closedTicket);
-      await writeFile(gatePath + ".new", closedTicket);
-      const fifo = Bun.spawnSync(["mkfifo", gatePath]);
-      assert.equal(fifo.exitCode, 0, fifo.stderr.toString());
-
-      const child = Bun.spawn(cliCommand(["show", "next", "--project", project, "--json"]), {
-        cwd: home,
-        env: { ...process.env, HOME: home, USERPROFILE: home },
-        stdout: "pipe",
-        stderr: "pipe",
-        timeout: 3_000,
-      });
-      const timeoutAt = performance.now() + 2_000;
-      let gateWriter: Awaited<ReturnType<typeof open>> | undefined;
-      try {
-        while (!gateWriter && performance.now() < timeoutAt) {
-          try {
-            gateWriter = await open(gatePath, constants.O_WRONLY | constants.O_NONBLOCK);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENXIO") throw error;
-            await Bun.sleep(5);
-          }
-        }
-        assert.ok(gateWriter, "show did not reach the scan gate");
-        await rename(firstPath + ".new", firstPath);
-        await rename(gatePath + ".new", gatePath);
-        await gateWriter.writeFile(closedTicket);
-        await gateWriter.close();
-        gateWriter = undefined;
-
-        const [code, stdout, stderr] = await Promise.all([
-          child.exited,
-          new Response(child.stdout).text(),
-          new Response(child.stderr).text(),
-        ]);
-        assert.equal(code, 0, stderr);
-        assert.equal((JSON.parse(stdout) as { id: string }).id, "b");
-      } finally {
-        await gateWriter?.close();
-        if (child.exitCode === null) child.kill();
-      }
-    },
-  );
-
   it("validates unrelated tickets in filename order before filtering, selecting, or writing", async () => {
     const home = await ticketHome();
     const project = "demo";
@@ -842,7 +790,7 @@ describe("ticket CLI", () => {
       `---\nstatus: closed\nnotes: ${"x".repeat(2048)}\nstatus: open\n---\n# Duplicate\n`,
     );
     const before = (await readdir(store)).sort();
-    const error = `demo/${firstBroken}.md: duplicate status field`;
+    const error = join("demo", firstBroken + ".md") + ": duplicate status field";
     for (const args of [
       ["list"],
       ["show", target],
@@ -871,8 +819,8 @@ describe("ticket CLI", () => {
         kind,
       ]),
       [
-        [`demo/${firstBroken}.md`, "invalid-frontmatter"],
-        [`demo/${secondBroken}.md`, "invalid-status"],
+        [join("demo", firstBroken + ".md"), "invalid-frontmatter"],
+        [join("demo", secondBroken + ".md"), "invalid-status"],
       ],
     );
   });
@@ -1186,5 +1134,496 @@ describe("ticket stats", () => {
     assert.match(result.stderr, /^usage: ticket list/m);
     assert.match(result.stderr, /^\s+ticket stats \[--json\]$/m);
     assert.equal(result.stdout, "");
+  });
+});
+
+function runTool(home: string, args: string[], cwd = join(home, "projects", "demo")) {
+  const [command, ...rest] = args;
+  return runAt(home, home, [command!, "--session-cwd", cwd, ...rest]);
+}
+
+describe("dedicated ticket store boundary", () => {
+  it.skipIf(process.platform !== "linux")(
+    "enforces the opened root on Linux independently of path validation",
+    async () => {
+      const home = await ticketHome();
+      const store = join(home, ".agents", "tickets");
+      const outside = join(home, "outside.txt");
+      await mkdir(store, { recursive: true });
+      await writeFile(outside, "sentinel");
+      const child = Bun.spawnSync(
+        [
+          process.execPath,
+          "-e",
+          [
+            'import assert from "node:assert/strict";',
+            'import { readFileSync, writeFileSync } from "node:fs";',
+            'import { join } from "node:path";',
+            "import { StoreDirectory } from " +
+              JSON.stringify(join(CLI_DIR, "src", "store.ts")) +
+              ";",
+            "const [home] = process.argv.slice(1);",
+            "using anchor = StoreDirectory.trustedHome(home);",
+            'using agents = anchor.child(".agents");',
+            'using root = agents.child("tickets");',
+            "root.restrictLinuxAccess();",
+            'const outside = join(home, "outside.txt");',
+            'assert.throws(() => readFileSync(outside), { code: "EACCES" });',
+            'assert.throws(() => writeFileSync(outside, "denied"), { code: "EACCES" });',
+            'const internal = root.path("inside.txt");',
+            'writeFileSync(internal, "inside");',
+            'assert.equal(readFileSync(internal, "utf8"), "inside");',
+          ].join("\n"),
+          home,
+        ],
+        { cwd: home, env: { ...process.env, HOME: home, USERPROFILE: home } },
+      );
+      assert.equal(child.exitCode, 0, child.stderr.toString());
+      assert.equal(await readFile(outside, "utf8"), "sentinel");
+    },
+  );
+
+  it.each(["hard link", "symbolic link"])(
+    "replaces the local entry without following a substituted %s",
+    async (kind) => {
+      const home = await ticketHome();
+      const projectPath = join(home, ".agents", "tickets", "demo");
+      const external = join(home, "outside.txt");
+      const target = join(projectPath, "target.md");
+      const source = join(projectPath, "temp");
+      await mkdir(projectPath, { recursive: true });
+      await writeFile(external, "sentinel");
+      if (kind === "hard link") await link(external, target);
+      else await writeFile(target, "old");
+      await writeFile(source, "new");
+      using anchored = StoreDirectory.trustedHome(home);
+      using agents = anchored.child(".agents");
+      using root = agents.child("tickets");
+      using project = root.child("demo");
+      if (kind === "symbolic link") {
+        validateStoreFile(project, "target.md");
+        await rm(target);
+        await symlink(external, target, "file");
+      } else {
+        assert.throws(() => validateStoreFile(project, "target.md"), /unsafe ticket store entry/);
+      }
+
+      renameStoreFile(project, "temp", "target.md", true);
+      assert.equal(await readFile(target, "utf8"), "new");
+      assert.equal(await readFile(external, "utf8"), "sentinel");
+      await assert.rejects(readFile(source), { code: "ENOENT" });
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "stops and waits for the real Git child when the caller closes stdin",
+    async () => {
+      const home = await ticketHome();
+      const cwd = join(home, "projects", "demo");
+      const gitDir = join(cwd, ".git");
+      await mkdir(join(gitDir, "objects"), { recursive: true });
+      await mkdir(join(gitDir, "refs", "heads"), { recursive: true });
+      await writeFile(join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+      await writeFile(join(gitDir, "config"), "[include]\n path = stalled.conf\n");
+      assert.equal(Bun.spawnSync(["mkfifo", join(gitDir, "stalled.conf")]).exitCode, 0);
+
+      const child = Bun.spawn(cliCommand(["list", "--session-cwd", cwd]), {
+        cwd: home,
+        env: { ...process.env, HOME: home, USERPROFILE: home, TICKET_ABORT_PIPE: "1" },
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 5_000,
+      });
+      child.stdin.write("S");
+      child.stdin.flush();
+      const exit = Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      const childrenPath = "/proc/" + child.pid + "/task/" + child.pid + "/children";
+      const deadline = Date.now() + 2_000;
+      let gitPid: string | undefined;
+      let requested = false;
+      try {
+        while (!gitPid && Date.now() < deadline && child.exitCode === null) {
+          const children = await readFile(childrenPath, "utf8");
+          gitPid = children.trim().split(" ").find(Boolean);
+          if (!gitPid) await Bun.sleep(10);
+        }
+        assert.ok(gitPid, "Git must be running before cancellation");
+        child.stdin.end();
+        requested = true;
+        const [code, stdout, stderr] = await exit;
+        assert.equal(code, 1, stderr);
+        assert.equal(stdout, "");
+        assert.match(stderr, /abort/i);
+        await assert.rejects(readFile("/proc/" + gitPid + "/stat"), { code: "ENOENT" });
+      } finally {
+        if (!requested) child.stdin.end();
+        await exit;
+      }
+    },
+    7_000,
+  );
+
+  it.each(["", "X"])("does not create a store without a valid start byte (%j)", async (input) => {
+    const home = await ticketHome();
+    const cwd = join(home, "projects", "demo");
+    const child = Bun.spawn(
+      cliCommand([
+        "create",
+        "--session-cwd",
+        cwd,
+        "--project",
+        "demo",
+        '{"title":"must not be written"}',
+      ]),
+      {
+        cwd: home,
+        env: { ...process.env, HOME: home, USERPROFILE: home, TICKET_ABORT_PIPE: "1" },
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 3_000,
+      },
+    );
+    if (input) child.stdin.write(input);
+    child.stdin.end();
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    assert.equal(code, 1, stderr);
+    assert.equal(stdout, "");
+    assert.match(stderr, /abort/i);
+    await assert.rejects(readdir(join(home, ".agents", "tickets")), { code: "ENOENT" });
+  });
+
+  it("flushes complete output without waiting for cancellation", async () => {
+    const home = await ticketHome();
+    const cwd = join(home, "projects", "demo");
+    const path = ticketPath(home, "demo", "large");
+    const body = "# Large\n" + "日本語\n".repeat(150_000);
+    await mkdir(join(home, ".agents", "tickets", "demo"), { recursive: true });
+    await writeFile(path, "---\nstatus: open\n---\n" + body);
+    const child = Bun.spawn(
+      cliCommand(["show", "--session-cwd", cwd, "--project", "demo", "--json"]),
+      {
+        cwd: home,
+        env: { ...process.env, HOME: home, USERPROFILE: home, TICKET_ABORT_PIPE: "1" },
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 5_000,
+      },
+    );
+    try {
+      child.stdin.write("S");
+      child.stdin.flush();
+      const [code, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]);
+      assert.equal(code, 0, stderr);
+      assert.equal(JSON.parse(stdout).body, body);
+    } finally {
+      child.stdin.end();
+    }
+  }, 7_000);
+
+  it("cancels a queued writer without touching the current lock or journal", async () => {
+    const home = await ticketHome();
+    const id = create(home, "first");
+    const path = ticketPath(home, "demo", id);
+    const stored = await readFile(path, "utf8");
+    const before = "---\nstatus: open\n---\n\n# recovered\n";
+    const project = join(home, ".agents", "tickets", "demo");
+    const lock = join(project, ".ticket.lock");
+    const journal = join(project, ".ticket-transaction.json");
+    const prepared = JSON.stringify({ state: "prepared", changes: [{ path, oldContent: before }] });
+    await mkdir(lock);
+    await writeFile(journal, prepared);
+    const child = Bun.spawn(
+      cliCommand([
+        "edit",
+        "--session-cwd",
+        join(home, "projects", "demo"),
+        "--project",
+        "demo",
+        "--",
+        id,
+        "first",
+        "cancelled",
+      ]),
+      {
+        cwd: home,
+        env: { ...process.env, HOME: home, USERPROFILE: home, TICKET_ABORT_PIPE: "1" },
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 3_000,
+      },
+    );
+    child.stdin.write("S");
+    child.stdin.end();
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    assert.equal(code, 1, stderr);
+    assert.equal(stdout, "");
+    assert.match(stderr, /abort/i);
+    assert.deepEqual(await readdir(lock), []);
+    assert.equal(await readFile(path, "utf8"), stored);
+    assert.equal(await readFile(journal, "utf8"), prepared);
+    await rm(lock, { recursive: true });
+    const edited = run(home, ["edit", "--project", "demo", "--", id, "recovered", "after"]);
+    assert.equal(edited.code, 0, edited.stderr);
+    assert.equal(await readFile(path, "utf8"), before.replace("recovered", "after"));
+    await assert.rejects(readFile(journal), { code: "ENOENT" });
+  }, 7_000);
+
+  it("keeps all five operations in the same store and releases dependencies", async () => {
+    const home = await ticketHome();
+    const created = runTool(home, ["create", "--json", '{"title":"one","body":"before"}']);
+    assert.equal(created.code, 0, created.stderr);
+    const first = JSON.parse(created.stdout).id as string;
+    const dependent = runTool(home, [
+      "create",
+      "--json",
+      JSON.stringify({ title: "two", after: first }),
+    ]);
+    assert.equal(dependent.code, 0, dependent.stderr);
+    const second = JSON.parse(dependent.stdout).id as string;
+    assert.equal(JSON.parse(dependent.stdout).status, "blocked");
+    const edited = runTool(home, ["edit", "--", first, "before", "--json"]);
+    assert.equal(edited.code, 0, edited.stderr);
+    const shown = runTool(home, ["show", "--json", "--", first]);
+    assert.equal(shown.code, 0, shown.stderr);
+    assert.match(JSON.parse(shown.stdout).body, /\n--json\n$/);
+    const closed = runTool(home, ["set", "--json", "--", first, '{"status":"closed"}']);
+    assert.equal(closed.code, 0, closed.stderr);
+    const listed = runTool(home, ["list", "--all", "--json"]);
+    assert.equal(listed.code, 0, listed.stderr);
+    assert.deepEqual(
+      JSON.parse(listed.stdout).map(({ id, project }: { id: string; project: string }) => [
+        id,
+        project,
+      ]),
+      [[second, "demo"]],
+    );
+  });
+
+  it("does not treat option-like selectors, option values or payloads as commands", async () => {
+    const home = await ticketHome();
+    const store = join(home, ".agents", "tickets", "demo");
+    await mkdir(store, { recursive: true });
+    const ticket = join(store, "--json.md");
+    await writeFile(ticket, "---\nstatus: open\n---\n\n# literal\n");
+    const shown = runTool(home, ["show", "--", "--json"]);
+    assert.equal(shown.code, 0, shown.stderr);
+    assert.match(shown.stdout, /^id: --json\n/);
+    for (const bad of [
+      ["list", "--project", "--all"],
+      ["list", "--status", "--all"],
+      ["show", "--json", "--", "dispatch"],
+      ["set", "--", "--all", '{"status":"--json"}'],
+    ]) {
+      const result = runTool(home, bad);
+      assert.notEqual(result.code, 0, bad.join(" "));
+      assert.doesNotMatch(result.stdout, /\bliteral\b/, bad.join(" "));
+    }
+    assert.equal(await readFile(ticket, "utf8"), "---\nstatus: open\n---\n\n# literal\n");
+  });
+
+  it.each([".agents", "tickets", "project"])(
+    "does not traverse a linked %s directory",
+    async (part) => {
+      const home = await ticketHome();
+      const outside = join(home, "outside-store");
+      const agents = join(home, ".agents");
+      const root = join(agents, "tickets");
+      const project = join(root, "demo");
+      const linkPath = part === ".agents" ? agents : part === "tickets" ? root : project;
+      const externalProject =
+        part === ".agents"
+          ? join(outside, "tickets", "demo")
+          : part === "tickets"
+            ? join(outside, "demo")
+            : outside;
+      await mkdir(externalProject, { recursive: true });
+      const externalTicket = join(externalProject, "a.md");
+      const sentinel = "---\nstatus: open\n---\n# Outside sentinel\n";
+      await writeFile(externalTicket, sentinel);
+      if (part !== ".agents") await mkdir(part === "tickets" ? agents : root, { recursive: true });
+      await symlink(outside, linkPath, process.platform === "win32" ? "junction" : "dir");
+
+      for (const args of [
+        ["list"],
+        ["show", "--", "a"],
+        ["create", '{"title":"unwanted"}'],
+        ["set", "--", "a", '{"status":"closed"}'],
+        ["edit", "--", "a", "sentinel", "changed"],
+      ]) {
+        const result = runTool(home, args);
+        assert.equal(result.code, 1, result.stderr);
+        assert.equal(result.stdout, "");
+      }
+      const all = runTool(home, ["list", "--all"]);
+      if (part === "project") {
+        assert.equal(all.code, 0, all.stderr);
+        assert.equal(all.stdout, "no tickets\n");
+      } else {
+        assert.equal(all.code, 1, all.stderr);
+        assert.equal(all.stdout, "");
+      }
+      assert.equal(await readFile(externalTicket, "utf8"), sentinel);
+      assert.deepEqual(await readdir(externalProject), ["a.md"]);
+    },
+  );
+
+  it.each(["hardlink", "symlink"])("rejects a ticket file with an external %s", async (kind) => {
+    if (kind === "symlink" && process.platform === "win32") return;
+    const home = await ticketHome();
+    const id = create(home, "valid");
+    const outside = join(home, "outside.md");
+    const sentinel = "---\nstatus: open\n---\n# Outside sentinel\n";
+    await writeFile(outside, sentinel);
+    const alias = ticketPath(home, "demo", "alias");
+    await (kind === "hardlink" ? link(outside, alias) : symlink(outside, alias));
+    for (const args of [
+      ["list", "--all"],
+      ["show", "--", "alias"],
+      ["create", '{"title":"unwanted"}'],
+      ["set", "--", id, '{"status":"closed"}'],
+      ["edit", "--", id, "valid", "changed"],
+    ]) {
+      const result = runTool(home, args);
+      assert.equal(result.code, 1, result.stderr);
+      assert.equal(result.stdout, "");
+    }
+    assert.equal(await readFile(outside, "utf8"), sentinel);
+    assert.match(await readFile(ticketPath(home, "demo", id), "utf8"), /# valid/);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "rejects a FIFO without blocking a ticket read",
+    async () => {
+      const home = await ticketHome();
+      create(home, "regular");
+      const path = ticketPath(home, "demo", "pipe");
+      assert.equal(Bun.spawnSync(["mkfifo", path]).exitCode, 0);
+      for (const args of [["list"], ["show", "--", "pipe"]]) {
+        const result = runTool(home, args);
+        assert.equal(result.code, 1, result.stderr);
+        assert.equal(result.stdout, "");
+        assert.match(result.stderr, /unsafe ticket store entry/);
+      }
+    },
+  );
+
+  it.each(["external path", "linked target", "linked journal", "malformed entry"])(
+    "keeps the journal and does not partially recover %s",
+    async (kind) => {
+      const home = await ticketHome();
+      const id = create(home, "valid");
+      const first = ticketPath(home, "demo", id);
+      const firstBefore = await readFile(first, "utf8");
+      const outside = join(home, "outside.md");
+      const sentinel = "---\nstatus: open\n---\n# Outside sentinel\n";
+      const previous = "---\nstatus: open\n---\n# Should not restore\n";
+      await writeFile(outside, sentinel);
+      const journal = join(home, ".agents", "tickets", "demo", ".ticket-transaction.json");
+      let target = outside;
+      if (kind === "linked target") {
+        target = ticketPath(home, "demo", "alias");
+        await link(outside, target);
+      }
+      const raw = JSON.stringify({
+        state: "prepared",
+        changes: [
+          { path: first, oldContent: previous },
+          kind === "malformed entry"
+            ? { path: first, oldContent: false }
+            : { path: target, oldContent: previous },
+        ],
+      });
+      if (kind === "linked journal") {
+        const externalJournal = join(home, "external-journal.json");
+        await writeFile(externalJournal, raw);
+        await link(externalJournal, journal);
+      } else await writeFile(journal, raw);
+
+      for (const args of [
+        ["create", '{"title":"unwanted"}'],
+        ["set", "--", id, '{"status":"closed"}'],
+        ["edit", "--", id, "valid", "changed"],
+      ]) {
+        const result = runTool(home, args);
+        assert.equal(result.code, 1, result.stderr);
+        assert.equal(result.stdout, "");
+      }
+      assert.equal(await readFile(journal, "utf8"), raw);
+      assert.equal(await readFile(first, "utf8"), firstBefore);
+      assert.equal(await readFile(outside, "utf8"), sentinel);
+    },
+  );
+
+  it("recovers a valid legacy journal before a write", async () => {
+    const home = await ticketHome();
+    const id = create(home, "current");
+    const path = ticketPath(home, "demo", id);
+    const journal = join(home, ".agents", "tickets", "demo", ".ticket-transaction.json");
+    const previous = "---\nstatus: open\n---\n\n# restore me\n";
+    await writeFile(
+      journal,
+      JSON.stringify({ state: "prepared", changes: [{ path, oldContent: previous }] }),
+    );
+    const result = runTool(home, ["edit", "--", id, "restore", "recovered"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(await readFile(path, "utf8"), previous.replace("restore", "recovered"));
+    await assert.rejects(() => readFile(journal), { code: "ENOENT" });
+  });
+
+  it("serializes simultaneous writers without overwriting tickets", async () => {
+    const home = await ticketHome();
+    const cwd = join(home, "projects", "demo");
+    const children = Array.from({ length: 6 }, (_, index) =>
+      Bun.spawn(
+        cliCommand([
+          "create",
+          "--session-cwd",
+          cwd,
+          "--json",
+          JSON.stringify({ title: "race " + index }),
+        ]),
+        {
+          cwd: home,
+          env: { ...process.env, HOME: home, USERPROFILE: home },
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 9_000,
+        },
+      ),
+    );
+    const created = await Promise.all(
+      children.map(async (child) => {
+        const [code, stdout, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+        assert.equal(code, 0, stderr);
+        return JSON.parse(stdout).id as string;
+      }),
+    );
+    assert.equal(new Set(created).size, children.length);
+    const contents = await readdir(join(home, ".agents", "tickets", "demo"));
+    assert.deepEqual(contents.sort(), created.map((id) => id + ".md").sort());
   });
 });
