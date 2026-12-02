@@ -15,7 +15,7 @@ $env:Path = ($pathSources -split ';' | ? { $_ -and $_ -ne $userBin } | Select-Ob
     winget install Git.Git --source winget
     Set-ExecutionPolicy -Scope CurrentUser Bypass -Force
     $ErrorActionPreference = 'Stop'
-    $dotfilesDir = Join-Path $HOME 'projects\dotfiles'
+    $dotfilesDir = "$HOME/projects/dotfiles"
     if (-not (Test-Path -LiteralPath $dotfilesDir)) {
         git clone https://github.com/CatBraaain/dotfiles.git $dotfilesDir
     }
@@ -29,7 +29,7 @@ $env:Path = ($pathSources -split ';' | ? { $_ -and $_ -ne $userBin } | Select-Ob
     bun.exe (Join-Path $dotfilesDir 'undotfiles\install\windows.ts') --prepare-bootstrap
 
     & (Join-Path $userBin 'gsudo.exe') {
-        Set-Location -LiteralPath (Join-Path $HOME 'projects\dotfiles') -ErrorAction Stop
+        Set-Location -LiteralPath ~/projects/dotfiles -ErrorAction Stop
         $userBin = Join-Path $env:USERPROFILE '.local\bin'
         $env:Path = "$userBin;$env:Path"
         & (Join-Path $userBin 'bun.exe') undotfiles/install/windows.ts
