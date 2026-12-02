@@ -802,7 +802,11 @@ test("prune CLI lists an empty cache and refuses an untracked deletion without i
   const userProfile = mkdtempSync(join(tmpdir(), "windows-prune-cli-"));
   try {
     const command = [process.execPath, join(import.meta.dir, "windows.ts"), "--prune-github"];
-    const env = { ...process.env, USERPROFILE: userProfile };
+    const env = {
+      ...process.env,
+      USERPROFILE: userProfile,
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+    };
     const listing = Bun.spawnSync(command, {
       env,
       stdin: "ignore",
