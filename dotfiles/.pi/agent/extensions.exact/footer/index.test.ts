@@ -47,7 +47,6 @@ function renderData(overrides: Partial<FooterRenderData> = {}): FooterRenderData
     cwd: "/workspace/project",
     home: undefined,
     branch: "main",
-    sessionName: undefined,
     sessionId: "12345678-1234-1234-1234-abcdefabcdef",
     contextUsage: { tokens: 113500, contextWindow: 500000, percent: 22.7 },
     sessionCostUsd: 0.731,
@@ -183,7 +182,7 @@ function createFooterHarness(
   const sessionManager = {
     getSessionId: () => sessionId,
     getSessionFile: () => sessionFile,
-    getSessionName: () => undefined,
+    getSessionName: (): string | undefined => undefined,
     getCwd: () => "/workspace/project",
     getEntryCount: () => entries.length,
     getEntries,
@@ -259,6 +258,18 @@ function assignmentResponse(name: string) {
 
 describe("extension lifecycle", () => {
   afterEach(() => mock.restore());
+
+  it("shows only the ID for a named session", () => {
+    const harness = createFooterHarness("tui", null);
+    harness.sessionManager.getSessionName = () => "Example title";
+    harness.emit("session_start");
+
+    assert.match(
+      harness.render()![0]!,
+      /^\/workspace\/project {2,}session: 12345678-1234-1234-1234-abcdefabcdef$/,
+    );
+  });
+
   it("loads the full session ID on TUI startup and redraws from the successful response", async () => {
     const harness = createFooterHarness();
     harness.emit("session_start", { reason: "resume" });
@@ -677,12 +688,11 @@ describe("footer", () => {
     assert.equal(lines[2], "alpha zeta");
   });
 
-  it("right-aligns the titled session and puts assignments on the next line even when they fit", () => {
+  it("right-aligns the session ID and puts assignments on the next line even when they fit", () => {
     const width = 140;
     const lines = buildFooterLines(
       width,
       renderData({
-        sessionName: "Example title",
         assignments: {
           worktrees: ["/worktrees/zeta", "/worktrees/alpha"],
           ticket: { project: "project", id: "ticket" },
@@ -694,53 +704,26 @@ describe("footer", () => {
     assert.equal(lines.length, 3);
     assert.match(
       lines[0]!,
-      /^\/workspace\/project \(main\) {2,}session: 12345678-1234-1234-1234-abcdefabcdef \(Example title\)$/,
+      /^\/workspace\/project \(main\) {2,}session: 12345678-1234-1234-1234-abcdefabcdef$/,
     );
     assert.equal(visibleWidth(lines[0]!), width);
     assert.equal(lines[1], "worktree: zeta, alpha  ticket: project/ticket");
     assert.match(lines[2]!, /^Context /);
   });
 
-  it("puts assignments after the session when the titled session wraps", () => {
-    const width = 80;
+  it("puts assignments after the session when the session ID wraps", () => {
+    const width = 65;
     const lines = buildFooterLines(
       width,
-      renderData({
-        sessionName: "新規作業",
-        assignments: assignmentResponse("feature"),
-      }),
+      renderData({ assignments: assignmentResponse("feature") }),
       plainTheme,
     );
 
     assert.equal(lines[0], "/workspace/project (main)");
-    assert.equal(lines[1]!.trimStart(), `session: ${SESSION_ID} (新規作業)`);
+    assert.equal(lines[1]!.trimStart(), `session: ${SESSION_ID}`);
     assert.equal(visibleWidth(lines[1]!), width);
     assert.equal(lines[2], "worktree: feature");
     assert.match(lines[3]!, /^Context /);
-  });
-
-  it("shortens the title before the ID when the session label is wider than the terminal", () => {
-    const lines = buildFooterLines(55, renderData({ sessionName: "Example title" }), plainTheme);
-
-    assert.equal(lines[1], `session: ${SESSION_ID} (Exam...)`);
-  });
-
-  it.each([
-    { width: 49, name: "Example title", shortened: "E" },
-    { width: 52, name: "新規作業", shortened: "新規" },
-  ])(
-    "keeps part of the title without an ellipsis at $width columns",
-    ({ width, name, shortened }) => {
-      const lines = buildFooterLines(width, renderData({ sessionName: name }), plainTheme);
-
-      assert.equal(lines[1], `session: ${SESSION_ID} (${shortened})`);
-    },
-  );
-
-  it("shows the full ID alone when there is no room for the title", () => {
-    const lines = buildFooterLines(45, renderData({ sessionName: "Example title" }), plainTheme);
-
-    assert.equal(lines[1], `session: ${SESSION_ID}`);
   });
 
   it("wraps the ticket when it does not fit beside the worktree", () => {
@@ -779,7 +762,7 @@ describe("footer", () => {
     const width = 18;
     const lines = buildFooterLines(
       width,
-      renderData({ sessionName: "Example title", assignments: assignmentResponse("日本語の担当") }),
+      renderData({ assignments: assignmentResponse("日本語の担当") }),
       plainTheme,
     );
     assert.equal(stripVTControlCharacters(lines[1]!), "session: 123456...");

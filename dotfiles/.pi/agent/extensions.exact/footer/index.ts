@@ -8,7 +8,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { homedir } from "node:os";
 import { basename, relative, resolve, sep, isAbsolute, join } from "node:path";
-import { stripVTControlCharacters } from "node:util";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
@@ -68,7 +67,6 @@ export interface FooterRenderData {
   cwd: string;
   home: string | undefined;
   branch: string | null;
-  sessionName: string | undefined;
   sessionId: string;
   contextUsage: ContextUsage | undefined;
   sessionCostUsd: number;
@@ -204,29 +202,10 @@ export function buildFooterLines(
   return lines;
 }
 
-function formatSessionLabel(width: number, id: string, name: string | undefined): string {
-  const idOnly = `session: ${id}`;
-  if (!name) return idOnly;
-
-  const titlePrefix = `${idOnly} (`;
-  const titleSuffix = ")";
-  const nameWidth = width - visibleWidth(titlePrefix + titleSuffix);
-  if (visibleWidth(name) <= nameWidth) return titlePrefix + name + titleSuffix;
-
-  const ellipsis = "...";
-  const marker = nameWidth > ellipsis.length ? ellipsis : "";
-  const clippedName = stripVTControlCharacters(truncateToWidth(name, nameWidth, marker));
-  const shortenedName =
-    clippedName === ellipsis
-      ? stripVTControlCharacters(truncateToWidth(name, nameWidth, ""))
-      : clippedName;
-  return shortenedName ? titlePrefix + shortenedName + titleSuffix : idOnly;
-}
-
 function buildSessionLines(width: number, data: FooterRenderData, theme: FooterTheme): string[] {
   const cwd = formatCwdForFooter(data.cwd, data.home);
   const location = data.branch ? `${cwd} (${data.branch})` : cwd;
-  const session = formatSessionLabel(width, data.sessionId, data.sessionName);
+  const session = `session: ${data.sessionId}`;
   const sessionFits = visibleWidth(location) + MIN_LINE_PADDING + visibleWidth(session) <= width;
   const ellipsis = theme.fg("dim", "...");
   function renderLine(line: string): string {
@@ -349,7 +328,6 @@ function getFooterRenderData(
     cwd: ctx.sessionManager.getCwd(),
     home: process.env.HOME || process.env.USERPROFILE,
     branch: footerData.getGitBranch(),
-    sessionName: ctx.sessionManager.getSessionName(),
     sessionId: ctx.sessionManager.getSessionId(),
     contextUsage: ctx.getContextUsage(),
     sessionCostUsd,
