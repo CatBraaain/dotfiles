@@ -1145,6 +1145,8 @@ function registerAgentWidget(
   currentAgent: () => Agent,
   currentClass: () => string | undefined,
   selectionSource: () => SelectionSource,
+  currentMode: () => string,
+  defaultMode: string,
 ): void {
   ctx.ui.setWidget(
     "agent",
@@ -1152,7 +1154,9 @@ function registerAgentWidget(
       tuiHandle = ui;
       return {
         render: () => {
-          const lines = [theme.fg("dim", `🤖 agent: ${currentAgent()}`)];
+          const mode = currentMode();
+          const modeSuffix = mode === defaultMode ? "" : ` (${mode})`;
+          const lines = [theme.fg("dim", `🤖 agent: ${currentAgent()}${modeSuffix}`)];
           const currentClassName = currentClass();
           if (currentClassName) {
             lines.push(theme.fg("dim", `💎 class: ${currentClassName} (${selectionSource()})`));
@@ -1624,6 +1628,8 @@ export default function agentsExtension(
       () => currentAgent,
       () => effectiveClass(currentAgent),
       () => selectionSource,
+      () => currentMode,
+      config.defaultMode,
     );
   }
 

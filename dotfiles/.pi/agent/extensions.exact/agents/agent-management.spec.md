@@ -132,14 +132,14 @@ agents:
 
 ## Agent表示
 
-セッション開始時と agent・class・mode の切り替え時に、現在の agent と実効class を表示する。
+セッション開始時と agent・class・mode の切り替え時に、現在の agent、mode、実効class を表示する。
 
 ```text
-🤖 agent: <currentAgent>
+🤖 agent: <currentAgent> (<mode>)
 💎 class: <class-name> (<source>)
 ```
 
-class が未選択のときは agent行のみを表示する。class行の末尾には、最後に mode・class・モデルを選んだ主体を必ず表示する。表示のテキスト色はグレーとする。
+agent行の ` (<mode>)` は、mode が `defaultMode` と異なるときだけ表示する。class が未選択のときは agent行のみを表示する。class行の末尾には、最後に mode・class・モデルを選んだ主体を必ず表示する。表示のテキスト色はグレーとする。
 
 | 表示 | 設定するタイミング |
 | --- | --- |

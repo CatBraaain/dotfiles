@@ -3801,7 +3801,10 @@ describe("configured slash commands", () => {
       extension.context.model = { provider: "external", id: "manual" };
       await extension.commands.get(`class:${name}`)!("", extension.context);
       assert.deepEqual(extension.context.model, model);
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: worker", `💎 class: ${name} (manual)`]);
+      assert.deepEqual(extension.agentWidget(), [
+        "🤖 agent: worker (max)",
+        `💎 class: ${name} (manual)`,
+      ]);
       assert.deepEqual(extension.activeTools, tools);
       assert.deepEqual(await extension.beforeAgentStart("base"), prompt);
       assert.deepEqual(extension.sentMessages, []);
@@ -3833,7 +3836,8 @@ describe("configured slash commands", () => {
       extension.context.model = { provider: "external", id: "manual" };
       await extension.commands.get(`mode:${name}`)!("", extension.context);
       assert.deepEqual(extension.context.model, model);
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: worker", "💎 class: high (manual)"]);
+      const agentLine = name === "standard" ? "🤖 agent: worker" : `🤖 agent: worker (${name})`;
+      assert.deepEqual(extension.agentWidget(), [agentLine, "💎 class: high (manual)"]);
       assert.deepEqual(extension.activeTools, tools);
       assert.deepEqual(await extension.beforeAgentStart("base"), prompt);
       assert.deepEqual(extension.sentMessages, []);
@@ -3996,6 +4000,25 @@ describe("mode selection", () => {
     }
   });
 
+  it.each(["standard", "batch"] as const)(
+    "shows the mode in the agent line only when it differs from defaultMode %s",
+    async (defaultMode) => {
+      const extension = captureAgentsExtension({
+        config: { ...modeConfig, defaultMode },
+      });
+      try {
+        await extension.sessionStart("startup");
+        assert.equal(extension.agentWidget()[0], "🤖 agent: manager");
+        await extension.runModeCommand("max");
+        assert.equal(extension.agentWidget()[0], "🤖 agent: manager (max)");
+        await extension.runModeCommand(defaultMode);
+        assert.equal(extension.agentWidget()[0], "🤖 agent: manager");
+      } finally {
+        extension.restore();
+      }
+    },
+  );
+
   it("ignores an unavailable max flag and then uses valid inheritance", async () => {
     const extension = captureAgentsExtension(
       {
@@ -4030,7 +4053,10 @@ describe("mode selection", () => {
       await extension.sessionStart("startup");
       await extension.input("run");
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "astra" });
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: worker", "💎 class: high (auto)"]);
+      assert.deepEqual(extension.agentWidget(), [
+        "🤖 agent: worker (max)",
+        "💎 class: high (auto)",
+      ]);
       assert.deepEqual(extension.activeTools.at(-1), ["bash", "subagent"]);
     } finally {
       extension.restore();
@@ -4046,7 +4072,10 @@ describe("mode selection", () => {
       const prompt = await extension.beforeAgentStart("base");
       await extension.runModeCommand("max");
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "sol" });
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (manual)"]);
+      assert.deepEqual(extension.agentWidget(), [
+        "🤖 agent: manager (max)",
+        "💎 class: low (manual)",
+      ]);
       assert.deepEqual(extension.activeTools, tools);
       assert.deepEqual(await extension.beforeAgentStart("base"), prompt);
       assert.equal(extension.notifications.at(-1), "agent mode → max");
@@ -4083,7 +4112,8 @@ describe("mode selection", () => {
       extension.context.model = { provider: "external", id: "manual" };
       await extension.runModeCommand(name);
       assert.deepEqual(extension.context.model, model);
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (manual)"]);
+      const agentLine = name === "standard" ? "🤖 agent: manager" : `🤖 agent: manager (${name})`;
+      assert.deepEqual(extension.agentWidget(), [agentLine, "💎 class: middle (manual)"]);
       assert.deepEqual(extension.notifications, []);
     } finally {
       extension.restore();
@@ -4195,7 +4225,7 @@ describe("mode selection", () => {
       await extension.sessionStart("startup");
       assert.equal(await extension.requestClassChange("low"), "applied");
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "sol" });
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: main", "💎 class: low (agent)"]);
+      assert.deepEqual(extension.agentWidget(), ["🤖 agent: main (max)", "💎 class: low (agent)"]);
     } finally {
       extension.restore();
     }
@@ -4204,10 +4234,18 @@ describe("mode selection", () => {
 
 describe("mode lifecycle", () => {
   for (const reason of ["startup", "new", "resume", "fork"]) {
-    for (const [options, expected] of [
-      [{}, { provider: "zai", id: "glm-5.2" }],
-      [{ flags: { max: true } }, { provider: "openai-codex", id: "astra" }],
-      [{ inheritedMode: "batch" }, { provider: "batch", id: "middle" }],
+    for (const [options, expected, agentLine] of [
+      [{}, { provider: "zai", id: "glm-5.2" }, "🤖 agent: manager"],
+      [
+        { flags: { max: true } },
+        { provider: "openai-codex", id: "astra" },
+        "🤖 agent: manager (max)",
+      ],
+      [
+        { inheritedMode: "batch" },
+        { provider: "batch", id: "middle" },
+        "🤖 agent: manager (batch)",
+      ],
     ] as const) {
       it(`applies the initial mode on ${reason} and reselects before the first prompt: ${expected.provider}`, async () => {
         const before = captureAgentsExtension({ config: modeConfig }, options);
@@ -4221,7 +4259,7 @@ describe("mode lifecycle", () => {
           await after.sessionStart(reason);
           assert.deepEqual(after.selectedModels, [expected]);
           assert.deepEqual(after.context.model, expected);
-          assert.deepEqual(after.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
+          assert.deepEqual(after.agentWidget(), [agentLine, "💎 class: middle (auto)"]);
 
           after.context.model = { provider: "external", id: "other" };
           await after.input("automatic routing is active");
@@ -4255,7 +4293,7 @@ describe("mode lifecycle", () => {
       after.context.model = { provider: "external", id: "manual" };
       await after.sessionStart("reload");
       assert.deepEqual(after.selectedModels, []);
-      assert.deepEqual(after.agentWidget(), ["🤖 agent: manager", "💎 class: low (manual)"]);
+      assert.deepEqual(after.agentWidget(), ["🤖 agent: manager (max)", "💎 class: low (manual)"]);
       await after.input("keep the manual model");
       assert.deepEqual(after.context.model, { provider: "external", id: "manual" });
       await after.runModeCommand("max");
@@ -4570,7 +4608,10 @@ describe("mode inheritance", () => {
           await child.sessionStart("startup");
           await child.input("work");
           assert.deepEqual(child.context.model, { provider: "batch", id: "low" });
-          assert.deepEqual(child.agentWidget(), ["🤖 agent: worker", "💎 class: low (auto)"]);
+          assert.deepEqual(child.agentWidget(), [
+            "🤖 agent: worker (batch)",
+            "💎 class: low (auto)",
+          ]);
         } finally {
           child.restore();
         }
