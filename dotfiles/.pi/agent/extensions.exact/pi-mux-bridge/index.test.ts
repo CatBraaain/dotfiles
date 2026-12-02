@@ -896,24 +896,72 @@ describe("fixed conversation identity", () => {
   });
 
   for (const reason of ["new", "resume"]) {
-    it(`rejects ${reason} before switching a TUI session`, async () => {
-      const handlers = captureHandlers();
-      const { ctx, notifications } = context();
-      const result = await handlers.get("session_before_switch")!({ reason }, ctx);
-      assert.deepEqual(result, { cancel: true });
-      assert.equal(notifications[0]?.type, "error");
-      assert.match(notifications[0]!.text, /pi-mux open/);
+    it(`rejects ${reason} before switching a TUI session in the dedicated tmux`, async () => {
+      await withManagedEnvironment(async () => {
+        const handlers = captureHandlers();
+        const { ctx, notifications } = context();
+        const result = await handlers.get("session_before_switch")!({ reason }, ctx);
+        assert.deepEqual(result, { cancel: true });
+        assert.equal(notifications[0]?.type, "error");
+        assert.match(notifications[0]!.text, /pi-mux open/);
+      });
     });
   }
 
   for (const position of ["before", "at"]) {
-    it(`rejects a fork at position ${position} before changing identity`, async () => {
-      const handlers = captureHandlers();
-      const { ctx } = context();
-      const result = await handlers.get("session_before_fork")!({ position }, ctx);
-      assert.deepEqual(result, { cancel: true });
+    it(`rejects a fork at position ${position} before changing identity in the dedicated tmux`, async () => {
+      await withManagedEnvironment(async () => {
+        const handlers = captureHandlers();
+        const { ctx } = context();
+        const result = await handlers.get("session_before_fork")!({ position }, ctx);
+        assert.deepEqual(result, { cancel: true });
+      });
     });
   }
+
+  for (const [label, tmux] of [
+    ["an unset TMUX", undefined],
+    ["an unrelated tmux socket", "/tmp/other-server.sock,123,0"],
+  ] as const) {
+    it(`preserves the standard identity behavior in a TUI outside the dedicated tmux with ${label}`, async () => {
+      await withManagedEnvironment(async () => {
+        for (const key of [
+          "TMUX",
+          "TMUX_PANE",
+          "PI_TMUX_SESSION_ID",
+          "PI_TMUX_STARTUP_COMMAND",
+          "PI_TMUX_STARTUP_MODE",
+          "PI_TMUX_LAUNCH_TOKEN",
+        ])
+          delete process.env[key];
+        if (tmux !== undefined) process.env.TMUX = tmux;
+        const handlers = captureHandlers();
+        const { ctx, notifications } = context();
+        const switched = await handlers.get("session_before_switch")!({ reason: "new" }, ctx);
+        const forked = await handlers.get("session_before_fork")!({ position: "before" }, ctx);
+        assert.equal(switched, undefined);
+        assert.equal(forked, undefined);
+        assert.deepEqual(notifications, []);
+      });
+    });
+  }
+
+  it("rejects a session switch in a TUI started without the pi-mux CLI inside the dedicated tmux", async () => {
+    await withManagedEnvironment(async () => {
+      for (const key of [
+        "PI_TMUX_SESSION_ID",
+        "PI_TMUX_STARTUP_COMMAND",
+        "PI_TMUX_STARTUP_MODE",
+        "PI_TMUX_LAUNCH_TOKEN",
+      ])
+        delete process.env[key];
+      const handlers = captureHandlers();
+      const { ctx, notifications } = context();
+      const result = await handlers.get("session_before_switch")!({ reason: "new" }, ctx);
+      assert.deepEqual(result, { cancel: true });
+      assert.equal(notifications[0]?.type, "error");
+    });
+  });
 
   for (const mode of ["rpc", "json", "print"]) {
     it(`preserves the standard identity behavior in ${mode} mode`, async () => {

@@ -37,7 +37,7 @@ const PANE_IDENTITY_FORMAT = `${PANE_IDENTITY_MARKER}#{pid},#{pane_id},#{pane_pi
 const PANE_IDENTITY_LINE = /^pi-mux-rx:\d+,%\d+,\d+$/;
 
 export function rejectSessionChange(ctx: ExtensionContext): { cancel: true } | undefined {
-  if (ctx.mode !== "tui") return;
+  if (ctx.mode !== "tui" || !isDedicatedSocket()) return;
   ctx.ui.notify("Conversation ID is fixed. Use pi-mux new or pi-mux open <session-id>.", "error");
   return { cancel: true };
 }

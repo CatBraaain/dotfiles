@@ -847,9 +847,9 @@ Windows で Pi とは別の pane プロセスや検証済みの起動ラッパ�
 
 ## 会話IDの固定
 
-対話TUIでは1つのpiプロセスが1つの会話IDを保持する。`/new`・`/resume`・`/fork`・`/clone`・`/import` など、会話IDを変更する操作は切替前に拒否し、理由を表示する。ショートカットと拡張APIからの同じ操作も拒否する。
+専用tmux内の対話TUIでは、1つのpiプロセスが1つの会話IDを保持する。`/new`・`/resume`・`/fork`・`/clone`・`/import` など、会話IDを変更する操作は切替前に拒否し、理由を表示する。ショートカットと拡張APIからの同じ操作も拒否する。
 
-会話IDを維持する `/tree`・`/compact`・`/reload` などは利用できる。pi本体のCLIによる会話選択・forkは pi標準の動作を維持する。
+会話IDを維持する `/tree`・`/compact`・`/reload` などは利用できる。pi本体のCLIによる会話選択・forkは pi標準の動作を維持する。専用tmux外のpiは、会話IDを変更する操作もpi標準の動作に従う。
 
 ## 専用tmux
 
