@@ -376,6 +376,10 @@ export async function createWindowsDispatchWorker(
   await management.assertLive(audit.basis);
 }
 
+class StaleWindowsLaunchInventory extends Error {}
+
+const MAX_RESTORE_INVENTORY_ATTEMPTS = 6;
+
 async function selectWindowsLaunchPanes<
   T extends {
     token: string | undefined;
@@ -401,12 +405,13 @@ async function selectWindowsLaunchPanes<
   for (const [token, group] of groups) {
     const status = await rights.status(token);
     if (status.state === "missing" || status.state === "ended" || status.state === "reserved") {
-      if (
+      const hasUnverifiedPane =
         group.some(({ hasPiMetadata }) => hasPiMetadata) ||
-        (status.state === "missing" && group.some(({ paneToken }) => paneToken))
-      )
-        throw new Error(`Windows pi pane has no verifiable live launch in ${name}`);
-      continue;
+        (status.state === "missing" && group.some(({ paneToken }) => paneToken));
+      if (!hasUnverifiedPane) continue;
+      const message = `Windows pi pane has no verifiable live launch in ${name}`;
+      if (status.state === "ended") throw new StaleWindowsLaunchInventory(message);
+      throw new Error(message);
     }
     const marked = group.filter(({ paneToken }) => paneToken === token);
     if (
@@ -483,10 +488,23 @@ export async function inspectWindowsBeforeOpen(
   config: TmuxConfig,
   id: string,
   expected?: WindowsManagementBasis,
+  mode: "open" | "restore" = "open",
 ) {
   const basis = expected ?? (await windowsManagement(config).currentBasis());
   if (!basis) return { running: undefined, managed: undefined, basis: undefined };
-  return await inspectWindowsRunningSession(config, id, false, basis);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await inspectWindowsRunningSession(config, id, false, basis);
+    } catch (error) {
+      if (
+        mode !== "restore" ||
+        !(error instanceof StaleWindowsLaunchInventory) ||
+        attempt >= MAX_RESTORE_INVENTORY_ATTEMPTS
+      )
+        throw error;
+      await Bun.sleep(POLL_INTERVAL_MS);
+    }
+  }
 }
 
 export async function inspectWindowsRunningSession(

@@ -89,8 +89,9 @@ export function launchRecordToken(launch: string | undefined): string | undefine
 
 export async function managedSessions(
   config: TmuxConfig,
-  strict = false,
+  mode: "normal" | "audit" | "restore" = "normal",
 ): Promise<ManagedSession[]> {
+  const strict = mode === "audit";
   if (platform.windows) {
     const management = windowsManagement(config);
     const basis = await management.currentBasis();
@@ -154,21 +155,27 @@ export async function managedSessions(
     const environment = attributes[index * 3]!;
     if (environment.exitCode !== 0) {
       if (environment.stderr.includes("unknown variable: PI_TMUX_SESSION_ID")) continue;
+      if (await sessionDisappeared(session, environment)) continue;
       throw new Error(`Cannot inspect tmux session ${session}: ${environment.stderr.trim()}`);
     }
     const id = environment.stdout.replace(/\n$/, "").slice("PI_TMUX_SESSION_ID=".length);
     if (!environment.stdout.startsWith("PI_TMUX_SESSION_ID=") || !SESSION_ID_PATTERN.test(id))
       throw new Error(`Invalid conversation ID in tmux session ${session}`);
     const path = attributes[index * 3 + 1]!;
-    if (path.exitCode !== 0) throw new Error(`tmux display-message failed: ${path.stdout.trim()}`);
+    if (path.exitCode !== 0) {
+      if (await sessionDisappeared(session, path)) continue;
+      throw new Error(`tmux display-message failed: ${path.stdout.trim()}`);
+    }
     const cwd = path.stdout.replace(/\n$/, "");
     if (!isAbsolute(cwd)) throw new Error(`Invalid working directory in tmux session ${session}`);
     const temporary = attributes[index * 3 + 2]!;
     if (
       temporary.exitCode !== 0 &&
       !temporary.stderr.includes("unknown variable: PI_TMUX_TEMPORARY")
-    )
+    ) {
+      if (await sessionDisappeared(session, temporary)) continue;
       throw new Error(`Cannot inspect temporary session ${session}: ${temporary.stderr.trim()}`);
+    }
     sessions.push({
       id,
       cwd,
@@ -177,6 +184,17 @@ export async function managedSessions(
     });
   }
   return sessions;
+
+  async function sessionDisappeared(session: string, result: Awaited<ReturnType<typeof tmux>>) {
+    if (mode !== "restore" || !/^\$\d+$/.test(session)) return false;
+    const isMissing = (reply: typeof result) =>
+      reply.exitCode === 1 &&
+      [`no such session: ${session}`, `can't find session: ${session}`].includes(
+        reply.stderr.trim(),
+      );
+    if (!isMissing(result)) return false;
+    return isMissing(await tmux(config, ["has-session", "-t", session], true));
+  }
 }
 
 export function firstInputDirectory(

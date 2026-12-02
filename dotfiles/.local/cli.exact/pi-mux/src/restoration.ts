@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { cliInvocation, type Config, type TmuxConfig } from "./configuration";
-import { openResolvedSession, resolveSaved } from "./launch-session";
+import { prepareResolvedSession, resolveSaved } from "./launch-session";
 import { windowsClaimLock } from "./locks";
 import {
   launchRecordToken,
@@ -16,6 +16,7 @@ import { readSnapshot, type RestoreState, uniqueCandidates, writeSnapshot } from
 import {
   type Candidate,
   errorMessage,
+  type Pane,
   POLL_INTERVAL_MS,
   STARTUP_TIMEOUT_MS,
 } from "./session-model";
@@ -36,6 +37,10 @@ export const RELOAD_MANAGED_OPTION = "@pi-mux-reload-managed";
 export const RELOAD_MANAGED_FLAG = "@pi-mux-has-reload-managed-panes";
 
 type ReloadSnapshot = { lifetime: ServerLifetime; target: Candidate & { temporary: boolean } };
+
+const MAX_RESTORE_READY_WAITS = 2;
+
+type RestoreWaitResult = { candidate: Candidate } & ({ pane: Pane } | { error: unknown });
 
 export async function bootstrapServer(
   config: Config,
@@ -149,35 +154,73 @@ async function restoreSessions(
   await setRestoringSessions(config, candidates);
   writeSnapshot(config, state);
   let failures = 0;
+  const readinessWaits = new Map<Candidate, Promise<RestoreWaitResult>>();
   for (const candidate of candidates) {
+    if (readinessWaits.size >= MAX_RESTORE_READY_WAITS) await finishNextWait();
     try {
       const resolution = await resolveSaved(config, candidate.id, candidate.cwd, windowsBasis);
-      if (resolution.saved) {
-        const restored = await openResolvedSession(
-          config,
-          candidate.id,
-          resolution,
-          "normal",
-          windowsBasis,
-        );
-        if (restored.startup !== "ready")
-          throw new Error("Running pi has not confirmed initialization completion");
-      } else {
-        console.error(`pi-mux: restore ${candidate.id}: saved conversation not found; removed`);
-        state = { ...state, sessions: state.sessions.filter((entry) => entry.id !== candidate.id) };
+      if (!resolution.saved) {
+        await finishCandidate(candidate);
+        continue;
       }
-      if (management && windowsBasis) await management.assertLive(windowsBasis);
-      writeSnapshot(config, state);
-      if (management && windowsBasis) {
-        await management.clearRestoring(windowsBasis, candidate.id, windowsClaimLock(management));
-      } else await tmux(config, ["set-option", "-gu", `@pi-mux-restoring-${candidate.id}`]);
+      const prepared = await prepareResolvedSession(
+        config,
+        candidate.id,
+        resolution,
+        "normal",
+        windowsBasis,
+      );
+      if ("pane" in prepared) {
+        await finishCandidate(candidate, prepared.pane);
+        continue;
+      }
+      readinessWaits.set(
+        candidate,
+        prepared.waitForReady().then(
+          (pane) => ({ candidate, pane }),
+          (error: unknown) => ({ candidate, error }),
+        ),
+      );
     } catch (error) {
-      failures++;
-      console.error(`pi-mux: restore ${candidate.id}: ${errorMessage(error)}`);
+      reportFailure(candidate, error);
     }
   }
+  while (readinessWaits.size > 0) await finishNextWait();
   await snapshotSessions(config, generation);
   return failures;
+
+  async function finishNextWait(): Promise<void> {
+    const finished = await Promise.race(readinessWaits.values());
+    readinessWaits.delete(finished.candidate);
+    if ("error" in finished) {
+      reportFailure(finished.candidate, finished.error);
+      return;
+    }
+    try {
+      await finishCandidate(finished.candidate, finished.pane);
+    } catch (error) {
+      reportFailure(finished.candidate, error);
+    }
+  }
+
+  async function finishCandidate(candidate: Candidate, pane?: Pane): Promise<void> {
+    if (pane && pane.startup !== "ready")
+      throw new Error("Running pi has not confirmed initialization completion");
+    if (!pane) {
+      console.error(`pi-mux: restore ${candidate.id}: saved conversation not found; removed`);
+      state = { ...state, sessions: state.sessions.filter((entry) => entry.id !== candidate.id) };
+    }
+    if (management && windowsBasis) await management.assertLive(windowsBasis);
+    writeSnapshot(config, state);
+    if (management && windowsBasis) {
+      await management.clearRestoring(windowsBasis, candidate.id, windowsClaimLock(management));
+    } else await tmux(config, ["set-option", "-gu", `@pi-mux-restoring-${candidate.id}`]);
+  }
+
+  function reportFailure(candidate: Candidate, error: unknown): void {
+    failures++;
+    console.error(`pi-mux: restore ${candidate.id}: ${errorMessage(error)}`);
+  }
 }
 
 export async function snapshotSessions(

@@ -144,8 +144,15 @@ export async function resolveSaved(
 ): Promise<SavedSessionResolution> {
   const inspection = await (
     platform.windows
-      ? inspectWindowsBeforeOpen(config, id, expected)
-      : inspectRunningSession(config, id).then((result) => ({ ...result, basis: undefined }))
+      ? inspectWindowsBeforeOpen(
+          config,
+          id,
+          expected,
+          restoreCwd === undefined ? "open" : "restore",
+        )
+      : inspectRunningSession(config, id, restoreCwd === undefined ? "normal" : "restore").then(
+          (result) => ({ ...result, basis: undefined }),
+        )
   ).catch((error: unknown) => {
     if (restoreCwd === undefined) throw error;
     return { error };
@@ -361,10 +368,10 @@ async function auditSessionPresence(config: TmuxConfig, id: string): Promise<boo
 async function inspectRunningSession(
   config: TmuxConfig,
   id: string,
-  mode: "open" | "audit" = "open",
+  mode: "normal" | "audit" | "restore" = "normal",
 ) {
   const isAudit = mode === "audit";
-  const allManaged = await managedSessions(config, isAudit);
+  const allManaged = await managedSessions(config, mode);
   const managed = allManaged.filter((session) => session.id === id);
   if (managed.length > 1) throw new Error(`Multiple pi processes are running for session ${id}`);
   const running = (await livePanes(config, "list", isAudit ? allManaged : undefined)).filter(
@@ -457,14 +464,32 @@ export async function openSaved(
 export async function openResolvedSession(
   config: Config,
   id: string,
-  { running, managed, saved, recovery, windowsBasis: resolutionBasis }: SavedSessionResolution,
+  resolution: SavedSessionResolution,
   mode: "normal" | "temporary" = "normal",
   restoringBasis?: WindowsManagementBasis,
 ): Promise<Pane> {
+  const prepared = await prepareResolvedSession(config, id, resolution, mode, restoringBasis);
+  if ("pane" in prepared) return prepared.pane;
+  return await prepared.waitForReady();
+}
+
+type PreparedSession = { pane: Pane } | { waitForReady: () => Promise<Pane> };
+
+export async function prepareResolvedSession(
+  config: Config,
+  id: string,
+  { running, managed, saved, recovery, windowsBasis: resolutionBasis }: SavedSessionResolution,
+  mode: "normal" | "temporary",
+  restoringBasis?: WindowsManagementBasis,
+): Promise<PreparedSession> {
   const basis = restoringBasis ?? resolutionBasis;
   if (basis) await windowsManagement(config).assertLive(basis);
-  if (running) return running;
-  if (managed) return await waitForSession(config, managed.session, id);
+  if (running) return { pane: running };
+  if (managed) {
+    return {
+      waitForReady: () => waitForSession(config, managed.session, id),
+    };
+  }
   const candidate = saved ?? recovery;
   if (!candidate) throw new Error(`Session not found (use the complete ID): ${id}`);
   const name = sessionName(id);
@@ -475,7 +500,9 @@ export async function openResolvedSession(
     basis,
     restoringBasis === undefined,
   );
-  return await waitForSession(config, created ?? name, id, "ready", candidate.cwd);
+  return {
+    waitForReady: () => waitForSession(config, created ?? name, id, "ready", candidate.cwd),
+  };
 }
 
 async function createSession(

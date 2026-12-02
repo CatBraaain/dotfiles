@@ -1,11 +1,13 @@
-import { afterEach, describe, it } from "bun:test";
+import { afterEach, describe, it, spyOn } from "bun:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import * as mux from "../mux";
+import { inspectWindowsBeforeOpen } from "./windows-launch";
 import { conversationLaunchKey } from "./windows-launch-rights";
 import {
   WindowsManagement,
@@ -474,6 +476,121 @@ describe("Windows psmux management", () => {
       completed: false,
     });
   });
+});
+
+describe("Windows restore inspection with an exiting peer", () => {
+  const basis = { instance: firstInstance, witnesses: ["11:133970000000000000"] };
+  const changedBasis = { ...basis, instance: laterInstance };
+  const peerId = "11111111-1111-4111-8111-111111111111";
+  const token = "22222222-2222-4222-8222-222222222222";
+  const targetId = "33333333-3333-4333-8333-333333333333";
+  const launch = JSON.stringify({ id: peerId, pid: 100, token });
+  const liveRow = [
+    "%1",
+    "$1",
+    "alpha",
+    "",
+    "100",
+    "0",
+    "1",
+    "1",
+    peerId,
+    "",
+    token,
+    launch,
+    resolve("workspace"),
+    token,
+    "",
+    "",
+  ];
+  const deadRow = liveRow.with(5, "1");
+  const noLiveLaunch = /no verifiable live launch/;
+  const scenarios: {
+    name: string;
+    row?: string[];
+    replaceBasis?: boolean;
+    initialStatus?: "missing";
+    laterStatus?: "missing";
+    mode?: "open";
+    error?: RegExp;
+    expectedObservations: number;
+  }[] = [
+    {
+      name: "allows restore after a stale row disappears on a later poll",
+      expectedObservations: 3,
+    },
+    {
+      name: "allows restore after a stale row becomes dead on a later poll",
+      row: deadRow,
+      expectedObservations: 3,
+    },
+    {
+      name: "fails if the stale row does not clear",
+      row: liveRow,
+      error: noLiveLaunch,
+      expectedObservations: 6,
+    },
+    {
+      name: "fails if the management generation changes",
+      replaceBasis: true,
+      error: /generation changed/,
+      expectedObservations: 3,
+    },
+    {
+      name: "fails immediately on an unrelated receipt error during reobservation",
+      row: liveRow,
+      laterStatus: "missing",
+      error: noLiveLaunch,
+      expectedObservations: 3,
+    },
+    {
+      name: "does not reobserve a missing receipt",
+      initialStatus: "missing",
+      error: noLiveLaunch,
+      expectedObservations: 1,
+    },
+    {
+      name: "does not reobserve a stale row for normal open",
+      mode: "open",
+      error: noLiveLaunch,
+      expectedObservations: 1,
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    it(scenario.name, async () => {
+      let observations = 0;
+      const management = spyOn(mux, "windowsManagement").mockReturnValue({
+        audit: async () => {
+          const row = ++observations <= 2 ? liveRow : scenario.row;
+          return {
+            basis: observations > 2 && scenario.replaceBasis ? changedBasis : basis,
+            panes: row ? [{ peer: { name: "alpha" }, rows: [row.join("\t")] }] : [],
+          };
+        },
+        createLaunchRights: () => ({
+          status: async () => ({
+            state: (observations <= 2 ? scenario.initialStatus : scenario.laterStatus) ?? "ended",
+          }),
+          inspect: async () => "clear",
+        }),
+        assertLive: async (actual: unknown) => assert.deepEqual(actual, basis),
+      } as unknown as WindowsManagement);
+      try {
+        const inspected = inspectWindowsBeforeOpen(
+          {} as Parameters<typeof inspectWindowsBeforeOpen>[0],
+          targetId,
+          basis,
+          scenario.mode ?? "restore",
+        );
+        if (scenario.error) await assert.rejects(inspected, scenario.error);
+        else assert.equal((await inspected).basis, basis);
+        assert.equal(observations, scenario.expectedObservations);
+      } finally {
+        management.mockRestore();
+      }
+    });
+  }
 });
 
 it.skipIf(process.platform !== "win32")(

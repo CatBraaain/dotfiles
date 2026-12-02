@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { INITIAL_REQUEST_DIRECTORY } from "./initial-request-files";
 import { parseOperation, type StateSource } from "./main";
-import { PANE_FORMAT, RELOAD_COMPLETION_OPTION } from "./pane-inventory";
+import { PANE_FORMAT, RELOAD_COMPLETION_OPTION, sessionName } from "./pane-inventory";
 import { SEND_DELAY_OPTION } from "./pane-state";
 import { REPLACING_PANES_FORMAT, type ListedWorkspace } from "./session-list";
 import type { Pane } from "./session-model";
@@ -3540,8 +3540,17 @@ exec ${JSON.stringify(realTmux)} "$@"
 
 function prepareManagedPi(
   fixture: SessionFixture,
-  publicationGates?: { metadata: string; state: string; id?: string },
+  publicationGates?: { metadata: string; state: string; id?: string } | { perSession: string },
 ): void {
+  let beforeMetadata = "";
+  let beforeState = "";
+  if (publicationGates && "perSession" in publicationGates) {
+    beforeMetadata = `while (!(await Bun.file(join(${JSON.stringify(publicationGates.perSession)}, id)).exists())) await Bun.sleep(10);`;
+  } else if (publicationGates) {
+    beforeMetadata = `const gated = ${publicationGates.id === undefined ? "true" : `id === ${JSON.stringify(publicationGates.id)}`};
+while (gated && !(await Bun.file(${JSON.stringify(publicationGates.metadata)}).exists())) await Bun.sleep(10);`;
+    beforeState = `while (gated && !(await Bun.file(${JSON.stringify(publicationGates.state)}).exists())) await Bun.sleep(10);`;
+  }
   writeFileSync(
     join(fixture.directory, "bin/pi"),
     `#!${process.execPath}
@@ -3567,15 +3576,10 @@ function tmux(args) {
   const result = spawnSync(${JSON.stringify(realTmux)}, ["-S", ${JSON.stringify(fixture.socket)}, ...args]);
   if (result.status !== 0) process.exit(99);
 }
-${
-  publicationGates
-    ? `const gated = ${publicationGates.id === undefined ? "true" : `id === ${JSON.stringify(publicationGates.id)}`};
-while (gated && !(await Bun.file(${JSON.stringify(publicationGates.metadata)}).exists())) await Bun.sleep(10);`
-    : ""
-}
+${beforeMetadata}
 appendFileSync(${JSON.stringify(join(fixture.directory, "launches.jsonl"))}, JSON.stringify({id,cwd:process.cwd(),args:process.argv.slice(2)}) + "\\n");
 tmux(["set-option", "-p", "-t", pane, "@pi-tmux-session", Buffer.from(JSON.stringify(metadata)).toString("base64")]);
-${publicationGates ? `while (gated && !(await Bun.file(${JSON.stringify(publicationGates.state)}).exists())) await Bun.sleep(10);` : ""}
+${beforeState}
 tmux(["set-option", "-p", "-t", pane, "@pi_session_state", JSON.stringify({version:1,sessionId:id,state:"waiting-user"})]);
 await Bun.sleep(300000);
 `,
@@ -9099,16 +9103,213 @@ fi`);
 });
 
 describe("restore saved conversation resolution", () => {
-  function recordCandidate(fixture: SessionFixture, id: string): void {
+  function recordCandidates(fixture: SessionFixture, ...ids: string[]): void {
     writeFileSync(
       restoreFile(fixture),
       JSON.stringify({
         version: 1,
         generation: "previous",
-        workspaces: [{ cwd: fixture.cwd, sessions: [id] }],
+        workspaces: [{ cwd: fixture.cwd, sessions: ids }],
       }),
     );
   }
+
+  function launchTargets(fixture: SessionFixture): Map<string, string> {
+    const rows = fixture.tmux(["list-panes", "-a", "-F", "#{session_id}\t#{@pi-mux-launch}"]);
+    return new Map(
+      rows.split("\n").flatMap((row) => {
+        const [session, launch] = row.split("\t");
+        return session && launch ? [[JSON.parse(launch).id as string, session]] : [];
+      }),
+    );
+  }
+
+  it("overlaps at most two restore readiness waits and refills the first free slot", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startLifecycleCommand> | undefined;
+    try {
+      const gates = fixture.directory;
+      const ids = [randomUUID(), randomUUID(), randomUUID()] as const;
+      const [firstId, secondId, thirdId] = ids;
+      for (const id of ids) conversationFile(fixture.agentDir, fixture.cwd, id);
+      recordCandidates(fixture, ...ids);
+      prepareManagedPi(fixture, { perSession: gates });
+      const traceFile = join(fixture.directory, "restore-trace");
+      fixture.beforeCliTmux(`case "$5:$6" in
+  has-session:-t) printf 'poll %s\\n' "$7" ;;
+  new-session:-d) (
+    while [ "$#" -gt 1 ] && [ "$1" != -s ]; do shift; done
+    printf 'launch %s\\n' "$2"
+  ) ;;
+  set-option:-gu) printf 'clear %s\\n' "$7" ;;
+esac >> ${JSON.stringify(traceFile)}`);
+
+      child = startLifecycleCommand(fixture, ["restore"]);
+      await waitUntil(() => {
+        if (!existsSync(traceFile)) return false;
+        const trace = readFileSync(traceFile, "utf8").split("\n");
+        const polls = trace.filter((event) => event.startsWith("poll "));
+        if (polls.length < 2) return false;
+        const targets = launchTargets(fixture);
+        return [firstId, secondId].every((id) => polls.includes(`poll ${targets.get(id)}`));
+      });
+      assert.equal(existsSync(join(fixture.directory, "launches.jsonl")), false);
+
+      writeFileSync(join(gates, secondId), "");
+      await waitUntil(() => launchTargets(fixture).has(thirdId));
+      const actions = readFileSync(traceFile, "utf8")
+        .trimEnd()
+        .split("\n")
+        .filter((event) => !event.startsWith("poll "));
+      assert.deepEqual(actions, [
+        `launch ${sessionName(firstId)}`,
+        `launch ${sessionName(secondId)}`,
+        `clear @pi-mux-restoring-${secondId}`,
+        `launch ${sessionName(thirdId)}`,
+      ]);
+      assert.equal(fixture.tmux(["show-options", "-gqv", `@pi-mux-restoring-${firstId}`]), "1");
+
+      writeFileSync(join(gates, thirdId), "");
+      writeFileSync(join(gates, firstId), "");
+      await finishRestart(child);
+      assert.deepEqual(restoreDocument(fixture).workspaces[0]?.sessions.toSorted(), ids.toSorted());
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
+  it("restores the next candidate when a peer exits during session inspection", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startLifecycleCommand> | undefined;
+    try {
+      fixture.plainSession("anchor");
+      const [exitingId, readyId, nextId] = [randomUUID(), randomUUID(), randomUUID()];
+      for (const id of [exitingId, readyId, nextId])
+        conversationFile(fixture.agentDir, fixture.cwd, id);
+      recordCandidates(fixture, exitingId, readyId, nextId);
+      prepareManagedPi(fixture, { perSession: fixture.directory });
+      const peerExit = join(fixture.directory, "peer-exit");
+      fixture.beforeCliTmux(`case "$5:$6:$7" in
+  set-option:-gu:@pi-mux-restoring-${readyId}) printf 'armed' > ${JSON.stringify(peerExit)} ;;
+  -C:*) if [ "$(cat ${JSON.stringify(peerExit)} 2>/dev/null)" = armed ]; then
+    ${JSON.stringify(realTmux)} -S "$2" kill-session -t '=${sessionName(exitingId)}' || exit 1
+    printf 'exited' > ${JSON.stringify(peerExit)}
+  fi ;;
+esac`);
+      writeFileSync(join(fixture.directory, readyId), "");
+      writeFileSync(join(fixture.directory, nextId), "");
+      child = startLifecycleCommand(fixture, ["restore"]);
+      const [status, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+      assert.equal(readFileSync(peerExit, "utf8"), "exited");
+      assert.equal(status, 2, stderr);
+      assert.match(stderr, new RegExp(`restore ${exitingId}: pi exited before startup`));
+      assert.doesNotMatch(stderr, new RegExp(`restore ${nextId}:`));
+      assert.deepEqual([...launchTargets(fixture).keys()].sort(), [readyId, nextId].sort());
+      assert.equal(fixture.tmux(["show-options", "-gqv", `@pi-mux-restoring-${exitingId}`]), "1");
+      assert.equal(fixture.tmux(["show-options", "-gqv", `@pi-mux-restoring-${nextId}`]), "");
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
+  it("keeps a failed candidate for retry without replacing an existing pi", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startLifecycleCommand> | undefined;
+    try {
+      const failedId = randomUUID();
+      const heldId = randomUUID();
+      const existingId = randomUUID();
+      const missingId = randomUUID();
+      for (const id of [failedId, heldId]) conversationFile(fixture.agentDir, fixture.cwd, id);
+      const file = conversationFile(fixture.agentDir, fixture.cwd, existingId);
+      fixture.piSession("already-running", { id: existingId, file });
+      function existingIdentity(): string {
+        return fixture.tmux([
+          "display-message",
+          "-p",
+          "-t",
+          "=already-running",
+          "#{session_id}\t#{pane_pid}",
+        ]);
+      }
+      const existingTarget = existingIdentity();
+      const retryIds = [failedId, heldId, existingId].sort();
+      recordCandidates(fixture, failedId, heldId, existingId, missingId);
+      prepareManagedPi(fixture, { perSession: fixture.directory });
+
+      child = startLifecycleCommand(fixture, ["restore"]);
+      await waitUntil(() => launchTargets(fixture).has(heldId));
+      const failedTarget = launchTargets(fixture).get(failedId);
+      assert.ok(failedTarget);
+      fixture.tmux(["kill-session", "-t", failedTarget]);
+      await waitUntil(
+        () => fixture.tmux(["show-options", "-gqv", `@pi-mux-restoring-${missingId}`]) === "",
+      );
+      assert.equal(fixture.tmux(["show-options", "-gqv", `@pi-mux-restoring-${failedId}`]), "1");
+      assert.equal(fixture.tmux(["show-options", "-gqv", `@pi-mux-restoring-${heldId}`]), "1");
+      assert.deepEqual(restoreDocument(fixture).workspaces[0]?.sessions.toSorted(), retryIds);
+      assert.equal(existingIdentity(), existingTarget);
+
+      writeFileSync(join(fixture.directory, heldId), "");
+      const [status, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+      assert.equal(status, 2, stderr);
+      assert.ok(stderr.includes(`restore ${failedId}: pi exited before startup`), stderr);
+      assert.ok(
+        stderr.includes(`restore ${missingId}: saved conversation not found; removed`),
+        stderr,
+      );
+      assert.deepEqual(restoreDocument(fixture).workspaces[0]?.sessions.toSorted(), retryIds);
+      const heldTarget = launchTargets(fixture).get(heldId);
+      assert.ok(heldTarget);
+
+      writeFileSync(join(fixture.directory, failedId), "");
+      const retried = fixture.run(["restore"]);
+      assert.equal(retried.status, 0, retried.stderr);
+      const targets = launchTargets(fixture);
+      assert.deepEqual([...targets.keys()].sort(), [failedId, heldId].sort());
+      assert.equal(targets.get(heldId), heldTarget);
+      assert.equal(existingIdentity(), existingTarget);
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
+  it("recovers both in-flight candidates after the restore process is interrupted", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startLifecycleCommand> | undefined;
+    try {
+      fixture.plainSession("anchor");
+      const ids = [randomUUID(), randomUUID()];
+      for (const id of ids) conversationFile(fixture.agentDir, fixture.cwd, id);
+      recordCandidates(fixture, ...ids);
+      prepareManagedPi(fixture, { perSession: fixture.directory });
+
+      child = startLifecycleCommand(fixture, ["restore"]);
+      await waitUntil(() => launchTargets(fixture).size === ids.length);
+      const targets = launchTargets(fixture);
+      child.kill("SIGKILL");
+      assert.notEqual(await child.exited, 0);
+      child = undefined;
+      assert.deepEqual(restoreDocument(fixture).workspaces[0]?.sessions.toSorted(), ids.toSorted());
+      assert.equal(existsSync(join(fixture.directory, "launches.jsonl")), false);
+
+      for (const id of ids) writeFileSync(join(fixture.directory, id), "");
+      const recovered = fixture.run(["restore"]);
+      assert.equal(recovered.status, 0, recovered.stderr);
+      assert.deepEqual(launchTargets(fixture), targets);
+      assert.deepEqual(restoreDocument(fixture).workspaces[0]?.sessions.toSorted(), ids.toSorted());
+    } finally {
+      child?.kill();
+      await child?.exited;
+      await fixture.cleanup();
+    }
+  }, 20_000);
 
   for (const location of ["normal", "archive"] as const) {
     it(`restores from ${location} when it has priority`, async () => {
@@ -9122,7 +9323,7 @@ describe("restore saved conversation resolution", () => {
         mkdirSync(archive);
         writeFileSync(archivedFile, readFileSync(file));
         if (location === "archive") rmSync(file);
-        recordCandidate(fixture, id);
+        recordCandidates(fixture, id);
 
         const result = fixture.run(["restore"]);
         assert.equal(result.status, 0, result.stderr);
@@ -9148,7 +9349,7 @@ describe("restore saved conversation resolution", () => {
           otherFile,
           failure === "Invalid session header" ? "{}\n" : readFileSync(file),
         );
-        recordCandidate(fixture, id);
+        recordCandidates(fixture, id);
 
         const result = fixture.run(["restore"]);
         assert.equal(result.status, 2, result.stderr);
@@ -9170,7 +9371,7 @@ describe("restore saved conversation resolution", () => {
         prepareManagedPi(fixture);
         const id = randomUUID();
         if (session === "present") conversationFile(fixture.agentDir, fixture.cwd, id);
-        recordCandidate(fixture, id);
+        recordCandidates(fixture, id);
         fixture.beforeCliTmux(`if [ "$5" = list-panes ]; then
   printf '%s\\n' 'pane inspection failed' >&2
   exit 1
@@ -9208,7 +9409,7 @@ fi`);
       const stagedFile = join(fixture.directory, "replacement.jsonl");
       writeFileSync(stagedFile, readFileSync(replacement));
       rmSync(replacement);
-      recordCandidate(fixture, id);
+      recordCandidates(fixture, id);
       fixture.beforeCliTmux(`if [ "$5" = list-panes ] && [ -f ${JSON.stringify(stagedFile)} ]; then
   mv -- ${JSON.stringify(stagedFile)} ${JSON.stringify(file)} || exit 1
 fi`);
