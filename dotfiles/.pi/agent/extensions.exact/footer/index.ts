@@ -8,6 +8,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { homedir } from "node:os";
 import { basename, relative, resolve, sep, isAbsolute, join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
@@ -203,38 +204,54 @@ export function buildFooterLines(
   return lines;
 }
 
+function formatSessionLabel(width: number, id: string, name: string | undefined): string {
+  const idOnly = `session: ${id}`;
+  if (!name) return idOnly;
+
+  const titlePrefix = `${idOnly} (`;
+  const titleSuffix = ")";
+  const nameWidth = width - visibleWidth(titlePrefix + titleSuffix);
+  if (visibleWidth(name) <= nameWidth) return titlePrefix + name + titleSuffix;
+
+  const ellipsis = "...";
+  const marker = nameWidth > ellipsis.length ? ellipsis : "";
+  const clippedName = stripVTControlCharacters(truncateToWidth(name, nameWidth, marker));
+  const shortenedName =
+    clippedName === ellipsis
+      ? stripVTControlCharacters(truncateToWidth(name, nameWidth, ""))
+      : clippedName;
+  return shortenedName ? titlePrefix + shortenedName + titleSuffix : idOnly;
+}
+
 function buildSessionLines(width: number, data: FooterRenderData, theme: FooterTheme): string[] {
   const cwd = formatCwdForFooter(data.cwd, data.home);
-  const branch = data.branch ? ` (${data.branch})` : "";
-  const fields = formatAssignmentFields(data.assignments);
-  if (data.sessionName) fields.push(`title: ${data.sessionName}`);
-
-  const lines: string[] = [];
-  const fieldGap = " ".repeat(MIN_LINE_PADDING);
-  let line = cwd + branch;
-  for (const field of fields) {
-    const combined = line + fieldGap + field;
-    if (visibleWidth(combined) <= width) {
-      line = combined;
-    } else {
-      lines.push(line);
-      line = field;
-    }
+  const location = data.branch ? `${cwd} (${data.branch})` : cwd;
+  const session = formatSessionLabel(width, data.sessionId, data.sessionName);
+  const sessionFits = visibleWidth(location) + MIN_LINE_PADDING + visibleWidth(session) <= width;
+  const ellipsis = theme.fg("dim", "...");
+  function renderLine(line: string): string {
+    return truncateToWidth(theme.fg("dim", line), width, ellipsis);
   }
 
-  const session = `session: ${data.sessionId}`;
-  const sessionFits = visibleWidth(line) + MIN_LINE_PADDING + visibleWidth(session) <= width;
-  if (!sessionFits) lines.push(line);
-
-  const ellipsis = theme.fg("dim", "...");
-  const renderedLines = lines.map((line) =>
-    truncateToWidth(theme.fg("dim", line), width, ellipsis),
+  const sessionLine = renderLine(
+    sessionFits ? rightAlignedLine(location, session, width) : session,
   );
-  const lastLine = sessionFits ? rightAlignedLine(line, session, width) : session;
-  const fittedLastLine = truncateToWidth(theme.fg("dim", lastLine), width, ellipsis);
-  const padding = " ".repeat(width - visibleWidth(fittedLastLine));
-  renderedLines.push(padding + fittedLastLine);
-  return renderedLines;
+  const padding = " ".repeat(width - visibleWidth(sessionLine));
+  const lines = sessionFits ? [sessionLine] : [renderLine(location), padding + sessionLine];
+
+  const fieldGap = " ".repeat(MIN_LINE_PADDING);
+  let assignmentLine = "";
+  for (const field of formatAssignmentFields(data.assignments)) {
+    const combined = assignmentLine ? assignmentLine + fieldGap + field : field;
+    if (assignmentLine && visibleWidth(combined) > width) {
+      lines.push(renderLine(assignmentLine));
+      assignmentLine = field;
+    } else {
+      assignmentLine = combined;
+    }
+  }
+  if (assignmentLine) lines.push(renderLine(assignmentLine));
+  return lines;
 }
 
 function escapeAssignmentText(text: string): string {

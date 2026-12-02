@@ -270,7 +270,7 @@ describe("extension lifecycle", () => {
     assert.equal(harness.schedulePoll.mock.calls[0]?.[1], 5000);
     query.complete({ ...assignmentResponse("saved"), unread: false, lastViewedAt: null });
     await setImmediate();
-    assert.match(harness.render()?.[0] ?? "", /  worktree: saved  /);
+    assert.equal(harness.render()?.[1], "worktree: saved");
     assert.equal(harness.renderRequests(), 1);
     assert.equal(harness.queries.length, 1);
   });
@@ -355,13 +355,13 @@ describe("extension lifecycle", () => {
     harness.emit("session_start");
     harness.queries[0]!.complete(assignmentResponse("saved"));
     await setImmediate();
-    assert.match(harness.render()?.[0] ?? "", /  worktree: saved  /);
+    assert.equal(harness.render()?.[1], "worktree: saved");
     assert.equal(harness.queries.length, 1);
 
     harness.poll();
     harness.queries[1]!.complete(assignmentResponse("latest"));
     await setImmediate();
-    assert.match(harness.render()?.[0] ?? "", /  worktree: latest  /);
+    assert.equal(harness.render()?.[1], "worktree: latest");
 
     harness.poll();
     harness.queries[2]!.complete(assignmentResponse("latest"));
@@ -371,7 +371,7 @@ describe("extension lifecycle", () => {
     harness.poll();
     harness.queries[3]!.complete(EMPTY_ASSIGNMENTS);
     await setImmediate();
-    assert.doesNotMatch(harness.render()?.[0] ?? "", /(?:worktree|ticket):/);
+    assert.equal(harness.render()?.length, 2);
     assert.equal(harness.renderRequests(), 3);
   });
 
@@ -388,14 +388,14 @@ describe("extension lifecycle", () => {
     assert.deepEqual(statusQuery.args, ["show", id, "--project", project, "--json"]);
     statusQuery.complete({ id, status: "open" });
     await setImmediate();
-    assert.ok(harness.render()?.[0]?.includes(`${TICKET_LABEL} (open)`));
+    assert.equal(harness.render()?.[1], `${TICKET_LABEL} (open)`);
 
     harness.poll();
     harness.queries[2]!.complete(TICKET_ASSIGNMENT);
     await setImmediate();
     harness.queries[3]!.complete({ id, status: "closed" });
     await setImmediate();
-    assert.ok(harness.render()?.[0]?.includes(`${TICKET_LABEL} (closed)`));
+    assert.equal(harness.render()?.[1], `${TICKET_LABEL} (closed)`);
     assert.equal(harness.renderRequests(), 3);
   });
 
@@ -404,13 +404,13 @@ describe("extension lifecycle", () => {
     harness.emit("session_start");
     harness.queries[0]!.complete(TICKET_ASSIGNMENT);
     await setImmediate();
-    assert.ok(harness.render()?.[0]?.includes(`${TICKET_LABEL}  `));
+    assert.equal(harness.render()?.[1], TICKET_LABEL);
 
     harness.poll();
     assert.equal(harness.queries[2]?.command, "pi-mux");
     harness.queries[2]!.complete({ ...TICKET_ASSIGNMENT, worktrees: ["/worktrees/latest"] });
     await setImmediate();
-    assert.ok(harness.render()?.[0]?.includes(`worktree: latest  ${TICKET_LABEL}`));
+    assert.equal(harness.render()?.[1], `worktree: latest  ${TICKET_LABEL}`);
     assert.equal(harness.queries.length, 3);
 
     harness.poll();
@@ -418,7 +418,7 @@ describe("extension lifecycle", () => {
     await setImmediate();
     harness.queries[1]!.complete({ id: TICKET_ASSIGNMENT.ticket.id, status: "open" });
     await setImmediate();
-    assert.doesNotMatch(harness.render()?.[0] ?? "", /(?:worktree|ticket):/);
+    assert.equal(harness.render()?.length, 2);
   });
 
   it("drops only the status when the ticket store cannot return it", async () => {
@@ -429,16 +429,14 @@ describe("extension lifecycle", () => {
     await setImmediate();
     harness.queries[1]!.complete({ id: metadata.ticket.id, status: "locked" });
     await setImmediate();
-    assert.ok(harness.render()?.[0]?.includes(`${TICKET_LABEL} (locked)`));
+    assert.equal(harness.render()?.[1], `worktree: assigned  ${TICKET_LABEL} (locked)`);
 
     harness.poll();
     harness.queries[2]!.complete(metadata);
     await setImmediate();
     harness.queries[3]!.resolve({ code: 1, killed: false, stdout: "", stderr: "ticket not found" });
     await setImmediate();
-    const assignmentLine = harness.render()?.[0] ?? "";
-    assert.ok(assignmentLine.includes(`worktree: assigned  ${TICKET_LABEL}`));
-    assert.ok(!assignmentLine.includes(`${TICKET_LABEL} (`));
+    assert.equal(harness.render()?.[1], `worktree: assigned  ${TICKET_LABEL}`);
     assert.equal(harness.renderRequests(), 3);
   });
 
@@ -451,7 +449,7 @@ describe("extension lifecycle", () => {
     harness.queries[0]!.complete({ worktrees: [], ticket });
     await setImmediate();
     assert.equal(harness.queries.length, 1);
-    assert.ok(harness.render()?.[0]?.includes(`ticket: ${ticket.project}/${ticket.id}  `));
+    assert.equal(harness.render()?.[1], `ticket: ${ticket.project}/${ticket.id}`);
   });
 
   it.each<{ id: string; status: string }>([
@@ -464,7 +462,7 @@ describe("extension lifecycle", () => {
     await setImmediate();
     harness.queries[1]!.complete(response);
     await setImmediate();
-    assert.ok(harness.render()?.[0]?.includes(`${TICKET_LABEL}  `));
+    assert.equal(harness.render()?.[1], TICKET_LABEL);
   });
 
   it("ignores a ticket status that arrives after switching sessions", async () => {
@@ -479,7 +477,7 @@ describe("extension lifecycle", () => {
     assert.equal(pending.signal?.aborted, true);
     pending.complete({ id: TICKET_ASSIGNMENT.ticket.id, status: "open" });
     await setImmediate();
-    assert.doesNotMatch(harness.render()?.[0] ?? "", /ticket:/);
+    assert.equal(harness.render()?.length, 2);
   });
 
   it("skips timer ticks while a query is pending", async () => {
@@ -491,13 +489,13 @@ describe("extension lifecycle", () => {
 
     harness.queries[0]!.complete(assignmentResponse("first"));
     await setImmediate();
-    assert.match(harness.render()?.[0] ?? "", /  worktree: first  /);
+    assert.equal(harness.render()?.[1], "worktree: first");
     assert.equal(harness.queries.length, 1);
 
     harness.poll();
     harness.queries[1]!.complete(assignmentResponse("latest"));
     await setImmediate();
-    assert.match(harness.render()?.[0] ?? "", /  worktree: latest  /);
+    assert.equal(harness.render()?.[1], "worktree: latest");
   });
 
   it("cancels a pending query on switch and never shows the old session's assignments in the next footer", async () => {
@@ -505,7 +503,7 @@ describe("extension lifecycle", () => {
     harness.emit("session_start");
     harness.queries[0]!.complete(assignmentResponse("old"));
     await setImmediate();
-    assert.match(harness.render()?.[0] ?? "", /  worktree: old  /);
+    assert.equal(harness.render()?.[1], "worktree: old");
     harness.poll();
     const pending = harness.queries[1]!;
     harness.setSessionId("new-session");
@@ -513,12 +511,12 @@ describe("extension lifecycle", () => {
     assert.equal(pending.signal?.aborted, true);
     assert.equal(harness.timerCount(), 1);
     assert.deepEqual(harness.queries[2]!.args, ["metadata", "new-session"]);
-    assert.doesNotMatch(harness.render()?.[0] ?? "", /worktree:/);
+    assert.equal(harness.render()?.length, 2);
 
     pending.complete(assignmentResponse("too-late"));
     await setImmediate();
     assert.equal(harness.renderRequests(), 1);
-    assert.doesNotMatch(harness.render()?.[0] ?? "", /worktree:/);
+    assert.equal(harness.render()?.length, 2);
 
     harness.emit("session_shutdown");
     assert.equal(harness.timerCount(), 0);
@@ -549,7 +547,7 @@ describe("extension lifecycle", () => {
       harness.poll();
       fail(harness.queries.at(-1)!);
       await setImmediate();
-      assert.match(harness.render()?.[0] ?? "", /  worktree: retained  /);
+      assert.equal(harness.render()?.[1], "worktree: retained");
     }
     assert.equal(harness.renderRequests(), 1);
   });
@@ -679,11 +677,8 @@ describe("footer", () => {
     assert.equal(lines[2], "alpha zeta");
   });
 
-  it("keeps all session fields in order on one line when they fit", () => {
-    const left =
-      "/workspace/project (main)  worktree: zeta, alpha  ticket: project/ticket  title: Example title";
-    const session = `session: ${SESSION_ID}`;
-    const width = visibleWidth(left) + 2 + visibleWidth(session);
+  it("right-aligns the titled session and puts assignments on the next line even when they fit", () => {
+    const width = 140;
     const lines = buildFooterLines(
       width,
       renderData({
@@ -696,41 +691,74 @@ describe("footer", () => {
       plainTheme,
     );
 
-    assert.equal(lines.length, 2);
-    assert.equal(lines[0], `${left}  ${session}`);
-    assert.match(lines[1]!, /^Context /);
+    assert.equal(lines.length, 3);
+    assert.match(
+      lines[0]!,
+      /^\/workspace\/project \(main\) {2,}session: 12345678-1234-1234-1234-abcdefabcdef \(Example title\)$/,
+    );
+    assert.equal(visibleWidth(lines[0]!), width);
+    assert.equal(lines[1], "worktree: zeta, alpha  ticket: project/ticket");
+    assert.match(lines[2]!, /^Context /);
   });
 
-  it("wraps the first field that does not fit in visible columns and keeps later fields in order", () => {
-    const width = 75;
+  it("puts assignments after the session when the titled session wraps", () => {
+    const width = 80;
     const lines = buildFooterLines(
       width,
       renderData({
         sessionName: "新規作業",
-        extensionStatuses: new Map([["alpha", "alpha status"]]),
+        assignments: assignmentResponse("feature"),
+      }),
+      plainTheme,
+    );
+
+    assert.equal(lines[0], "/workspace/project (main)");
+    assert.equal(lines[1]!.trimStart(), `session: ${SESSION_ID} (新規作業)`);
+    assert.equal(visibleWidth(lines[1]!), width);
+    assert.equal(lines[2], "worktree: feature");
+    assert.match(lines[3]!, /^Context /);
+  });
+
+  it("shortens the title before the ID when the session label is wider than the terminal", () => {
+    const lines = buildFooterLines(55, renderData({ sessionName: "Example title" }), plainTheme);
+
+    assert.equal(lines[1], `session: ${SESSION_ID} (Exam...)`);
+  });
+
+  it.each([
+    { width: 49, name: "Example title", shortened: "E" },
+    { width: 52, name: "新規作業", shortened: "新規" },
+  ])(
+    "keeps part of the title without an ellipsis at $width columns",
+    ({ width, name, shortened }) => {
+      const lines = buildFooterLines(width, renderData({ sessionName: name }), plainTheme);
+
+      assert.equal(lines[1], `session: ${SESSION_ID} (${shortened})`);
+    },
+  );
+
+  it("shows the full ID alone when there is no room for the title", () => {
+    const lines = buildFooterLines(45, renderData({ sessionName: "Example title" }), plainTheme);
+
+    assert.equal(lines[1], `session: ${SESSION_ID}`);
+  });
+
+  it("wraps the ticket when it does not fit beside the worktree", () => {
+    const worktree = "日本語".repeat(10);
+    const lines = buildFooterLines(
+      80,
+      renderData({
         assignments: {
-          worktrees: ["/worktrees/feature"],
+          worktrees: [`/worktrees/${worktree}`],
           ticket: { project: "project", id: "ticket" },
         },
       }),
       plainTheme,
     );
 
-    assert.equal(lines[0], "/workspace/project (main)  worktree: feature  ticket: project/ticket");
-    assert.match(lines[1]!, /^title: 新規作業 {2,}session: 12345678-1234-1234-1234-abcdefabcdef$/);
-    assert.equal(visibleWidth(lines[1]!), width);
-    assert.match(lines[2]!, /^Context /);
-    assert.equal(lines[3], "alpha status");
-    assert.equal(lines.length, 4);
-  });
-
-  it("keeps the full session ID on its own line when it does not fit with the preceding field", () => {
-    const width = 45;
-    const lines = buildFooterLines(width, renderData({ sessionName: "Demo title" }), plainTheme);
-
-    assert.equal(lines[0], "/workspace/project (main)  title: Demo title");
-    assert.equal(lines[1], `session: ${SESSION_ID}`);
-    assert.match(lines[2]!, /^Context /);
+    assert.equal(lines[1], `worktree: ${worktree}`);
+    assert.equal(lines[2], "ticket: project/ticket");
+    assert.match(lines[3]!, /^Context /);
   });
 
   it("escapes assignment characters that could affect the terminal or break a line", () => {
@@ -744,17 +772,18 @@ describe("footer", () => {
       }),
       plainTheme,
     );
-    assert.match(lines[0]!, /worktree: a\\u001b\[2J\\u000ab  ticket: p\\u202e\/t\\u2028/);
+    assert.equal(lines[1], "worktree: a\\u001b[2J\\u000ab  ticket: p\\u202e/t\\u2028");
   });
 
   it("truncates a field that is too wide for a line of its own", () => {
     const width = 18;
     const lines = buildFooterLines(
       width,
-      renderData({ assignments: assignmentResponse("日本語の担当") }),
+      renderData({ sessionName: "Example title", assignments: assignmentResponse("日本語の担当") }),
       plainTheme,
     );
-    assert.equal(stripVTControlCharacters(lines[1]!), "worktree: 日本...");
+    assert.equal(stripVTControlCharacters(lines[1]!), "session: 123456...");
+    assert.equal(stripVTControlCharacters(lines[2]!), "worktree: 日本...");
     assert.ok(lines.every((line) => visibleWidth(line) <= width));
   });
 
