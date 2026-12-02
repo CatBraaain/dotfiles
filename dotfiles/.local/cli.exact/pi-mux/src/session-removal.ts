@@ -7,6 +7,7 @@ import {
 } from "./pane-inventory";
 import { platform } from "./platform";
 import { readSnapshot, writeSnapshot } from "./restore-state";
+import { remainingWorktrees } from "./saved-sessions";
 import {
   errorMessage,
   type ManagedSession,
@@ -21,8 +22,14 @@ export async function closeSession(
   config: TmuxConfig,
   id: string,
   ifTemporary = false,
+  force = false,
 ): Promise<void> {
   try {
+    if (!ifTemporary && !force) {
+      const remaining = await remainingWorktrees(config, id);
+      if (remaining.length > 0)
+        throw new Error(`Worktrees remain: ${remaining.join(", ")} (use --force to close anyway)`);
+    }
     if (platform.windows) {
       if (await closeWindowsPane(config, id, ifTemporary)) removeRestoreCandidate(config, id);
       return;

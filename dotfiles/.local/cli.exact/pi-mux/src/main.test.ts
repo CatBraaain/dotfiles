@@ -108,7 +108,7 @@ exec ${JSON.stringify(realTmux)} "$@"
     );
   }
 
-  start(): void {
+  start(temporary = false): void {
     const [session, pane, pid] = this.tmux([
       "new-session",
       "-d",
@@ -126,6 +126,7 @@ exec ${JSON.stringify(realTmux)} "$@"
     this.pid = Number(pid);
     this.tmux(["set-option", "-g", "@pi-mux-generation", this.generation]);
     this.tmux(["set-environment", "-t", session, "PI_TMUX_SESSION_ID", this.id]);
+    if (temporary) this.tmux(["set-environment", "-t", session, "PI_TMUX_TEMPORARY", this.id]);
     this.tmux([
       "set-option",
       "-p",
@@ -156,8 +157,22 @@ exec ${JSON.stringify(realTmux)} "$@"
     return result.stdout.trim();
   }
 
-  close() {
-    return spawnSync(process.execPath, ["run", source, "close", this.id], {
+  recordWorktrees(workspaces: unknown): void {
+    const file = conversationFile(this.env.PI_CODING_AGENT_DIR!, this.cwd, this.id);
+    appendFileSync(
+      file,
+      `${JSON.stringify({
+        type: "custom",
+        customType: "session-worktree-metadata",
+        id: "e3",
+        timestamp: "2026-01-01T00:00:03.000Z",
+        data: { sessionId: this.id, workspaces },
+      })}\n`,
+    );
+  }
+
+  close(...args: string[]) {
+    return spawnSync(process.execPath, ["run", source, "close", ...args, this.id], {
       cwd: this.cwd,
       env: this.env,
       encoding: "utf8",
@@ -214,6 +229,113 @@ exec ${JSON.stringify(realTmux)} "$@"
     );
   }
 }
+
+describe("close worktree guard", () => {
+  function existingWorktree(fixture: CloseFixture): string {
+    const path = join(fixture.directory, "worktrees", "remaining");
+    mkdirSync(path, { recursive: true });
+    return path;
+  }
+
+  it("refuses to close while a recorded worktree still exists", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start();
+      const worktree = existingWorktree(fixture);
+      fixture.recordWorktrees([worktree]);
+      const before = readFileSync(fixture.restore, "utf8");
+      const result = fixture.close();
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.ok(
+        result.stderr.includes(`Cannot close session ${fixture.id}: Worktrees remain: ${worktree}`),
+      );
+      assert.ok(result.stderr.includes("--force"));
+      assert.equal(existsSync(`/proc/${fixture.pid}`), true);
+      assert.equal(readFileSync(fixture.restore, "utf8"), before);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("refuses to close when the saved session cannot be read", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start();
+      fixture.recordWorktrees("not-an-array");
+      const result = fixture.close();
+      assert.equal(result.status, 1, result.stderr);
+      assert.ok(
+        result.stderr.includes(
+          `Cannot close session ${fixture.id}: Invalid workspaces in custom entry e3`,
+        ),
+      );
+      assert.equal(existsSync(`/proc/${fixture.pid}`), true);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("closes with --force while a recorded worktree still exists", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start();
+      fixture.recordWorktrees([existingWorktree(fixture)]);
+      const result = fixture.close("--force");
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(existsSync(`/proc/${fixture.pid}`), false);
+      assert.deepEqual(fixture.snapshot().workspaces, [
+        { cwd: fixture.cwd, sessions: [fixture.otherId] },
+      ]);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("closes when recorded worktrees no longer exist", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start();
+      fixture.recordWorktrees([join(fixture.directory, "worktrees", "gone")]);
+      const result = fixture.close();
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(existsSync(`/proc/${fixture.pid}`), false);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("skips the worktree check for --if-temporary", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start(true);
+      fixture.recordWorktrees([existingWorktree(fixture)]);
+      const result = fixture.close("--if-temporary");
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(existsSync(`/proc/${fixture.pid}`), false);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("rejects --force together with --if-temporary", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start();
+      for (const args of [
+        ["--force", "--if-temporary"],
+        ["--if-temporary", "--force"],
+      ]) {
+        const result = fixture.close(...args);
+        assert.equal(result.status, 1, result.stderr);
+        assert.ok(result.stderr.includes("usage: pi-mux"));
+      }
+      assert.equal(existsSync(`/proc/${fixture.pid}`), true);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+});
 
 describe("close cleanup", () => {
   for (const failure of ["none", "legacy-missing-session"] as const) {

@@ -72,7 +72,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   pi-mux state <session-id> --clear --source <JSON>
   pi-mux state <session-id> --send-delay <JSON> --source <JSON>
   pi-mux send [--wait <seconds>] <session-id> <text...>
-  pi-mux close [--if-temporary] <session-id>
+  pi-mux close [--if-temporary | --force] <session-id>
   pi-mux list [--json]
   pi-mux list --active [--json]
   pi-mux list --all [--cwd <absolute-cwd>] [--json]
@@ -300,7 +300,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const config = tmuxConfiguration();
       prepareDirectory(config.stateDirectory);
       return await withLock(config, async () => {
-        await closeSession(config, operation.id, operation.ifTemporary);
+        await closeSession(config, operation.id, operation.ifTemporary, operation.force);
         return 0;
       });
     }

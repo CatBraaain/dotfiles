@@ -19,9 +19,11 @@ import { type HistorySummaryCache, readSessionHeader } from "./history-summary";
 import { readSnapshot } from "./restore-state";
 import {
   metadataFileRevision,
+  SavedSessionNotFoundError,
   SessionMetadataCache,
   SessionPathChangedError,
   type UnresolvedFile,
+  worktreePaths,
 } from "./session-metadata";
 import { type Session, SESSION_ID_PATTERN } from "./session-model";
 
@@ -328,6 +330,19 @@ export async function readSessionMetadata(config: SavedSessionConfig, id: string
   } catch (error) {
     if (!(error instanceof SessionPathChangedError)) throw error;
     return await readSessionMetadataOnce(config, id);
+  }
+}
+
+export async function remainingWorktrees(
+  config: SavedSessionConfig,
+  id: string,
+): Promise<string[]> {
+  try {
+    const { summary } = await readSessionMetadata(config, id);
+    return worktreePaths(summary).filter((path) => existsSync(path));
+  } catch (error) {
+    if (error instanceof SavedSessionNotFoundError) return [];
+    throw error;
   }
 }
 

@@ -54,6 +54,16 @@ type Checkpoint = {
 
 export class SessionPathChangedError extends Error {}
 
+export class SavedSessionNotFoundError extends Error {}
+
+export function worktreePaths(summary: {
+  worktrees: string[] | { invalidEntry: string };
+}): string[] {
+  const { worktrees } = summary;
+  if (Array.isArray(worktrees)) return worktrees;
+  throw new Error(`Invalid workspaces in custom entry ${worktrees.invalidEntry}`);
+}
+
 export class SessionMetadataCache {
   private readonly cacheFile: string | undefined;
 
@@ -95,7 +105,10 @@ export class SessionMetadataCache {
     }
     const unresolvedFiles: UnresolvedFile[] = [];
     const file = await locate(unresolvedFiles);
-    if (!file) throw new Error(`Saved session not found (use the complete ID): ${this.id}`);
+    if (!file)
+      throw new SavedSessionNotFoundError(
+        `Saved session not found (use the complete ID): ${this.id}`,
+      );
     const checkpoint = this.readFile(file, previous?.file === file ? previous : undefined);
     if (!checkpoint)
       throw new SessionPathChangedError(`Saved session changed during lookup: ${this.id}`);
@@ -213,13 +226,11 @@ export class SessionMetadataCache {
 }
 
 export function sessionMetadata(id: string, summary: Summary) {
-  if (!Array.isArray(summary.worktrees))
-    throw new Error(`Invalid workspaces in custom entry ${summary.worktrees.invalidEntry}`);
   const responseId = summary.response?.id ?? null;
   return {
     id,
     ticket: summary.ticket,
-    worktrees: summary.worktrees,
+    worktrees: worktreePaths(summary),
     updatedAt: summary.response?.at ?? null,
     viewedAt: summary.view?.viewedAt ?? null,
     unread: summary.view ? summary.view.responseId !== responseId : null,
