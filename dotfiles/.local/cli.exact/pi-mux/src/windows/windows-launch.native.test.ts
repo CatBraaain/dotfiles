@@ -1,4 +1,4 @@
-import { test } from "bun:test";
+import { onTestFinished, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import {
@@ -99,6 +99,44 @@ async function poll(condition: () => boolean | Promise<boolean>): Promise<void> 
   }
 }
 
+function registerWindowsRestartCleanup({
+  root,
+  muxExe,
+  stopMux,
+  killServer,
+}: {
+  root: string;
+  muxExe: string;
+  stopMux: () => Promise<unknown>;
+  killServer: () => Promise<unknown>;
+}): void {
+  onTestFinished(
+    async () => {
+      const failures: unknown[] = [];
+      if (existsSync(muxExe)) {
+        try {
+          await stopMux();
+        } catch (error) {
+          failures.push(error);
+          try {
+            await killServer();
+          } catch (error) {
+            failures.push(error);
+          }
+        }
+      }
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      } catch (error) {
+        failures.push(error);
+      }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length > 1) throw new AggregateError(failures, `Cannot clean up ${root}`);
+    },
+    { timeout: 45_000 },
+  );
+}
+
 test.skipIf(!tmux || !node)(
   "reopens the exact Windows session and gates locked dispatch on the same management generation",
   async () => {
@@ -133,13 +171,13 @@ test.skipIf(!tmux || !node)(
       )
         delete env[key];
     }
-    async function run(command: string[]) {
+    async function run(command: string[], timeoutMs = 35_000) {
       const child = Bun.spawn(command, {
         env,
         cwd: root,
         stdout: "pipe",
         stderr: "pipe",
-        timeout: 35_000,
+        timeout: timeoutMs,
         windowsHide: true,
       });
       const [code, stdout, stderr] = await Promise.all([
@@ -149,8 +187,8 @@ test.skipIf(!tmux || !node)(
       ]);
       return { code, stdout: stdout.trim(), stderr: stderr.trim() };
     }
-    async function ok(command: string[]): Promise<string> {
-      const output = await run(command);
+    async function ok(command: string[], timeoutMs?: number): Promise<string> {
+      const output = await run(command, timeoutMs);
       assert.equal(output.code, 0, JSON.stringify({ args: command.slice(0, 4), ...output }));
       return output.stdout;
     }
@@ -160,196 +198,192 @@ test.skipIf(!tmux || !node)(
     const ticket = (...args: string[]) => ok([ticketExe, "dispatch", ...args]);
     const compile = (source: string, output: string) =>
       ok([process.execPath, "build", "--compile", source, "--outfile", output]);
-    try {
-      for (const dir of [
-        dirname(conf),
-        extension,
-        data,
-        sessions,
-        join(profile, ".agents", "tickets", "empty"),
-        join(profile, "projects", "empty"),
-      ]) {
-        mkdirSync(dir, { recursive: true });
-      }
-      writeFileSync(
-        conf,
-        "set -g exit-empty off\nset -g remain-on-exit on\nset -g @pi-mux-test-config windows\n",
-      );
-      writeFileSync(join(extension, "index.ts"), "export default () => {};\n");
-      const file = join(sessions, `${id}.jsonl`);
-      writeFileSync(
-        file,
-        JSON.stringify({
-          type: "session",
-          version: 3,
-          id,
-          cwd: root,
-          timestamp: "2026-10-01T00:00:00Z",
-        }) + "\n",
-      );
-      writeWindowsNpmPiFixture(root, fixturePi);
-      await compile(main, muxExe);
-      await compile(ticketMain, ticketExe);
+    registerWindowsRestartCleanup({
+      root,
+      muxExe,
+      stopMux: () => mux("stop", "--force"),
+      killServer: () => ok([tmux, "-S", socket, "-f", conf, "kill-server"], 5_000),
+    });
 
-      const unavailable = await run([muxExe, "inspect", id]);
-      assert.equal(unavailable.code, 1);
-      assert.equal(unavailable.stdout, "");
-      const start = ["start", "--status", "locked", "--include", "empty"];
-      const beforeRestore = await run([ticketExe, "dispatch", ...start]);
-      assert.equal(beforeRestore.code, 1, beforeRestore.stderr);
-      assert.match(beforeRestore.stderr, /not restored and running/);
-      await mux("restore");
-      const loadedConfig = await ok([
-        tmux,
-        "-S",
-        socket,
-        "display-message",
-        "-p",
-        "#{@pi-mux-test-config}",
-      ]);
-      assert.equal(loadedConfig, "windows");
-      const serverCursor = await run([
-        tmux,
-        "-S",
-        socket,
-        "show-environment",
-        "-g",
-        "PI_HARDWARE_CURSOR",
-      ]);
-      assert.equal(serverCursor.stdout, "");
-      assert.match(serverCursor.stderr, /unknown variable: PI_HARDWARE_CURSOR/i);
-      assert.deepEqual(json(await mux("inspect", id)), { state: "absent", file });
-      const args = ["open", "--detached", "--expect-file", file, id];
-      const saved = await mux(...args);
-      assert.equal(await mux(...args), saved);
-      assert.deepEqual(json(await mux("inspect", id)), { state: "present" });
-      const dispatch = (owner: string) =>
-        mux(
-          "inspect",
-          "--dispatch-ticket",
-          owner,
-          socket,
-          "dotfiles",
-          ticketId,
-          name,
-          root,
-          prompt,
-        );
-      assert.deepEqual(json(await dispatch(id)), { state: "present" });
-      assert.equal(existsSync(received), false);
-      assert.equal(json<{ state: string }>(await dispatch("other-owner")).state, "launched");
-      await poll(() => existsSync(received));
-      assert.deepEqual(await Bun.file(received).json(), {
-        argv: ["--", prompt],
-        role: "pi",
-        project: "dotfiles",
+    for (const dir of [
+      dirname(conf),
+      extension,
+      data,
+      sessions,
+      join(profile, ".agents", "tickets", "empty"),
+      join(profile, "projects", "empty"),
+    ]) {
+      mkdirSync(dir, { recursive: true });
+    }
+    writeFileSync(
+      conf,
+      "set -g exit-empty off\nset -g remain-on-exit on\nset -g @pi-mux-test-config windows\n",
+    );
+    writeFileSync(join(extension, "index.ts"), "export default () => {};\n");
+    const file = join(sessions, `${id}.jsonl`);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        type: "session",
+        version: 3,
+        id,
         cwd: root,
-        hardwareCursor: "1",
-      });
-      const sleep = Buffer.from("Start-Sleep -Seconds 90", "utf16le").toString("base64");
-      const powerShell = join(
-        process.env.SystemRoot!,
-        "System32",
-        "WindowsPowerShell",
-        "v1.0",
-        "powershell.exe",
-      );
-      const split = (target: string) =>
-        ok([
-          tmux,
-          "-S",
-          socket,
-          "-f",
-          conf,
-          "split-window",
-          "-d",
-          "-t",
-          target,
-          "--",
-          powerShell,
-          "-NoProfile",
-          "-EncodedCommand",
-          sleep,
-        ]);
-      const managedName = await ok([
+        timestamp: "2026-10-01T00:00:00Z",
+      }) + "\n",
+    );
+    writeWindowsNpmPiFixture(root, fixturePi);
+    await compile(main, muxExe);
+    await compile(ticketMain, ticketExe);
+
+    const unavailable = await run([muxExe, "inspect", id]);
+    assert.equal(unavailable.code, 1);
+    assert.equal(unavailable.stdout, "");
+    const start = ["start", "--status", "locked", "--include", "empty"];
+    const beforeRestore = await run([ticketExe, "dispatch", ...start]);
+    assert.equal(beforeRestore.code, 1, beforeRestore.stderr);
+    assert.match(beforeRestore.stderr, /not restored and running/);
+    await mux("restore");
+    const loadedConfig = await ok([
+      tmux,
+      "-S",
+      socket,
+      "display-message",
+      "-p",
+      "#{@pi-mux-test-config}",
+    ]);
+    assert.equal(loadedConfig, "windows");
+    const serverCursor = await run([
+      tmux,
+      "-S",
+      socket,
+      "show-environment",
+      "-g",
+      "PI_HARDWARE_CURSOR",
+    ]);
+    assert.equal(serverCursor.stdout, "");
+    assert.match(serverCursor.stderr, /unknown variable: PI_HARDWARE_CURSOR/i);
+    assert.deepEqual(json(await mux("inspect", id)), { state: "absent", file });
+    const args = ["open", "--detached", "--expect-file", file, id];
+    const saved = await mux(...args);
+    assert.equal(await mux(...args), saved);
+    assert.deepEqual(json(await mux("inspect", id)), { state: "present" });
+    const dispatch = (owner: string) =>
+      mux("inspect", "--dispatch-ticket", owner, socket, "dotfiles", ticketId, name, root, prompt);
+    assert.deepEqual(json(await dispatch(id)), { state: "present" });
+    assert.equal(existsSync(received), false);
+    assert.equal(json<{ state: string }>(await dispatch("other-owner")).state, "launched");
+    await poll(() => existsSync(received));
+    assert.deepEqual(await Bun.file(received).json(), {
+      argv: ["--", prompt],
+      role: "pi",
+      project: "dotfiles",
+      cwd: root,
+      hardwareCursor: "1",
+    });
+    const sleep = Buffer.from("Start-Sleep -Seconds 90", "utf16le").toString("base64");
+    const powerShell = join(
+      process.env.SystemRoot!,
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe",
+    );
+    const split = (target: string) =>
+      ok([
         tmux,
         "-S",
         socket,
         "-f",
         conf,
-        "list-sessions",
-        "-F",
-        "#{session_name}",
+        "split-window",
+        "-d",
+        "-t",
+        target,
+        "--",
+        powerShell,
+        "-NoProfile",
+        "-EncodedCommand",
+        sleep,
       ]);
-      await split(`=${managedName.split("\n").find((session) => session !== name)!}`);
-      await split(`=${name}`);
-      assert.deepEqual(json(await mux("inspect", id)), { state: "present" });
-      const inventory = json<{ sessions: { name: string; project: string; ticketId: string }[] }>(
-        await mux("inspect", "--dispatch-inventory", socket),
+    const managedName = await ok([
+      tmux,
+      "-S",
+      socket,
+      "-f",
+      conf,
+      "list-sessions",
+      "-F",
+      "#{session_name}",
+    ]);
+    await split(`=${managedName.split("\n").find((session) => session !== name)!}`);
+    await split(`=${name}`);
+    assert.deepEqual(json(await mux("inspect", id)), { state: "present" });
+    const inventory = json<{ sessions: { name: string; project: string; ticketId: string }[] }>(
+      await mux("inspect", "--dispatch-inventory", socket),
+    );
+    assert.deepEqual(
+      inventory.sessions.map(({ name, project, ticketId }) => ({ name, project, ticketId })),
+      [{ name, project: "dotfiles", ticketId }],
+    );
+    const scope = windowsManagementScope({ socket, directory: dirname(socket), env });
+    const ledger = join(scope.storageDirectory, "launch-rights.json");
+    const recorded = readFileSync(ledger);
+    rmSync(ledger);
+    try {
+      const uncertain = await run([muxExe, "inspect", "--dispatch-inventory", socket]);
+      assert.equal(uncertain.code, 1);
+      assert.equal(uncertain.stdout, "");
+      assert.match(uncertain.stderr, /no verifiable live launch/);
+    } finally {
+      writeFileSync(ledger, recorded);
+    }
+    assert.equal(await ticket(...start), "dispatcher started: ticket_dispatch_all");
+    assert.equal(await ticket("stop"), "dispatcher stopped: ticket_dispatch_all");
+    const generation = async () =>
+      json<{ generation: string }>(await mux("inspect", "--management", socket)).generation;
+    const previous = await generation();
+    const sourceName = managedName.split(/\r?\n/).find((session) => session !== name)!;
+    const client = Bun.spawn(
+      [Bun.which("psmux.exe")!, "-S", socket, "-f", conf, "attach", "-t", `=${sourceName}`],
+      {
+        env: { ...env, PSMUX_PIPE_VT: "1", PSMUX_CLIENT_DEBUG: "1" },
+        cwd: root,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+      },
+    );
+    const streams = Promise.all([
+      new Response(client.stdout).arrayBuffer(),
+      new Response(client.stderr).text(),
+    ]);
+    try {
+      await poll(async () =>
+        (
+          await ok([
+            tmux,
+            "-S",
+            socket,
+            "-f",
+            conf,
+            "list-clients",
+            "-t",
+            `=${sourceName}`,
+            "-F",
+            "#{client_pid}",
+          ])
+        )
+          .split(/\r?\n/)
+          .includes(String(client.pid)),
       );
-      assert.deepEqual(
-        inventory.sessions.map(({ name, project, ticketId }) => ({ name, project, ticketId })),
-        [{ name, project: "dotfiles", ticketId }],
-      );
-      const scope = windowsManagementScope({ socket, directory: dirname(socket), env });
-      const ledger = join(scope.storageDirectory, "launch-rights.json");
-      const recorded = readFileSync(ledger);
-      rmSync(ledger);
-      try {
-        const uncertain = await run([muxExe, "inspect", "--dispatch-inventory", socket]);
-        assert.equal(uncertain.code, 1);
-        assert.equal(uncertain.stdout, "");
-        assert.match(uncertain.stderr, /no verifiable live launch/);
-      } finally {
-        writeFileSync(ledger, recorded);
-      }
-      assert.equal(await ticket(...start), "dispatcher started: ticket_dispatch_all");
-      assert.equal(await ticket("stop"), "dispatcher stopped: ticket_dispatch_all");
-      const generation = async () =>
-        json<{ generation: string }>(await mux("inspect", "--management", socket)).generation;
-      const previous = await generation();
-      const sourceName = managedName.split(/\r?\n/).find((session) => session !== name)!;
-      const client = Bun.spawn(
-        [Bun.which("psmux.exe")!, "-S", socket, "-f", conf, "attach", "-t", `=${sourceName}`],
-        {
-          env: { ...env, PSMUX_PIPE_VT: "1", PSMUX_CLIENT_DEBUG: "1" },
-          cwd: root,
-          stdin: "pipe",
-          stdout: "pipe",
-          stderr: "pipe",
-          windowsHide: true,
-        },
-      );
-      const streams = Promise.all([
-        new Response(client.stdout).arrayBuffer(),
-        new Response(client.stderr).text(),
-      ]);
-      try {
-        await poll(async () =>
-          (
-            await ok([
-              tmux,
-              "-S",
-              socket,
-              "-f",
-              conf,
-              "list-clients",
-              "-t",
-              `=${sourceName}`,
-              "-F",
-              "#{client_pid}",
-            ])
-          )
-            .split(/\r?\n/)
-            .includes(String(client.pid)),
-        );
-        const checking = join(root, "checking");
-        const contended = join(root, "contended");
-        const preload = join(root, "switch-barrier.ts");
-        const key = createHash("sha256").update(scope.lockResource).digest("hex");
-        writeFileSync(
-          preload,
-          `
+      const checking = join(root, "checking");
+      const contended = join(root, "contended");
+      const preload = join(root, "switch-barrier.ts");
+      const key = createHash("sha256").update(scope.lockResource).digest("hex");
+      writeFileSync(
+        preload,
+        `
           import { existsSync, writeFileSync } from "node:fs";
           import { Server } from "node:net";
           const spawn = Bun.spawn;
@@ -380,101 +414,97 @@ test.skipIf(!tmux || !node)(
             return listen.call(this, address, ...args);
           };
         `,
-        );
-        const command = [process.execPath, "--preload", preload, main];
-        const switching = run([...command, "new", "--client-pid", String(client.pid)]);
-        await poll(() => existsSync(checking));
-        const clients = await run([
-          tmux,
-          "-S",
-          socket,
-          "-f",
-          conf,
-          "list-clients",
-          "-F",
-          "#{client_pid}|#{client_session}|#{pid}|#{server_instance}",
-        ]);
-        const restarting = run([...command, "restart", "--force"]);
-        const [switched, restarted] = await Promise.all([switching, restarting]);
-        if (switched.code !== 0) {
-          client.kill();
-          const [output, stderr] = await streams;
-          const log = join(data, "client_reconnect.log");
-          assert.fail(
-            JSON.stringify({
-              switched,
-              sourceName,
-              clientPid: client.pid,
-              generation: previous,
-              clients,
-              outputTail: Buffer.from(output).subarray(-512).toString(),
-              stderr,
-              reconnect: existsSync(log) ? readFileSync(log, "utf8").slice(-2000) : null,
-            }),
-          );
-        }
-        assert.match(switched.stdout, /Attach with:/);
-        assert.ok(existsSync(contended));
-        assert.equal(restarted.code, 0, JSON.stringify(restarted));
-      } finally {
-        client.kill();
-        await Promise.all([client.exited, streams]);
-      }
-      const beforeNormal = await generation();
-      assert.notEqual(beforeNormal, previous);
-      assert.deepEqual(json(await mux("inspect", id)), { state: "present" });
-
-      const paneFields = () =>
-        ok([
-          tmux,
-          "-S",
-          socket,
-          "-f",
-          conf,
-          "list-panes",
-          "-a",
-          "-F",
-          "#{pid}\t#{pane_id}\t#{pane_pid}\t#{@pi-tmux-session}",
-        ]);
-      const [serverPid, pane, panePid, metadata] = (await paneFields()).split("\t");
-      assert.ok(metadata);
-      const { processPid, token } = json<{ processPid: number; token: string }>(
-        Buffer.from(metadata, "base64").toString("utf8"),
       );
-      const source = JSON.stringify({
+      const command = [process.execPath, "--preload", preload, main];
+      const switching = run([...command, "new", "--client-pid", String(client.pid)]);
+      await poll(() => existsSync(checking));
+      const clients = await run([
+        tmux,
+        "-S",
         socket,
-        serverPid: Number(serverPid),
-        pane,
-        pid: processPid,
-        token,
-      });
-      const notify = (state: string) =>
-        mux("state", id, state, "--source", source, "--title", "null");
-
-      await notify("running");
-      const restarting = run([muxExe, "restart"]);
-      let completed = false;
-      void restarting
-        .finally(() => {
-          completed = true;
-        })
-        .catch(() => {});
-      for (const state of ["running", "waiting-approval"] as const) {
-        if (state === "waiting-approval") await notify(state);
-        await Bun.sleep(500);
-        assert.equal(completed, false, state);
-        assert.equal(await generation(), beforeNormal, state);
+        "-f",
+        conf,
+        "list-clients",
+        "-F",
+        "#{client_pid}|#{client_session}|#{pid}|#{server_instance}",
+      ]);
+      const restarting = run([...command, "restart", "--force"]);
+      const [switched, restarted] = await Promise.all([switching, restarting]);
+      if (switched.code !== 0) {
+        client.kill();
+        const [output, stderr] = await streams;
+        const log = join(data, "client_reconnect.log");
+        assert.fail(
+          JSON.stringify({
+            switched,
+            sourceName,
+            clientPid: client.pid,
+            generation: previous,
+            clients,
+            outputTail: Buffer.from(output).subarray(-512).toString(),
+            stderr,
+            reconnect: existsSync(log) ? readFileSync(log, "utf8").slice(-2000) : null,
+          }),
+        );
       }
-      await notify("waiting-user");
-      const result = await restarting;
-      assert.equal(result.code, 0, JSON.stringify(result));
-      assert.notEqual(await generation(), beforeNormal);
-      assert.deepEqual(json(await mux("inspect", id)), { state: "present" });
-      assert.notEqual((await paneFields()).split("\t")[2], panePid);
+      assert.match(switched.stdout, /Attach with:/);
+      assert.ok(existsSync(contended));
+      assert.equal(restarted.code, 0, JSON.stringify(restarted));
     } finally {
-      await run([tmux, "-S", socket, "-f", conf, "kill-server"]);
-      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      client.kill();
+      await Promise.all([client.exited, streams]);
     }
+    const beforeNormal = await generation();
+    assert.notEqual(beforeNormal, previous);
+    assert.deepEqual(json(await mux("inspect", id)), { state: "present" });
+
+    const paneFields = () =>
+      ok([
+        tmux,
+        "-S",
+        socket,
+        "-f",
+        conf,
+        "list-panes",
+        "-a",
+        "-F",
+        "#{pid}\t#{pane_id}\t#{pane_pid}\t#{@pi-tmux-session}",
+      ]);
+    const [serverPid, pane, panePid, metadata] = (await paneFields()).split("\t");
+    assert.ok(metadata);
+    const { processPid, token } = json<{ processPid: number; token: string }>(
+      Buffer.from(metadata, "base64").toString("utf8"),
+    );
+    const source = JSON.stringify({
+      socket,
+      serverPid: Number(serverPid),
+      pane,
+      pid: processPid,
+      token,
+    });
+    const notify = (state: string) =>
+      mux("state", id, state, "--source", source, "--title", "null");
+
+    await notify("running");
+    const restarting = run([muxExe, "restart"]);
+    let completed = false;
+    void restarting
+      .finally(() => {
+        completed = true;
+      })
+      .catch(() => {});
+    for (const state of ["running", "waiting-approval"] as const) {
+      if (state === "waiting-approval") await notify(state);
+      await Bun.sleep(500);
+      assert.equal(completed, false, state);
+      assert.equal(await generation(), beforeNormal, state);
+    }
+    await notify("waiting-user");
+    const result = await restarting;
+    assert.equal(result.code, 0, JSON.stringify(result));
+    assert.notEqual(await generation(), beforeNormal);
+    assert.deepEqual(json(await mux("inspect", id)), { state: "present" });
+    assert.notEqual((await paneFields()).split("\t")[2], panePid);
   },
   100_000,
 );
@@ -514,8 +544,13 @@ test
       )
         delete (env as NodeJS.ProcessEnv)[key];
     }
-    async function run(command: string[]) {
-      const result = Bun.spawnSync(command, { env, cwd: root, timeout: 35_000, windowsHide: true });
+    async function run(command: string[], timeoutMs = 35_000) {
+      const result = Bun.spawnSync(command, {
+        env,
+        cwd: root,
+        timeout: timeoutMs,
+        windowsHide: true,
+      });
       assert.equal(result.exitCode, 0, `${command.join(" ")}: ${result.stderr.toString()}`);
       return result.stdout.toString().trim();
     }
@@ -529,143 +564,138 @@ test
         "-F",
         "#{pid}\t#{pane_id}\t#{pane_pid}\t#{@pi-tmux-session}\t#{@pi-mux-windows-start-right}",
       );
-    try {
-      for (const dir of [dirname(conf), extension, env.PSMUX_DATA_DIR])
-        mkdirSync(dir, { recursive: true });
-      writeFileSync(conf, "set -g exit-empty off\nset -g remain-on-exit on\n");
-      writeFileSync(join(extension, "index.ts"), "export default () => {};\n");
-      const file = join(root, `${id}.jsonl`);
-      writeFileSync(
-        file,
-        JSON.stringify({
-          type: "session",
-          version: 3,
-          id,
-          cwd: root,
-          timestamp: "2026-10-01T00:00:00Z",
-        }) + "\n",
-      );
-      writeWindowsNpmPiFixture(root, fixturePi);
-      await run([process.execPath, "build", "--compile", main, "--outfile", muxExe]);
+    registerWindowsRestartCleanup({
+      root,
+      muxExe,
+      stopMux: () => mux("stop", "--force"),
+      killServer: () => run([tmux, "-S", socket, "-f", conf, "kill-server"], 5_000),
+    });
 
-      await mux("restore");
-      await mux("open", "--detached", "--expect-file", file, id);
-      await poll(async () => Boolean((await panes()).split("\t")[3]));
-      const [serverPid, pane, panePid, metadata, startRight] = (await panes()).split("\t");
-      assert.ok(metadata);
-      const { processPid, token } = json<{ processPid: number; token: string }>(
-        Buffer.from(metadata, "base64").toString("utf8"),
+    for (const dir of [dirname(conf), extension, env.PSMUX_DATA_DIR])
+      mkdirSync(dir, { recursive: true });
+    writeFileSync(conf, "set -g exit-empty off\nset -g remain-on-exit on\n");
+    writeFileSync(join(extension, "index.ts"), "export default () => {};\n");
+    const file = join(root, `${id}.jsonl`);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        type: "session",
+        version: 3,
+        id,
+        cwd: root,
+        timestamp: "2026-10-01T00:00:00Z",
+      }) + "\n",
+    );
+    writeWindowsNpmPiFixture(root, fixturePi);
+    await run([process.execPath, "build", "--compile", main, "--outfile", muxExe]);
+
+    await mux("restore");
+    await mux("open", "--detached", "--expect-file", file, id);
+    await poll(async () => Boolean((await panes()).split("\t")[3]));
+    const [serverPid, pane, panePid, metadata, startRight] = (await panes()).split("\t");
+    assert.ok(metadata);
+    const { processPid, token } = json<{ processPid: number; token: string }>(
+      Buffer.from(metadata, "base64").toString("utf8"),
+    );
+    const scope = windowsManagementScope({ socket, directory: dirname(socket), env });
+    const ledger = await Bun.file(join(scope.storageDirectory, "launch-rights.json")).json();
+    const childPid = ledger.rights.find((right: { token: string }) => right.token === startRight)
+      ?.child.pid;
+    assert.ok(childPid);
+    assert.equal(childPid, processPid);
+    assert.notEqual(childPid, Number(panePid));
+    const source = JSON.stringify({
+      socket,
+      serverPid: Number(serverPid),
+      pane,
+      pid: processPid,
+      token,
+    });
+    const state = command === "restart" || command === "stop" ? "waiting-user" : "running";
+    await mux("state", id, state, "--source", source, "--title", "null");
+    if (command === "stop" || command === "stop --force") {
+      await mux("new", "--detached");
+      const empty = (await panes())
+        .split(/\r?\n/)
+        .map((row) => row.split("\t"))
+        .find(([owner, paneId, , encoded]) => encoded && (owner !== serverPid || paneId !== pane));
+      assert.ok(empty);
+      const [emptyServerPid, emptyPane, , emptyMetadata] = empty;
+      const session = json<{ id: string; file: string; processPid: number; token: string }>(
+        Buffer.from(emptyMetadata!, "base64").toString("utf8"),
       );
-      const scope = windowsManagementScope({ socket, directory: dirname(socket), env });
-      const ledger = await Bun.file(join(scope.storageDirectory, "launch-rights.json")).json();
-      const childPid = ledger.rights.find((right: { token: string }) => right.token === startRight)
-        ?.child.pid;
-      assert.ok(childPid);
-      assert.equal(childPid, processPid);
-      assert.notEqual(childPid, Number(panePid));
-      const source = JSON.stringify({
+      assert.notEqual(session.id, id);
+      assert.equal(existsSync(session.file), false);
+      const emptySource = JSON.stringify({
         socket,
-        serverPid: Number(serverPid),
-        pane,
-        pid: processPid,
-        token,
+        serverPid: Number(emptyServerPid),
+        pane: emptyPane,
+        pid: session.processPid,
+        token: session.token,
       });
-      const state = command === "restart" || command === "stop" ? "waiting-user" : "running";
-      await mux("state", id, state, "--source", source, "--title", "null");
-      if (command === "stop" || command === "stop --force") {
-        await mux("new", "--detached");
-        const empty = (await panes())
-          .split(/\r?\n/)
-          .map((row) => row.split("\t"))
-          .find(
-            ([owner, paneId, , encoded]) => encoded && (owner !== serverPid || paneId !== pane),
-          );
-        assert.ok(empty);
-        const [emptyServerPid, emptyPane, , emptyMetadata] = empty;
-        const session = json<{ id: string; file: string; processPid: number; token: string }>(
-          Buffer.from(emptyMetadata!, "base64").toString("utf8"),
-        );
-        assert.notEqual(session.id, id);
-        assert.equal(existsSync(session.file), false);
-        const emptySource = JSON.stringify({
-          socket,
-          serverPid: Number(emptyServerPid),
-          pane: emptyPane,
-          pid: session.processPid,
-          token: session.token,
-        });
-        await mux("state", session.id, state, "--source", emptySource, "--title", "null");
-      }
-      if (command.endsWith("write error")) {
-        const snapshotName = "pi-mux-restore.json";
-        const startupName = "startup.json";
-        const snapshotPath = join(agent, "pi-tmux", snapshotName);
-        const startupPath = join(scope.storageDirectory, startupName);
-        const snapshot = JSON.stringify(json(readFileSync(snapshotPath, "utf8")), null, 2);
-        writeFileSync(snapshotPath, snapshot);
-        const lockSnapshot = command === "stop --force with a snapshot write error";
-        const lockedPath = lockSnapshot ? snapshotPath : startupPath;
-        const management = await mux("inspect", "--management", socket);
-        const result = Bun.spawnSync(
-          [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            `$ErrorActionPreference = 'Stop'
+      await mux("state", session.id, state, "--source", emptySource, "--title", "null");
+    }
+    if (command.endsWith("write error")) {
+      const snapshotName = "pi-mux-restore.json";
+      const startupName = "startup.json";
+      const snapshotPath = join(agent, "pi-tmux", snapshotName);
+      const startupPath = join(scope.storageDirectory, startupName);
+      const snapshot = JSON.stringify(json(readFileSync(snapshotPath, "utf8")), null, 2);
+      writeFileSync(snapshotPath, snapshot);
+      const lockSnapshot = command === "stop --force with a snapshot write error";
+      const lockedPath = lockSnapshot ? snapshotPath : startupPath;
+      const management = await mux("inspect", "--management", socket);
+      const result = Bun.spawnSync(
+        [
+          "powershell.exe",
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `$ErrorActionPreference = 'Stop'
 $lock = [IO.File]::Open($env:PI_MUX_TEST_LOCKED_FILE, 'Open', 'Read', 'Read')
 try { & $env:PI_MUX_TEST_EXE stop --force; exit $LASTEXITCODE }
 finally { $lock.Dispose() }`,
-          ],
-          {
-            env: { ...env, PI_MUX_TEST_LOCKED_FILE: lockedPath, PI_MUX_TEST_EXE: muxExe },
-            cwd: root,
-            timeout: 15_000,
-            windowsHide: true,
-          },
-        );
-        assert.equal(result.exitCode, 1);
-        const error = result.stderr.toString();
-        assert.match(error, /rename/);
-        assert.ok(error.includes(lockSnapshot ? snapshotName : startupName), error);
-        assert.equal(readFileSync(snapshotPath, "utf8"), snapshot);
-        assert.equal(await mux("inspect", "--management", socket), management);
-        return;
-      }
-      if (command === "stop" || command === "stop --force") {
-        await mux(...command.split(" "));
-        const snapshot = json<{ workspaces: { cwd: string; sessions: string[] }[] }>(
-          readFileSync(join(agent, "pi-tmux", "pi-mux-restore.json"), "utf8"),
-        );
-        assert.deepEqual(snapshot.workspaces, [{ cwd: root, sessions: [id] }]);
-        const stopped = Bun.spawnSync([muxExe, "inspect", "--management", socket], {
-          env,
+        ],
+        {
+          env: { ...env, PI_MUX_TEST_LOCKED_FILE: lockedPath, PI_MUX_TEST_EXE: muxExe },
           cwd: root,
           timeout: 15_000,
           windowsHide: true,
-        });
-        assert.equal(stopped.exitCode, 1);
-        assert.match(stopped.stderr.toString(), /not restored and running/);
-        await mux("restore");
-      } else {
-        await mux("restart");
-      }
-      const [restoredServer, , , restoredMetadata] = (await panes()).split("\t");
-      assert.notEqual(restoredServer, serverPid);
-      assert.ok(restoredMetadata);
-      assert.equal(
-        json<{ id: string }>(Buffer.from(restoredMetadata, "base64").toString("utf8")).id,
-        id,
+        },
       );
-    } finally {
-      Bun.spawnSync([tmux, "-S", socket, "-f", conf, "kill-server"], {
+      assert.equal(result.exitCode, 1);
+      const error = result.stderr.toString();
+      assert.match(error, /rename/);
+      assert.ok(error.includes(lockSnapshot ? snapshotName : startupName), error);
+      assert.equal(readFileSync(snapshotPath, "utf8"), snapshot);
+      assert.equal(await mux("inspect", "--management", socket), management);
+      return;
+    }
+    if (command === "stop" || command === "stop --force") {
+      await mux(...command.split(" "));
+      const snapshot = json<{ workspaces: { cwd: string; sessions: string[] }[] }>(
+        readFileSync(join(agent, "pi-tmux", "pi-mux-restore.json"), "utf8"),
+      );
+      assert.deepEqual(snapshot.workspaces, [{ cwd: root, sessions: [id] }]);
+      const stopped = Bun.spawnSync([muxExe, "inspect", "--management", socket], {
         env,
         cwd: root,
-        timeout: 5000,
+        timeout: 15_000,
         windowsHide: true,
       });
-      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      assert.equal(stopped.exitCode, 1);
+      assert.match(stopped.stderr.toString(), /not restored and running/);
+      await mux("restore");
+    } else {
+      await mux("restart");
     }
+    const [restoredServer, , , restoredMetadata] = (await panes()).split("\t");
+    assert.notEqual(restoredServer, serverPid);
+    assert.ok(restoredMetadata);
+    assert.equal(
+      json<{ id: string }>(Buffer.from(restoredMetadata, "base64").toString("utf8")).id,
+      id,
+    );
   },
   60_000,
 );
