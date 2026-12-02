@@ -1,3 +1,6 @@
+# In pwsh, PATH changes from winget install take effect immediately.
+# No manual PATH refresh is needed after installation.
+
 winget install Microsoft.PowerShell --source winget
 
 $pathSources = @(
