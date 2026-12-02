@@ -344,13 +344,6 @@ mock.module("../display", () => ({
     events.push(["vnc"]);
   },
 }));
-const fixtureCamoufoxPath = join(import.meta.dir, "fixture-camoufox.ts");
-mock.module(fixtureCamoufoxPath, () => ({
-  launchOptions: async (options: Record<string, unknown>) => {
-    events.push(["launchOptions", options]);
-    return { executablePath: options.executable_path, env: { DISPLAY: ":99", EXISTING: "kept" } };
-  },
-}));
 async function fixtureLaunchServer(options: unknown) {
   events.push(["launchServer", options]);
   if (scenario === "internal-collision") throw new Error("EADDRINUSE");
@@ -369,10 +362,6 @@ function fixtureRequire(path: string) {
   }
   return nativeRequire(path);
 }
-fixtureRequire.resolve = (name: string) => {
-  events.push(["resolve", name]);
-  return name.startsWith("camoufox-js") ? fixtureCamoufoxPath : nativeRequire.resolve(name);
-};
 const nativeCreateRequire = nodeModule.createRequire;
 mock.module("node:module", () => ({
   ...nodeModule,

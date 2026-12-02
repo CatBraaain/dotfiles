@@ -1,6 +1,6 @@
 # browse CLI spec
 
-コマンド `browse` の仕様。サブコマンド `search` / `fetch` / `server` / `display` を持ち、人間とコーディングエージェントが、Web検索と URLフェッチと camoufox server の管理をコマンドラインから実行するための CLI。実行は `~/.agents/cli/browse` で行い、apply が owner実行権を付与する単一実行ファイルのため依存のインストールも不要である。
+コマンド `browse` の仕様。サブコマンド `search` / `fetch` / `server` / `display` を持ち、人間とコーディングエージェントが、Web検索と URLフェッチと camoufox server の管理をコマンドラインから実行するための CLI。`~/.agents/cli/browse` は、apply が owner実行権を付与する実行ファイルである。
 
 usage:
 
@@ -27,7 +27,7 @@ usage: browse search "<query>" [--lang <code>] [--json]
 - camoufox server は `browse` 自身の内部サーバーモード（`browse __server <ポート番号>`。usage には出ない）として起動し、`browse server stop` / `browse server restart` かプロセスの kill まで動き続ける。server が未接続のときは `browse server start` をバックグラウンド起動し、websocket接続（1接続1秒上限）で healthy を判定し、250ms間隔で再プローブして15秒で断念する
 - camoufox server と `browse server start` のログは `<XDG_CACHE_HOME または ~/.cache>/pi/web-search/` 配下の `camoufox-server.log` へ、Xvfb と x11vnc の出力は同じディレクトリの `xvfb.log`・`x11vnc.log` へ追記する
 - camoufox server は起動引数に待受ポート番号を持つ。`CAMOUFOX_BASE_URL` のポートを使い、省略時は `ws:` が80、`wss:` が443とする。ポート0は拒否する。PID ファイルの読み書きは行わない。新規起動の判定・停止・再起動・自動復旧では、同じ OS 上で同じユーザー・同じ実行ファイル・同じポート番号のローカルサーバーを探す。ホストやパスが異なっても、同じポート番号で複数台を管理することはできない。Windows は PowerShell のプロセス情報、Linux は `pgrep` と `/proc` を使う
-- Windows の camoufox server は、選択したインストール先の `version.json` から対応バージョンを確認し、実行ファイルが存在することを確認してから起動する。メタデータや実行ファイルが欠落している場合、またはバージョンが未対応の場合は、理由をサーバーログに出して異常終了する。Camoufox 本体の自動ダウンロードやインストール先の削除は行わない。
+- Windows の camoufox server は、選択したインストール先の `version.json` にある `release` と実行ファイルの存在を確認してから起動する。`alpha.1` より新しく `1` より古いリリースを受け付ける。メタデータや実行ファイルが欠落している場合、またはリリースが未対応の場合は、理由をサーバーログに出して異常終了する。Camoufox 本体の自動ダウンロードやインストール先の削除は行わない。
 - `search` と `fetch` が Camoufox で描画するときは、Playwright CLI の動作に上書きがなく、PATH 上の Playwright CLI と同じインストール先から `playwright-core` の接続 API を読み込める場合は、その JS API で稼働中のサーバーに直接接続する。試行ごとに新しいブラウザコンテキストを使い、cookie とページ状態を分離する。試行の成否にかかわらず、そのコンテキストを解放して接続を閉じる。接続の終了ではサーバーを停止しない。
 - サーバーの機能ヘルスチェックと、Windows 以外で行う `login twitter` は、Camoufox を firefox の remote endpoint に指定した `playwright-cli` を使う。描画でも、環境変数やユーザー全体の設定で Playwright CLI の動作を上書きする場合、作業ディレクトリに `.playwright/cli.config.json` がある場合、または `playwright-core` の接続 API を利用できない場合は、同じ経路を使う。ユーザー全体または環境変数の出力先設定だけでは Playwright CLI の動作を上書きしたとはみなさない。Windows では PATH 上の `playwright-cli.cmd` に対応する `@playwright/cli` を Node.js で直接起動し、それ以外では PATH 上の `playwright-cli` を起動する。
 - Camoufox を使う描画の前に、対話用 Playwright CLI の接続先を `<XDG_CACHE_HOME または ~/.cache>/pi/web-search/playwright-cli.config.json` に書き出す。
@@ -208,7 +208,7 @@ server の実行環境は環境変数で上書きできる:
 | `CAMOUFOX_EXECUTABLE_PATH` | camoufoxブラウザの実行ファイル | Windows: 選択したインストール先の `camoufox.exe`。Windows 以外: `~/.cache/camoufox/camoufox-bin` |
 | `CAMOUFOX_PLAYWRIGHT_CORE` | サーバーが使う `playwright-core`。接続クライアントとメジャー・マイナーバージョンを揃える | PATH 上の Playwright CLI と同じインストール先の `playwright-core` |
 
-fingerprint生成に使うcamoufox-js は、`~/.pi/agent` 配下から解決する。
+ローカル server は、Playwright でインストール済みの Camoufox ブラウザを起動する。ブラウザ指紋や WebGL の設定には、Camoufox と Playwright の既定値を使う。Camoufox ブラウザ本体は `just install` が導入する。pi 本体や拡張のインストールは不要。
 
 server は SIGINT / SIGTERM を受け取ったとき、browser server を closeし、終了コード0 で終わる。この終了は server 単体のもので、稼働中の Xvfb と x11vnc はこの時点で停止しない。Xvfb と x11vnc を含む停止は [`browse server stop`](#browse-server-stop) が行う。
 

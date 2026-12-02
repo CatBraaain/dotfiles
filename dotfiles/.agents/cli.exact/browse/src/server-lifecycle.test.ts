@@ -1,6 +1,6 @@
 import { describe, it } from "bun:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -21,6 +21,7 @@ function runServer(
   scenario: string,
   env: Record<string, string> = {},
   runtimeDir: "absolute" | "relative" | "empty" | "unset" = "absolute",
+  windowsMetadata = JSON.stringify({ version: "135.0", release: "beta.24" }),
 ): Report {
   const root = mkdtempSync(join(tmpdir(), "browse-server-contract-"));
   try {
@@ -36,21 +37,23 @@ function runServer(
       "CAMOUFOX_EXECUTABLE_PATH",
       "CAMOUFOX_PLAYWRIGHT_CORE",
       "XDG_RUNTIME_DIR",
+      "DISPLAY",
+      "MOZ_ENABLE_WAYLAND",
     ])
       delete childEnv[name];
+    const isInternal = scenario.startsWith("internal") || scenario.startsWith("windows-internal");
+    if (isInternal) {
+      childEnv.HOME = root;
+      childEnv.USERPROFILE = root;
+    }
     const usesWindowsInstall =
-      scenario.startsWith("windows-internal") ||
-      (process.platform === "win32" && scenario.startsWith("internal"));
+      scenario.startsWith("windows-internal") || (process.platform === "win32" && isInternal);
     if (usesWindowsInstall) {
       const defaultInstallDir = join(childEnv.LOCALAPPDATA!, "Programs", "Camoufox");
       const installDir = resolve(root, env.CAMOUFOX_INSTALL_DIR || defaultInstallDir);
       mkdirSync(installDir, { recursive: true });
       if (scenario !== "windows-internal-no-metadata") {
-        const release = scenario === "windows-internal-unsupported" ? "1" : "beta.24";
-        writeFileSync(
-          join(installDir, "version.json"),
-          JSON.stringify({ release, version: "135.0" }),
-        );
+        writeFileSync(join(installDir, "version.json"), windowsMetadata);
       }
       if (scenario !== "windows-internal-no-executable") {
         const executable = resolve(
@@ -65,6 +68,7 @@ function runServer(
     if (runtimeDir === "absolute") childEnv.XDG_RUNTIME_DIR = runtimeHome;
     if (runtimeDir === "relative") childEnv.XDG_RUNTIME_DIR = "relative-runtime-dir";
     if (runtimeDir === "empty") childEnv.XDG_RUNTIME_DIR = "";
+    if (scenario === "internal-headed") childEnv.DISPLAY = ":0";
     const child = Bun.spawnSync(
       [process.execPath, join(import.meta.dir, "fixtures/server-lifecycle.ts"), scenario],
       {
@@ -434,12 +438,18 @@ describe.skipIf(process.platform !== "linux")("server stop contract", () => {
 
 describe("internal server contract", () => {
   it.skipIf(process.platform === "win32")(
-    "resolves default executable, playwright-cli's protocol library, and runtime directory",
+    "launches the default executable through playwright-cli's protocol library without pi or npm dependencies",
     () => {
-      const report = runServer("internal-headless", { CAMOUFOX_INSTALL_DIR: "unused" }, "unset");
+      const report = runServer("internal-headless", {}, "unset");
       assert.equal(report.error, undefined);
+      assert.equal(existsSync(join(report.root, ".pi")), false);
+      assert.equal(existsSync(join(report.root, ".agents")), false);
       const launch = report.events.find(([name]) => name === "launchServer")?.[1];
-      assert.equal(launch.executablePath, join(homedir(), ".cache/camoufox/camoufox-bin"));
+      assert.equal(launch.headless, true);
+      assert.equal(launch.executablePath, join(report.root, ".cache", "camoufox", "camoufox-bin"));
+      assert.equal("DISPLAY" in launch.env, false);
+      assert.equal("MOZ_ENABLE_WAYLAND" in launch.env, false);
+      assert.ok(!Object.keys(launch.env).some((name) => name.startsWith("MOZ_DISABLE_")));
       assert.equal(launch.env.XDG_RUNTIME_DIR, `/run/user/${process.getuid?.() ?? 1000}`);
       assert.ok(
         report.events.some(([name, command]) => name === "which" && command === "playwright-cli"),
@@ -447,12 +457,6 @@ describe("internal server contract", () => {
       assert.ok(
         report.events.some(([name, module]) => name === "require" && module === "playwright-core"),
       );
-      assert.ok(
-        report.events.some(
-          ([name, module]) => name === "resolve" && module === "camoufox-js/dist/utils.js",
-        ),
-      );
-      assert.ok(!report.events.some(([name]) => name === "pkgmanImport"));
     },
   );
 
@@ -460,19 +464,8 @@ describe("internal server contract", () => {
     const report = runServer("windows-internal");
     const installDir = join(report.root, "Local AppData", "Programs", "Camoufox");
     assert.equal(report.error, undefined);
-    assert.deepEqual(
-      report.events.filter(([name]) => name === "pkgmanImport" || name === "camoufoxPath"),
-      [
-        ["pkgmanImport", installDir],
-        ["camoufoxPath", false],
-      ],
-    );
-    const launchSteps = ["pkgmanImport", "camoufoxPath", "launchOptions", "launchServer"];
-    assert.deepEqual(
-      report.events.map(([name]) => name).filter((name) => launchSteps.includes(name)),
-      launchSteps,
-    );
     const launch = report.events.find(([name]) => name === "launchServer")?.[1];
+    assert.equal(launch.headless, true);
     assert.equal(launch.executablePath, join(installDir, "camoufox.exe"));
     assert.equal(launch.port, 9378);
     assert.doesNotMatch(report.stdout, /headed mode is not supported/);
@@ -485,9 +478,9 @@ describe("internal server contract", () => {
     const report = runServer("windows-internal", { CAMOUFOX_HEADLESS: "0" });
     assert.equal(report.error, undefined);
     assert.match(report.stdout, /headed mode is not supported on Windows; using headless mode/);
-    const fingerprint = report.events.find(([name]) => name === "launchOptions")?.[1];
-    assert.equal(fingerprint.headless, true);
-    assert.equal(fingerprint.virtual_display, undefined);
+    const launch = report.events.find(([name]) => name === "launchServer")?.[1];
+    assert.equal(launch.headless, true);
+    assert.equal("DISPLAY" in launch.env, false);
     assert.ok(!report.events.some(([name]) => name === "display" || name === "vnc"));
   });
 
@@ -495,15 +488,11 @@ describe("internal server contract", () => {
     const installDirOverride = "custom install";
     const report = runServer("windows-internal", { CAMOUFOX_INSTALL_DIR: installDirOverride });
     assert.equal(report.error, undefined);
-    assert.deepEqual(
-      report.events.find(([name]) => name === "pkgmanImport"),
-      ["pkgmanImport", installDirOverride],
-    );
     const launch = report.events.find(([name]) => name === "launchServer")?.[1];
     assert.equal(launch.executablePath, join(report.root, installDirOverride, "camoufox.exe"));
   });
 
-  it("keeps the Windows executable override separate from the metadata directory", () => {
+  it("keeps the Windows executable override separate from the metadata directory and resolves it to an absolute path", () => {
     const executablePathOverride = "custom-camoufox.exe";
     const report = runServer("windows-internal", {
       CAMOUFOX_INSTALL_DIR: "custom install",
@@ -511,26 +500,60 @@ describe("internal server contract", () => {
     });
     assert.equal(report.error, undefined);
     const launch = report.events.find(([name]) => name === "launchServer")?.[1];
-    assert.equal(launch.executablePath, executablePathOverride);
+    assert.equal(launch.executablePath, join(report.root, executablePathOverride));
   });
 
   for (const [scenario, error] of [
     ["windows-internal-no-metadata", /version\.json/],
-    ["windows-internal-unsupported", /Camoufox executable is outdated/],
     ["windows-internal-no-executable", /Camoufox executable not found at .*camoufox\.exe/],
   ] as const) {
-    it(`does not prepare launch options or launch for ${scenario}`, () => {
+    it(`does not resolve Playwright or launch for ${scenario}`, () => {
       const report = runServer(scenario);
       assert.match(report.error!, error);
-      assert.deepEqual(
-        report.events.find(([name]) => name === "camoufoxPath"),
-        ["camoufoxPath", false],
-      );
-      assert.ok(
-        !report.events.some(([name]) => name === "launchOptions" || name === "launchServer"),
-      );
+      assert.ok(!report.events.some(([name]) => name === "require" || name === "launchServer"));
     });
   }
+
+  for (const [name, metadata, error] of [
+    ["malformed JSON", "{", /Invalid Camoufox installation/],
+    ["missing version", '{"release":"beta.24"}', /Invalid version in .*version\.json/],
+    ["empty version", '{"version":"","release":"beta.24"}', /Invalid version in .*version\.json/],
+    [
+      "malformed release",
+      '{"version":"135.0","release":"invalid"}',
+      /Invalid release in .*version\.json/,
+    ],
+    [
+      "minimum release bound",
+      '{"version":"135.0","release":"alpha.1.0"}',
+      /Unsupported Camoufox release alpha\.1\.0/,
+    ],
+    [
+      "maximum release bound",
+      '{"version":"135.0","release":"1"}',
+      /Unsupported Camoufox release 1/,
+    ],
+  ] as const) {
+    it(`rejects Windows metadata with ${name} before resolving Playwright`, () => {
+      const report = runServer("windows-internal", {}, "absolute", metadata);
+      assert.match(report.error!, error);
+      assert.ok(!report.events.some(([name]) => name === "require" || name === "launchServer"));
+    });
+  }
+
+  it("launches on Windows with a release just above the lower bound", () => {
+    const metadata = JSON.stringify({ version: "135.0", release: "alpha.1.1" });
+    const report = runServer("windows-internal", {}, "absolute", metadata);
+    assert.equal(report.error, undefined);
+    assert.ok(report.events.some(([name]) => name === "launchServer"));
+  });
+
+  it("launches on Windows with a version suffix when the release is supported", () => {
+    const metadata = JSON.stringify({ version: "135.0a1", release: "beta.24" });
+    const report = runServer("windows-internal", {}, "absolute", metadata);
+    assert.equal(report.error, undefined);
+    assert.ok(report.events.some(([name]) => name === "launchServer"));
+  });
 
   for (const signal of ["SIGINT", "SIGTERM"]) {
     it(`closes the browser and exits on ${signal}`, () => {
@@ -565,7 +588,8 @@ describe("internal server contract", () => {
     );
     const launch = report.events.find(([name]) => name === "launchServer")?.[1];
     assert.equal(report.error, undefined);
-    assert.equal(launch.executablePath, "custom-camoufox");
+    assert.equal(launch.executablePath, join(report.root, "custom-camoufox"));
+    assert.equal(launch.headless, true);
     assert.equal(launch.host, "127.0.0.2");
     assert.equal(launch.port, 9991);
     assert.equal(launch.wsPath, "/custom");
@@ -587,20 +611,18 @@ describe("internal server contract", () => {
       assert.equal(report.error, undefined);
       const startup = report.events
         .map(([name]) => name)
-        .filter((name) => ["display", "vnc", "launchOptions"].includes(name));
+        .filter((name) => ["display", "vnc", "launchServer"].includes(name));
       assert.deepEqual(
         startup,
         process.platform === "linux"
-          ? ["display", "launchOptions"]
-          : ["display", "vnc", "launchOptions"],
+          ? ["display", "launchServer"]
+          : ["display", "vnc", "launchServer"],
       );
-      const fingerprint = report.events.find(([name]) => name === "launchOptions")?.[1];
       const launch = report.events.find(([name]) => name === "launchServer")?.[1];
-      assert.equal(fingerprint.headless, false);
-      assert.equal(fingerprint.virtual_display, ":99");
+      assert.equal(launch.headless, false);
       assert.equal(launch.env.DISPLAY, ":99");
       assert.equal(launch.env.MOZ_ENABLE_WAYLAND, "0");
-      assert.equal(launch.env.EXISTING, "kept");
+      assert.ok(!Object.keys(launch.env).some((name) => name.startsWith("MOZ_DISABLE_")));
     },
   );
 });

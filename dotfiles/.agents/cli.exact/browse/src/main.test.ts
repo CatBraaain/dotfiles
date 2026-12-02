@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import * as os from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { RESTART_LOCK_FILE } from "./config";
 import { VNC_PID } from "./fixtures/vnc-listener";
 import { createWithLockHome, withLockMainPath } from "./fixtures/with-lock";
@@ -206,6 +206,8 @@ describe("browse server", () => {
       const result = await runBrowseAsync(["server", "start"], root, join(root, "requests"), {
         CAMOUFOX_BASE_URL: `ws://127.0.0.1:${server.port}/camoufox`,
         XDG_CACHE_HOME: root,
+        HOME: root,
+        USERPROFILE: root,
       });
       assert.equal(result.status, 0);
       assert.equal(result.stdout, "");
@@ -217,13 +219,73 @@ describe("browse server", () => {
   });
 });
 
+describe("browse __server", () => {
+  it("reaches Playwright in a home without pi or npm dependencies and launches the installed Camoufox", () => {
+    const root = mkdtempSync(join(os.tmpdir(), "browse-standalone-"));
+    try {
+      const installDir = process.platform === "win32" ? join(root, "Camoufox") : undefined;
+      const executableName = process.platform === "win32" ? "camoufox.exe" : "camoufox-bin";
+      const browserPath = join(installDir ?? join(root, ".cache", "camoufox"), executableName);
+      const launchRecord = join(root, "launch.json");
+      const playwrightModule = join(root, "playwright.cjs");
+      mkdirSync(dirname(browserPath), { recursive: true });
+      writeFileSync(browserPath, "");
+      if (installDir) {
+        writeFileSync(
+          join(installDir, "version.json"),
+          JSON.stringify({ version: "135.0", release: "beta.24" }),
+        );
+      }
+      writeFileSync(
+        playwrightModule,
+        [
+          "module.exports.firefox = { async launchServer(options) {",
+          `  require("node:fs").writeFileSync(${JSON.stringify(launchRecord)}, JSON.stringify(options));`,
+          '  throw new Error("fixture stops before launching the browser");',
+          "} };",
+        ].join("\n"),
+      );
+      const env: Record<string, string> = {
+        ...process.env,
+        HOME: root,
+        USERPROFILE: root,
+        XDG_CACHE_HOME: join(root, "cache"),
+        LOCALAPPDATA: join(root, "Local AppData"),
+        CAMOUFOX_PLAYWRIGHT_CORE: playwrightModule,
+        CAMOUFOX_BASE_URL: "ws://127.0.0.1:9378/camoufox",
+        CAMOUFOX_HEADLESS: "1",
+      };
+      if (installDir) env.CAMOUFOX_INSTALL_DIR = installDir;
+      delete env.CAMOUFOX_EXECUTABLE_PATH;
+      delete env.XDG_RUNTIME_DIR;
+      delete env.DISPLAY;
+      delete env.MOZ_ENABLE_WAYLAND;
+      const result = Bun.spawnSync([process.execPath, browseProjectDir, "__server", "9378"], {
+        cwd: root,
+        env,
+        timeout: 5000,
+      });
+      assert.equal(result.exitCode, 1);
+      assert.match(result.stderr.toString(), /fixture stops before launching the browser/);
+      const launch = JSON.parse(readFileSync(launchRecord, "utf8"));
+      assert.equal(launch.executablePath, browserPath);
+      assert.equal(launch.headless, true);
+      assert.equal(launch.host, "127.0.0.1");
+      assert.equal(launch.port, 9378);
+      assert.equal(launch.wsPath, "/camoufox");
+      assert.equal("DISPLAY" in launch.env, false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("browse server stop", () => {
   it.skipIf(process.platform !== "linux")(
     "stops the configured port without a PID file, regardless of host and path",
     async () => {
       const root = mkdtempSync(join(os.tmpdir(), "browse-server-stop-"));
       const projectDir = join(root, "browse[1]");
-      const camoufoxModule = join(root, ".pi", "agent", "node_modules", "camoufox-js", "dist");
       const playwrightModule = join(root, "playwright.cjs");
       const cacheHome = join(root, "cache");
       const readyFile = join(root, "browser-ready");
@@ -241,8 +303,6 @@ describe("browse server stop", () => {
       for (const entry of ["src", "scripts", "package.json"]) {
         cpSync(join(browseProjectDir, entry), join(projectDir, entry), { recursive: true });
       }
-      mkdirSync(camoufoxModule, { recursive: true });
-      writeFileSync(join(camoufoxModule, "utils.js"), "export const launchOptions = () => ({});");
       writeFileSync(
         playwrightModule,
         `module.exports.firefox = {

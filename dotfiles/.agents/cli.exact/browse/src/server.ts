@@ -10,8 +10,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { basename, join, resolve } from "node:path";
 import {
   CAMOUFOX_DEFAULT_BASE_URL,
   camoufoxBaseUrl,
@@ -461,64 +460,73 @@ function spawnDetachedServer(
 // --- camoufox server process (`browse __server`) ---
 
 const nodeRequire = createRequire(import.meta.url);
+const EXCLUSIVE_MIN_CAMOUFOX_RELEASE = "alpha.1";
+const EXCLUSIVE_MAX_CAMOUFOX_RELEASE = "1";
 
-// This script (~/.agents/cli/browse) has no node_modules of its own, so
-// resolve camoufox-js explicitly from the bun-installed pi agent root that
-// may carry it.
-function resolveCamoufoxJsUrl(): string {
-  const candidates = [join(homedir(), ".pi", "agent")];
-  for (const dir of candidates) {
-    try {
-      const resolved = nodeRequire.resolve("camoufox-js/dist/utils.js", { paths: [dir] });
-      return pathToFileURL(resolved).href;
-    } catch {
-      // not installed under this root; try the next
-    }
-  }
-  throw new Error(`camoufox-js not found under ${candidates.join(", ")}`);
-}
-
-async function validateWindowsCamoufoxInstall(camoufoxJsUrl: string): Promise<string> {
-  if (!process.env.CAMOUFOX_INSTALL_DIR) {
-    const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local");
-    process.env.CAMOUFOX_INSTALL_DIR = join(localAppData, "Programs", "Camoufox");
-  }
-  const pkgmanUrl = new URL("./pkgman.js", camoufoxJsUrl);
-  const { camoufoxPath } = (await import(pkgmanUrl.href)) as {
-    camoufoxPath(downloadIfMissing: boolean): string;
-  };
-
-  let installDir: string;
+function resolveWindowsCamoufoxInstall(): string {
+  const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local");
+  const installDir = resolve(
+    process.env.CAMOUFOX_INSTALL_DIR || join(localAppData, "Programs", "Camoufox"),
+  );
   try {
-    installDir = camoufoxPath(false);
+    validateCamoufoxMetadata(join(installDir, "version.json"));
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `Invalid Camoufox installation at ${process.env.CAMOUFOX_INSTALL_DIR}: ${reason}`,
-      {
-        cause: error,
-      },
-    );
+    throw new Error(`Invalid Camoufox installation at ${installDir}: ${reason}`, { cause: error });
   }
-  const executablePath = process.env.CAMOUFOX_EXECUTABLE_PATH ?? join(installDir, "camoufox.exe");
+
+  const executablePath = resolve(
+    process.env.CAMOUFOX_EXECUTABLE_PATH ?? join(installDir, "camoufox.exe"),
+  );
   if (!statSync(executablePath, { throwIfNoEntry: false })?.isFile()) {
     throw new Error(`Camoufox executable not found at ${executablePath}`);
   }
   return executablePath;
 }
 
+function validateCamoufoxMetadata(metadataPath: string): void {
+  const metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as {
+    release?: unknown;
+    version?: unknown;
+  } | null;
+  const { release, version } = metadata ?? {};
+  if (typeof version !== "string" || version.length === 0) {
+    throw new Error(`Invalid version in ${metadataPath}`);
+  }
+  if (typeof release !== "string" || !/^(?:[a-z]+\.)?\d+(?:\.\d+)*$/.test(release)) {
+    throw new Error(`Invalid release in ${metadataPath}`);
+  }
+  if (
+    !isEarlierRelease(EXCLUSIVE_MIN_CAMOUFOX_RELEASE, release) ||
+    !isEarlierRelease(release, EXCLUSIVE_MAX_CAMOUFOX_RELEASE)
+  ) {
+    throw new Error(
+      `Unsupported Camoufox release ${release} (expected >${EXCLUSIVE_MIN_CAMOUFOX_RELEASE}, <${EXCLUSIVE_MAX_CAMOUFOX_RELEASE})`,
+    );
+  }
+}
+
+function isEarlierRelease(left: string, right: string): boolean {
+  function releaseParts(release: string): number[] {
+    return release.split(".").map((part) => {
+      const numericPart = Number(part);
+      if (!Number.isNaN(numericPart)) return numericPart;
+      const channelRankBelowZero = part.charCodeAt(0) - "z".charCodeAt(0) - 1;
+      return channelRankBelowZero;
+    });
+  }
+  const leftParts = releaseParts(left);
+  const rightParts = releaseParts(right);
+  for (let index = 0; index < Math.max(leftParts.length, rightParts.length); index++) {
+    const leftPart = leftParts[index] ?? 0;
+    const rightPart = rightParts[index] ?? 0;
+    if (leftPart !== rightPart) return leftPart < rightPart;
+  }
+  return false;
+}
+
 interface CamoufoxServerHandle {
   close(): Promise<void>;
-}
-
-interface ServerLaunchOptions {
-  env?: Record<string, string | undefined>;
-  executablePath?: string;
-  [extra: string]: unknown;
-}
-
-interface CamoufoxJsModule {
-  launchOptions(options: Record<string, unknown>): Promise<ServerLaunchOptions>;
 }
 
 interface PlaywrightCoreModule {
@@ -545,10 +553,7 @@ export async function runCamoufoxServer(): Promise<void> {
     console.log("[camoufox-server] headed mode is not supported on Windows; using headless mode");
   }
 
-  const camoufoxJsUrl = resolveCamoufoxJsUrl();
-  const windowsExecutablePath =
-    process.platform === "win32" ? await validateWindowsCamoufoxInstall(camoufoxJsUrl) : undefined;
-  const { launchOptions } = (await import(camoufoxJsUrl)) as CamoufoxJsModule;
+  const executablePath = resolveCamoufoxExecutablePath();
   const { firefox } = resolvePlaywrightCore();
 
   if (!headless) {
@@ -556,48 +561,41 @@ export async function runCamoufoxServer(): Promise<void> {
     if (process.platform !== "linux") await ensureX11vnc();
   }
 
-  // Fingerprint: freshly generated on every server start (os spoofed to
-  // Windows). block_webgl disables WebGL instead of spoofing it: sampling the
-  // WebGL fingerprint needs better-sqlite3, whose native build is unavailable
-  // here.
-  const launch = await launchOptions({
-    headless,
-    os: ["windows"],
-    executable_path:
-      windowsExecutablePath ??
-      process.env.CAMOUFOX_EXECUTABLE_PATH ??
-      join(homedir(), ".cache", "camoufox", "camoufox-bin"),
-    i_know_what_im_doing: true,
-    block_webgl: true,
-    // Headed 起動では camoufox-js の virtual_display で DISPLAY を Xvfb の :99
-    // へ固定する。未指定のままでは server が親シェルから継承した実画面の
-    // DISPLAY（例: WSLg の :0）へブラウザのウィンドウが出てしまう。
-    ...(headless ? {} : { virtual_display: `:${DISPLAY_NUMBER}` }),
-  });
-
+  // Headed 起動では DISPLAY を Xvfb の :99 へ固定する。未指定のままでは
+  // server が親シェルから継承した実画面の DISPLAY（例: WSLg の :0）へ
+  // ブラウザのウィンドウが出てしまう。
   // Headed on Xvfb must go through X11: with WAYLAND_DISPLAY in the
   // environment (e.g. WSLg), Firefox picks the Wayland backend and shows the
   // window on the real screen regardless of DISPLAY. Keep Firefox's process
   // sandboxes enabled; guardrail exposes the procfs needed by nested
   // user namespaces.
-  launch.env = {
-    ...launch.env,
+  const env = {
+    ...process.env,
     XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.getuid?.() ?? 1000}`,
-    ...(headless ? {} : { MOZ_ENABLE_WAYLAND: "0" }),
+    ...(headless ? {} : { MOZ_ENABLE_WAYLAND: "0", DISPLAY: `:${DISPLAY_NUMBER}` }),
   };
 
   const server = await firefox.launchServer({
-    ...launch,
+    executablePath,
+    headless,
+    env,
     host: baseUrl.hostname,
     port: Number(camoufoxServerPort(baseUrl)),
     wsPath: baseUrl.pathname === "/" ? "/camoufox" : baseUrl.pathname,
   });
   console.log(`[camoufox-server] listening on ${baseUrl}`);
-  console.log(`[camoufox-server] executablePath: ${launch.executablePath}`);
+  console.log(`[camoufox-server] executablePath: ${executablePath}`);
 
   process.on("SIGINT", () => void shutdownServer(server));
   process.on("SIGTERM", () => void shutdownServer(server));
   process.send?.("camoufox-ready");
+}
+
+function resolveCamoufoxExecutablePath(): string {
+  if (process.platform === "win32") return resolveWindowsCamoufoxInstall();
+  return resolve(
+    process.env.CAMOUFOX_EXECUTABLE_PATH ?? join(homedir(), ".cache", "camoufox", "camoufox-bin"),
+  );
 }
 
 async function shutdownServer(server: CamoufoxServerHandle): Promise<void> {

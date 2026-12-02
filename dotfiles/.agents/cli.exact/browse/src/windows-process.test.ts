@@ -73,7 +73,6 @@ describe.skipIf(process.platform !== "win32")("Windows Camoufox restart", () => 
     const root = mkdtempSync(join(tmpdir(), "browse-win-restart-"));
     const isolatedProject = join(root, "browse cli");
     const command = [process.execPath, isolatedProject];
-    const camoufoxModuleDir = join(root, ".pi", "agent", "node_modules", "camoufox-js", "dist");
     const installDir = join(root, "Camoufox");
     const playwrightModule = join(root, "playwright.cjs");
 
@@ -105,13 +104,11 @@ describe.skipIf(process.platform !== "win32")("Windows Camoufox restart", () => 
     for (const entry of ["src", "scripts", "package.json"]) {
       cpSync(join(projectDir, entry), join(isolatedProject, entry), { recursive: true });
     }
-    mkdirSync(camoufoxModuleDir, { recursive: true });
-    writeFileSync(join(camoufoxModuleDir, "utils.js"), "export const launchOptions = () => ({});");
-    writeFileSync(
-      join(camoufoxModuleDir, "pkgman.js"),
-      "export const camoufoxPath = () => process.env.CAMOUFOX_INSTALL_DIR;",
-    );
     mkdirSync(installDir);
+    writeFileSync(
+      join(installDir, "version.json"),
+      JSON.stringify({ version: "158.0.1", release: "beta.41" }),
+    );
     writeFileSync(join(installDir, "camoufox.exe"), "");
     writeFileSync(
       playwrightModule,
