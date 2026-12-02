@@ -166,8 +166,12 @@ exec ${JSON.stringify(realTmux)} "$@"
           );
           invocation = [...sandbox, ...invocation];
         }
-        for (const request of isolated ? [shortRequest] : [longRequest, shortRequest]) {
-          const result = Bun.spawnSync([...invocation, "new", "--detached", request], {
+        const variants: { request: string; max?: true }[] = isolated
+          ? [{ request: shortRequest }]
+          : [{ request: longRequest }, { request: shortRequest, max: true }];
+        for (const { request, max } of variants) {
+          const maxArgs = max ? ["--max"] : [];
+          const result = Bun.spawnSync([...invocation, "new", "--detached", ...maxArgs, request], {
             cwd,
             env,
             timeout: 6_000,
@@ -187,7 +191,18 @@ exec ${JSON.stringify(realTmux)} "$@"
             .trimEnd()
             .split("\t");
           const direct = Bun.spawnSync(
-            [pi, "--session-id", `${id}-direct`, "-e", extension, "--agent", "main", "--", request],
+            [
+              pi,
+              "--session-id",
+              `${id}-direct`,
+              "-e",
+              extension,
+              ...maxArgs,
+              "--agent",
+              "main",
+              "--",
+              request,
+            ],
             { cwd, env },
           );
           assert.equal(direct.exitCode, 0, direct.stderr.toString());

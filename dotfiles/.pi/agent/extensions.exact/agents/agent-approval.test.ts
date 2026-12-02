@@ -466,14 +466,17 @@ describe("approval lifecycle and tool routing", () => {
       const harness = customUi(tui);
       const handlers = new Map<string, (event: any) => unknown>();
       const tools: any[] = [];
-      registerAgentTool({
-        registerTool(tool: unknown) {
-          tools.push(tool);
-        },
-        on(event: string, handler: (event: any) => unknown) {
-          handlers.set(event, handler);
-        },
-      } as any);
+      registerAgentTool(
+        {
+          registerTool(tool: unknown) {
+            tools.push(tool);
+          },
+          on(event: string, handler: (event: any) => unknown) {
+            handlers.set(event, handler);
+          },
+        } as any,
+        () => "standard",
+      );
       let executions = 0;
       const context = {
         mode: "tui",
@@ -601,12 +604,15 @@ describe("approval lifecycle and tool routing", () => {
       const tui = new TuiMainScreen(terminal);
       const harness = customUi(tui);
       const tools: any[] = [];
-      registerAgentTool({
-        registerTool(tool: unknown) {
-          tools.push(tool);
-        },
-        on() {},
-      } as any);
+      registerAgentTool(
+        {
+          registerTool(tool: unknown) {
+            tools.push(tool);
+          },
+          on() {},
+        } as any,
+        () => "standard",
+      );
       const commands: string[] = [];
       const message = "x".repeat(100) + "\n\nFINAL\x1b[8m hidden\x1b[28m\r\t\n";
       try {
@@ -654,12 +660,15 @@ describe("approval lifecycle and tool routing", () => {
       const tui = new TuiMainScreen(terminal);
       const harness = customUi(tui);
       const tools: any[] = [];
-      registerAgentTool({
-        registerTool(tool: unknown) {
-          tools.push(tool);
-        },
-        on() {},
-      } as any);
+      registerAgentTool(
+        {
+          registerTool(tool: unknown) {
+            tools.push(tool);
+          },
+          on() {},
+        } as any,
+        () => "standard",
+      );
       const commands: string[] = [];
       const message = "report the status";
       try {

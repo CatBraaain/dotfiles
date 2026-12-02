@@ -37,13 +37,16 @@ type ExecuteTool = (
 
 type CapturedHandlers = Map<string, (event: any, context?: any) => unknown>;
 
-function captureTool(handlers?: CapturedHandlers): any {
+function captureTool(handlers?: CapturedHandlers, currentMode = () => "standard"): any {
   const tools: any[] = [];
-  registerAgentTool({
-    registerTool: (tool: any) => tools.push(tool),
-    on: (event: string, handler: (event: any, context?: any) => unknown) =>
-      handlers?.set(event, handler),
-  } as any);
+  registerAgentTool(
+    {
+      registerTool: (tool: any) => tools.push(tool),
+      on: (event: string, handler: (event: any, context?: any) => unknown) =>
+        handlers?.set(event, handler),
+    } as any,
+    currentMode,
+  );
   assert.equal(tools.length, 1);
   return tools[0];
 }
@@ -207,6 +210,18 @@ describe("入力の検証", () => {
   it("accepts a message alone and a send with session id and wait", () => {
     assert.equal(validateInput({ message: "x" }), undefined);
     assert.equal(validateInput({ message: "x", "session-id": "abc", wait: 1 }), undefined);
+    assert.equal(validateInput({ ...request, mode: "max" }), undefined);
+  });
+
+  it("rejects mode on sends and mode values other than max", () => {
+    assert.equal(
+      validateInput({ ...sendRequest, mode: "max" }),
+      "agent mode is only valid when creating a session",
+    );
+    assert.equal(
+      validateInput({ ...request, mode: "standard" as "max" }),
+      'agent mode must be "max"',
+    );
   });
 });
 
@@ -229,6 +244,19 @@ describe.skipIf(windows)("common independent startup command", () => {
     assert.equal(inner.includes("tmux"), false);
     assert.equal(inner.includes("attach-session"), false);
     assert.equal(command.includes("TMUX_TMPDIR"), false);
+  });
+
+  it("places --max right before the initial request when mode is max", () => {
+    const command = buildCreateCommand({ message: "fix it", cwd: "/repo", mode: "max" });
+    const inner = parse(parse(command)[2] as string);
+    assert.deepEqual(inner.slice(inner.indexOf("exec")), [
+      "exec",
+      "pi-mux",
+      "new",
+      "--detached",
+      "--max",
+      "fix it",
+    ]);
   });
 
   it("removes parent conversation state before entering the shared launcher", () => {
@@ -357,6 +385,24 @@ describe("Windows commands", () => {
       message,
     ]);
   });
+
+  it("places --max after the cwd and before the initial request when mode is max", () => {
+    const command = buildCreateCommand(
+      { cwd: "C:\\work", message: "fix it", mode: "max" },
+      undefined,
+      "win32",
+    );
+    const tokens = parse(command) as (string | { op: string })[];
+    assert.deepEqual(tokens.slice(tokens.indexOf("pi-mux.exe")), [
+      "pi-mux.exe",
+      "new",
+      "--detached",
+      "--cwd",
+      "C:\\work",
+      "--max",
+      "fix it",
+    ]);
+  });
 });
 
 describe("ツールの登録", () => {
@@ -367,6 +413,7 @@ describe("ツールの登録", () => {
     assert.deepEqual(Object.keys(tool.parameters.properties).sort(), [
       "cwd",
       "message",
+      "mode",
       "session-id",
       "wait",
     ]);
@@ -1045,6 +1092,49 @@ describe("実行", () => {
     const command = commandTokens(executor.commands[0]!);
     assert.equal(command[command.indexOf(windows ? "--cwd" : "--") + 1], cwd);
     assert.deepEqual(result.structuredContent, { status: "created" });
+  });
+
+  it("launches the new session in max mode when the caller is in max mode", async () => {
+    const tool = captureTool(undefined, () => "max");
+    const { ui, calls } = approvalUi({ dialog: "once" });
+    const executor = recordingExecutor();
+    const result = await tool.execute(
+      "t",
+      { ...request, mode: "max" },
+      undefined,
+      undefined,
+      mockContext(ui, executor.executeTool),
+    );
+    assert.equal(
+      calls.selections[0]?.title,
+      `Allow creating a new main-agent session?\nTurn and session approvals apply to session creation only.\nmessage: ${request.message}\nmode: max`,
+    );
+    const tokens = commandTokens(executor.commands[0]!);
+    assert.deepEqual(
+      tokens.slice(tokens.indexOf("new")),
+      windows
+        ? ["new", "--detached", "--cwd", projectCwd, "--max", request.message]
+        : ["new", "--detached", "--max", request.message],
+    );
+    assert.deepEqual(result.structuredContent, { status: "created" });
+  });
+
+  it("rejects max mode when the caller is not in max mode before approval", async () => {
+    const tool = captureTool();
+    const { ui, calls } = approvalUi({ dialog: "once" });
+    const executor = recordingExecutor();
+    await assert.rejects(
+      tool.execute(
+        "t",
+        { ...request, mode: "max" },
+        undefined,
+        undefined,
+        mockContext(ui, executor.executeTool),
+      ),
+      /agent mode "max" requires the current session to be in max mode/,
+    );
+    assert.equal(calls.selections.length, 0);
+    assert.equal(executor.commands.length, 0);
   });
 
   const directoryCases = windows

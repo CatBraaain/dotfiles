@@ -10,8 +10,9 @@
 | `session-id` | 省略可 | 送信先のセッションID。省略時は新規の独立mainセッションを作成する |
 | `wait` | 省略可 | 相手がメッセージを消費するまで待つ秒数。`session-id` 指定時のみ有効で、正の整数であること |
 | `cwd` | 省略可 | 新規セッションの作業ディレクトリ。作成時のみ指定できる。省略時は呼び出し元の作業ディレクトリを使い、相対パスは同ディレクトリを基準に絶対パスへ解決する |
+| `mode` | 省略可 | 新規セッションの初期mode。`max` のみ指定できる。作成時のみ指定でき、呼び出し元セッションの[実効mode](model-routing.spec.md#mode-の選択)が `max` のときだけ有効 |
 
-空白のみの `message`・`session-id`、NUL文字を含む `message`・`session-id`・`cwd`、`session-id` のない `wait`、正の整数でない `wait`、送信時の `cwd` 指定は、いずれもツールエラーになる。
+空白のみの `message`・`session-id`、NUL文字を含む `message`・`session-id`・`cwd`、`session-id` のない `wait`、正の整数でない `wait`、送信時の `cwd`・`mode` 指定、`max` 以外の `mode` 値、呼び出し元の実効modeが `max` でないときの `mode` 指定は、いずれもツールエラーになる。
 
 初期依頼と送信テキストの位置引数の規則は [pi-mux の仕様](../../../../.local/cli.exact/pi-mux/SPEC.md#new) の `new` と [send](../../../../.local/cli.exact/pi-mux/SPEC.md#send) に従う。送信テキストの上限（2800 code points）などCLIが検証する入力制約は本ツールでは再検証せず、CLIの失敗をエラー結果として返す。
 
@@ -32,10 +33,11 @@
 
 | 条件 | 実行するコマンド | 成功時の status |
 | --- | --- | --- |
-| `session-id` 省略 | `pi-mux new --detached <message>`（Windows では `new --detached --cwd <absolute-cwd> <message>`） | `created` |
+| `session-id` 省略 | `pi-mux new --detached <message>`（Windows では `new --detached --cwd <absolute-cwd> <message>`）。`mode` 指定時は `<message>` の直前に `--max` を付ける | `created` |
 | `session-id` 指定 | `pi-mux send [--wait <seconds>] <session-id> <message>` | `delivered` |
 
 - 作成では、sessionとwindowの命名はCLIに任せる。成功時はCLIの出力を本文に含め、会話IDとその会話への接続コマンドを示す。CLIがヘルプだけを表示する場合など、会話IDを返さなければ `error` とする。作成はdetachedで行い、呼び出し元や他の端末への自動attach・画面表示は行わない。
+- `mode` を指定した作成では、新しいセッションの初期modeを `max` にする。pi への渡し方は [pi-mux の仕様](../../../../.local/cli.exact/pi-mux/SPEC.md#new) の `--max` に従う。
 - 送信では、`--wait` は `wait` 指定時のみ `send` の直後に1回付ける。`message` は空白・引用符・改行・先頭の `-` を保持した1つの引数として渡す（CLIが複数引数を単一スペースで連結するため）。`wait` 省略時は相手の消費を待たず、書き込み確認後に完了する。
 - 送信先はCLIが完全一致で解決する。稼働実体がないID・同じIDの実体が複数のときは、CLIがoptionを書かずエラーにする。稼働していない会話へは、`open` で復元してから送信する。
 - bashが拒否・失敗したとき、コマンドが非0で終了したとき（送信では未消費タイムアウト・対象paneの消滅を含む）は `error` とエラー内容を返す。
@@ -66,10 +68,10 @@
 
 | 動作 | 問いかけ | 本文のフィールド |
 | --- | --- | --- |
-| 新規作成 | `Allow creating a new main-agent session?` | `message`、`cwd`（指定時のみ） |
+| 新規作成 | `Allow creating a new main-agent session?` | `message`、`cwd`（指定時のみ）、`mode`（指定時のみ） |
 | 送信 | `Allow sending a message to another session?` | `message`、`session-id`、`wait`（指定時のみ） |
 
-本文には表の順に、`message` は改行を保持した全文、`cwd` は解決後の絶対パス、`wait` は秒数で示す。
+本文には表の順に、`message` は改行を保持した全文、`cwd` は解決後の絶対パス、`mode` は mode名、`wait` は秒数で示す。
 
 ### TUIの専用ダイアログ
 
@@ -117,7 +119,7 @@ Windows では、登録済みの Git for Windows の Bash から PATH 上のネ�
 
 送信では、親の会話情報を unset せずそのまま保持する。送信側の識別はCLIが `PI_SESSION_ID` 環境変数から埋めるためであり、未設定のときはCLIが `external` と識別する。cwdの変更は行わない。
 
-新しいmainセッションは、呼び出し元の履歴・許可・承認を引き継がず、親の保存会話を再開・forkしない。初期依頼は新しいmainで1回だけ開始する。ウィンドウはtmuxサーバーの配下で動き、呼び出し元のpiプロセスやsandboxの寿命と無関係に存続する。接続クライアントの切断後も同じpiプロセス・pane・PTYで処理を継続する。
+新しいmainセッションは、呼び出し元の履歴・許可・承認を引き継がず、親の保存会話を再開・forkしない。初期modeは `mode` の指定だけに従う。初期依頼は新しいmainで1回だけ開始する。ウィンドウはtmuxサーバーの配下で動き、呼び出し元のpiプロセスやsandboxの寿命と無関係に存続する。接続クライアントの切断後も同じpiプロセス・pane・PTYで処理を継続する。
 
 ## guardrail との二重確認
 

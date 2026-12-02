@@ -67,7 +67,7 @@ frontmatter に許可するキーは `cron` と `cwd` のみ。定期タスク�
 | --- | --- |
 | `pi-mux` | `pi-mux new` と同じ |
 | `pi-mux -h`、`pi-mux --help` | ヘルプを表示する |
-| `pi-mux new [--detached] [--client-pid <pid>] [--cwd <absolute-cwd>] [initial-request]` | 初期依頼がなければ同じ起動cwdのwarm会話を再利用し、該当がなければ新規起動する。初期依頼があれば独立会話を起動する。通常はTUIへ接続する。`--detached` では会話IDと接続コマンドを返す。`--client-pid <pid>` では会話確保後に指定クライアントの表示をその会話へ切替え、会話IDと接続コマンドを返す。`--cwd <absolute-cwd>` では指定cwdで会話を確保する |
+| `pi-mux new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [initial-request]` | 初期依頼がなければ同じ起動cwdのwarm会話を再利用し、該当がなければ新規起動する。初期依頼があれば独立会話を起動する。通常はTUIへ接続する。`--detached` では会話IDと接続コマンドを返す。`--max` ではpiに `--max` を付けて起動する。`--client-pid <pid>` では会話確保後に指定クライアントの表示をその会話へ切替え、会話IDと接続コマンドを返す。`--cwd <absolute-cwd>` では指定cwdで会話を確保する |
 | `pi-mux open [--temporary] [--detached] <session-id>` | 完全一致する会話IDのpi実体へ接続する。稼働していなければ、保存会話を元のcwdで再開する。`--temporary` は一時再開、`--detached` は非接続を指定する |
 | `pi-mux open --detached --expect-file <absolute-jsonl-path> <session-id>` | 指定した保存ファイルに限定して、非接続で旧会話を再開する |
 | `pi-mux inspect <session-id>` | 完全一致する会話IDの稼働状態と、停止中なら保存会話ファイルを調べる |
@@ -110,6 +110,7 @@ frontmatter に許可するキーは `cron` と `cwd` のみ。定期タスク�
 | --- | --- |
 | `new --detached` | 初期依頼なしで非接続起動する |
 | `new --detached 'fix the build'` | 初期依頼ありで非接続起動する |
+| `new --detached --max 'fix the build'` | 初期依頼ありで非接続起動し、pi に `--max` を付けて起動する |
 | `new 'fix the build'` | 初期依頼ありで起動し、TUIへ接続する |
 | `new '--option-like request'` | 先頭の `-` を依頼の一部として渡す |
 | `new -h`、`new --help` | 初期依頼に採用せずヘルプを表示する |
@@ -121,8 +122,11 @@ frontmatter に許可するキーは `cron` と `cwd` のみ。定期タスク�
 | `new --cwd <absolute-cwd> 'fix the build'` | 指定cwdで初期依頼ありの独立会話を起動する |
 | `new --cwd relative/path` | 複数の末尾引数としてエラーにする |
 | `new --detached --detached` | 先頭を非接続指定、末尾を初期依頼文字列 `--detached` として扱う |
+| `new --max`、`new --detached --max` | 初期依頼がない `--max` はエラーにする |
 
-`new` の直後にある先頭1個の `--detached` と、初期依頼より前の1個の `--client-pid <pid>`・`--cwd <absolute-cwd>` だけをオプションとして消費し、順序は問わない。`--client-pid` の値は `switch` と同じ正の整数、`--cwd` の値はabsoluteパスとする。指定の重複・不正値・値の欠落の位置から先は、オプションとして解釈せず初期依頼の規則に従う。区切りの `--` は使わない。その後の1引数が `-h` または `--help` のときはヘルプを表示し、それ以外は初期依頼としてそのまま渡す。`@file` を含め、pi CLIへ渡した後の処理は標準pi CLIに従う。
+`new` の直後にある先頭1個の `--detached`・`--max` と、初期依頼より前の1個の `--client-pid <pid>`・`--cwd <absolute-cwd>` だけをオプションとして消費し、順序は問わない。`--client-pid` の値は `switch` と同じ正の整数、`--cwd` の値はabsoluteパスとする。指定の重複・不正値・値の欠落の位置から先は、オプションとして解釈せず初期依頼の規則に従う。区切りの `--` は使わない。その後の1引数が `-h` または `--help` のときはヘルプを表示し、それ以外は初期依頼としてそのまま渡す。`@file` を含め、pi CLIへ渡した後の処理は標準pi CLIに従う。
+
+`--max` は初期依頼と併用する。指定時は、起動するpiの引数に `--max` を付ける。
 
 起動cwdは、`--cwd <absolute-cwd>` の指定cwd、未指定なら呼び出しシェルのcwdとする。起動するpi実体の選択、workspace登録、保存先解決の `.pi/settings.json` 参照は、このcwdを基準とする。指定が存在しないディレクトリ・ファイルのときは、起動せずエラーにする。
 

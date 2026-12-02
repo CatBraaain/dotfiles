@@ -48,6 +48,12 @@ const parameters = Type.Object({
         "Working directory of the new session. Only valid without session-id. Relative paths resolve from the current working directory, which is also the default.",
     }),
   ),
+  mode: Type.Optional(
+    Type.Literal("max", {
+      description:
+        "Initial mode of the new session. Only valid without session-id, and only when the current session is in max mode.",
+    }),
+  ),
 });
 
 export type AgentInput = Static<typeof parameters>;
@@ -62,7 +68,13 @@ const outputSchema = Type.Object({
   error: Type.Optional(Type.String()),
 });
 
-type CreateAction = { kind: "create"; message: string; cwd: string; cwdSpecified: boolean };
+type CreateAction = {
+  kind: "create";
+  message: string;
+  cwd: string;
+  cwdSpecified: boolean;
+  mode?: "max";
+};
 type SendAction = { kind: "send"; sessionId: string; message: string; wait?: number };
 type AgentAction = CreateAction | SendAction;
 
@@ -70,10 +82,13 @@ export function validateInput(input: AgentInput): string | undefined {
   if (input.message.trim() === "") return "agent message must not be empty";
   if (input.message.includes("\0")) return "agent message cannot contain NUL";
   const sessionId = input["session-id"];
+  const mode: unknown = input.mode;
+  if (mode !== undefined && mode !== "max") return 'agent mode must be "max"';
   if (sessionId !== undefined) {
     if (sessionId.trim() === "") return "agent session-id must not be empty";
     if (sessionId.includes("\0")) return "agent session-id cannot contain NUL";
     if (input.cwd !== undefined) return "agent cwd is only valid when creating a session";
+    if (mode !== undefined) return "agent mode is only valid when creating a session";
   } else if (input.wait !== undefined) {
     return "agent wait is only valid with session-id";
   }
@@ -92,21 +107,24 @@ function toAction(input: AgentInput, sessionCwd: string): AgentAction {
     message: input.message,
     cwd: resolve(sessionCwd, input.cwd ?? "."),
     cwdSpecified: input.cwd !== undefined,
+    ...(input.mode === undefined ? {} : { mode: input.mode }),
   };
 }
 
 export function buildCreateCommand(
-  input: { message: string; cwd: string },
+  input: { message: string; cwd: string; mode?: "max" },
   paths?: TmuxPaths,
   platform = process.platform,
 ): string {
   const clearParent = `unset ${PARENT_PI_ENV_KEYS.join(" ")}`;
+  const max = input.mode === "max" ? ["--max"] : [];
   if (platform === "win32") {
     const invocation = buildWindowsCliInvocation("pi-mux.exe", [
       "new",
       "--detached",
       "--cwd",
       input.cwd,
+      ...max,
       input.message,
     ]);
     return `${clearParent} && ${invocation}`;
@@ -114,7 +132,7 @@ export function buildCreateCommand(
   const piScript = [
     clearParent,
     `export XDG_RUNTIME_DIR=${quote([dirname((paths ?? getTmuxPaths()).directory)])}`,
-    `cd -- ${quote([input.cwd])} && exec ${quote(["pi-mux", "new", "--detached", input.message])}`,
+    `cd -- ${quote([input.cwd])} && exec ${quote(["pi-mux", "new", "--detached", ...max, input.message])}`,
   ].join("\n");
   return quote(["bash", "-lc", piScript]);
 }
@@ -182,7 +200,7 @@ function actionResult(
   };
 }
 
-export function registerAgentTool(pi: ExtensionAPI): void {
+export function registerAgentTool(pi: ExtensionAPI, currentMode: () => string): void {
   const sessionApprovals = new Set<AgentAction["kind"]>();
   const turnApprovals = new Set<AgentAction["kind"]>();
   let turnGeneration = 0;
@@ -214,6 +232,7 @@ export function registerAgentTool(pi: ExtensionAPI): void {
       ? [
           { label: "message", text: action.message },
           ...(action.cwdSpecified ? [{ label: "cwd", text: action.cwd }] : []),
+          ...(action.mode === undefined ? [] : [{ label: "mode", text: action.mode }]),
         ]
       : [
           { label: "message", text: action.message },
@@ -263,6 +282,7 @@ export function registerAgentTool(pi: ExtensionAPI): void {
       " 初回の `message` には、新しいセッションで担当作業を実行するよう書く。ユーザーの承認を引用する場合も、`newagent` の使用やセッション起動の指示は転送しない。" +
       " 新規作成時に返すのはセッション情報のみ。完了を待ったり、新しいセッションと対話したり、結果を回収したりしない。" +
       " `session-id` を指定すると、稼働中のセッションにメッセージを送る。`wait` を指定すると、相手の pi がメッセージを取り込むまで待てる。" +
+      " `mode` に `max` を指定すると、呼び出し元が max mode のときだけ、新しいセッションを max mode で起動できる。" +
       " 対話形式の承認が必要。",
     parameters,
     outputSchema,
@@ -278,6 +298,8 @@ export function registerAgentTool(pi: ExtensionAPI): void {
         );
       signal?.throwIfAborted();
       const action = toAction(input, ctx.cwd);
+      if (action.kind === "create" && action.mode !== undefined && currentMode() !== "max")
+        throw new Error('agent mode "max" requires the current session to be in max mode');
 
       if (!sessionApprovals.has(action.kind) && !turnApprovals.has(action.kind)) {
         if (!ctx.hasUI || !ctx.ui) throw new Error("agent requires interactive approval");

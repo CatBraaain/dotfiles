@@ -64,9 +64,11 @@ export async function createNew(
   {
     windowsBasis,
     onCreated,
+    max,
   }: {
     windowsBasis?: WindowsManagementBasis;
     onCreated?: (target: SessionTarget) => void;
+    max?: true;
   },
 ): Promise<Pane> {
   const cwd = process.cwd();
@@ -110,6 +112,7 @@ export async function createNew(
         id,
         cwd,
         ...(request === undefined ? { warm: true } : { request }),
+        ...(max ? { max: true } : {}),
         handoff,
         onCreated,
       },
@@ -514,6 +517,7 @@ async function createSession(
     request?: string;
     temporary?: boolean;
     warm?: boolean;
+    max?: true;
     handoff?: { files: InitialRequestFiles; token: string };
     onCreated?: (target: SessionTarget) => void;
   },
@@ -540,6 +544,7 @@ async function createSession(
     ...selection,
     "-e",
     config.extension,
+    ...(session.max ? ["--max"] : []),
     ...(session.request === undefined
       ? ["--", `/${startupCommand}`]
       : ["--agent", "main", "--", session.request]),

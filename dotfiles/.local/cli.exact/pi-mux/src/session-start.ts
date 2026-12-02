@@ -132,7 +132,11 @@ async function secureSession(
   const target =
     operation.kind === "open"
       ? await openSaved(config, operation.id, operation.temporary ? "temporary" : "normal", basis)
-      : await createNew(config, operation.request, { windowsBasis: basis, onCreated });
+      : await createNew(config, operation.request, {
+          windowsBasis: basis,
+          onCreated,
+          ...(operation.max ? { max: true } : {}),
+        });
   if (management && basis) await management.assertLive(basis);
   if (operation.kind === "open") {
     try {

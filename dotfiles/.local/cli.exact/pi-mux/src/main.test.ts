@@ -4577,6 +4577,43 @@ describe("new initial request", () => {
     });
   });
 
+  it("passes --max only together with an initial request", () => {
+    assert.deepEqual(parseOperation(["new", "--detached", "--max", "fix the build"]), {
+      kind: "new",
+      detached: true,
+      clientPid: undefined,
+      request: "fix the build",
+      cwd: undefined,
+      max: true,
+    });
+    assert.deepEqual(
+      parseOperation(["new", "--max", "--cwd", "/tmp/project", "--detached", "fix it"]),
+      {
+        kind: "new",
+        detached: true,
+        clientPid: undefined,
+        request: "fix it",
+        cwd: "/tmp/project",
+        max: true,
+      },
+    );
+    for (const args of [
+      ["new", "--max"],
+      ["new", "--detached", "--max"],
+    ])
+      assert.throws(() => parseOperation(args), /--max requires an initial request/);
+    assert.throws(() => parseOperation(["new", "--max", "--max", "fix it"]), /usage/);
+    assert.deepEqual(parseOperation(["new", "--max", "--max"]), {
+      kind: "new",
+      detached: false,
+      clientPid: undefined,
+      request: "--max",
+      cwd: undefined,
+      max: true,
+    });
+    assert.deepEqual(parseOperation(["new", "--max", "--help"]), { kind: "help" });
+  });
+
   it("accepts an absolute cwd option before the initial request in any option order", () => {
     assert.deepEqual(parseOperation(["new", "--cwd", "/tmp/project"]), {
       kind: "new",

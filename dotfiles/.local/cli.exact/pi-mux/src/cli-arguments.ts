@@ -18,7 +18,14 @@ type ListOperation =
 
 export type Operation =
   | { kind: "help" }
-  | { kind: "new"; detached: boolean; clientPid?: number; request?: string; cwd?: string }
+  | {
+      kind: "new";
+      detached: boolean;
+      clientPid?: number;
+      request?: string;
+      cwd?: string;
+      max?: true;
+    }
   | { kind: "open"; id: string; temporary: boolean; detached: boolean }
   | { kind: "open-exact"; id: string; file: string }
   | { kind: "inspect"; id: string }
@@ -86,9 +93,15 @@ export function parseOperation(argv: string[]): Operation {
     let detached = false;
     let clientPid: number | undefined;
     let cwd: string | undefined;
+    let max = false;
     while (index < argv.length) {
       if (argv[index] === "--detached" && !detached) {
         detached = true;
+        index++;
+        continue;
+      }
+      if (argv[index] === "--max" && !max) {
+        max = true;
         index++;
         continue;
       }
@@ -116,10 +129,20 @@ export function parseOperation(argv: string[]): Operation {
     }
     const requests = argv.slice(index);
     const request = requests[0];
-    if (requests.length === 0) return { kind: "new", detached, clientPid, cwd };
+    if (requests.length === 0) {
+      if (max) throw new Error("pi-mux new: --max requires an initial request");
+      return { kind: "new", detached, clientPid, cwd };
+    }
     if (requests.length === 1 && request?.trim() && !request.includes("\0")) {
       if (request === "-h" || request === "--help") return { kind: "help" };
-      return { kind: "new", detached, clientPid, request, cwd };
+      return {
+        kind: "new",
+        detached,
+        clientPid,
+        request,
+        cwd,
+        ...(max ? { max: true } : {}),
+      };
     }
   }
   if (argv[0] === "state") return parseStateOperation(argv);
@@ -299,7 +322,7 @@ export function parseOperation(argv: string[]): Operation {
   if ((argv.length === 1 || argv.length === 2) && argv[0] === "snapshot")
     return { kind: "snapshot", generation: argv[1] };
   throw new Error(
-    "usage: pi-mux [new [--detached] [--client-pid <pid>] [--cwd <absolute-cwd>] [initial-request] | open [--temporary] [--detached] <session-id> | open --detached --expect-file <absolute-jsonl-path> <session-id> | inspect <session-id> | metadata <session-id> | state <session-id> <state> --source <JSON> --title <JSON> | state <session-id> --clear --source <JSON> | state <session-id> --send-delay <JSON> --source <JSON> | send [--wait <seconds>] <session-id> <text...> | close [--if-temporary] <session-id> | list [--json] | list --active [--json] | list --all [--cwd <absolute-cwd>] [--json] | list --displayed [--client-pid <pid>] [--json] | switch <session-id> [--client-pid <pid>] | workspace register|unregister <cwd> | snapshot [server-generation] | restore | stop [--force] | reload [<session-id>] | restart [--force]]",
+    "usage: pi-mux [new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [initial-request] | open [--temporary] [--detached] <session-id> | open --detached --expect-file <absolute-jsonl-path> <session-id> | inspect <session-id> | metadata <session-id> | state <session-id> <state> --source <JSON> --title <JSON> | state <session-id> --clear --source <JSON> | state <session-id> --send-delay <JSON> --source <JSON> | send [--wait <seconds>] <session-id> <text...> | close [--if-temporary] <session-id> | list [--json] | list --active [--json] | list --all [--cwd <absolute-cwd>] [--json] | list --displayed [--client-pid <pid>] [--json] | switch <session-id> [--client-pid <pid>] | workspace register|unregister <cwd> | snapshot [server-generation] | restore | stop [--force] | reload [<session-id>] | restart [--force]]",
   );
 }
 

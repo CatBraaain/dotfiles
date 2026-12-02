@@ -1178,7 +1178,6 @@ export default function agentsExtension(
   if (injectedConfig.config === undefined)
     throw new Error(`agents.yaml: ${injectedConfig.error ?? "configuration is invalid"}`);
   const config = injectedConfig.config;
-  registerAgentTool(pi);
   const providerSlots = installProviderSlots(
     () => config.providerConcurrencyLimits,
     () => providerSlotStoreScope(agentConfigPath()),
@@ -1186,6 +1185,7 @@ export default function agentsExtension(
   let currentAgent = config.default;
   let currentMode = config.defaultMode;
   const inheritedMode = process.env.PI_AGENT_MODE;
+  registerAgentTool(pi, () => currentMode);
 
   pi.registerFlag("agent", { type: "string", description: "Agent for a child session." });
   pi.registerFlag("class", { type: "string", description: "Initial class for the session." });
