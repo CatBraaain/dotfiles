@@ -59,24 +59,26 @@ console.log(JSON.stringify({
 };
 `,
     );
-    const buildRoot = join(root, "dist");
-    const copiedProject = join(buildRoot, "browse");
+    const copiedProject = join(root, "browse");
     mkdirSync(copiedProject, { recursive: true });
     for (const entry of ["src", "scripts", "package.json"]) {
       cpSync(join(project, entry), join(copiedProject, entry), { recursive: true });
     }
-    const build = Bun.spawnSync([process.execPath, join(project, "../cli.build.ts")], {
-      cwd: buildRoot,
-      env: {
-        ...process.env,
-        DOTFILES_MANAGER_SRC: join(project, "../../../../dotfiles-manager/src"),
-        DOTFILES_DIST_DIR: buildRoot,
-      },
-      timeout: 30_000,
-    });
+    executable = join(root, "browse.executable");
+    const build = Bun.spawnSync(
+      [
+        process.execPath,
+        "build",
+        "--compile",
+        "--compile-autoload-package-json",
+        join(copiedProject, "src", "main.ts"),
+        "--outfile",
+        executable,
+      ],
+      { cwd: root, timeout: 30_000 },
+    );
     assert.equal(build.exitCode, 0, build.stderr.toString());
-    assert.equal(existsSync(copiedProject), false);
-    executable = join(buildRoot, "browse.executable");
+    rmSync(copiedProject, { recursive: true });
     assert.ok(existsSync(executable));
   }, 30_000);
 

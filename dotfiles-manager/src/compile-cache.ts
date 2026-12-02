@@ -5,7 +5,7 @@
 // the CLI source tree plus the Bun version. Entries are separated per platform
 // so builds on one host (for example WSL) do not evict or reuse the binaries
 // built on another host sharing the same repository (for example Windows).
-import { copyFile, mkdir, readdir, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 type CompileRequest = {
@@ -26,6 +26,7 @@ export async function compileWithCache(request: CompileRequest): Promise<void> {
     process.platform,
   );
   const cachePath = join(cacheDir, await hashSource(request));
+  await mkdir(dirname(request.buildPath), { recursive: true });
   try {
     await copyFile(cachePath, request.buildPath);
     return;
@@ -43,6 +44,21 @@ export async function compileWithCache(request: CompileRequest): Promise<void> {
 }
 
 async function compile(request: CompileRequest): Promise<void> {
+  if (process.platform !== "win32" || request.buildPath.endsWith(".exe")) {
+    await compileTo(request, request.buildPath);
+    return;
+  }
+  const stagingDir = await mkdtemp(join(dirname(request.buildPath), ".compile-"));
+  const stagedExecutable = join(stagingDir, "output.exe");
+  try {
+    await compileTo(request, stagedExecutable);
+    await rename(stagedExecutable, request.buildPath);
+  } finally {
+    await rm(stagingDir, { recursive: true, force: true });
+  }
+}
+
+async function compileTo(request: CompileRequest, outputPath: string): Promise<void> {
   const compiled = Bun.spawn(
     [
       process.execPath,
@@ -51,7 +67,7 @@ async function compile(request: CompileRequest): Promise<void> {
       "--compile-autoload-package-json",
       request.entryPath,
       "--outfile",
-      request.buildPath,
+      outputPath,
     ],
     { stdout: "inherit", stderr: "inherit" },
   );

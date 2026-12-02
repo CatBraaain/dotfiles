@@ -2,7 +2,8 @@
 // (spec: SPEC.md §フックシステム). Resolves the manager-injected environment
 // into the path and mirror helpers hooks share with the engine.
 import { readFile, realpath, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { compileWithCache } from "./compile-cache.ts";
 import { resolvePaths } from "./home-path.ts";
 
 type HookContext = {
@@ -11,6 +12,7 @@ type HookContext = {
   syncGithubMirror(repo: string): Promise<string>;
   transform(path: string, edit: (content: string) => string | Promise<string>): Promise<void>;
   merge(path: string, patch: Record<string, unknown>): Promise<void>;
+  compileWithCache(request: { cliDir: string; buildPath: string }): Promise<void>;
 };
 
 // Reads the dist-side file resolved from path, passes its content to edit,
@@ -86,6 +88,13 @@ async function createHookContext(): Promise<HookContext> {
       const { distPath } = resolvePaths(hookDir, distDir, homeRoot, path);
       return mergeHookFile(path, patch, hookDir, distPath);
     },
+    compileWithCache: ({ cliDir, buildPath }) =>
+      compileWithCache({
+        name: basename(cliDir),
+        cliDir,
+        entryPath: join(cliDir, "src", "main.ts"),
+        buildPath,
+      }),
   };
 }
 
