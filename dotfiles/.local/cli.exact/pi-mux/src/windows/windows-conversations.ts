@@ -3,11 +3,6 @@ import type { TmuxConfig } from "../configuration";
 import { windowsClaimLock } from "../locks";
 import { launchRecordToken, matchesLaunch } from "../pane-inventory";
 import { readSnapshot } from "../restore-state";
-import {
-  auditWindowsLifecycle,
-  type WindowsLifecycleAudit,
-  type WindowsLifecycleEntry,
-} from "../server-lifecycle";
 import { type Pane, POLL_INTERVAL_MS, STARTUP_TIMEOUT_MS, UUID } from "../session-model";
 import { windowsManagement } from "../mux";
 import { WINDOWS_RIGHT_ENV, WINDOWS_RIGHT_OPTION } from "./windows-launch";
@@ -16,6 +11,11 @@ import {
   launchBasisStillLive,
   type WindowsManagementBasis,
 } from "./windows-launch-rights";
+import {
+  auditWindowsLifecycle,
+  type WindowsLifecycleAudit,
+  type WindowsLifecycleEntry,
+} from "./windows-lifecycle-audit";
 import {
   captureWindowsProcesses,
   mutateWindowsPeerPane,

@@ -9,11 +9,6 @@ import { firstInputDirectory } from "../pane-inventory";
 import { platformFor } from "../platform";
 import { reloadProcessEnvironment } from "../reload-environment";
 import {
-  auditWindowsLifecycle,
-  windowsPaneIsWaiting,
-  type WindowsLifecycleAudit,
-} from "../server-lifecycle";
-import {
   planWindowsReload,
   replaceVerifiedWindowsReloadPane,
   startingConversationId,
@@ -24,6 +19,11 @@ import {
 } from "./windows-reload";
 import { configureWindowsPiEnvironment, WINDOWS_RIGHT_ENV } from "./windows-launch";
 import { conversationLaunchKey, ticketLaunchKey } from "./windows-launch-rights";
+import {
+  auditWindowsLifecycle,
+  windowsPaneIsWaiting,
+  type WindowsLifecycleAudit,
+} from "./windows-lifecycle-audit";
 import { WindowsManagement, type WindowsManagementScope } from "./windows-management";
 import type { PsmuxQuery } from "./windows-psmux";
 

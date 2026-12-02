@@ -42,13 +42,6 @@ import { startAndRestore } from "../restoration";
 import { readSnapshot, uniqueCandidates, writeSnapshot } from "../restore-state";
 import { findSaved } from "../saved-sessions";
 import {
-  auditWindowsLifecycle,
-  type WindowsLifecycleAudit,
-  type WindowsLifecycleEntry,
-  type WindowsLifecyclePeer,
-  windowsPaneHasWaitingUserState,
-} from "../server-lifecycle";
-import {
   errorMessage,
   isRecord,
   type Pane,
@@ -63,6 +56,13 @@ import {
   WINDOWS_RIGHT_ENV,
   WINDOWS_RIGHT_OPTION,
 } from "./windows-launch";
+import {
+  auditWindowsLifecycle,
+  type WindowsLifecycleAudit,
+  type WindowsLifecycleEntry,
+  type WindowsLifecyclePeer,
+  windowsPaneHasWaitingUserState,
+} from "./windows-lifecycle-audit";
 import {
   conversationLaunchKey,
   launchBasisStillLive,
