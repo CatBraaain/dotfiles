@@ -18,20 +18,27 @@ $env:Path = ($pathSources -split ';' | ? { $_ -and $_ -ne $userBin } | Select-Ob
     $dotfilesDir = Join-Path $HOME 'projects\dotfiles'
     if (-not (Test-Path -LiteralPath $dotfilesDir)) {
         git clone https://github.com/CatBraaain/dotfiles.git $dotfilesDir
-        if ($LASTEXITCODE -ne 0) { throw 'Could not clone the dotfiles repository.' }
     }
 
-    & (Join-Path $dotfilesDir 'undotfiles\install\windows-bootstrap.ps1')
     $userBin = Join-Path $env:USERPROFILE '.local\bin'
-    $env:Path = "$userBin;$env:Path"
+    $installBun = -not (Get-Command bun.exe -CommandType Application -ErrorAction SilentlyContinue)
+    if ($installBun) {
+        winget install --id Oven-sh.Bun --exact --source winget --scope user --no-upgrade
+    }
+
+    bun.exe (Join-Path $dotfilesDir 'undotfiles\install\windows.ts') --prepare-bootstrap
+
     & (Join-Path $userBin 'gsudo.exe') {
-        cd (Join-Path $HOME 'projects\dotfiles')
-        bun undotfiles/install/windows.ts
+        Set-Location -LiteralPath (Join-Path $HOME 'projects\dotfiles') -ErrorAction Stop
+        $userBin = Join-Path $env:USERPROFILE '.local\bin'
+        $env:Path = "$userBin;$env:Path"
+        & (Join-Path $userBin 'bun.exe') undotfiles/install/windows.ts
         just winconfig
         just msime
         just apply
     }
-}
-if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
+
+    if ($installBun) {
+        winget uninstall --id Oven-sh.Bun --exact --source winget --scope user
+    }
 }

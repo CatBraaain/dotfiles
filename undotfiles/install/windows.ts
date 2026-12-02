@@ -681,8 +681,10 @@ function linkWingetPackageExes(): void {
   const packagesDir = join(localAppData(), "Microsoft", "WinGet", "Packages");
   for (const relative of readdirSync(packagesDir, { recursive: true, encoding: "utf8" })) {
     if (!relative.endsWith(".exe")) continue;
+    const name = basename(relative);
+    if (/^bunx?\.exe$/i.test(name)) continue;
     const exePath = join(packagesDir, relative);
-    const linkPath = join(linksDir, basename(exePath));
+    const linkPath = join(linksDir, name);
     rmSync(linkPath, { force: true }); // Replace existing links (New-Item -Force).
     symlinkSync(exePath, linkPath, "file");
   }

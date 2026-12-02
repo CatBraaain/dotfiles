@@ -630,6 +630,13 @@ test.each(["work", "personal"] as const)(
       );
       const replacedLink = join(fixture.links, "LocalSend.exe");
       writeFileSync(replacedLink, "previous file");
+      const bunAliases = ["bun.exe", "bunx.exe"];
+      const wingetBun = join(fixture.appData, "winget-managed-bun.exe");
+      writeFileSync(wingetBun, "WinGet's portable executable");
+      for (const alias of bunAliases) {
+        fixture.packageExe(`Oven-sh.Bun_${wingetSourceId}`, alias);
+        symlinkSync(wingetBun, join(fixture.links, alias), "file");
+      }
 
       const { commands, lookups, errors } = await fixture.run(profile, "winget");
       const wingetCommands = [
@@ -723,6 +730,9 @@ test.each(["work", "personal"] as const)(
       assert.ok(existsSync(camoufoxVersionFile));
       assert.equal(existsSync(fixture.desktopShortcut), false);
       assert.equal(realpathSync(replacedLink), realpathSync(nonDevExecutable));
+      for (const alias of bunAliases) {
+        assert.equal(readlinkSync(join(fixture.links, alias)), wingetBun);
+      }
     } finally {
       fixture.dispose();
     }
