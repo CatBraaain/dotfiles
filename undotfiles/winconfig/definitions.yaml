@@ -950,6 +950,21 @@ Definitions:
               "$env:USERPROFILE\.agents\cli"
               "$env:USERPROFILE\.local\cli"
               "$env:LOCALAPPDATA\Programs\Microsoft VS Code\bin"
+              "$env:USERPROFILE\.bun\bin"
+              "$env:USERPROFILE\.dotnet\tools"
+              "$env:USERPROFILE\alias"
+              "$env:LOCALAPPDATA\Microsoft\WindowsApps"
+              "$env:LOCALAPPDATA\Microsoft\WinGet\Links"
+              "$env:LOCALAPPDATA\PowerToys\DSCModules\"
+              "$env:LOCALAPPDATA\Programs\Komac\bin"
+              "$env:LOCALAPPDATA\UniGetUI\Chocolatey\bin"
+              "$env:USERPROFILE\go\bin"
+              "$env:LOCALAPPDATA\pkgx"
+              "$env:LOCALAPPDATA\DockerSandboxes\bin\"
+              "$env:LOCALAPPDATA\Programs\Zed\bin"
+              "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Google.Protobuf_Microsoft.Winget.Source_8wekyb3d8bbwe\bin"
+              "$env:APPDATA\npm"
+              "$env:LOCALAPPDATA\Programs\UniGetUI"
           )
           $oldPaths = [Environment]::GetEnvironmentVariable("Path", "User").Split(';')
           $newPaths = @("$env:USERPROFILE\.local\bin") + $oldPaths + $additionalPaths | Select-Object -Unique
