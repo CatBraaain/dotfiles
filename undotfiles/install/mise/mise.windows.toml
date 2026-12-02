@@ -1,0 +1,22 @@
+[tools]
+# Necessary
+bun = "latest"
+"aqua:casey/just" = "latest"
+"aqua:gerardog/gsudo" = "latest"
+
+# Dev
+"aqua:psmux/psmux" = "latest"
+"aqua:cli/cli" = "latest"
+"aqua:astral-sh/uv" = "latest"
+"aqua:BurntSushi/ripgrep" = "latest"
+
+# Work
+"aqua:windirstat/windirstat" = "latest"
+"aqua:BluePointLilac/ContextMenuManager" = "latest"
+"aqua:CatBraaain/runx" = "latest"
+"aqua:CatBraaain/wintasks" = "latest"
+"aqua:RussellBanks/Komac" = "latest"
+"aqua:AutoHotkey/AutoHotkey" = ["1.1.37.02", "prefix:2"]
+
+[settings]
+aqua.registries = ["registry.yaml"]
