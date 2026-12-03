@@ -18,6 +18,7 @@ type CommandRegistry = {
 
 export function registerScmSelection(registry: CommandRegistry, scmViewService: unknown): void {
   const command = "agentKit.scm.selectRepositories";
+  const WINDOWS_PATH = /^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/;
   if (typeof registry?.getCommand !== "function" || typeof registry.registerCommand !== "function")
     return;
   if (!registry.getCommand("scm.setActiveProvider") || registry.getCommand(command)) return;
@@ -26,10 +27,12 @@ export function registerScmSelection(registry: CommandRegistry, scmViewService: 
   function selectRepositories(accessor: ServicesAccessor, ...args: unknown[]): ScmSelectionResult {
     const [paths] = args;
     if (args.length !== 1 || !Array.isArray(paths) || paths.length === 0) return "unavailable";
-    const targets = new Set<string>();
+    const targets = new Map<string, string>();
     for (const path of paths) {
-      if (!isAbsolutePath(path) || targets.has(path)) return "unavailable";
-      targets.add(path);
+      if (!isAbsolutePath(path)) return "unavailable";
+      const key = pathKey(path);
+      if (targets.has(key)) return "unavailable";
+      targets.set(key, path);
     }
 
     try {
@@ -47,13 +50,15 @@ export function registerScmSelection(registry: CommandRegistry, scmViewService: 
       const matches = new Map<string, ScmRepository>();
       for (const repository of discovered) {
         const path = repositoryPath(repository);
-        if (path === undefined || !targets.has(path)) continue;
-        if (matches.has(path)) return "unavailable";
-        matches.set(path, repository);
+        if (path === undefined) continue;
+        const key = pathKey(path);
+        if (!targets.has(key)) continue;
+        if (matches.has(key)) return "unavailable";
+        matches.set(key, repository);
       }
       if (matches.size !== targets.size) return "pending";
 
-      const selection = [...targets].map((path) => matches.get(path)!);
+      const selection = [...targets.keys()].map((key) => matches.get(key)!);
       const currentSelection = view.visibleRepositories;
       if (!Array.isArray(currentSelection)) return "unavailable";
       if (
@@ -73,8 +78,12 @@ export function registerScmSelection(registry: CommandRegistry, scmViewService: 
     return (
       typeof path === "string" &&
       !path.includes("\0") &&
-      (path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path) || /^\\\\[^\\]+\\[^\\]+/.test(path))
+      (path.startsWith("/") || WINDOWS_PATH.test(path))
     );
+  }
+
+  function pathKey(path: string): string {
+    return WINDOWS_PATH.test(path) ? path.replace(/\//g, "\\").toLowerCase() : path;
   }
 
   function repositoryPath(repository: ScmRepository): string | undefined {

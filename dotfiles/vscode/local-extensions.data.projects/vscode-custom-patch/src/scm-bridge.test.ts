@@ -291,6 +291,29 @@ it("uses the WSL provider path even when the renderer's fsPath uses backslashes"
   assert.deepEqual([...view.selected], [remote, local]);
 });
 
+it("matches Git's Windows paths against fsPath regardless of separators and case", () => {
+  const main = repository({
+    scheme: "file",
+    path: "/c:/Users/USERNAME/Documents/oya",
+    fsPath: "c:\\Users\\USERNAME\\Documents\\oya",
+  });
+  const linked = repository({
+    scheme: "file",
+    path: "/c:/Users/USERNAME/Documents/oya-wt",
+    fsPath: "c:\\Users\\USERNAME\\Documents\\oya-wt",
+  });
+  const { run, view } = loadSelection("multiple", [alpha, main, linked]);
+  assert.equal(run(["C:/Users/USERNAME/Documents/oya"]), "applied");
+  assert.deepEqual([...view.selected], [main]);
+  assert.equal(
+    run(["C:/Users/USERNAME/Documents/oya", "C:/Users/username/documents/OYA-WT"]),
+    "applied",
+  );
+  assert.deepEqual([...view.selected], [main, linked]);
+  assert.equal(run(["C:/Users/USERNAME/Documents/other"]), "pending");
+  assert.deepEqual([...view.selected], [main, linked]);
+});
+
 it("does not select in single-selection mode", () => {
   const { run, view } = loadSelection("single");
   assert.equal(run(["/alpha"]), "unavailable");
@@ -310,6 +333,7 @@ it.each([
   ["not an array", ["/alpha"]],
   ["non-string", [["/alpha", { fsPath: "/beta" }]]],
   ["duplicate path", [["/alpha", "/alpha"]]],
+  ["duplicate Windows path", [["C:/alpha", "c:\\alpha"]]],
   ["relative path", [["alpha"]]],
   ["URI", [["file:///alpha"]]],
   ["null byte", [["/alpha\0"]]],
