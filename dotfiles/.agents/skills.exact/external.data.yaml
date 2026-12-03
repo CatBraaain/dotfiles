@@ -21,6 +21,8 @@ repos:
       - skills/skill-creator
     edit_markdown:
       skills/skill-creator/SKILL.md:
+        frontmatter:
+          description: Create new skills, modify and improve existing skills, and measure skill performance. Use when users want to create a skill from scratch, edit, or optimize an existing skill, run evals to test a skill or an instruction file such as AGENTS.md, benchmark skill performance with variance analysis, or optimize a skill's description for better triggering accuracy.
         sections:
           Local authoring and evaluation: |
             ソースの配置・計測・ビューア・CLI に依存する最適化については、この節を上記の手順より優先する。
@@ -30,6 +32,19 @@ repos:
             - ビューアは静的HTML として生成する: `uv run <skill-path>/eval-viewer/generate_review.py <workspace>/iteration-N --skill-name <name> --static <output.html>`。有効なベンチマークがある場合だけ `--benchmark <benchmark.json>` を追加し、2回目以降は `--previous-workspace <previous>` を追加する。HTML のパスをユーザーに渡す。ビューアサーバーの起動やブラウザの自動表示をしない。次の反復前に、保存済みの `feedback.json` を受け取る。停止するビューアサーバーは存在しない。
             - Description Optimization には、利用可能な `claude -p` 実行環境が必要である。利用できなければ自動最適化を省き、通常の評価とユーザーのフィードバックを使う。代わりに CLI を導入しない。利用できる場合は、ブラウザの起動を防ぐため最適化コマンドに `--report none` を追加し、反復結果と `best_description` JSON を提示する。発火評価HTML は `open` で開かず、保存先のパスを渡す。
             - パッケージ化では、既存の `present_files` の利用可否チェックを維持する。
+
+            ### pi での独立実行
+
+            Step 1 の各実行は、subagent ツールでなく、評価対象を与えた別プロセスの `pi` で行う。pi の subagent ツールは context files や skills の差し替えに対応していない。AGENTS.md など skill 以外の指示ファイルも同じ手順で評価できる。
+
+            与える resource は評価の目的で選ぶ。対象が単独で機能するかと原因の切り分けには分離実行を、既存の環境に足したときの発火・遵守・他への干渉には組み合わせ実行を使う。組み合わせ実行は system prompt が大きくなり、何が効いたかの切り分けは難しくなる。
+
+            - 起動: pi セッション内から起動するときは、環境にある `PI_*` をすべて unset してから、cwd で `pi --print --no-mcp --session-dir <session-dir> -t <tools> --model <provider/model> --thinking <level> "<prompt>" > final.txt 2> stderr.log` を起動する。unset しないと子が親のセッション環境を引き継ぐ。`<tools>` は評価に必要な最小限にする。
+            - 分離実行: `-ns -ne` を付け、skill は `--skill <skill-dir>` で評価対象だけを渡す。AGENTS.md は `--agent-dir <一時dir>` に `auth.json` の symlink と最小の `settings.json` だけを置き、cwd に置いた対象の `AGENTS.md` だけを読ませる。
+            - 組み合わせ実行: `-ns`・`-ne`・`--agent-dir` を外して既存の環境のままにし、skill は `--skill <skill-dir>` で対象を足す。既存と同名の skill は `--skill` で渡しても発見された方が使われるので、既存の skill を差し替えるときは `-ns` で発見を止め、残す既存の skill と対象を `--skill` で列挙する。AGENTS.md は cwd に置く。既存の agent dir の `AGENTS.md` も読まれる。
+            - cwd: `/tmp/work/<project>/` に、対象リポジトリのルートと同じパス構造で必要なファイルだけ複製する。編集を伴うシナリオでは、実行前に cwd をコピーしておき、実行後に `diff -ru` で変更を確認する。`bash` を与えなければテスト実行の遵守は試せず、与えれば書き込みは cwd に限られない。
+            - 判定: セッションファイルの `role: system` のメッセージの `sections.skills` と `sections.project_context` に、対象が載っていることを先に確認する。分離実行では対象だけであること。`sections.skills` の `<location>` に対象のパスが載ることで、差し替えが効いていることを確認する。発火は `SKILL.md` を read する `toolCall` で見る。遵守は `toolCall` の並び・差分・最後の `role: assistant` のメッセージの `text` で判定する。
+            - 記録: `--session-dir` に `<timestamp>_<id>.jsonl` として保存され、`pi --session <file>` で開ける。各 entry に `timestamp` が、assistant と toolResult のメッセージに `durationMs` が、assistant メッセージに usage が載る。cost は provider が返す場合だけ値がある。
 
   mattpocock/skills:
     destination: .
