@@ -231,17 +231,28 @@ exec ${JSON.stringify(realTmux)} "$@"
 }
 
 describe("close worktree guard", () => {
-  function existingWorktree(fixture: CloseFixture): string {
+  function registeredWorktree(fixture: CloseFixture): string {
+    const git = (args: string[]) => {
+      const result = spawnSync(
+        "git",
+        ["-c", "user.name=test", "-c", "user.email=test@example.com", ...args],
+        { cwd: fixture.cwd, env: fixture.env, encoding: "utf8", timeout: 10_000 },
+      );
+      assert.equal(result.error, undefined);
+      assert.equal(result.status, 0, result.stderr);
+    };
+    git(["init", "-q"]);
+    git(["commit", "-q", "--allow-empty", "-m", "init"]);
     const path = join(fixture.directory, "worktrees", "remaining");
-    mkdirSync(path, { recursive: true });
+    git(["worktree", "add", "-q", path]);
     return path;
   }
 
-  it("refuses to close while a recorded worktree still exists", async () => {
+  it("refuses to close while a recorded worktree is still registered", async () => {
     const fixture = new CloseFixture("none");
     try {
       fixture.start();
-      const worktree = existingWorktree(fixture);
+      const worktree = registeredWorktree(fixture);
       fixture.recordWorktrees([worktree]);
       const before = readFileSync(fixture.restore, "utf8");
       const result = fixture.close();
@@ -276,11 +287,11 @@ describe("close worktree guard", () => {
     }
   });
 
-  it("closes with --force while a recorded worktree still exists", async () => {
+  it("closes with --force while a recorded worktree is still registered", async () => {
     const fixture = new CloseFixture("none");
     try {
       fixture.start();
-      fixture.recordWorktrees([existingWorktree(fixture)]);
+      fixture.recordWorktrees([registeredWorktree(fixture)]);
       const result = fixture.close("--force");
       assert.equal(result.status, 0, result.stderr);
       assert.equal(existsSync(`/proc/${fixture.pid}`), false);
@@ -305,11 +316,49 @@ describe("close worktree guard", () => {
     }
   });
 
+  it("closes when a recorded directory is no longer a registered worktree", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start();
+      const leftover = join(fixture.directory, "worktrees", "leftover");
+      mkdirSync(leftover, { recursive: true });
+      fixture.recordWorktrees([leftover]);
+      const result = fixture.close();
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(existsSync(`/proc/${fixture.pid}`), false);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("refuses to close when the worktree list cannot be obtained", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start();
+      fixture.recordWorktrees([registeredWorktree(fixture)]);
+      writeFileSync(
+        join(fixture.directory, "bin/git"),
+        "#!/bin/sh\nprintf '%s\\n' 'fatal: git unavailable' >&2\nexit 128\n",
+        { mode: 0o700 },
+      );
+      const result = fixture.close();
+      assert.equal(result.status, 1, result.stderr);
+      assert.ok(
+        result.stderr.includes(
+          `Cannot close session ${fixture.id}: Git worktree list failed: fatal: git unavailable`,
+        ),
+      );
+      assert.equal(existsSync(`/proc/${fixture.pid}`), true);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it("skips the worktree check for --if-temporary", async () => {
     const fixture = new CloseFixture("none");
     try {
       fixture.start(true);
-      fixture.recordWorktrees([existingWorktree(fixture)]);
+      fixture.recordWorktrees([registeredWorktree(fixture)]);
       const result = fixture.close("--if-temporary");
       assert.equal(result.status, 0, result.stderr);
       assert.equal(existsSync(`/proc/${fixture.pid}`), false);

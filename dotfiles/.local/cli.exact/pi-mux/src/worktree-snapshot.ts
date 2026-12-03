@@ -11,6 +11,8 @@ export interface WorktreeSnapshotRequest {
 const GIT_TIMEOUT_MS = 10_000;
 const MAX_GIT_OUTPUT_BYTES = 16 * 1024 * 1024;
 
+export class WorktreeDirectoryUnavailableError extends Error {}
+
 export function parseWorktreeSnapshotRequest(encoded: string): WorktreeSnapshotRequest {
   const input: unknown = JSON.parse(encoded);
   if (typeof input === "object" && input !== null && Object.keys(input).length === 3) {
@@ -160,7 +162,7 @@ function unavailableDirectory(
   directory: string,
   paths: string[],
 ): Error {
-  return new Error(
+  return new WorktreeDirectoryUnavailableError(
     "Worktree directory unavailable: " + JSON.stringify({ reason, directory, paths }),
   );
 }

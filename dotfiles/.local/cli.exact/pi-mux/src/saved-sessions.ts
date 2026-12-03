@@ -26,6 +26,7 @@ import {
   worktreePaths,
 } from "./session-metadata";
 import { type Session, SESSION_ID_PATTERN } from "./session-model";
+import { getWorktreeSnapshot, WorktreeDirectoryUnavailableError } from "./worktree-snapshot";
 
 export type HistoryEntry = {
   id: string;
@@ -337,13 +338,28 @@ export async function remainingWorktrees(
   config: SavedSessionConfig,
   id: string,
 ): Promise<string[]> {
+  let recorded: string[];
   try {
-    const { summary } = await readSessionMetadata(config, id);
-    return worktreePaths(summary).filter((path) => existsSync(path));
+    recorded = worktreePaths((await readSessionMetadata(config, id)).summary);
   } catch (error) {
     if (error instanceof SavedSessionNotFoundError) return [];
     throw error;
   }
+  const remaining: string[] = [];
+  for (const path of recorded) {
+    try {
+      const snapshot = getWorktreeSnapshot({
+        shellDirectories: [],
+        gitDirectories: [path],
+        paths: [path],
+      });
+      const canonical = snapshot.paths[0];
+      if (snapshot.worktrees.some((worktree) => worktree.path === canonical)) remaining.push(path);
+    } catch (error) {
+      if (!(error instanceof WorktreeDirectoryUnavailableError)) throw error;
+    }
+  }
+  return remaining;
 }
 
 async function readSessionMetadataOnce(config: SavedSessionConfig, id: string) {

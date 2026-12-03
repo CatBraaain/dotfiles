@@ -75,7 +75,7 @@ frontmatter に許可するキーは `cron` と `cwd` のみ。定期タスク�
 | `pi-mux state <session-id> <state> --source <JSON> --title <JSON>` | 通知元を照合して実行フェーズ・タイトル・確定終了を公開する。`running` は一時再開を通常へ昇格させる |
 | `pi-mux state <session-id> --clear --source <JSON>` | 通知元が公開した実行フェーズ・タイトル・確定終了を除去する |
 | `pi-mux send [--wait <seconds>] <session-id> <text...>` | 稼働している対象会話へ短いメッセージを1件届ける。稼働はpi実体の生存を指し、エージェントの実行状態は送信の可否に影響しない。`--wait` は対象の受信拡張が消費するまで待つ |
-| `pi-mux close <session-id>` | 完全一致する会話IDのpiを非対話で終了し、その会話を復元対象から除く。保存会話・workspace登録を保持する。対象の保存会話に実在するworktreeが残っていれば終了も除去もせずエラーにする |
+| `pi-mux close <session-id>` | 完全一致する会話IDのpiを非対話で終了し、その会話を復元対象から除く。保存会話・workspace登録を保持する。対象の保存会話に git の worktree 一覧に登録されているworktreeが残っていれば終了も除去もせずエラーにする |
 | `pi-mux close --force <session-id>` | worktreeの確認を行わないほかは `close` と同じ |
 | `pi-mux close --if-temporary <session-id>` | 一時再開中のpiだけを `close` と同じ手順で終了し、復元対象から除く。worktreeの確認は行わない。通常状態のpiと稼働対象がないIDは、変更せず成功する |
 | `pi-mux list [--json]` | 稼働中のpiと通常側の保存会話を統合して列挙する |
@@ -390,12 +390,12 @@ optionの書き込みは、対象paneのserver PID・pane ID・pane PIDの一致
 
 会話IDは省略せず、`open` と同じ形式の完全一致で指定する。前方一致や大文字小文字の正規化は行わない。専用tmux内の稼働piと起動途中の管理piを対象とし、piの起動・接続・復元・確認プロンプトを行わない。
 
-`close` は停止の前に、[metadata](#metadata) の `worktrees` と同じ抽出で対象の保存会話を読む。保存会話が見つからなければworktreeは空として扱う。`close --force <session-id>` と `close --if-temporary <session-id>` はこの読み取りを行わない。読み取りの後の停止の手順は3つで共通である。`--force` は `close` の直後に1回だけ指定する。
+`close` は停止の前に、[metadata](#metadata) の `worktrees` と同じ抽出で対象の保存会話を読む。記録された各パスについて、そのパスを照会先とした [Worktreeスナップショット](#worktreeスナップショット) の git の一覧（パスが属するリポジトリの worktree 一覧）に登録されているとき、そのパスを「残っているworktree」とする。パスのディレクトリが存在しない、または Git リポジトリでないときは残っていないものとして扱う。保存会話が見つからなければworktreeは空として扱う。`close --force <session-id>` と `close --if-temporary <session-id>` はこの読み取りと確認を行わない。確認の後の停止の手順は3つで共通である。`--force` は `close` の直後に1回だけ指定する。
 
 | 状態 | 結果 |
 | --- | --- |
-| 実在するworktreeが残っている | 停止や記録更新を行わずエラーにする。stderrへ残っているパスの一覧と `--force` を案内する |
-| 保存会話を読み取れない | 停止や記録更新を行わずエラーにする |
+| 登録されているworktreeが残っている | 停止や記録更新を行わずエラーにする。stderrへ残っているパスの一覧と `--force` を案内する |
+| 保存会話を読み取れない、または Git の不在・照会の失敗などで worktree の一覧を取得できない | 停止や記録更新を行わずエラーにする |
 | 同じ会話IDのpiが稼働中 | 対象piを終了し、終了を確認してから、そのIDの復元候補を除く |
 | 同じ会話IDの管理piが起動途中 | 安全に特定した対象piを同じ手順で終了する |
 | 対象piが停止済み、専用serverが不在、または有効な形式の未知ID | serverを起動せず、残っている同じIDの復元候補を除く。候補もなければ成功する |
