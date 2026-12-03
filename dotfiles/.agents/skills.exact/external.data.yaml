@@ -37,13 +37,13 @@ repos:
 
             Step 1 の各実行は、subagent ツールでなく、評価対象を与えた別プロセスの `pi` で行う。pi の subagent ツールは context files や skills の差し替えに対応していない。AGENTS.md など skill 以外の指示ファイルも同じ手順で評価できる。
 
-            与える resource は評価の目的で選ぶ。対象が単独で機能するかと原因の切り分けには分離実行を、既存の環境に足したときの発火・遵守・他への干渉には組み合わせ実行を使う。組み合わせ実行は system prompt が大きくなり、何が効いたかの切り分けは難しくなる。
+            何を固定して何を変えるかは、`-ns`（既存の skill を止める）、`-ne`（拡張を止める）、`--agent-dir <一時dir>`（既存の agent dir の代わりに一時 dir を使う）の3つで決める。3つはそれぞれ独立に選ぶ。対象が単独で機能するかと原因の切り分けには3つとも付け、既存の環境に足したときの発火・遵守・他への干渉を見るときは3つとも外す。既存の skill は残して拡張だけ止める、のような途中の選択もできる。多く残すほど system prompt が大きくなり、何が効いたかの切り分けは難しくなる。
 
             - 起動: pi セッション内から起動するときは、環境にある `PI_*` をすべて unset してから、cwd で `pi --print --no-mcp --session-dir <session-dir> -t <tools> --model <provider/model> --thinking <level> "<prompt>" > final.txt 2> stderr.log` を起動する。unset しないと子が親のセッション環境を引き継ぐ。`<tools>` は評価に必要な最小限にする。
-            - 分離実行: `-ns -ne` を付け、skill は `--skill <skill-dir>` で評価対象だけを渡す。AGENTS.md は `--agent-dir <一時dir>` に `auth.json` の symlink と最小の `settings.json` だけを置き、cwd に置いた対象の `AGENTS.md` だけを読ませる。
-            - 組み合わせ実行: `-ns`・`-ne`・`--agent-dir` を外して既存の環境のままにし、skill は `--skill <skill-dir>` で対象を足す。既存と同名の skill は `--skill` で渡しても発見された方が使われるので、既存の skill を差し替えるときは `-ns` で発見を止め、残す既存の skill と対象を `--skill` で列挙する。AGENTS.md は cwd に置く。既存の agent dir の `AGENTS.md` も読まれる。
+            - skill の評価: 対象を `--skill <skill-dir>` で渡す。baseline は `--skill` を省略する。`-ns` を外すと発見される既存の skill に追加される。ただし既存と同名の skill は発見された方が使われるので、既存の skill を差し替えるときは `-ns` を付け、残す既存の skill と対象を `--skill` で列挙する。
+            - AGENTS.md の評価: 対象の `AGENTS.md` を cwd に置く。`--agent-dir` を外すと既存の agent dir の `AGENTS.md` も読まれる。対象だけにするときは `--agent-dir <一時dir>` に `auth.json` の symlink と最小の `settings.json` だけを置く。
             - cwd: `/tmp/work/<project>/` に、対象リポジトリのルートと同じパス構造で必要なファイルだけ複製する。編集を伴うシナリオでは、実行前に cwd をコピーしておき、実行後に `diff -ru` で変更を確認する。`bash` を与えなければテスト実行の遵守は試せず、与えれば書き込みは cwd に限られない。
-            - 判定: セッションファイルの `role: system` のメッセージの `sections.skills` と `sections.project_context` に、対象が載っていることを先に確認する。分離実行では対象だけであること。`sections.skills` の `<location>` に対象のパスが載ることで、差し替えが効いていることを確認する。発火は `SKILL.md` を read する `toolCall` で見る。遵守は `toolCall` の並び・差分・最後の `role: assistant` のメッセージの `text` で判定する。
+            - 判定: セッションファイルの `role: system` のメッセージの `sections.skills` と `sections.project_context` に、対象が載っていることを先に確認する。`-ns` を付けたときは `sections.skills` の `<location>` に対象のパスが載ることで、差し替えが効いていることを確認する。`--agent-dir <一時dir>` を付けたときは `sections.project_context` に対象の `AGENTS.md` だけであることを確認する。発火は `SKILL.md` を read する `toolCall` で見る。遵守は `toolCall` の並び・差分・最後の `role: assistant` のメッセージの `text` で判定する。
             - 記録: `--session-dir` に `<timestamp>_<id>.jsonl` として保存され、`pi --session <file>` で開ける。各 entry に `timestamp` が、assistant と toolResult のメッセージに `durationMs` が、assistant メッセージに usage が載る。cost は provider が返す場合だけ値がある。
 
   mattpocock/skills:
