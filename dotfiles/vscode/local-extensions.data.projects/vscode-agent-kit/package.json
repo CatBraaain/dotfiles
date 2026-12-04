@@ -88,7 +88,7 @@
           "text": "\u001b[1;5A"
         },
         "key": "ctrl+up",
-        "when": "terminalFocus && agentKit.piTerminalActive"
+        "when": "terminalFocus"
       },
       {
         "command": "workbench.action.terminal.sendSequence",
@@ -96,7 +96,7 @@
           "text": "\u001b[1;5B"
         },
         "key": "ctrl+down",
-        "when": "terminalFocus && agentKit.piTerminalActive"
+        "when": "terminalFocus"
       },
       {
         "command": "workbench.action.terminal.sendSequence",

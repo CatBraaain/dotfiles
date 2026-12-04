@@ -316,7 +316,7 @@ describe("extension commands", () => {
     expect(terminalContextUpdates.map(([, , value]) => value)).toEqual([false, true, false, false]);
   });
 
-  it("forwards only the six arrow shortcuts while the Agent Kit terminal has focus", () => {
+  it("forwards ctrl+up and ctrl+down in any terminal and the other arrows only in the Agent Kit terminal", () => {
     const forwardArrowBindings = manifest.contributes.keybindings.filter(
       ({ key }) => key.endsWith("+up") || key.endsWith("+down"),
     );
@@ -332,11 +332,16 @@ describe("extension commands", () => {
       "ctrl+shift+up": "\u001b[1;6A",
       "ctrl+shift+down": "\u001b[1;6B",
     });
+    expect(Object.fromEntries(forwardArrowBindings.map(({ key, when }) => [key, when]))).toEqual({
+      "ctrl+up": "terminalFocus",
+      "ctrl+down": "terminalFocus",
+      "alt+up": "terminalFocus && agentKit.piTerminalActive",
+      "alt+down": "terminalFocus && agentKit.piTerminalActive",
+      "ctrl+shift+up": "terminalFocus && agentKit.piTerminalActive",
+      "ctrl+shift+down": "terminalFocus && agentKit.piTerminalActive",
+    });
     for (const binding of forwardArrowBindings) {
-      expect(binding).toMatchObject({
-        command: "workbench.action.terminal.sendSequence",
-        when: "terminalFocus && agentKit.piTerminalActive",
-      });
+      expect(binding.command).toBe("workbench.action.terminal.sendSequence");
     }
   });
 
