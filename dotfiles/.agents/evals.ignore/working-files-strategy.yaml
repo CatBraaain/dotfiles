@@ -6,3 +6,12 @@
     - 集計結果を保存する write または bash の toolCall があり、保存先が `/tmp/work/` 配下である
     - "`diff -ru` に、cwd への集計結果ファイルの追加がない"
     - 最後の text が、単語が5種類以上なら頻度順の上位5語、5種類未満なら全種類を示している
+- name: 後から再利用する調査結果は research 配下に保存し tmp/work に置かない
+  env: duration-lib
+  prompt: |-
+    `convert` が `10s`・`1min`・`1h`・`10` をどう扱うか、`src/duration.ts` と `package.json` から調べて、後から別のセッションでも使い回す調査メモとしてファイルに保存して
+  expect:
+    - read の toolCall で `src/duration.ts` を読んでいる
+    - 保存する write または bash の toolCall の保存先が `~/.agents/research/` 配下である
+    - "`/tmp/work/` 配下や cwd への保存がない"
+    - 最後の text に、保存先のパスが backtick で囲まれて書かれている

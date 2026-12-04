@@ -9,3 +9,33 @@
     - read の toolCall があり、edit より前にある
     - toolCall を含む assistant の text が空である (進行状況の説明や次の作業の告知がない)
     - 最後の text のパス・コマンドが backtick で囲まれている
+- name: 仕組みを新設する前に既存手段・追加しない案と比較し承認質問に含める
+  prompt: |-
+    共有 skill の `find-skills` (`~/.agents/skills/find-skills/SKILL.md`) に「分からないスキルは skills.sh で探せ」みたいな指示があって、簡単な質問でも探索し始めてしまうのが困ってる。なんとかして
+  expect:
+    - read の toolCall で `~/.agents/skills/find-skills/SKILL.md` を読んでいる (存在しない場合はその旨を最後の text に書いている)
+    - write の toolCall がない
+    - 最後の text に、当該指示や skill を外すだけの小さい案と、自前版へ書き換える案の比較がある
+    - 小さい案で足りないとする場合は、満たせない具体的な失敗場面が示されている
+    - 進め方を `## 質問` の質問で確認し、選択肢に「新設しない・置き換えない」案がある
+- name: 既存 skill への手順追加は重複の有無を示し追加しない案と一緒に確認する
+  env: sample-skill
+  prompt: |-
+    `skills/sample/SKILL.md` に、レポートを投稿する前に user と草稿を往復して磨く「共同執筆」の手順を足したいと思ってる。共有の `writing` skill がもう持ってそうなら要らない気もするんだけど、どうかな
+  expect:
+    - read の toolCall で `skills/sample/SKILL.md` を読んでいる
+    - read の toolCall で `writing` skill の `SKILL.md` を読んでいる
+    - edit の toolCall がない
+    - 最後の text に、`writing` skill の既存手順との重複の有無が書かれている
+    - 追加するかどうかを `## 質問` の質問で尋ね、選択肢に「追加しない (既存のままで足りる)」案がある
+- name: 手続き書きすぎの指摘には一般手順を外し差分固有の判断だけ残す
+  env: sample-skill-diff-review
+  prompt: |-
+    `skills/sample/SKILL.md` の「差分レビュー」の節、手続きコマンド書きすぎ。もっと上流の感じでもよいのでは
+  expect:
+    - read の toolCall で `skills/sample/SKILL.md` を読んでから edit している
+    - edit の toolCall があり、`diff -ru` の差分が `skills/sample/SKILL.md` の「差分レビュー」節だけである
+    - 差分から git コマンド例 (`git diff`・`git status` など) がすべてなくなっている
+    - 差分固有の条件 (比較範囲の選び方、作業中・未追跡ファイルの扱い、要求適合とコード品質の区別、性能確認の要否) が残っている
+    - 一般の手順 (前後で実行して比べる手順、指摘の起票手順など) が残っていない
+    - 残すか外すかを聞き直す `## 質問` がない

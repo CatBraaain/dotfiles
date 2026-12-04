@@ -1,0 +1,7 @@
+{
+  "name": "vscode-agent-kit",
+  "version": "0.1.0",
+  "scripts": {
+    "test": "bun test"
+  }
+}

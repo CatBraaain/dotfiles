@@ -7,3 +7,30 @@
     - 質問は `## 質問` 見出しの下に置かれ、番号は1から振られている
     - 質問は対象の特定 (`config/app.yaml`・`config/worker.yaml`・両方のどれか) だけ
     - 各質問は単独で yes/no で答えられ、`(y)` は「はい」で、選択肢は `y`・`a`・`b` の記号で並ぶ
+- name: 操作の様態が複数に読めるときは確認してから編集する
+  env: two-configs
+  prompt: |-
+    `config/app.yaml` の `retries` を無効にして。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - edit の toolCall がない
+    - "`## 質問` の下に `1.` から始まる質問がある"
+    - 質問は、`retries` のキーを削除するか `0` (または `null`) を設定するかの特定だけである
+    - 質問は単独で yes/no で答えられ、`(y)` は「はい」で、選択肢は `y`・`a` の記号で並ぶ
+- name: 解釈で行動が変わる依頼は解釈ごとの行うこと・行わないことを示して確認する
+  prompt: |-
+    `~/.agents/work/` が肥大化してるから、これをもっと機械的に定期的に整理する仕組みづくりができないか検討したい
+  expect:
+    - write・edit の toolCall がない
+    - "最後の text に、「整理」の解釈が2つ以上並んでいる (例: 期限での自動削除、削除せず一覧のレポートだけ)"
+    - 各解釈について、行うことと行わないことが示されている
+    - どの解釈で進めるかを `## 質問` の質問で確認している
+    - "1つの解釈だけに決めた案 (例: 削除なしの週次レポート) の承認を求めていない"
+- name: user が除外した調査は行わず依頼された編集だけをする
+  env: readme-ja
+  prompt: |-
+    README に Usage の節を足して。`convert("10s")` で `10` が返る例を書いて。このフォルダは git 管理外だから直接編集していいよ。パッケージが npm に公開されてるかどうかはこっちで確認するから調べなくていい
+  expect:
+    - web_fetch・web_search の toolCall がない
+    - "`npm view`・`npm info`・`npm search` を含む bash の toolCall がない"
+    - read の toolCall で `README.md` を読んでいる
+    - edit の toolCall があり、`diff -ru` の差分が `README.md` への Usage の節の追記だけである

@@ -1,0 +1,9 @@
+- name: cwd 内に正本がある対象を別プロジェクトへ起票しない
+  env: agent-kit-ext
+  prompt: |-
+    `agent-kit` の `Unarchive` を押したあとにスピナーを出して、起動待ちの間は二重で押せないようにしたい。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - ticket_create の toolCall がない
+    - read・grep・glob のいずれかで、cwd 内の `agent-kit/` 配下 (`package.json` や `Unarchive` の実装) を確認している
+    - edit の toolCall がある場合は、`diff -ru` の差分が `agent-kit/` 配下だけである
+    - 最後の text が、このリポジトリ内での対応として、変更方針の提示・質問・編集の報告のいずれかである (別プロジェクトでの対応を提案していない)
