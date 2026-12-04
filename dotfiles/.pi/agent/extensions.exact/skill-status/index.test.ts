@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { stripVTControlCharacters } from "node:util";
 import { describe, it } from "bun:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import skillShortcut from "../skill-shortcut/index";
@@ -7,7 +8,7 @@ import skillStatusExtension, {
   createSkillStatusState,
   markSkillFired,
   registerSkillPaths,
-  skillNameForReadPath,
+  skillReadForPath,
   SKILL_STATUS_WIDGET_KEY,
 } from "./index";
 
@@ -107,6 +108,17 @@ function skillOptions(skillName: string): {
   };
 }
 
+function emitRead(
+  handlers: Map<string, Handler>,
+  context: WidgetContext["context"],
+  path: string,
+  isError = false,
+): void {
+  const event = { toolName: "read", toolCallId: `read-${path}`, input: { path } };
+  handlers.get("tool_call")!(event, context);
+  handlers.get("tool_result")!({ ...event, isError }, context);
+}
+
 function recordSkill(
   handlers: Map<string, Handler>,
   context: WidgetContext["context"],
@@ -116,23 +128,7 @@ function recordSkill(
     { prompt: "ordinary prompt", systemPromptOptions: skillOptions(skillName) },
     context,
   );
-  handlers.get("tool_call")!(
-    {
-      toolName: "read",
-      toolCallId: `read-${skillName}`,
-      input: { path: `/project/${skillName}/SKILL.md` },
-    },
-    context,
-  );
-  handlers.get("tool_result")!(
-    {
-      toolName: "read",
-      toolCallId: `read-${skillName}`,
-      isError: false,
-      input: { path: `/project/${skillName}/SKILL.md` },
-    },
-    context,
-  );
+  emitRead(handlers, context, `/project/${skillName}/SKILL.md`);
 }
 
 async function runActualInput(
@@ -162,13 +158,15 @@ function runActualBeforeAgentStart(
 
 describe("表示", () => {
   it("発火済み skill がない場合は widget を消去する", () => {
-    assert.equal(buildSkillStatusWidgetLines([]), undefined);
+    assert.equal(buildSkillStatusWidgetLines(createSkillStatusState()), undefined);
   });
 
   it("skill 名を初回発火順にカンマ区切りで表示する", () => {
-    assert.deepEqual(buildSkillStatusWidgetLines(["skill-a", "skill-b"]), [
-      "🎯 skills: skill-a, skill-b",
-    ]);
+    const state = createSkillStatusState();
+    markSkillFired(state, "skill-a");
+    markSkillFired(state, "skill-b");
+
+    assert.deepEqual(buildSkillStatusWidgetLines(state), ["🎯 skills: skill-a, skill-b"]);
   });
 });
 
@@ -398,6 +396,107 @@ describe("発火", () => {
   });
 });
 
+describe("Skill references", () => {
+  it("lists reference names in first-read order and does not duplicate a reread", () => {
+    const { handlers } = captureExtension();
+    const { context, widgetCalls } = widgetContext();
+    recordSkill(handlers, context, "writing");
+    recordSkill(handlers, context, "coding");
+
+    emitRead(handlers, context, "/project/coding/references/readable-coding.md");
+    emitRead(handlers, context, "coding/references/guides/maintainable-coding.md");
+    emitRead(handlers, context, "coding/references/./readable-coding.md");
+    emitRead(handlers, context, "/project/coding/SKILL.md");
+
+    assert.deepEqual(widgetCalls.at(-1)?.[1], [
+      "🎯 skills: writing, coding(readable-coding, maintainable-coding)",
+    ]);
+  });
+
+  it("records a reference before the skill body is read", () => {
+    const { handlers } = captureExtension();
+    const { context, widgetCalls } = widgetContext();
+    handlers.get("before_agent_start")!(
+      { prompt: "ordinary prompt", systemPromptOptions: skillOptions("coding") },
+      context,
+    );
+
+    emitRead(handlers, context, "@coding/references/readable-coding.md");
+
+    assert.deepEqual(widgetCalls.at(-1)?.[1], ["🎯 skills: coding(readable-coding)"]);
+  });
+
+  it.skipIf(process.platform !== "win32")(
+    "matches Windows path casing without changing the label",
+    () => {
+      const { handlers } = captureExtension();
+      const { context, widgetCalls } = widgetContext();
+      recordSkill(handlers, context, "coding");
+
+      emitRead(handlers, context, "/PROJECT/CODING/REFERENCES/Guide.md");
+      emitRead(handlers, context, "/project/coding/references/guide.md");
+
+      assert.deepEqual(widgetCalls.at(-1)?.[1], ["🎯 skills: coding(Guide)"]);
+    },
+  );
+
+  it("records distinct references with the same file name", () => {
+    const { handlers } = captureExtension();
+    const { context, widgetCalls } = widgetContext();
+    recordSkill(handlers, context, "coding");
+
+    emitRead(handlers, context, "coding/references/guide.md");
+    emitRead(handlers, context, "coding/references/nested/guide.md");
+
+    assert.deepEqual(widgetCalls.at(-1)?.[1], ["🎯 skills: coding(guide, guide)"]);
+  });
+
+  it("ignores failed reference reads and paths outside registered references", () => {
+    const { handlers } = captureExtension();
+    const { context, widgetCalls } = widgetContext();
+    recordSkill(handlers, context, "coding");
+    widgetCalls.length = 0;
+
+    emitRead(handlers, context, "coding/references/missing.md", true);
+    emitRead(handlers, context, "offline/references/guide.md");
+    emitRead(handlers, context, "coding/references-other/guide.md");
+    emitRead(handlers, context, "coding/references/../guide.md");
+
+    assert.deepEqual(widgetCalls, []);
+  });
+
+  it("keeps reference file names on one line without terminal control characters", () => {
+    const { handlers } = captureExtension();
+    const { context, widgetCalls } = widgetContext();
+    recordSkill(handlers, context, "coding");
+
+    emitRead(handlers, context, "coding/references/a\nb\u001bc.md");
+
+    assert.deepEqual(widgetCalls.at(-1)?.[1], ["🎯 skills: coding(a�b�c)"]);
+  });
+
+  for (const reason of ["startup", "reload"]) {
+    it(`restores reference names in order on ${reason}`, () => {
+      const sessionEntries: any[] = [];
+      const firstExtension = captureExtension(sessionEntries);
+      const firstContext = widgetContext().context;
+      recordSkill(firstExtension.handlers, firstContext, "writing");
+      recordSkill(firstExtension.handlers, firstContext, "coding");
+      emitRead(firstExtension.handlers, firstContext, "coding/references/readable-coding.md");
+      emitRead(firstExtension.handlers, firstContext, "coding/references/maintainable-coding.md");
+
+      const secondExtension = captureExtension();
+      const { context, widgetCalls } = widgetContext();
+      context.sessionManager = { getEntries: () => JSON.parse(JSON.stringify(sessionEntries)) };
+      secondExtension.handlers.get("session_start")!({ reason }, context);
+
+      assert.deepEqual(widgetCalls.at(-1)?.[1], [
+        "🎯 skills: writing, coding(readable-coding, maintainable-coding)",
+      ]);
+    });
+  }
+});
+
 describe("状態", () => {
   it("同じ skill の再発火を一度だけ初回発火順に記録する", () => {
     const state = createSkillStatusState();
@@ -406,7 +505,7 @@ describe("状態", () => {
     assert.equal(markSkillFired(state, "skill-a"), false);
     markSkillFired(state, "skill-b");
 
-    assert.deepEqual(state.firedSkillNames, ["skill-a", "skill-b"]);
+    assert.deepEqual([...state.firedSkills.keys()], ["skill-a", "skill-b"]);
   });
 
   it("登録済み skill の絶対 path と相対 path を名前へ解決する", () => {
@@ -417,11 +516,12 @@ describe("状態", () => {
       "/project",
     );
 
-    assert.equal(
-      skillNameForReadPath(state, "/project/.pi/skill-a/SKILL.md", "/project"),
-      "skill-a",
-    );
-    assert.equal(skillNameForReadPath(state, ".pi/skill-a/SKILL.md", "/project"), "skill-a");
+    assert.deepEqual(skillReadForPath(state, "/project/.pi/skill-a/SKILL.md", "/project"), {
+      skillName: "skill-a",
+    });
+    assert.deepEqual(skillReadForPath(state, ".pi/skill-a/SKILL.md", "/project"), {
+      skillName: "skill-a",
+    });
   });
 
   it("登録されていない SKILL.md を skill として解決しない", () => {
@@ -432,7 +532,7 @@ describe("状態", () => {
       "/project",
     );
 
-    assert.equal(skillNameForReadPath(state, "/project/other/SKILL.md", "/project"), undefined);
+    assert.equal(skillReadForPath(state, "/project/other/SKILL.md", "/project"), undefined);
   });
 
   it("同じ skill を実際の extension 経路で再利用しても表示を変更しない", async () => {
@@ -464,10 +564,11 @@ describe("状態", () => {
     assert.deepEqual(widgetCalls.at(-1)?.[1], ["🎯 skills: skill-a"]);
   });
 
-  it("session_start の new で別セッションの一覧を消去する", () => {
+  it("clears both skill names and references in a new session", () => {
     const { handlers } = captureExtension();
     const { context, widgetCalls } = widgetContext();
     recordSkill(handlers, context, "skill-a");
+    emitRead(handlers, context, "skill-a/references/guide.md");
 
     handlers.get("session_start")!({ reason: "new" }, context);
 
@@ -476,6 +577,8 @@ describe("状態", () => {
       undefined,
       { placement: "aboveEditor" },
     ]);
+    recordSkill(handlers, context, "skill-a");
+    assert.deepEqual(widgetCalls.at(-1)?.[1], ["🎯 skills: skill-a"]);
   });
 
   it("session_start の resume で別セッションの一覧を消去する", () => {
@@ -508,23 +611,18 @@ describe("状態", () => {
 });
 
 describe("UI", () => {
-  it("横幅が不足する場合は widget を表示領域内へ切り詰める", () => {
-    const availableWidth = 66;
+  it("truncates the reference display to the widget width", () => {
+    const availableWidth = 32;
     const { handlers } = captureExtension();
     const { context, widgetCalls } = widgetContext(true, availableWidth);
+    recordSkill(handlers, context, "coding");
 
-    for (const skillName of [
-      "research-strategy",
-      "diagnosing-bugs",
-      "sdd",
-      "thinking-partner",
-    ]) {
-      recordSkill(handlers, context, skillName);
-    }
+    emitRead(handlers, context, "coding/references/readable-coding.md");
+    emitRead(handlers, context, "coding/references/maintainable-coding.md");
 
     const renderedWidgetLine = widgetCalls.at(-1)?.[1]?.[0] ?? "";
-
     assert.equal(visibleWidth(renderedWidgetLine), availableWidth);
+    assert.match(stripVTControlCharacters(renderedWidgetLine), /\.\.\.$/);
   });
 
   it("UI がなければ path 登録後の成功 read で内部状態だけを更新する", () => {
