@@ -28,6 +28,7 @@ description: スキルや AGENTS.md をシナリオで試し、不合格の出�
 - [評価シナリオの書き方と置き場所](references/evals.md) に従って、評価対象に合うシナリオを選ぶ。該当するシナリオがなければ、同じ書式で用意する。新しいシナリオは、実行前にユーザーへ提示して確認を得る。
 - 評価の実行データは `/tmp/work/<project>/` に置き、導入済みskill の隣には置かない。反復するときは `<workspace>/iteration-N/<シナリオファイル名>/<シナリオ名>/run-<n>/` に分ける。
 - cwd は `/tmp/work/<project>/` に、対象リポジトリのルートと同じパス構成で、シナリオの `env` が指す fixture を展開し、対象が AGENTS.md ならそのコピーを置く。pi は cwd から上へ遡って `AGENTS.md` も読むので、評価対象のコピーの置き場所は cwd とその親階層の外 (`<workspace>/target/` など) にする。編集を伴うシナリオでは、実行前に cwd をコピーしておき、実行後に `diff -ru` で変更を確認する。
+- 本物の home へ漏れる書き込みは env で隔離する。git を使うシナリオでは `GIT_CONFIG_GLOBAL=<workspace>/gitconfig`、`GIT_CONFIG_NOSYSTEM=1`、`GIT_TERMINAL_PROMPT=0` を付け、push は fixture 内の bare remote に閉じる。ticket tool を使うシナリオでは `TICKET_HOME=<workspace>/home` を付け、store を `<TICKET_HOME>/.agents/tickets/` に作らせる。`setup.sh` にも同じ env を渡す。
 - 何を固定して何を変えるかは、`-ns`（既存の skill を止める）、`-ne`（拡張を止める）、`--agent-dir <一時dir>`（既存の agent dir の代わりに一時 dir を使う）の3つで決める。3つはそれぞれ独立に選ぶ。対象が単独で機能するかと原因の切り分けには3つとも付け、既存の環境に足したときの発火・遵守・他への干渉を見るときは3つとも外す。既存の skill は残して拡張だけ止める、のような途中の選択もできる。多く残すほど system prompt が大きくなり、何が効いたかの切り分けは難しくなる。
 
 ### 実行

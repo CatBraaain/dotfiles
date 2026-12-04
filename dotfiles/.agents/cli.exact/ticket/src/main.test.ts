@@ -1137,6 +1137,55 @@ describe("ticket stats", () => {
   });
 });
 
+describe("TICKET_HOME", () => {
+  it("places the store under TICKET_HOME and keeps project directories under HOME", async () => {
+    const home = await ticketHome();
+    const storeHome = await mkdtemp(join(tmpdir(), "ticket-cli-home-"));
+    homes.push(storeHome);
+    const result = run(home, ["create", '{"title":"isolated"}', "--project", "demo", "--json"], {
+      TICKET_HOME: storeHome,
+    });
+    assert.equal(result.code, 0, result.stderr);
+    const ticket = JSON.parse(result.stdout) as { id: string; path: string };
+    assert.equal(ticket.path, join(storeHome, ".agents", "tickets", "demo", `${ticket.id}.md`));
+    assert.equal(await readFile(ticket.path, "utf8"), "---\nstatus: open\n---\n\n# isolated\n");
+    await assert.rejects(readdir(join(home, ".agents")), { code: "ENOENT" });
+    const listed = run(home, ["list", "--json", "-p", "demo"], { TICKET_HOME: storeHome });
+    assert.equal(listed.code, 0, listed.stderr);
+    assert.deepEqual(JSON.parse(listed.stdout), [
+      { id: ticket.id, status: "open", after: null, title: "isolated", path: ticket.path },
+    ]);
+    assert.equal(run(home, ["list", "--json", "-p", "demo"]).code, 1);
+  });
+
+  it.each([undefined, ""])("keeps the store under HOME when TICKET_HOME is %j", async (value) => {
+    const home = await ticketHome();
+    const result = run(
+      home,
+      ["create", '{"title":"default"}', "--project", "demo", "--json"],
+      value === undefined ? {} : { TICKET_HOME: value },
+    );
+    assert.equal(result.code, 0, result.stderr);
+    const ticket = JSON.parse(result.stdout) as { id: string; path: string };
+    assert.equal(ticket.path, join(home, ".agents", "tickets", "demo", `${ticket.id}.md`));
+  });
+
+  it.each(["missing", "file"])(
+    "rejects a %s TICKET_HOME without falling back to HOME",
+    async (kind) => {
+      const home = await ticketHome();
+      const storeHome = join(home, "ticket-home");
+      if (kind === "file") await writeFile(storeHome, "not a directory");
+      const result = run(home, ["create", '{"title":"unwanted"}', "--project", "demo", "--json"], {
+        TICKET_HOME: storeHome,
+      });
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, kind === "missing" ? /^project not found: / : /^I\/O error/);
+      await assert.rejects(readdir(join(home, ".agents")), { code: "ENOENT" });
+    },
+  );
+});
+
 function runTool(home: string, args: string[], cwd = join(home, "projects", "demo")) {
   const [command, ...rest] = args;
   return runAt(home, home, [command!, "--session-cwd", cwd, ...rest]);

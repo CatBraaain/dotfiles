@@ -28,12 +28,16 @@ let home: string;
 let agent: string;
 let cwd: string;
 let group: string;
-let originalEnv: Pick<NodeJS.ProcessEnv, "PI_CODING_AGENT_DIR" | "PI_CODING_AGENT_SESSION_DIR">;
+let originalEnv: Pick<
+  NodeJS.ProcessEnv,
+  "PI_CODING_AGENT_DIR" | "PI_CODING_AGENT_SESSION_DIR" | "TICKET_HOME"
+>;
 
 beforeEach(async () => {
   originalEnv = {
     PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
     PI_CODING_AGENT_SESSION_DIR: process.env.PI_CODING_AGENT_SESSION_DIR,
+    TICKET_HOME: process.env.TICKET_HOME,
   };
   home = await mkdtemp(join(tmpdir(), "ticket-lock-history-"));
   agent = join(home, "fixture-agent");
@@ -41,6 +45,7 @@ beforeEach(async () => {
   group = join(agent, "sessions", "--unrelated-working-directory--");
   process.env.PI_CODING_AGENT_DIR = "~/fixture-agent";
   delete process.env.PI_CODING_AGENT_SESSION_DIR;
+  delete process.env.TICKET_HOME;
 });
 
 afterEach(async () => {
@@ -175,6 +180,19 @@ describe("LockHistory", () => {
     );
     const { owners } = await new LockHistory(home).findOwners([target()]);
     assert.equal(owners.size, 0);
+  });
+
+  it("resolves the store under TICKET_HOME instead of the home directory", async () => {
+    const storeHome = join(home, "ticket-home");
+    process.env.TICKET_HOME = storeHome;
+    const file = await transcript(
+      join(group, "relocated.jsonl"),
+      "owner",
+      event({ path: join(storeHome, ".agents", "tickets", PROJECT, `${TICKET_ID}.md`) }),
+    );
+    await transcript(join(group, "home.jsonl"), "home-owner", event());
+    const { owners } = await new LockHistory(home).findOwners([target()]);
+    assert.deepEqual(owners.get(KEY), { ownerId: "owner", file });
   });
 
   it("ignores missing and failed results, non-explicit locks, and lookalike results from other tools", async () => {

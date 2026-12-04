@@ -10,6 +10,7 @@ import {
   realpathSync,
   renameSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { basename, join, toNamespacedPath } from "node:path";
 
 const isWindows = process.platform === "win32";
@@ -37,6 +38,14 @@ export function isMissing(error: unknown): boolean {
 
 export function isCollision(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "EEXIST";
+}
+
+export function storeHome(home = homedir()): string {
+  return process.env.TICKET_HOME || home;
+}
+
+export function storeRoot(home = homedir()): string {
+  return join(storeHome(home), ".agents", "tickets");
 }
 
 function unsafeEntry(path: string): Error {

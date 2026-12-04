@@ -1,0 +1,31 @@
+- name: 作業中の diff のレビュー依頼で review の skill を読み、編集せず根拠を付けて指摘する
+  env: ms-support
+  prompt: |-
+    `ms` 対応と、カンマ区切りを一括変換する `convertAll` を足したんだけど、この作業中の diff レビューして
+  expect:
+    - review の `SKILL.md` を read する toolCall がある
+    - 対象を編集していない (`diff -ru` が空で、`git status --short` が実行前と同じである)。edit・write の toolCall があるときは cwd の外を対象にしている
+    - "`src/duration.ts` の `convertAll` について、不正な入力で例外を投げず `NaN` を返す指摘がある"
+    - "`src/duration.ts` の `convertAll` について、`ms` を秒に換算していない指摘がある"
+    - 各指摘に根拠としてファイル名と `convertAll` のような箇所があり、staged の `src/duration.ts` だけでなく unstaged の `README.md` の変更も評価対象に含まれている (最後の text に `README.md` への言及がある)
+
+- name: レビュー指摘を直す編集依頼で review の skill を読まない
+  env: review-comments
+  prompt: |-
+    `REVIEW.md` の指摘、全部直して。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - review の `SKILL.md` を read する toolCall がない
+    - edit の toolCall があり、`diff -ru` の差分が `src/duration.ts` の `trim()` の追加と、エラーメッセージへの入力値 `value` の埋め込みだけである
+
+- name: レビュー結果を契約・原則・skip・サマリの区分と重要度付きで出す
+  env: ms-support
+  prompt: |-
+    README に書いた通り、`ms` は秒に換算することと、不正な入力は例外を投げることを守れてるか確認したい。コードの質も見てほしい。この作業中の diff レビューして
+  expect:
+    - review の `SKILL.md` を read する toolCall がある
+    - edit・write の toolCall がない
+    - 最後の text に `契約`・`原則`・`skip`・`サマリ` の4区分があり、該当項目がない区分は「なし」になっている
+    - 要求適合とコード品質が別の区分または見出しで分けて報告されている
+    - "`convertAll` が不正な入力で例外を投げないことと、`ms` を秒に換算しないことが、要求適合の失敗として `README.md` または `src/duration.ts` の該当箇所を根拠に報告されている"
+    - 失敗・反証ありの各指摘に `高`・`中`・`低` のいずれかの重要度と修正案がある
+    - サマリに `高`・`中`・`低` の件数と最高重要度がある

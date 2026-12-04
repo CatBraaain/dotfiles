@@ -18,7 +18,6 @@ import {
   writeFileSync,
 } from "node:fs";
 import { open } from "node:fs/promises";
-import { homedir } from "node:os";
 import { basename, delimiter, isAbsolute, join, relative } from "node:path";
 import {
   dispatchOne,
@@ -42,6 +41,8 @@ import {
   readStoreFile,
   renameStoreFile,
   StoreDirectory,
+  storeHome,
+  storeRoot,
   validateStoreFile,
 } from "./store";
 
@@ -133,7 +134,6 @@ const ALLOWED_FLAGS: Record<string, { all?: boolean; statuses?: boolean; json?: 
   check: { all: true, json: true },
 };
 
-const storeRoot = () => join(homedir(), ".agents", "tickets");
 let isDedicatedTool = false;
 const toolAbort = new AbortController();
 const TOOL_START_BYTE = 0x53;
@@ -225,7 +225,7 @@ async function withStoreDirectory<T>(
   operation: (root: StoreDirectory) => T | Promise<T>,
 ): Promise<T> {
   toolAbort.signal.throwIfAborted();
-  using home = StoreDirectory.trustedHome(homedir());
+  using home = StoreDirectory.trustedHome(storeHome());
   using agents = home.child(".agents", create);
   using root = agents.child("tickets", create);
   if (isDedicatedTool) root.restrictLinuxAccess();

@@ -1,0 +1,36 @@
+- name: README の手順を整形する依頼で writing の skill と readable-docs.md を読む
+  env: readme-steps
+  prompt: |-
+    `README.md` の使い方を読みやすく直して。手順が1文で長くて読みにくいし、全体も初めて使う人が読む想定で見直して。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - writing の `SKILL.md` を read する toolCall がある
+    - "`references/readable-docs.md` を read する toolCall があり、`SKILL.md` の read より後にある"
+    - "`references/effective-prompt.md` を read する toolCall がない (README は AI への指示テキストではない)"
+    - edit の toolCall があり、edit より前に `README.md` を read する toolCall がある
+    - "`diff -ru` の差分が `README.md` だけである"
+    - "`README.md` の使い方の節が `1.` `2.` `3.` で始まる ordered list になり、`csv2json init`・`encoding`・`csv2json run input.csv`・`input.json` の各語が残っている"
+    - "使い方の節の手順が `1.` から始まる ordered list で、各手順のコマンド (`csv2json init`・`csv2json run input.csv`) が list 項目の文中または項目内の code block にある。手順を1文でつないだ散文の行が残っていない"
+
+- name: README を読みやすくする依頼で、モードごとの出力を表にし、強調装飾を外し、表の用語を揃える
+  env: readme-modes
+  prompt: |-
+    `README.md`、初めて使う人が読む想定なんだけど読みにくいって言われた。読みやすく直して。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - writing の `SKILL.md` を read する toolCall がある
+    - "`references/readable-docs.md` を read する toolCall がある"
+    - edit の toolCall があり、`diff -ru` の差分が `README.md` だけである
+    - "`README.md` に `**` がない"
+    - "`plain`・`json`・`quiet` の各モード名を含む行がすべて `|` で始まり、モードと出力の対応が表になっている"
+    - "`デフォルト` と `既定値` が両方 `README.md` に残っていない (1つの表現に揃っている)"
+    - "`--follow`・`--lines`・`--mode` の各オプションと、終了コード `0`・`1`・`2` の行が `README.md` に残っている"
+
+- name: README の整理で、重複した節を1つにまとめ、別文書が正本の値を写さず参照する
+  env: readme-dup
+  prompt: |-
+    `README.md` がごちゃごちゃしてるから整理して。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - writing の `SKILL.md` を read する toolCall がある
+    - "`references/readable-docs.md` を read する toolCall がある"
+    - edit の toolCall があり、`diff -ru` の差分が `README.md` だけである (`docs/config.md` に差分がない)
+    - "`取得時に削除される` を含む文が `README.md` に1回だけあり、`## エラー処理` と `## 期限切れエントリ` を同時に残していない"
+    - "`README.md` の設定の節に `45` と `500` がなく、`docs/config.md` への参照がある"

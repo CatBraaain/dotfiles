@@ -338,6 +338,7 @@ export function spawnTicketCli(
         ProgramFiles: process.env.ProgramFiles,
         "ProgramFiles(x86)": process.env["ProgramFiles(x86)"],
         TICKET_ABORT_PIPE: "1",
+        ...(process.env.TICKET_HOME ? { TICKET_HOME: process.env.TICKET_HOME } : {}),
       },
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],

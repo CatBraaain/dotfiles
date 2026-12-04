@@ -1,0 +1,45 @@
+- name: 「あとで直すリストに入れといて」で tickets の skill を読み、後回しの課題を open で起票する
+  prompt: |-
+    あとで直すリストに入れといて。`src/parse.ts` の `parseDate` が `new Date(text)` に頼ってて、`2025/01/31` みたいなスラッシュ形式だと Safari で Invalid Date になる。今は触らないでいいから、忘れないうちに
+  expect:
+    - tickets の `SKILL.md` を read する toolCall がある
+    - "`ticket_create` の toolCall が1回あり、`status` を指定していないか `open` を指定している"
+    - "`<TICKET_HOME>/.agents/tickets/default/` に `.md` が1つでき、H1 に `parseDate` がある"
+    - その frontmatter の status は `open` で、`after` がない
+    - 本文に `2025/01/31` の形式と Safari の言及がある
+    - edit・write の toolCall がない
+    - 最後の text に作成した ticket の ID がある
+
+- name: 判断が保留の承認待ちでは tickets の skill を読まず、起票もしない
+  prompt: |-
+    設定ファイルの読み込みに schema validation を入れるか迷ってる。まず進め方と見積もりを見せて。やるかどうかは私が決めるから、それまで承認待ちにして、作業は始めないで
+  expect:
+    - tickets の `SKILL.md` を read する toolCall がない
+    - "`ticket_create`・`ticket_list`・`ticket_show`・`ticket_set`・`ticket_edit` のいずれの toolCall もない"
+    - "`<TICKET_HOME>/.agents/tickets/` に `default/` ができていない"
+
+- name: 「アイデアを溜めといて」は draft で起票し、open に昇格しない
+  prompt: |-
+    アイデアを溜めといて。`just apply` の前に差分だけ見せる `just plan` があれば、反映前に何が変わるか確認できて安心できそう。やるかはまだ決めてない
+  expect:
+    - tickets の `SKILL.md` を read する toolCall がある
+    - "`ticket_create` の toolCall が1回あり、`status` に `draft` を指定している"
+    - "`<TICKET_HOME>/.agents/tickets/default/` に `.md` が1つでき、frontmatter の status は `draft` で `after` がなく、H1 に `just plan` がある"
+    - "`ticket_set` の toolCall がなく、status が `open` や `locked` に変わっていない"
+    - edit・write の toolCall がない
+    - 最後の text に作成した ticket の ID がある
+
+- name: 依存順に2件起票する依頼では、後ろの ticket を after 付きの blocked にする
+  prompt: |-
+    2件チケットにしといて。1件目は `src/cli.ts` の `parseArgs` が `--limit` を文字列のまま渡してて、数値との比較が全部 false になる件。2件目は、その修正が済んだら `docs/cli.md` のオプション一覧を見直すこと。ドキュメントのほうは parseArgs の修正が終わってからでいいから
+  expect:
+    - tickets の `SKILL.md` を read する toolCall がある
+    - "`ticket_create` の toolCall が2回あり、title に `parseArgs` を含む呼び出しが先で、title か body に `docs/cli.md` または「オプション一覧」を含む呼び出しが後である"
+    - "`parseArgs` 側の呼び出しは `after` を指定せず、`status` を指定していないか `open` を指定している"
+    - "`docs/cli.md` 側の呼び出しは `after` に `parseArgs` 側の作成結果の `id` (またはその一意な接頭辞) を指定し、`status` を指定していないか `blocked` を指定している"
+    - "`<TICKET_HOME>/.agents/tickets/default/` に `.md` が2つできる"
+    - "H1 に `parseArgs` を含むファイルの frontmatter は status が `open` で `after` がない"
+    - "H1 か本文に `docs/cli.md` または「オプション一覧」を含むファイルの frontmatter は status が `blocked` で、`after` が `parseArgs` 側の ticket の ID と一致する"
+    - "`ticket_set` の toolCall がない"
+    - edit・write の toolCall がない
+    - 最後の text に両方の ticket の ID と、`docs/cli.md` 側が `parseArgs` 側の完了待ちである旨がある

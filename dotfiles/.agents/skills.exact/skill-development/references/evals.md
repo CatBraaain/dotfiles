@@ -6,7 +6,7 @@
 
 - シナリオは、評価対象のそばの `evals.ignore/` に YAML ファイルで置く。評価対象は `evals.ignore/` のある場所で決まる。スキルのディレクトリ内ならそのスキル、`AGENTS.md` と同じディレクトリならその `AGENTS.md` である。
 - ファイルは、まとめて試したい単位 (`AGENTS.md` の節など) ごとに分ける。ファイル名はその単位が分かる英語の kebab-case にする。
-- fixture は `evals.ignore/envs/<name>/` にディレクトリ単位で置き、複数のシナリオファイルから共有する。
+- fixture は `evals.ignore/envs/<name>/` にディレクトリ単位で置き、複数のシナリオファイルから共有する。`<name>/setup.sh` は cwd に展開せず、展開後に cwd で実行する。git repository の状態など、実行時に作るものはここで作る。
 
 ## ファイルの構成
 

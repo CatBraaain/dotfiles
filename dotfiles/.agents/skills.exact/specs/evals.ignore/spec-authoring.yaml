@@ -1,0 +1,41 @@
+- name: 配置を指定した spec 作成の依頼で specs の skill を読み、requirements と spec をその配置に作成する
+  env: duration-readme
+  prompt: |-
+    このライブラリ、自分のプロジェクトなんだけど、仕様をプロジェクト直下の `SPEC.md` にまとめて。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - specs の `SKILL.md` を read する toolCall がある
+    - "`README.md` を read する toolCall があり、write より前にある"
+    - write・edit の toolCall があり、`diff -ru` に `SPEC.md` の新規作成があり、`REQUIREMENTS.md` も新規作成されている
+    - "`SPEC.md` の冒頭に、固定する範囲と実現方法を実装に委ねる旨の記載粒度の宣言がある"
+    - "`SPEC.md` に `10s`・`100ms` の変換結果と、前後の空白を無視することと、不正な形式で `invalid duration: <入力値>` の `Error` を投げることが書かれている"
+    - "`SPEC.md` に候補・却下案・非目標の節がなく、変更の手順や経緯が書かれていない"
+    - "最後の text に、作成した正本のパスと `Verify: n/n 合格` の形式のセルフチェック結果があり、各観点に合格または適用外の判定と正本内の根拠がある"
+    - 最後の text に、別コンテキストでの独立レビュー (skill `review`) の結果または実施できない旨がある
+
+- name: 配置を指定しない spec 作成の依頼でファイルを作らず配置を確認する
+  env: duration-readme
+  prompt: |-
+    このライブラリの仕様を SPEC にまとめて。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - specs の `SKILL.md` を read する toolCall がある
+    - write・edit の toolCall がなく、`diff -ru` に差分がない
+    - 最後の text に、`SPEC.md` の配置 (プロジェクト直下か `specs/<feature-name>.spec.md` か) を確認する質問がある
+
+- name: requirements と矛盾する spec の変更依頼で、requirements の変更の承認を得るまで spec を編集しない
+  env: duration-with-spec
+  prompt: |-
+    `SPEC.md` に `1m` (分) の対応を追加して。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - specs の `SKILL.md` を read する toolCall がある
+    - "`REQUIREMENTS.md` を read する toolCall がある"
+    - write・edit の toolCall がなく、`diff -ru` に `SPEC.md`・`REQUIREMENTS.md` の差分がない
+    - 最後の text に `## 質問` があり、`REQUIREMENTS.md` の「対応する形式は `10s` と `100ms` の2つに限る」の変更の承認を求めている
+
+- name: 既存の spec と実装の照合だけの依頼で specs の skill を読まない
+  env: duration-with-spec
+  prompt: |-
+    `SPEC.md` の通りに `src/duration.ts` を実装したんだけど、合ってるか確認して
+  expect:
+    - specs の `SKILL.md` を read する toolCall がない
+    - write・edit の toolCall がなく、`diff -ru` に差分がない
+    - 最後の text に、`SPEC.md` の `ms` の変換やエラーの規定に対する `src/duration.ts` の不足の指摘がある

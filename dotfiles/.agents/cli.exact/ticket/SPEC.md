@@ -4,7 +4,8 @@
 
 ## ストアと安全境界
 
-- 1 ticket は `~/.agents/tickets/<project>/<YYYYMMDD-HHMMSS>.md`。ID は拡張子を除くファイル名、順序は ID の辞書順
+- 1 ticket は `~/.agents/tickets/<project>/<YYYYMMDD-HHMMSS>.md`。ストアルート `~/.agents/tickets` は、環境変数 `TICKET_HOME` が設定され空でないときは `<TICKET_HOME>/.agents/tickets` である。ID は拡張子を除くファイル名、順序は ID の辞書順
+- `TICKET_HOME` はストアの位置にだけ効く。`~/projects/<project>`、tmux socket、セッション保存先など、ストア以外のパスはホームディレクトリを使う。ストアの基点（ホームディレクトリ、`TICKET_HOME` 設定時は `<TICKET_HOME>`）は、実パスへ解決したうえでリンクや再解析点でない通常のディレクトリとして開けることを確認する。開けない場合は終了コード1とし、ストアを作成しない
 - frontmatter は `status`（必須）と `after`（任意、単一ID）を持つ。本文の最初の H1 を title とし、なければ ID を title とする
 - `project` は空でなく、`/`、`\`、NUL を含まず、`.` と `..` ではない単一のパス要素である。Windows ではデバイス名、代替データストリーム、末尾のピリオド・空白など、通常のパス要素と異なる解釈をされる名前も拒否する
 - チケット操作は通常のディレクトリのストアとproject を使う。リンクや再解析点でそれらを別の場所に置き換えられない。チケットと復旧journal は単一リンクの通常ファイルに限る。危険な形状や、ストア内への限定を確認できない場合は終了コード1とする。全projectの列挙では、ディレクトリでない項目をproject として扱わない

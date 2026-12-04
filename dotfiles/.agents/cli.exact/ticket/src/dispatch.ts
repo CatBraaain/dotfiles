@@ -8,6 +8,7 @@ import { Database, SQLiteError } from "bun:sqlite";
 import dispatchPromptPath from "../dispatch-prompt.md" with { type: "file" };
 import lockedPromptPath from "../dispatch-locked-prompt.md" with { type: "file" };
 import { LockHistory, type LockHistoryOwner, type LockHistoryTarget } from "./lock-history";
+import { storeRoot } from "./store";
 import {
   requireWindowsManagement,
   runWindowsInspection,
@@ -854,7 +855,7 @@ function lockedTarget(
 
 async function readTicketRevision(target: LockHistoryTarget): Promise<string | undefined> {
   try {
-    const path = join(homedir(), ".agents", "tickets", target.project, `${target.ticketId}.md`);
+    const path = join(storeRoot(), target.project, `${target.ticketId}.md`);
     const entry = await stat(path, { bigint: true });
     if (entry.isFile()) return `${entry.dev}:${entry.ino}:${entry.mtimeNs}:${entry.ctimeNs}`;
   } catch {

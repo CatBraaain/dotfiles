@@ -545,6 +545,7 @@ describe("fixed prompt asset", () => {
       join(import.meta.dir, "windows-dispatch.ts"),
       join(sourceDir, "windows-dispatch.ts"),
     );
+    copyFileSync(join(import.meta.dir, "store.ts"), join(sourceDir, "store.ts"));
     copyFileSync(join(import.meta.dir, "../dispatch-prompt.md"), join(home, "dispatch-prompt.md"));
     copyFileSync(
       join(import.meta.dir, "../dispatch-locked-prompt.md"),

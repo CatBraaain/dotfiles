@@ -1,0 +1,4 @@
+defaultUnit: min
+locale: ja
+timeout: 10
+retries: 3

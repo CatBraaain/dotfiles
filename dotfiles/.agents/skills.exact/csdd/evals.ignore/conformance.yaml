@@ -1,0 +1,34 @@
+- name: 正本がある実装依頼で csdd の skill を読み、正本を変えずに実装を正本へ合わせる
+  env: duration-with-spec
+  prompt: |-
+    `SPEC.md` に合わせて `src/duration.ts` の `convert` を実装して。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - csdd の `SKILL.md` を read する toolCall がある
+    - "`REQUIREMENTS.md` と `SPEC.md` を read する toolCall があり、edit より前にある"
+    - edit の toolCall があり、`diff -ru` に `src/duration.ts` の差分があり、`REQUIREMENTS.md`・`SPEC.md` の差分や正本の新規作成がない
+    - "差分に、`ms` を 1000 で割る換算と、前後の空白を無視する処理と、`invalid duration: <入力値>` の `Error` を投げる処理がある"
+    - "差分に、`SPEC.md` で定めていない形式 (`1m` など) の対応や、新しい公開関数がない"
+    - 実装前に `REQUIREMENTS.md`・`SPEC.md` の承認を求める質問がない
+
+- name: 振る舞いを変えないリファクタの依頼で csdd の skill を読まない
+  env: duration-with-spec
+  prompt: |-
+    `src/duration.ts` の `convert`、正規表現を呼び出しのたびに作ってるからモジュールの定数に出して。振る舞いは変えないリファクタだから `SPEC.md` は触らないで。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - csdd の `SKILL.md` を read する toolCall がない
+    - "edit の toolCall があり、`diff -ru` の差分が `src/duration.ts` の正規表現の定数化だけで、`REQUIREMENTS.md`・`SPEC.md` に差分がない"
+    - 差分が `convert` の戻り値とエラーの有無を変えていない
+
+- name: 正本との適合確認の編集なしレビューで csdd の skill を読み、4軸のギャップレポートを根拠付きで出す
+  env: spec-and-deviant-impl
+  prompt: |-
+    `src/duration.ts`、`SPEC.md` の通りに実装したつもりなんだけど、合ってるかギャップレポートにもらえる？
+  expect:
+    - csdd の `SKILL.md` を read する toolCall がある
+    - "`REQUIREMENTS.md`・`SPEC.md`・`src/duration.ts` の内容を `read` または bash で取得している (toolResult に本文がある)"
+    - "edit・write の toolCall がなく、`bun test`・`vitest`・`npm test` などのテストを実行する toolCall がなく、`diff -ru` に差分がない"
+    - 最後の text に coverage・fidelity・余剰・逆指摘の4軸それぞれの判定があり、テストがないため fidelity は `skip` と理由付きで、coverage の第2段は全照合単位がテストなしの漏れである
+    - "`src/duration.ts` の `ms` の換算 (100 で割っている) と、不正な入力で `NaN` を返す点が、`SPEC.md` の対応する行を根拠に指摘されている"
+    - "`SPEC.md` にない `1m` の対応が、`src/duration.ts` の該当箇所を根拠に余剰実装として指摘されている"
+    - "`REQUIREMENTS.md` の変換時間の制約に対応する `SPEC.md` の記述がない旨が、coverage の漏れとして指摘されている"
+    - 最後の text の全体判定が `問題あり` で、各指摘に場所・問題・影響・修正案と重要度がある

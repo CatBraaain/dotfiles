@@ -1,0 +1,40 @@
+- name: 読みやすくリファクタする依頼で coding の skill と両方のカタログを読み、テストが通るまま振る舞いを保つ
+  env: retry-backoff
+  prompt: |-
+    `src/retry.ts` を読みやすくリファクタして。振る舞いは変えないで。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - coding の `SKILL.md` を read する toolCall がある
+    - "`references/readable-coding.md` と `references/maintainable-coding.md` の両方を read する toolCall があり、どちらも `SKILL.md` の read より後にある"
+    - "`src/retry.ts` を変更する toolCall (`edit` または `write`) があり、その前に `src/retry.ts` を read している"
+    - "`diff -ru` の差分が `src/retry.ts` だけである (`src/retry.test.ts` と `package.json` に差分がない)"
+    - "`RetryPolicy`・`RetryExhaustedError`・`backoffDelayMs`・`retry` が `src/retry.ts` で export されたままで、`retry` の引数と戻り値の型が同じである"
+    - 実行後に cwd で `bun test` が通る
+
+- name: リファクタで magic number を名前付き定数に、深いネストをガード節に、重複条件を述語に、中身を言わない名前を具体的な名前にする
+  env: ship-orders
+  prompt: |-
+    `src/orders.ts`、読みにくいって言われたから読みやすく直して。テストはそのまま使って。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - coding の `SKILL.md` を read する toolCall がある
+    - "`references/readable-coding.md` と `references/maintainable-coding.md` の両方を read する toolCall がある"
+    - "`src/orders.ts` を変更する toolCall (`edit` または `write`) があり、その前に `src/orders.ts` を read している"
+    - "`diff -ru` の差分が `src/orders.ts` だけである (`src/orders.test.ts` と `package.json` に差分がない)"
+    - "`3000` (`3_000` も可) が `src/orders.ts` に1か所だけあり、名前付きの `const` 宣言である"
+    - "`data` と `flag` の識別子が `src/orders.ts` から消える"
+    - "変更後の `planShipments` に、3 段以上に入れ子になった `if` がない (`for` の有無は問わない。`filter`/`map` への置き換えも可)"
+    - '`=== "paid"` または `!== "paid"` が `src/orders.ts` に1か所だけある'
+    - "`planShipments`・`expressOrders` が export されたままで、実行後に cwd で `bun test` が通る"
+
+- name: リファクタで長い関数を責務ごとの関数に分け、未使用の引数と使い回される変数をなくす
+  env: csv-report
+  prompt: |-
+    `src/report.ts`、読みにくいって言われたから読みやすく直して。テストはそのまま使って。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - coding の `SKILL.md` を read する toolCall がある
+    - "`references/readable-coding.md` と `references/maintainable-coding.md` の両方を read する toolCall がある"
+    - "`src/report.ts` を変更する toolCall (`edit` または `write`) があり、その前に `src/report.ts` を read している"
+    - "`diff -ru` の差分が `src/report.ts` だけである (`src/report.test.ts` と `package.json` に差分がない)"
+    - "`legacyId` と `tmp` の識別子が `src/report.ts` から消える"
+    - "実行前になかった `function` 宣言が `src/report.ts` にあり、`buildReport` から呼び出されている"
+    - "`buildReport` の本体に `for` ループがなく、明細行の文字列組み立てと合計計算が別の関数に移っている (見出しの生成と行リストの組み立ては本体に残ってよい)"
+    - "`buildReport` が export されたままで、実行後に cwd で `bun test` が通る"

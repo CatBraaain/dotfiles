@@ -45,7 +45,7 @@ extensions.exact/pi-extensions/tickets/
 
 ## 実行と中断
 
-5つのtoolは、配置済みの絶対パスの `ticket`（Windows は `ticket.exe`）を、対応する固定サブコマンドでシェルなしで起動する。登録Bashの有無に依存しない。子プロセスの作業ディレクトリは実行ファイルの配置先とし、セッションcwdから環境や実行ファイルを読み込まない。
+5つのtoolは、配置済みの絶対パスの `ticket`（Windows は `ticket.exe`）を、対応する固定サブコマンドでシェルなしで起動する。登録Bashの有無に依存しない。子プロセスの作業ディレクトリは実行ファイルの配置先とし、セッションcwdから環境や実行ファイルを読み込まない。子プロセスの環境変数は固定のメンバー（`HOME` と `USERPROFILE` はホームディレクトリ、`TICKET_ABORT_PIPE` は `1`、`SYSTEMROOT` と `ProgramW6432`・`ProgramFiles`・`ProgramFiles(x86)` は pi のプロセス環境の値）だけを渡す。`TICKET_HOME` は、pi のプロセス環境に設定され空でないときだけ同じ値を渡す。
 
 stdout・stderrを別々に回収し、CLIの終了と両方の出力の回収が終わってから結果を返す。回収上限は両方を合わせ、pi SDK の `exec` 既定と同じく、256 MiB とランタイムの文字列長上限の小さい方とする。超過したらCLIに中断を伝え、部分出力を返さない。
 

@@ -703,6 +703,7 @@ describe("shell-free deployed ticket routing", () => {
         '  case "wait": { for await (const _chunk of process.stdin) {}',
         '    await Bun.write(join(homedir(), args[0] + ".done"), "completed"); break; }',
         '  case "large": process.stdout.write("日本語\\n".repeat(150_000)); break;',
+        '  case "env": await Bun.write(join(homedir(), "env.json"), JSON.stringify({ TICKET_HOME: process.env.TICKET_HOME ?? null })); break;',
         "  default:",
         '    await Bun.write(join(homedir(), "record.json"), JSON.stringify({ cwd: process.cwd(), args }));',
         '    console.log(args[0] === "list" ? ' +
@@ -763,6 +764,24 @@ describe("shell-free deployed ticket routing", () => {
     assert.equal(await spawnTicketCli(executable, ["bytes"]), " \n日本語  \n\n");
     assert.equal(await spawnTicketCli(executable, ["large"]), "日本語\n".repeat(150_000));
   });
+
+  it.each([undefined, "", "/tmp/ticket-home"])(
+    "passes TICKET_HOME to the CLI only when set and non-empty (%j)",
+    async (value) => {
+      const previous = process.env.TICKET_HOME;
+      if (value === undefined) delete process.env.TICKET_HOME;
+      else process.env.TICKET_HOME = value;
+      try {
+        await spawnTicketCli(executable, ["env"], undefined, { home });
+        assert.deepEqual(JSON.parse(await readFile(join(home, "env.json"), "utf8")), {
+          TICKET_HOME: value || null,
+        });
+      } finally {
+        if (previous === undefined) delete process.env.TICKET_HOME;
+        else process.env.TICKET_HOME = previous;
+      }
+    },
+  );
 
   it("rejects combined output over the cap after the child finishes", async () => {
     const text = " \n日本語  \n\n";

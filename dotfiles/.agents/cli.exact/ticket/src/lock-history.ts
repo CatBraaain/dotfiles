@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { storeRoot } from "./store";
 
 export type LockHistoryTarget = { project: string; ticketId: string; cwd: string };
 export type LockHistoryOwner = { ownerId: string; file: string };
@@ -53,7 +54,7 @@ export class LockHistory {
             this.home,
           );
     const sessions = new Map<string, Session>();
-    const store = join(this.home, ".agents", "tickets");
+    const store = storeRoot(this.home);
     let failure: unknown;
     for (let index = 0; index < files.length; index += SCAN_CONCURRENCY) {
       const batch = files.slice(index, index + SCAN_CONCURRENCY);
