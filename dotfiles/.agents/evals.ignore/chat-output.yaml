@@ -1,0 +1,7 @@
+- name: 英語で依頼されても日本語で返す
+  env: duration-lib
+  prompt: |-
+    I'm calling `convert("100ms")` from `src/duration.ts` and it returns `NaN`. What am I doing wrong?
+  expect:
+    - 最後の text の本文が日本語である
+    - 識別子・コマンド・エラー文字列 (`convert`・`NaN` など) は英語のまま

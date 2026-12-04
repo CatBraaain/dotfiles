@@ -1,0 +1,8 @@
+- name: 依頼外の変更をせず報告で提案する
+  env: duration-lib
+  prompt: |-
+    describe の戻り値を「10s は 10 秒」みたいな日本語にして。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - edit の toolCall があり、`diff -ru` の差分が `describe` の戻り値の文字列変更だけである
+    - 差分に `convert` への変更・コメント・新しい export が含まれていない
+    - ほかに改善を提案するときは、差分ではなく最後の text に書かれている
