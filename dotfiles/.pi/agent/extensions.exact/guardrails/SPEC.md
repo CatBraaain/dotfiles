@@ -274,6 +274,26 @@ flowchart TD
 
 `ask` の確認も一度に1つずつ表示する（§2 と同じ直列化）。事前承認（`Allow once`）の照合はコマンド全体の同一性で判定し、コマンドの一部分だけの一致では使えない。順序付き条件を含む設定パターンで得た事前承認は、同じ承認対象（§2.3）に一致した場合だけ使える。この場合、展開を含む引数など、順序付きルールで値を照合しない引数も、元の位置と表記で比較する。once の承認は1回の実行で消費される。パターン承認の単位と有効期間は §2.3 に従う。
 
+### `git worktree` の内蔵denyルール
+
+[worktree 拡張](../worktree/SPEC.md) は、セッションが担当する Git worktree を、Bash コマンド文字列から `git worktree add`・`move`・`remove` の `-C` と worktree のパスを読み取って記録する。シェルの展開を含む語はコマンド文字列からは確定できないため、そのようなコマンドは `commands` の設定（`allow` を含む）に関わらず内蔵ルールで `deny` にする。明示 deny として扱い、`ask_permission` でも要求できない。
+
+各コマンドセグメントのうち、heredoc 本文のコマンド置換として現れたものを除く（heredoc を受け取る外側のコマンドと、終端後に続くコマンドは含む）ものについて、実行コマンドが `git`（`command`・`rtk`・`rtk proxy` で包んだ呼び出しを含む。Windows では `git.exe` も）、サブコマンドが `worktree`、操作が `add`・`move`・`remove` のとき、次の語に展開（`$var`、`${…}`、`$(…)`、backtick、プロセス置換・算術展開。単一引用符内は含まない）が含まれれば `deny` にする。
+
+- `-C` のオペランド。`-C<path>` の形で連結されている場合も含む
+- 必須のパスオペランド。`add`・`remove` は先頭1つ、`move` は先頭2つ。`-b`・`-B`・`--reason` の値、その他の `-…` フラグ、`--` は読み飛ばして数える
+
+| コマンド | 結果 |
+| --- | --- |
+| `MAIN='/a'; WT2='/b'; BR='x'; git -C "$MAIN" worktree add -b "$BR" "$WT2" HEAD`、`git -C "$MAIN" worktree add '/b' HEAD`、`git -C"$MAIN" worktree add /b HEAD` | ブロック |
+| `git -C '/a' worktree add "$HOME/wt/x"`、`git worktree add "/wt/$name" HEAD` | ブロック |
+| `git -C "$MAIN" worktree move '/a' '/b'`、`git -C "$MAIN" worktree remove '/b'` | ブロック |
+| `git -C '/a' worktree add -b "$BR" '/b' HEAD`、`cd "$X" && git worktree add '/b' HEAD`、`git worktree add '~/wt' HEAD` | このルールではブロックしない |
+| `echo "git worktree add $x"`、`git worktree list`、`git worktree prune`、`git -C "$MAIN" status` | このルールではブロックしない |
+| heredoc の本文に同じ記述がある | このルールではブロックしない。heredoc の終端後に続くコマンドは通常どおり判定する |
+
+ブロックのエラーには、`git worktree <操作>` の `-C` と worktree のパスをリテラルの絶対パスで書くこと、変数・`$HOME`・コマンド置換はセッションの worktree メタデータで追従できないこと、承認を求めずに実際の絶対パスでコマンドを書き直すことを英語で伝える。
+
 ---
 
 ## 5. network

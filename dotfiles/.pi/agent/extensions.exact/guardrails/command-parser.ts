@@ -46,15 +46,21 @@ async function loadParser(): Promise<Parser> {
   return instance;
 }
 
-export function parseCommandSegments(command: string): CommandSegment[] {
-  return parseSource({
-    text: command,
-    originalText: command,
-    offsets: Array.from({ length: command.length }, (_, i) => i),
-  });
+export function parseCommandSegments(
+  command: string,
+  options: { includeHeredocSubstitutions?: boolean } = {},
+): CommandSegment[] {
+  return parseSource(
+    {
+      text: command,
+      originalText: command,
+      offsets: Array.from({ length: command.length }, (_, i) => i),
+    },
+    options.includeHeredocSubstitutions ?? true,
+  );
 }
 
-function parseSource(source: MappedSource): CommandSegment[] {
+function parseSource(source: MappedSource, includeHeredocSubstitutions: boolean): CommandSegment[] {
   if (parser instanceof Error)
     throw new Error("Unable to initialize Bash parser", { cause: parser });
   const tree = parser.parse(source.text);
@@ -62,7 +68,7 @@ function parseSource(source: MappedSource): CommandSegment[] {
   try {
     if (tree.rootNode.hasError) throw new Error("Unable to parse Bash command: invalid syntax");
     const segments: CommandSegment[] = [];
-    visit(tree.rootNode, source, segments);
+    visit(tree.rootNode, source, segments, [], false, includeHeredocSubstitutions);
     return segments.sort((left, right) => left.ranges[0]!.index - right.ranges[0]!.index);
   } finally {
     tree.delete();
@@ -75,6 +81,7 @@ function visit(
   segments: CommandSegment[],
   excluded: SourceRange[] = [],
   doubleQuoted = false,
+  includeHeredocSubstitutions: boolean,
 ): void {
   if (
     excluded.some((range) => node.startIndex >= range.startIndex && node.endIndex <= range.endIndex)
@@ -88,7 +95,12 @@ function visit(
   if (node.type === "command_substitution" && node.text.startsWith("$(("))
     throw new Error("Unable to parse Bash command: ambiguous arithmetic substitution");
   if (node.type === "command_substitution" && node.text.startsWith("`")) {
-    segments.push(...parseSource(decodeBacktick(source, node.startIndex + 1, node.endIndex - 1)));
+    segments.push(
+      ...parseSource(
+        decodeBacktick(source, node.startIndex + 1, node.endIndex - 1),
+        includeHeredocSubstitutions,
+      ),
+    );
     return;
   }
   if (node.type === "heredoc_redirect") {
@@ -97,14 +109,18 @@ function visit(
     const delimiter = node.namedChildren.find((child) => child.type === "heredoc_start");
     const quoted = delimiter !== undefined && /['"\\]/.test(delimiter.text);
     for (const child of node.namedChildren) {
-      if (child.type !== "heredoc_body") visit(child, source, segments, excluded);
-      else if (!quoted) {
+      if (child.type !== "heredoc_body")
+        visit(child, source, segments, excluded, false, includeHeredocSubstitutions);
+      else if (includeHeredocSubstitutions && !quoted) {
         const backticks = heredocBackticks(child, source.text);
         validateHeredocBody(child, node, backticks);
-        visit(child, source, segments, backticks);
+        visit(child, source, segments, backticks, false, includeHeredocSubstitutions);
         for (const range of backticks) {
           segments.push(
-            ...parseSource(decodeBacktick(source, range.startIndex + 1, range.endIndex - 1)),
+            ...parseSource(
+              decodeBacktick(source, range.startIndex + 1, range.endIndex - 1),
+              includeHeredocSubstitutions,
+            ),
           );
         }
       }
@@ -162,7 +178,7 @@ function visit(
     ? false
     : doubleQuoted || node.type === "string";
   for (const child of node.namedChildren)
-    visit(child, source, segments, excluded, childDoubleQuoted);
+    visit(child, source, segments, excluded, childDoubleQuoted, includeHeredocSubstitutions);
 }
 
 function commandWords(node: Node): (Node | null)[] {

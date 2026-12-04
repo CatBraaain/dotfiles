@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Guardrail } from "./guardrail.ts";
+import type { WorktreeAction } from "./git-worktree-command.ts";
 import {
   compileCommandRuleEntries,
   commandOnceApprovalKey,
@@ -1014,6 +1015,104 @@ describe("heredoc command boundaries", () => {
     assert.equal(resolveCommandAction(entries, "cat <<<'stop'; git push"), "ask");
     assert.equal(resolveCommandAction(entries, "cat < input | git push > output"), "ask");
   });
+});
+
+describe("built-in git worktree literal-path deny", () => {
+  const entries = compileCommandRuleEntries([{ action: "allow", pattern: ".*", args: [] }]).entries;
+
+  function denialHint(action: WorktreeAction): string {
+    return `git worktree ${action} must use literal absolute paths for -C and the worktree path. Variables, $HOME and command substitution cannot be tracked by the session worktree metadata. Rewrite the command with the actual absolute paths instead of requesting approval.`;
+  }
+
+  it("denies mutations whose -C or path operands contain an expansion despite an allow rule", () => {
+    const denied: [string, WorktreeAction][] = [
+      [`MAIN='/a'; WT2='/b'; BR='x'; git -C "$MAIN" worktree add -b "$BR" "$WT2" HEAD`, "add"],
+      [`git -C "$MAIN" worktree add '/b' HEAD`, "add"],
+      [`git -C"$MAIN" worktree add /b HEAD`, "add"],
+      [`git -C '/a' worktree add "$HOME/wt/x"`, "add"],
+      [`git worktree add "/wt/$name" HEAD`, "add"],
+      [`git -C "$MAIN" worktree move '/a' '/b'`, "move"],
+      [`git -C "$MAIN" worktree remove '/b'`, "remove"],
+    ];
+    for (const [command, action] of denied) {
+      const match = resolveCommandActionMatch(entries, command);
+      assert.deepEqual(match, { action: "deny", reason: denialHint(action) }, command);
+    }
+  });
+
+  it("keeps the config action for literal paths, branch variables, cd variables, reads and mentions", () => {
+    for (const command of [
+      `git -C '/a' worktree add -b 'x' '/b' HEAD`,
+      `git -C '/a' worktree add -b "$BR" '/b' HEAD`,
+      `cd "$X" && git worktree add '/b' HEAD`,
+      `echo "git worktree add $x"`,
+      `git worktree list`,
+      `git worktree prune`,
+      `git -C "$MAIN" status`,
+      `git -C "$MAIN" worktree list`,
+      `git worktree add '~/wt' HEAD`,
+    ])
+      assert.equal(resolveCommandAction(entries, command), "allow", command);
+  });
+
+  it("does not deny a heredoc body but denies the command after the heredoc", () => {
+    const heredocs = [
+      `cat > /tmp/x.sh <<'EOF'\ngit -C "$MAIN" worktree add "$WT" HEAD\nEOF`,
+      `cat > /tmp/x.sh <<EOF\n$(git -C "$MAIN" worktree add "$WT" HEAD)\nEOF`,
+      'cat > /tmp/x.sh <<EOF\n`git -C "$MAIN" worktree add "$WT" HEAD`\nEOF',
+    ];
+    for (const heredoc of heredocs) {
+      assert.equal(resolveCommandAction(entries, heredoc), "allow", heredoc);
+      assert.equal(
+        resolveCommandAction(entries, `${heredoc}\ngit -C "$MAIN" worktree add "$WT" HEAD`),
+        "deny",
+        heredoc,
+      );
+    }
+  });
+
+  it(
+    "blocks bash and ask_permission without a dialog",
+    withGuardrail(
+      `commands:
+  - ".*":
+      - allow: []`,
+      async (guardrail, cwd) => {
+        const prompts: string[] = [];
+        const context = {
+          cwd,
+          hasUI: true,
+          ui: {
+            confirm: async () => {
+              prompts.push("confirm");
+              return true;
+            },
+            select: async (title: string) => {
+              prompts.push(title);
+              return "Allow once";
+            },
+            input: async () => {
+              prompts.push("input");
+              return undefined;
+            },
+          },
+        };
+        const command = `MAIN='/a'; WT2='/b'; git -C "$MAIN" worktree add -b "$BR" "$WT2" HEAD`;
+        const denial = { message: `Command denied: ${command}\n${denialHint("add")}` };
+        assert.throws(() => guardrail.authorizeCommand(command, context), denial);
+        await assert.rejects(
+          guardrail.requestCommandPermission(command, "fixture", context),
+          denial,
+        );
+        assert.deepEqual(prompts, []);
+        assert.equal(
+          await guardrail.authorizeCommand(`git -C '/a' worktree add -b "$BR" '/b' HEAD`, context),
+          false,
+        );
+        assert.deepEqual(prompts, []);
+      },
+    ),
+  );
 });
 
 it(

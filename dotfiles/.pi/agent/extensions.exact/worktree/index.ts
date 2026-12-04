@@ -4,11 +4,15 @@ import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-cod
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
+import {
+  findWorktreeScopes,
+  type WorktreeMutation,
+  type WorktreeScope,
+} from "../guardrails/git-worktree-command.ts";
 import { getWorkspaces, saveWorkspaces } from "./metadata.ts";
 import {
   applyWorkspaceChanges,
   detectWorkspaceChanges,
-  findWorktreeScopes,
   parseUnavailableDirectory,
   parseWorktreeSnapshot,
   resolveMutationPaths,
@@ -16,8 +20,6 @@ import {
   WorktreeDirectoryUnavailable,
   type SnapshotQuery,
   type WorkspaceChanges,
-  type WorktreeMutation,
-  type WorktreeScope,
   type WorktreeSnapshot,
 } from "./worktrees.ts";
 

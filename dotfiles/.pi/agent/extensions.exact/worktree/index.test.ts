@@ -406,7 +406,7 @@ describe("session metadata extension", () => {
     const env = { ...gitEnvironment, HOME: home };
     const command =
       "git worktree add --detach ~/feature HEAD && git worktree add --detach '~/feature' HEAD";
-    const module = new URL("./worktrees.ts", import.meta.url).href;
+    const module = new URL("../guardrails/git-worktree-command.ts", import.meta.url).href;
     const script = `import { findWorktreeScopes } from ${JSON.stringify(module)};
       console.log(JSON.stringify({
         scopes: findWorktreeScopes(${JSON.stringify(command)})
@@ -822,6 +822,17 @@ describe("session metadata extension", () => {
     const h = await createHarness();
     const path = join(h.directory, "visible");
     const result = await h.bash(quote(["git", "worktree", "add", "-b", "visible", path]));
+    assert.equal(result.outcome.isError, false);
+    assert.deepEqual(getWorkspaces(h.manager), [path]);
+    assert.equal(h.messages.length, 0);
+  });
+
+  it("tracks a mutation whose branch name is a shell variable", async () => {
+    const h = await createHarness();
+    const path = join(h.directory, "variable-branch");
+    const result = await h.bash(
+      `BR=feature; git -C ${quote([h.root])} worktree add -b "$BR" ${quote([path])} HEAD`,
+    );
     assert.equal(result.outcome.isError, false);
     assert.deepEqual(getWorkspaces(h.manager), [path]);
     assert.equal(h.messages.length, 0);

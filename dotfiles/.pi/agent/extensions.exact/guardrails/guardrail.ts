@@ -317,6 +317,10 @@ function commandMatchNote({ matched, compoundPatterns }: CommandActionMatch): st
   return `${primary}\nalso required: ${compoundPatterns.slice(1).join(", ")}`;
 }
 
+function commandDeniedError({ reason }: CommandActionMatch, command: string): Error {
+  return new Error(`Command denied: ${command}${reason === undefined ? "" : `\n${reason}`}`);
+}
+
 // Invert + yellow: the inverted background stays visible on any terminal palette,
 // where basic yellow alone can sit too close to the dialog accent color. Selective
 // SGRs (no full reset) so the dialog's accent/bold styling survives.
@@ -589,8 +593,8 @@ export class Guardrail {
     for (const executable of new Set(names)) {
       const command = quote([executable, ...argv.slice(1)]);
       const rule = resolveCommandActionMatch(this.commandEntries, command);
-      if (rule.action === "deny" && rule.matched !== undefined)
-        throw new Error(`Command denied: ${command}`);
+      if (rule.action === "deny" && (rule.matched !== undefined || rule.reason !== undefined))
+        throw commandDeniedError(rule, command);
     }
   }
 
@@ -910,7 +914,7 @@ export class Guardrail {
     const match = resolveCommandActionMatch(this.commandEntries, command);
     const { action } = match;
     const approvalKey = commandPatternApprovalKey(match);
-    if (action === "deny") throw new Error(`Command denied: ${command}`);
+    if (action === "deny") throw commandDeniedError(match, command);
     if (action === "allow") return { status: "already granted", command };
     if (action === "ask")
       throw new Error(`Command is confirmed when run via bash; no pre-approval needed: ${command}`);
@@ -999,7 +1003,7 @@ export class Guardrail {
     const { action, matchSpan, ordered } = match;
     const approvalKey = commandPatternApprovalKey(match);
     if (action === "allow") return Promise.resolve(false);
-    if (action === "deny") throw new Error(`Command denied: ${command}`);
+    if (action === "deny") throw commandDeniedError(match, command);
     const generation = this.turnApprovalGeneration;
     if (this.commandPatternApproval(command, approvalKey, generation)) return Promise.resolve(true);
     if (action === "ask_with_reason") {

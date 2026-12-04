@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import { parse as parseYaml } from "yaml";
 import { parseCommandSegments, type CommandSegment, type TokenRange } from "./command-parser.ts";
+import { findUntrackableWorktreeMutation, type WorktreeAction } from "./git-worktree-command.ts";
 import { type Static, Type } from "typebox";
 import { Compile } from "typebox/compile";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
@@ -68,6 +69,7 @@ export type CommandActionMatch = {
   matchSpan?: MatchSpan;
   ordered?: true;
   compoundPatterns?: string[];
+  reason?: string;
 };
 
 /** Commands add the reason-gated action: the call is returned to the agent,
@@ -482,11 +484,18 @@ function findCommandPattern(
   return undefined;
 }
 
+function worktreeExpansionDenialReason(action: WorktreeAction): string {
+  return `git worktree ${action} must use literal absolute paths for -C and the worktree path. Variables, $HOME and command substitution cannot be tracked by the session worktree metadata. Rewrite the command with the actual absolute paths instead of requesting approval.`;
+}
+
 export function resolveCommandActionMatch(
   entries: CompiledCommandRuleEntry[] | undefined,
   command: string,
 ): CommandActionMatch {
   if (!entries) return { action: "deny" };
+  const untrackable = findUntrackableWorktreeMutation(command);
+  if (untrackable !== undefined)
+    return { action: "deny", reason: worktreeExpansionDenialReason(untrackable) };
   const results = parseCommandSegments(command).map((candidate): CommandActionMatch => {
     let resolved: CommandActionMatch = { action: "deny" };
     for (const entry of entries) {

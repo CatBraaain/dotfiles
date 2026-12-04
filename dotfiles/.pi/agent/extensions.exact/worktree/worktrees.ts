@@ -1,20 +1,9 @@
-import { homedir } from "node:os";
-import { isAbsolute, posix, win32 } from "node:path";
-import { quote } from "shell-quote";
-import { splitCommandSegments } from "../guardrails/config.ts";
-
-export type WorktreeMutation<Path> =
-  | { action: "add" | "remove"; path: Path }
-  | { action: "move"; from: Path | undefined; to: Path | undefined };
-export interface WorktreeSnapshotRequest {
-  shellDirectories: string[];
-  gitDirectories: string[];
-  paths: string[];
-}
-export interface WorktreeScope extends WorktreeSnapshotRequest {
-  mutations: WorktreeMutation<number>[];
-}
-export type SnapshotQuery = (request: WorktreeSnapshotRequest) => Promise<WorktreeSnapshot>;
+import { isAbsolute } from "node:path";
+import {
+  isPathWord,
+  type WorktreeMutation,
+  type WorktreeSnapshotRequest,
+} from "../guardrails/git-worktree-command.ts";
 
 export class WorktreeDirectoryUnavailable extends Error {
   constructor(
@@ -39,81 +28,7 @@ export interface WorkspaceChanges {
   moved: { from: string; to: string }[];
   removed: string[];
 }
-
-export function findWorktreeScopes(
-  command: string,
-  shell: "bash" | "powershell" = "bash",
-  platform = process.platform,
-): WorktreeScope[] {
-  const home = process.env.HOME || homedir();
-  const segments =
-    shell === "bash"
-      ? splitCommandSegments(expandBashHome(command, home))
-      : platform === "win32"
-        ? literalPowerShellGitCommands(command)
-        : [];
-  const scopes: WorktreeScope[] = [];
-  let shellDirectories: string[] = [];
-  let lastKey: string | undefined;
-  for (const segment of segments) {
-    if (shell === "bash" && segment[0] === "cd") {
-      const path = segment[1] === "--" ? segment[2] : segment[1];
-      if (path === "-") continue;
-      const directory = path ?? home;
-      if (isPathWord(directory)) shellDirectories = [...shellDirectories, directory];
-      continue;
-    }
-    const words = shell === "bash" ? unwrapCommand(segment) : segment;
-    if (!isGitExecutable(words[0] ?? "", platform)) continue;
-    const gitDirectories: string[] = [];
-    let cursor = 1;
-    let unusable = false;
-    while (words[cursor]?.startsWith("-")) {
-      const option = words[cursor++]!;
-      if (option === "-C" || (shell === "bash" && option.startsWith("-C"))) {
-        const directory = option === "-C" ? words[cursor++] : option.slice(2);
-        if (!isCommandPath(directory, shell)) {
-          unusable = true;
-          break;
-        }
-        gitDirectories.push(directory);
-      } else if (shell === "powershell") {
-        unusable = true;
-        break;
-      } else if (option === "-c" || option === "--git-dir" || option === "--work-tree") {
-        cursor++;
-      }
-    }
-    if (unusable || words[cursor] !== "worktree") continue;
-    const action = words[cursor + 1];
-    if (action !== "add" && action !== "move" && action !== "remove") continue;
-    const operands = mutationOperands(words.slice(cursor + 2));
-    const pathCount = action === "move" ? 2 : 1;
-    const targets = operands
-      .slice(0, pathCount)
-      .map((path) => (isCommandPath(path, shell) ? path : undefined));
-    if (targets.every((path) => path === undefined)) continue;
-    if (shell === "powershell" && (targets.length < pathCount || targets.includes(undefined)))
-      continue;
-
-    const key = JSON.stringify([shellDirectories, gitDirectories]);
-    const previous = lastKey === key ? scopes.at(-1) : undefined;
-    const scope: WorktreeScope = previous ?? {
-      shellDirectories,
-      gitDirectories,
-      paths: [],
-      mutations: [],
-    };
-    const [first, second] = targets.map((path) =>
-      path === undefined ? undefined : scope.paths.push(path) - 1,
-    );
-    if (action === "move") scope.mutations.push({ action, from: first, to: second });
-    else if (first !== undefined) scope.mutations.push({ action, path: first });
-    if (!previous) scopes.push(scope);
-    lastKey = key;
-  }
-  return scopes;
-}
+export type SnapshotQuery = (request: WorktreeSnapshotRequest) => Promise<WorktreeSnapshot>;
 
 export function parseWorktreeSnapshot(output: string, pathCount: number): WorktreeSnapshot {
   const parsed: unknown = JSON.parse(output);
@@ -160,10 +75,6 @@ function isWorktree(value: unknown): value is Worktree {
 
 function isAbsolutePath(path: unknown): path is string {
   return isPathWord(path) && isAbsolute(path);
-}
-
-function isPathWord(path: unknown): path is string {
-  return typeof path === "string" && path.length > 0 && !path.includes("\0");
 }
 
 export function resolveMutationPaths(
@@ -256,108 +167,4 @@ export async function retainLiveWorkspaces(
     }
   }
   return [...new Set(retained)];
-}
-
-function isGitExecutable(executable: string, platform: NodeJS.Platform): boolean {
-  if (platform !== "win32") return posix.basename(executable) === "git";
-  const name = win32.basename(executable).toLowerCase();
-  return name === "git" || name === "git.exe";
-}
-
-function isCommandPath(path: unknown, shell: "bash" | "powershell"): path is string {
-  if (!isPathWord(path)) return false;
-  if (shell === "bash") return true;
-  return !/^(?:\/[a-z](?:\/|$)|[a-z]:(?![\\/]))/i.test(path);
-}
-
-function literalPowerShellGitCommands(command: string): string[][] {
-  if (command.includes("\0")) return [];
-  const statementStart = /(?:[ \t;\r\n]|#[^\r\n]*)*/y;
-  const gitInvocation = /(?:&[ \t]*(["']?)git(?:\.exe)?\1|git(?:\.exe)?)(?=[ \t;\r\n]|$)/iy;
-  const literalArgument =
-    /[ \t]+(?:'((?:[^'\r\n\u2018-\u201b]|'')*)'|"([^"$`\r\n\u201c-\u201f]*)"|([^\s'"`$;&|()[\]{},<>@#\u2018-\u201f]+))(?=[ \t;\r\n]|$)/y;
-  const statementEnd = /[ \t]*(?:#[^\r\n]*)?(?:[;\r\n]|$)/y;
-  const commands: string[][] = [];
-  let offset = 0;
-  while (offset < command.length) {
-    statementStart.lastIndex = offset;
-    statementStart.exec(command);
-    gitInvocation.lastIndex = statementStart.lastIndex;
-    if (!gitInvocation.exec(command)) break;
-
-    const words = ["git"];
-    literalArgument.lastIndex = gitInvocation.lastIndex;
-    statementEnd.lastIndex = gitInvocation.lastIndex;
-    for (let match = literalArgument.exec(command); match; match = literalArgument.exec(command)) {
-      const [, singleQuoted, doubleQuoted, bare] = match;
-      const word = singleQuoted?.replaceAll("''", "'") ?? doubleQuoted ?? bare!;
-      if (word === "" || word === "--%" || word.includes('"')) return commands;
-      words.push(word);
-      statementEnd.lastIndex = literalArgument.lastIndex;
-    }
-    if (!statementEnd.exec(command)) break;
-    commands.push(words);
-    offset = statementEnd.lastIndex;
-  }
-  return commands;
-}
-
-function expandBashHome(command: string, home: string): string {
-  let result = "";
-  let activeQuote: string | undefined;
-  let wordStart = true;
-  for (let index = 0; index < command.length; index++) {
-    const character = command[index]!;
-    if (character === "\\" && activeQuote !== "'") {
-      result += command.slice(index, index + 2);
-      if (command[index + 1] !== "\n") wordStart = false;
-      index++;
-      continue;
-    }
-    if (activeQuote !== undefined) {
-      if (character === activeQuote) activeQuote = undefined;
-    } else if (character === "'" || character === '"') {
-      activeQuote = character;
-    } else if (wordStart && character === "#") {
-      const newline = command.indexOf("\n", index);
-      if (newline === -1) return result + command.slice(index);
-      result += command.slice(index, newline + 1);
-      index = newline;
-      wordStart = true;
-      continue;
-    } else if (/\s|[;&|()<>]/.test(character)) {
-      result += character;
-      wordStart = true;
-      continue;
-    } else if (
-      wordStart &&
-      character === "~" &&
-      (command[index + 1] === "/" || /\s|[;&|()<>]|^$/.test(command[index + 1] ?? ""))
-    ) {
-      result += quote([home]);
-      wordStart = false;
-      continue;
-    }
-    result += character;
-    wordStart = false;
-  }
-  return result;
-}
-
-function mutationOperands(words: string[]): string[] {
-  const operands: string[] = [];
-  let literal = false;
-  for (let index = 0; index < words.length; index++) {
-    const word = words[index]!;
-    if (!literal && word === "--") literal = true;
-    else if (!literal && ["-b", "-B", "--reason"].includes(word)) index++;
-    else if (literal || !word.startsWith("-")) operands.push(word);
-  }
-  return operands;
-}
-
-function unwrapCommand(words: string[]): string[] {
-  if (words[0] === "command") return words.slice(1);
-  if (words[0] !== "rtk") return words;
-  return words[1] === "proxy" ? words.slice(2) : words.slice(1);
 }

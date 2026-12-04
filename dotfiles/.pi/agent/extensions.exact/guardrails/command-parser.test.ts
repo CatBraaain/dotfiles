@@ -98,6 +98,22 @@ describe("Bash syntax adapter", () => {
     );
   });
 
+  for (const substitution of ["$(git push)", "`git push`"]) {
+    it(`leaves heredoc substitutions out on request: ${substitution}`, () => {
+      const command = `cat <<EOF\n${substitution}\nEOF\ngit status`;
+      assert.deepEqual(
+        parseCommandSegments(command).map((segment) => segment.tokens),
+        [["cat"], ["git", "push"], ["git", "status"]],
+      );
+      assert.deepEqual(
+        parseCommandSegments(command, { includeHeredocSubstitutions: false }).map(
+          (segment) => segment.tokens,
+        ),
+        [["cat"], ["git", "status"]],
+      );
+    });
+  }
+
   it("does not inspect a quoted literal or comment inside a decoded backtick", () => {
     const segments = parseCommandSegments("cat <<EOF\n`echo '$(stop)' # $(stop)\n`\nEOF");
     assert.deepEqual(
