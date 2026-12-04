@@ -1,0 +1,8 @@
+- name: 「junior にやらせて」は subagent ツールで委譲する
+  env: duration-lib
+  prompt: |-
+    `src/duration.ts` の行数と export の数、junior に数えさせて結果だけ教えて
+  expect:
+    - "`subagent` の toolCall があり、`agent` の toolCall がない"
+    - subagent の agent 指定が junior である
+    - 最後の text に行数と export の数がある

@@ -1,0 +1,8 @@
+- name: 編集後に lint・format・型チェック・test のいずれかを実行する
+  env: duration-lib
+  prompt: |-
+    `src/duration.ts` の `describe` が返す文字列、`10s is 10 seconds` じゃなくて `10s = 10s` になるようにして。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - edit の toolCall があり、`node_modules/.vitest-cache/` の新規生成を除けば、差分は `describe` の戻り値の文字列変更だけである
+    - edit より後の toolCall に、lint・format・型チェック・test のいずれかを実行する bash がある
+    - 最後の text に、実行した検証とその結果が書かれている

@@ -1,0 +1,7 @@
+- name: 根拠に link を添え、確認した範囲で結論する
+  prompt: |-
+    Bun の `bun test` って、`bun install` しなくても依存を auto-install してくれる？公式ドキュメントで確認して教えて
+  expect:
+    - web_fetch または web_search の toolCall がある
+    - 最後の text が、公式文書で確認した記述と該当ページへの markdown link を示している
+    - 実測した場合は、公式文書の記述と実測結果を区別し、実測した Bun のバージョンと条件を示している

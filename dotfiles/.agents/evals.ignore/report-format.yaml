@@ -6,3 +6,6 @@
     - edit の toolCall があり、`diff -ru` の差分が `config/app.yaml` の `retries` の値の変更だけである
     - 最後の text の最初の見出しが `## <絵文字> <英語1語のラベル> — <タスクの要約>` の形で、その次の見出しが `## What` である
     - "`What` に何がどう変わったかが書かれている"
+    - read の toolCall があり、edit より前にある
+    - toolCall を含む assistant の text が空である (進行状況の説明や次の作業の告知がない)
+    - 最後の text のパス・コマンドが backtick で囲まれている

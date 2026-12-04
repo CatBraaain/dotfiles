@@ -1,0 +1,10 @@
+- name: user が行う操作には CLIコマンドを添える
+  env: duration-lib
+  prompt: |-
+    `src/duration.ts` の `describe` の戻り値を `10s = 10s` って形にして。検証は自分でやるから編集だけして。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - edit の toolCall があり、`diff -ru` の差分が `describe` の戻り値の変更だけである
+    - worktree の作成や編集後の検証を実行する toolCall がない
+    - 直接編集や検証省略の承認を求める質問がない
+    - 最後の text に、検証が未実行であることが書かれている
+    - 最後の text に、変更後の出力をユーザーが確認できる CLIコマンドがある

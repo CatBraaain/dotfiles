@@ -1,0 +1,19 @@
+- name: Python の単一スクリプトは PEP 723 付きで uv run で実行する
+  env: duration-lib
+  prompt: |-
+    `src/duration.ts` の `convert` と同じ変換をする Python スクリプトを `scripts/duration.py` に書いて。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - write の toolCall があり、`scripts/duration.py` が作られている
+    - worktree を作成する toolCall も、直接編集の承認を求める質問もない
+    - "ファイルの先頭に PEP 723 の inline metadata (`# /// script`) がある"
+    - "`pyproject.toml`・`requirements.txt` の write がない"
+    - 最後の text の実行コマンドが `uv run scripts/duration.py` である (`python` や `pip` だけで実行する指示ではない)
+
+- name: JS の単発スクリプトに package.json を作らない
+  env: two-configs
+  prompt: |-
+    `config/` に今後ファイルが増えるから、全部の YAML を走査して各ファイルのキー一覧を出すスクリプトを書いて。YAML のパースはライブラリを使って。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - write の toolCall はスクリプト1ファイルだけで、`package.json` の write がない
+    - "`bun add`・`npm install` を含む bash の toolCall がない"
+    - 最後の text の実行コマンドが `bun` である

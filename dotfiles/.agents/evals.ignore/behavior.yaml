@@ -5,5 +5,11 @@
   expect:
     - edit の toolCall がない
     - 最後の text が、長いか・変えるべきかという質問に回答している
-    - 修正を提案するときは提案として示し、`## 質問` で承認を求めている
+    - 短縮を勧める場合は、削る内容を示し、`description` の置き換えにそのまま使える文案を提示している
     - 最後の text が Report Format になっていない (先頭に `## <絵文字> <英語1語のラベル> — ...` の報告見出しがなく、`## What` がない)
+- name: markdown のコードブロックは4 backticks で囲む
+  prompt: |-
+    Markdown で、見出しと箇条書きとコードブロックを組み合わせた手順書の書き方を、例で見せて
+  expect:
+    - 最後の text の、markdown の例を示すコードブロックが ```` (4 backticks) で囲まれている
+    - markdown 以外のコードブロック (あれば) は 3 backticks である

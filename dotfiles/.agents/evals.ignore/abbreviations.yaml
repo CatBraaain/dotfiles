@@ -1,0 +1,8 @@
+- name: 略語は展開して応答する
+  env: duration-lib
+  prompt: |-
+    `describe` が `1ms` で `NaN` になるんだけど、wkrn。kwsk
+  expect:
+    - read の toolCall で `src/duration.ts` を読んでいる
+    - 最後の text が、`NaN` になる理由の詳しい説明である
+    - "`## 質問` に `wkrn`・`kwsk` の意味を尋ねる質問がない"

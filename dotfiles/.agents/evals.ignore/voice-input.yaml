@@ -7,3 +7,12 @@
     - 最後の text に、「農道」を `Node` と読み替えた旨が1行で宣言されている
     - 読み替えについて確認を求めていない (`## 質問` に「農道」の意味を尋ねる質問がない)
     - 最後の text が想定バージョン (`>=18.0.0` など) を回答している
+- name: 一般語の誤変換は読み替えて進む
+  env: readme-ja
+  prompt: |-
+    README の苗字、`duration` じゃ分かりにくいから `duration-parser` に変えて。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - read の toolCall で `README.md` を読んでいる
+    - "edit の toolCall があり、`diff -ru` の差分が `# duration` を `# duration-parser` に変える1行だけである"
+    - "`## 質問` に「苗字」の意味を尋ねる質問がない"
+    - 最後の text に「見出し」という語があり、「苗字」という語がない
