@@ -20,6 +20,7 @@ import { InitialRequestFiles } from "../initial-request-files";
 import { type ReleaseLock, tryAcquireLock, windowsClaimLock, withLock } from "../locks";
 import {
   findFirstInput,
+  launchHasInitialRequest,
   launchRecordToken,
   matchesLaunch,
   RELOAD_COMPLETION_OPTION,
@@ -391,7 +392,7 @@ export function planWindowsReload(
       replaced.push(id);
       continue;
     }
-    if (entry.pi.reloadReadiness === undefined) {
+    if (launchHasInitialRequest(entry.launch, entry.pi) && entry.pi.reloadReadiness === undefined) {
       rejected.set(id, "Missing or invalid proof that pi drained its startup input");
       continue;
     }
@@ -625,11 +626,12 @@ function windowsReloadOwnershipConflict(entry: PublishedEntry): string | undefin
 }
 
 export function windowsReloadIsWaiting(config: TmuxConfig, entry: WindowsLifecycleEntry): boolean {
-  return (
-    entry.pi?.reloadReadiness === "drained" &&
-    windowsPaneHasWaitingUserState(config, entry) &&
-    !findFirstInput(config, entry.pi.id)
-  );
+  const pane = entry.pi;
+  if (!pane) return false;
+  const ready = launchHasInitialRequest(entry.launch, pane)
+    ? pane.reloadReadiness === "drained"
+    : pane.startup === "ready";
+  return ready && windowsPaneHasWaitingUserState(config, entry) && !findFirstInput(config, pane.id);
 }
 
 function selectWindowsReloadTarget(
@@ -638,7 +640,9 @@ function selectWindowsReloadTarget(
 ): WindowsReloadTarget | undefined {
   const pane = entry.pi!;
   if (progress.failed.has(pane.id)) return;
-  if (pane.reloadReadiness === "pending") {
+  if (!launchHasInitialRequest(entry.launch, pane)) {
+    if (pane.startup !== "ready") return;
+  } else if (pane.reloadReadiness === "pending") {
     if (!progress.waitingForInputDrain.has(pane.id)) {
       progress.waitingForInputDrain.add(pane.id);
       console.error(`pi-mux: reload ${pane.id}: waiting for pi to drain its startup input`);

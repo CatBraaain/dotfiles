@@ -7774,7 +7774,7 @@ fi`);
   }
 
   for (const startup of ["ready", "accepted"]) {
-    it(`waits for startup input proof even with waiting-user and startup ${startup}`, async () => {
+    it(`waits for startup input proof even with waiting-user and startup ${startup} when the launch carried an initial request`, async () => {
       const fixture = new SessionFixture();
       let child: ReturnType<typeof startReload> | undefined;
       try {
@@ -7783,6 +7783,14 @@ fi`);
         const pid = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_pid}"]);
         const raw = fixture.tmux(["show-options", "-pqv", "-t", "target", "@pi-tmux-session"]);
         const metadata = JSON.parse(Buffer.from(raw, "base64").toString());
+        fixture.tmux([
+          "set-option",
+          "-p",
+          "-t",
+          "target",
+          "@pi-mux-launch",
+          JSON.stringify({ id, pid: Number(pid), token: metadata.token, request: true }),
+        ]);
         function publishReadiness(reloadReadiness: "pending" | "drained") {
           fixture.tmux([
             "set-option",
@@ -7827,7 +7835,7 @@ esac`);
   }
 
   for (const reloadReadiness of [undefined, "ready"]) {
-    it(`excludes a waiting-user pi with legacy startup ready and ${reloadReadiness ? "invalid" : "missing"} reload proof`, async () => {
+    it(`reloads a waiting-user pi with legacy startup ready and ${reloadReadiness ? "invalid" : "missing"} reload proof when the launch carried no initial request`, async () => {
       const fixture = new SessionFixture();
       try {
         prepareManagedPi(fixture);
@@ -7841,6 +7849,61 @@ esac`);
           "base64",
         );
         fixture.tmux(["set-option", "-p", "-t", "target", "@pi-tmux-session", legacy]);
+        const siblingLookup = ["display-message", "-p", "-t", "sibling", format];
+        const siblingBefore = fixture.tmux(siblingLookup);
+
+        const listed = fixture.run(["list", "--active", "--json"]);
+        assert.equal(listed.status, 0, listed.stderr);
+        const target = JSON.parse(listed.stdout)[0].sessions.find(
+          (session: { id: string }) => session.id === id,
+        );
+        assert.ok(target);
+        assert.equal(Object.hasOwn(target, "reloadReadiness"), false);
+        const result = fixture.run(["reload", id]);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout.trim(), `reloaded ${id}`);
+        const [nextPid, next] = fixture.tmux(lookup).split("\t");
+        assert.notEqual(nextPid, pid);
+        assert.equal(
+          JSON.parse(Buffer.from(next!, "base64").toString()).reloadReadiness,
+          "drained",
+        );
+        assert.equal(fixture.tmux(siblingLookup), siblingBefore);
+        const launches = readFileSync(join(fixture.directory, "launches.jsonl"), "utf8");
+        assert.deepEqual(
+          launches
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line).id),
+          [id],
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    }, 20_000);
+
+    it(`excludes a waiting-user pi with legacy startup ready and ${reloadReadiness ? "invalid" : "missing"} reload proof when the launch carried an initial request`, async () => {
+      const fixture = new SessionFixture();
+      try {
+        prepareManagedPi(fixture);
+        const id = addManagedSession(fixture, "target", "waiting-user");
+        addManagedSession(fixture, "sibling", "waiting-user");
+        const format = "#{pane_pid}\t#{@pi-tmux-session}";
+        const lookup = ["display-message", "-p", "-t", "target", format];
+        const [pid, raw] = fixture.tmux(lookup).split("\t");
+        const metadata = JSON.parse(Buffer.from(raw!, "base64").toString());
+        const legacy = Buffer.from(JSON.stringify({ ...metadata, reloadReadiness })).toString(
+          "base64",
+        );
+        fixture.tmux(["set-option", "-p", "-t", "target", "@pi-tmux-session", legacy]);
+        fixture.tmux([
+          "set-option",
+          "-p",
+          "-t",
+          "target",
+          "@pi-mux-launch",
+          JSON.stringify({ id, pid: Number(pid), token: metadata.token, request: true }),
+        ]);
         const siblingLookup = ["display-message", "-p", "-t", "sibling", format];
         const siblingBefore = fixture.tmux(siblingLookup);
         const before = readFileSync(restoreFile(fixture), "utf8");

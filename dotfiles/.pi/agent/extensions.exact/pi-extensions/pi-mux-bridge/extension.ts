@@ -576,7 +576,6 @@ type DeferredAcceptance = {
 const DEFERRED_ACCEPTANCE = Symbol.for("pi-mux-bridge.deferred-acceptance");
 const DEFERRED_STARTUP = Symbol.for("pi-mux-bridge.deferred-startup");
 const RELOAD_PROOF = Symbol.for("pi-mux-bridge.reload-proof");
-const VERIFIED_SDK_VERSIONS = new Set(["1.4.0", "1.6.1", "1.7.0"]);
 const INITIAL_RELOAD_PUBLICATION_RETRY_DELAY_MS = 1_000;
 const MAX_RELOAD_PUBLICATION_RETRY_DELAY_MS = 30_000;
 const STARTUP_INPUT_DRAINED_ACK = "PI_MUX_STARTUP_INPUT_DRAINED";
@@ -612,7 +611,7 @@ function currentReloadProof(): ReloadProof | undefined {
 
 function captureInteractiveMode() {
   const prototype = sdk.InteractiveMode?.prototype;
-  if (!prototype || !VERIFIED_SDK_VERSIONS.has(sdk.VERSION) || currentReloadProof()) return;
+  if (!prototype || currentReloadProof()) return;
   const run = prototype.run;
   if (typeof run !== "function" || typeof prototype.getUserInput !== "function") return;
   try {
@@ -665,7 +664,7 @@ function finishReloadProof(proof: ReloadProof): void {
     Reflect.deleteProperty(sdk.InteractiveMode.prototype, RELOAD_PROOF);
 }
 
-// Pi has no extension event after CLI prompts; observe the editor wait in run(): https://github.com/earendil-works/pi/blob/v1.7.0/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+// Pi has no extension event after CLI prompts; observe the editor wait in run(): https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 function prepareReloadProof(
   mode: InteractiveMode | undefined,
   ctx: ExtensionContext,

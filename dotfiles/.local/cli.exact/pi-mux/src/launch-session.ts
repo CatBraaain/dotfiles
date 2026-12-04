@@ -651,7 +651,12 @@ async function createSession(
       "-t",
       pane,
       "@pi-mux-launch",
-      JSON.stringify({ id: session.id, pid: Number(pid), token: launchToken }),
+      JSON.stringify({
+        id: session.id,
+        pid: Number(pid),
+        token: launchToken,
+        ...(session.request === undefined ? {} : { request: true }),
+      }),
     ]);
     session.onCreated?.({ session: target, name });
     return target;

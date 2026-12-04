@@ -253,6 +253,21 @@ export function matchesLaunch(
   }
 }
 
+export function launchHasInitialRequest(
+  encoded: string | undefined,
+  pane: Pick<Pane, "id" | "panePid" | "metadata">,
+): boolean {
+  if (!encoded) return false;
+  try {
+    const { token } = JSON.parse(Buffer.from(pane.metadata, "base64").toString("utf8"));
+    return (
+      matchesLaunch(encoded, pane.id, pane.panePid, token) && JSON.parse(encoded).request === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function waitForSession(
   config: Config,
   target: string,

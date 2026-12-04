@@ -13,6 +13,7 @@ import { InitialRequestFiles } from "./initial-request-files";
 import { lockAddress, tryAcquireLock, withLock } from "./locks";
 import {
   findFirstInput,
+  launchHasInitialRequest,
   launchRecordToken,
   matchesLaunch,
   PANE_FORMAT,
@@ -226,14 +227,16 @@ async function scanReloadTargets(
       announceReloaded(progress, id);
       continue;
     }
-    if (pane.reloadReadiness === undefined) {
-      const reason = platform.processIsAlive(pane.pid)
-        ? "Missing or invalid proof that pi drained its startup input"
-        : "The pi is not running";
-      reportReloadFailure(progress, id, reason);
-      continue;
-    }
-    if (pane.reloadReadiness === "pending") continue;
+    if (pane.launchRequest) {
+      if (pane.reloadReadiness === undefined) {
+        const reason = platform.processIsAlive(pane.pid)
+          ? "Missing or invalid proof that pi drained its startup input"
+          : "The pi is not running";
+        reportReloadFailure(progress, id, reason);
+        continue;
+      }
+      if (pane.reloadReadiness === "pending") continue;
+    } else if (pane.startup !== "ready") continue;
     if (pane.pid !== pane.panePid) {
       reportReloadFailure(
         progress,
@@ -330,6 +333,7 @@ async function readReloadInventory(
       inventory.panes.push(pane);
       if (enrolled === pane.id && matchesReloadPane(pane, Number(pid), launch, metadata))
         inventory.replaced.add(pane.pane);
+      if (launchHasInitialRequest(launch, pane)) pane.launchRequest = true;
     } else if (!metadata && launch && /^[1-9]\d*$/.test(pid ?? "")) {
       const panePid = Number(pid);
       const wasReplaced = previous?.panes.some(

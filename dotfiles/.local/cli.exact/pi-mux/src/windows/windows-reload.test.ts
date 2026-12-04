@@ -117,7 +117,7 @@ type PaneSpec = {
   temporary?: string;
   cwd?: string;
   metadata?: { id: string; startup?: "accepted" | "ready"; reloadReadiness?: string };
-  launch?: { id: string; pid: number; token?: string } | "not-json";
+  launch?: { id: string; pid: number; token?: string; request?: boolean } | "not-json";
   role?: string;
   right?: string;
   state?: "running" | "waiting-user" | null;
@@ -322,27 +322,37 @@ describe("Windows reload readiness", () => {
     assert.equal(windowsPaneIsWaiting(test.config, entryOf(await test.audit(), "alpha")), false);
   });
 
-  it("waits for pending reload proof even if legacy startup is ready and the phase is waiting-user", async () => {
-    const test = fixture();
+  it("waits for a pending reload proof only when the launch carried an initial request", async () => {
     const id = managed.managedId!;
-    test.add("alpha", 11, [
-      { ...managed, metadata: { id, startup: "ready", reloadReadiness: "pending" } },
-    ]);
-    const audit = await test.audit();
-    const entry = entryOf(audit, "alpha");
-    const plan = planWindowsReload(audit, progress(), id);
-    assert.deepEqual(plan.candidates, [entry]);
-    assert.deepEqual(plan.rejected, []);
-    assert.equal(windowsReloadIsWaiting(test.config, entry), false);
-    assert.equal(windowsPaneIsWaiting(test.config, entry), true);
+    for (const [launch, waiting] of [
+      [managed.launch, true],
+      [{ id, pid: 57, request: true }, false],
+    ] as const) {
+      const test = fixture();
+      test.add("alpha", 11, [
+        { ...managed, launch, metadata: { id, startup: "ready", reloadReadiness: "pending" } },
+      ]);
+      const audit = await test.audit();
+      const entry = entryOf(audit, "alpha");
+      assert.deepEqual(planWindowsReload(audit, progress(), id).candidates, [entry]);
+      assert.deepEqual(planWindowsReload(audit, progress(), id).rejected, []);
+      assert.equal(windowsReloadIsWaiting(test.config, entry), waiting);
+      assert.equal(windowsPaneIsWaiting(test.config, entry), true);
+    }
   });
 
   it.each([undefined, "unknown"])(
-    "excludes only the ID with %s reload proof",
+    "excludes only the ID with %s reload proof when the launch carried an initial request",
     async (reloadReadiness) => {
       const test = fixture();
       const id = managed.managedId!;
-      test.add("alpha", 11, [{ ...managed, metadata: { id, startup: "ready", reloadReadiness } }]);
+      test.add("alpha", 11, [
+        {
+          ...managed,
+          launch: { id, pid: 57, request: true },
+          metadata: { id, startup: "ready", reloadReadiness },
+        },
+      ]);
       test.add("beta", 12, [dispatched]);
       const audit = await test.audit();
       const entry = entryOf(audit, "alpha");
@@ -357,6 +367,25 @@ describe("Windows reload readiness", () => {
       assert.deepEqual(planWindowsReload(audit, progress(), id).rejected, plan.rejected);
     },
   );
+
+  it("accepts a missing reload proof without an initial request and waits until startup is ready", async () => {
+    const test = fixture();
+    const id = managed.managedId!;
+    test.add("alpha", 11, [
+      { ...managed, metadata: { id, startup: "ready", reloadReadiness: "unknown" } },
+    ]);
+    test.add("beta", 12, [
+      { ...dispatched, metadata: { id: dispatched.metadata!.id, startup: "accepted" } },
+    ]);
+    const audit = await test.audit();
+    const alpha = entryOf(audit, "alpha");
+    const beta = entryOf(audit, "beta");
+    const plan = planWindowsReload(audit, progress());
+    assert.deepEqual(plan.candidates, [alpha, beta]);
+    assert.deepEqual(plan.rejected, []);
+    assert.equal(windowsReloadIsWaiting(test.config, alpha), true);
+    assert.equal(windowsReloadIsWaiting(test.config, beta), false);
+  });
 
   it("requires waiting-user and no blocker even with drained reload proof", async () => {
     const test = fixture();
@@ -627,6 +656,7 @@ it("reaches the final replacement callback with exact drained proof despite lega
   const test = fixture();
   test.add("alpha", 11, [
     {
+      launch: { id: dispatched.metadata!.id, pid: 57, request: true },
       metadata: { ...dispatched.metadata!, startup: "accepted" },
       state: "waiting-user",
     },
@@ -685,6 +715,7 @@ it.each([
   const test = fixture();
   test.add("alpha", 11, [
     {
+      launch: { id: dispatched.metadata!.id, pid: 57, request: true },
       metadata: { ...dispatched.metadata!, reloadReadiness: selected },
       state: "waiting-user",
     },

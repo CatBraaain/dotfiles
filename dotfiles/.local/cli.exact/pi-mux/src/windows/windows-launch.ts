@@ -140,7 +140,12 @@ async function claimWindowsPaneLaunch(token: string, inline?: WindowsPiCommand):
         "-t",
         pane!,
         "@pi-mux-launch",
-        JSON.stringify({ id, pid: panePid, token: launchToken }),
+        JSON.stringify({
+          id,
+          pid: panePid,
+          token: launchToken,
+          ...(isInitialRequest ? { request: true } : {}),
+        }),
       ]);
     await tmux(routed, ["set-option", "-p", "-t", pane!, WINDOWS_RIGHT_OPTION, token]);
   };

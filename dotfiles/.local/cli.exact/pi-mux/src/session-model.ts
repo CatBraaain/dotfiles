@@ -13,6 +13,7 @@ export type Pane = Session & {
   panePid: number;
   startup?: "accepted" | "ready";
   reloadReadiness?: "pending" | "drained";
+  launchRequest?: true;
   warm: boolean;
   metadata: string;
   reloadedAt?: number;
