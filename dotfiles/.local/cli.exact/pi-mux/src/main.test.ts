@@ -70,11 +70,11 @@ class CloseFixture {
       "runtime/pi-tmux",
       "agent/pi-tmux",
       "agent/sessions",
-      "agent/extensions/pi-mux-bridge",
+      "agent/extensions/pi-extensions",
       "workspace",
     ])
       mkdirSync(join(this.directory, directory), { recursive: true, mode: 0o700 });
-    writeFileSync(join(this.directory, "agent/extensions/pi-mux-bridge/index.ts"), "");
+    writeFileSync(join(this.directory, "agent/extensions/pi-extensions/index.ts"), "");
     const sessionError =
       failure === "legacy-missing-session" ? "can't find session:" : "permission denied:";
     writeFileSync(
@@ -1198,11 +1198,11 @@ class SessionFixture {
       "runtime/pi-tmux",
       "agent/sessions",
       "agent/pi-tmux/session-dirs",
-      "agent/extensions/pi-mux-bridge",
+      "agent/extensions/pi-extensions",
       "workspace",
     ])
       mkdirSync(join(this.directory, directory), { recursive: true, mode: 0o700 });
-    writeFileSync(join(this.directory, "agent/extensions/pi-mux-bridge/index.ts"), "");
+    writeFileSync(join(this.directory, "agent/extensions/pi-extensions/index.ts"), "");
     writeFileSync(
       join(this.directory, "bin/tmux"),
       `#!/bin/sh

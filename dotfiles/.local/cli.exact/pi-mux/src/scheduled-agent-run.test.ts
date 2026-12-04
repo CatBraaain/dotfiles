@@ -329,7 +329,7 @@ class ScheduledRunFixture {
       "bin",
       "home/.config/tmux",
       "run/pi-tmux",
-      "agent/extensions/pi-mux-bridge",
+      "agent/extensions/pi-extensions",
       "agent/sessions",
       "agent/pi-tmux",
       "workspace",
@@ -339,13 +339,13 @@ class ScheduledRunFixture {
       join(this.directory, "home/.config/tmux/pi.conf"),
       "set -g exit-empty off\nset -g detach-on-destroy off\n",
     );
-    writeFileSync(join(this.directory, "agent/extensions/pi-mux-bridge/index.ts"), "");
+    writeFileSync(join(this.directory, "agent/extensions/pi-extensions/index.ts"), "");
     writeFileSync(join(this.directory, "bin/pi"), fixturePi, { mode: 0o700 });
     this.configValue = {
       agentDir,
       stateDirectory: join(agentDir, "pi-tmux"),
       directory: join(runDirectory, "pi-tmux"),
-      extension: join(agentDir, "extensions/pi-mux-bridge/index.ts"),
+      extension: join(agentDir, "extensions/pi-extensions/index.ts"),
       tmuxConfig: join(this.directory, "home/.config/tmux/pi.conf"),
       env: {
         HOME: join(this.directory, "home"),

@@ -69,7 +69,7 @@ function makeFixture() {
   const runtimeState = join(runtime, "pi-tmux");
   const agentDir = join(home, ".pi", "agent");
   const config = join(home, ".config", "tmux");
-  const extension = join(agentDir, "extensions", "pi-mux-bridge");
+  const extension = join(agentDir, "extensions", "pi-extensions");
   const socket = join(runtimeState, "server.sock");
   mkdirSync(runtime, { mode: 0o700 });
   mkdirSync(runtimeState, { mode: 0o700 });

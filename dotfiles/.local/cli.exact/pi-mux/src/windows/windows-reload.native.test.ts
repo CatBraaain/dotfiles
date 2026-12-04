@@ -103,7 +103,7 @@ it.skipIf(!tmux || !node)(
     const profile = join(root, "home");
     const conf = join(profile, ".config", "psmux", "pi.conf");
     const agent = join(profile, ".pi", "agent");
-    const extension = join(agent, "extensions", "pi-mux-bridge");
+    const extension = join(agent, "extensions", "pi-extensions");
     const registry = join(root, "registry");
     const sessions = join(root, "sessions");
     const socket = join(profile, ".local", "state", "pi-tmux", "server.sock");

@@ -145,7 +145,7 @@ test.skipIf(!tmux || !node)(
     const profile = join(root, "home");
     const conf = join(profile, ".config", "psmux", "pi.conf");
     const agent = join(profile, ".pi", "agent");
-    const extension = join(agent, "extensions", "pi-mux-bridge");
+    const extension = join(agent, "extensions", "pi-extensions");
     const data = join(root, "registry");
     const sessions = join(root, "sessions");
     const socket = join(profile, ".local", "state", "pi-tmux", "server.sock");
@@ -524,7 +524,7 @@ test
     const root = mkdtempSync(join(tmpdir(), "pi-mux-native-node-restart-"));
     const conf = join(root, ".config", "psmux", "pi.conf");
     const agent = join(root, ".pi", "agent");
-    const extension = join(agent, "extensions", "pi-mux-bridge");
+    const extension = join(agent, "extensions", "pi-extensions");
     const socket = join(root, ".local", "state", "pi-tmux", "server.sock");
     const env = {
       ...process.env,
@@ -707,7 +707,7 @@ test.skipIf(!tmux || !node || !isUncPath(uncCwd))(
     const root = mkdtempSync(join(tmpdir(), "pi-mux-native-unc-"));
     const conf = join(root, ".config", "psmux", "pi.conf");
     const agent = join(root, ".pi", "agent");
-    const extension = join(agent, "extensions", "pi-mux-bridge");
+    const extension = join(agent, "extensions", "pi-extensions");
     const socket = join(root, ".local", "state", "pi-tmux", "server.sock");
     const registry = join(root, "registry");
     const sessions = join(root, "sessions");
@@ -862,7 +862,7 @@ test.skipIf(!tmux || !node)(
     assert.ok(tmux && node);
     const root = mkdtempSync(join(tmpdir(), "pi-mux-native-delivery-"));
     const conf = join(root, ".config", "psmux", "pi.conf");
-    const extension = join(root, ".pi", "agent", "extensions", "pi-mux-bridge");
+    const extension = join(root, ".pi", "agent", "extensions", "pi-extensions");
     const socket = join(root, ".local", "state", "pi-tmux", "server.sock");
     const registry = join(root, "registry");
     const sessions = join(root, "sessions");
@@ -1310,7 +1310,7 @@ function windowsPeerFixture() {
   assert.ok(tmux && node);
   const root = mkdtempSync(join(tmpdir(), "pi-mux-native-peer-scope-"));
   const conf = join(root, ".config", "psmux", "pi.conf");
-  const extension = join(root, ".pi", "agent", "extensions", "pi-mux-bridge");
+  const extension = join(root, ".pi", "agent", "extensions", "pi-extensions");
   const socket = join(root, ".local", "state", "pi-tmux", "server.sock");
   const registry = join(root, "registry");
   const sessions = join(root, "sessions");
@@ -1429,7 +1429,7 @@ for (const hasSavedMatch of [false, true]) {
       assert.ok(tmux && node);
       const root = mkdtempSync(join(tmpdir(), "pi-mux-native-open-id-"));
       const conf = join(root, ".config", "psmux", "pi.conf");
-      const extension = join(root, ".pi", "agent", "extensions", "pi-mux-bridge");
+      const extension = join(root, ".pi", "agent", "extensions", "pi-extensions");
       const socket = join(root, ".local", "state", "pi-tmux", "server.sock");
       const registry = join(root, "registry");
       const sessions = join(root, "sessions");

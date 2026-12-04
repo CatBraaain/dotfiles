@@ -85,7 +85,7 @@ for (const scenario of ["fresh server", "existing server", "isolated client"] as
       const agent = join(root, "agent");
       const conf = join(home, ".config/tmux/pi.conf");
       const sessions = join(agent, "sessions");
-      const extension = join(agent, "extensions/pi-mux-bridge/index.ts");
+      const extension = join(agent, "extensions/pi-extensions/index.ts");
       const pi = join(root, "bin/pi");
       const env = {
         HOME: home,
@@ -109,7 +109,7 @@ for (const scenario of ["fresh server", "existing server", "isolated client"] as
           join(runtime, "pi-tmux"),
           `${home}/.config/tmux`,
           sessions,
-          `${agent}/extensions/pi-mux-bridge`,
+          `${agent}/extensions/pi-extensions`,
           `${root}/bin`,
         ])
           mkdirSync(dir, { recursive: true, mode: 0o700 });

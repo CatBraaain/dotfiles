@@ -1,0 +1,964 @@
+import assert from "node:assert/strict";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { describe, it } from "bun:test";
+import type {
+  AgentToolResult,
+  ExtensionAPI,
+  ExtensionToolContext,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import { createEventBus } from "@earendil-works/pi-coding-agent";
+import { quote } from "shell-quote";
+import toolsExtension from "./extension.ts";
+import { Guardrail } from "../guardrails/guardrail.ts";
+import { WorkerPool } from "../guardrails/worker-pool.ts";
+
+describe("tools with the guardrails public API", () => {
+  it(
+    "replaces all standard tools and refreshes only the permission tool after preparation",
+    withFixture(async ({ tools, registered }) => {
+      assert.deepEqual([...tools.keys()].sort(), [
+        "ask_permission",
+        "bash",
+        "edit",
+        "find",
+        "grep",
+        "ls",
+        ...(process.platform === "win32" ? ["powershell"] : []),
+        "read",
+        "write",
+      ]);
+      assert.deepEqual(registered, [...tools.keys(), "ask_permission"]);
+      if (process.platform === "win32") assert.equal(tools.get("powershell")?.exposure, "hidden");
+    }),
+  );
+
+  it(
+    "registers Japanese descriptions for the guarded tools",
+    withFixture(async ({ tools }) => {
+      for (const [name, tool] of tools) {
+        if (tool.exposure === "hidden") continue;
+        assert.match(tool.description, /\p{Script=Hiragana}/u, name);
+      }
+    }),
+  );
+
+  it(
+    "returns text, images, and details without changing the API result",
+    withFixture(async ({ tools, context }) => {
+      const expected: AgentToolResult<unknown> = {
+        content: [
+          { type: "text", text: "body" },
+          { type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+        ],
+        details: { source: "runner" },
+      };
+      const originalRun = WorkerPool.prototype.runTool;
+      WorkerPool.prototype.runTool = async () => expected;
+      try {
+        const result = await tools
+          .get("bash")!
+          .execute("result", { command: "echo ok" }, undefined, undefined, context);
+        assert.strictEqual(result, expected);
+      } finally {
+        WorkerPool.prototype.runTool = originalRun;
+      }
+    }),
+  );
+
+  it(
+    "forwards cancellation, progress, and each call's fresh context",
+    withFixture(async ({ tools }) => {
+      const originalRun = WorkerPool.prototype.runTool;
+      const originalAuthorize = Guardrail.prototype.authorizeCommand;
+      const contexts: unknown[] = [];
+      const updates: unknown[] = [];
+      const controller = new AbortController();
+      Guardrail.prototype.authorizeCommand = async (_command, context) => {
+        contexts.push(context);
+        return false;
+      };
+      WorkerPool.prototype.runTool = async (_name, _params, options) => {
+        assert.strictEqual(options.signal, controller.signal);
+        options.onStderrLine?.("progress");
+        return { content: [], details: {} };
+      };
+      const first = { hasUI: false } as ExtensionToolContext;
+      const second = { hasUI: false } as ExtensionToolContext;
+      try {
+        for (const context of [first, second]) {
+          await tools
+            .get("bash")!
+            .execute(
+              "context",
+              { command: "echo ok" },
+              controller.signal,
+              (update) => updates.push(update),
+              context,
+            );
+        }
+        assert.strictEqual(contexts[0], first);
+        assert.strictEqual(contexts[1], second);
+        assert.equal(updates.length, 2);
+        assert.deepEqual(updates[0], {
+          content: [{ type: "text", text: "progress" }],
+          details: {},
+        });
+      } finally {
+        WorkerPool.prototype.runTool = originalRun;
+        Guardrail.prototype.authorizeCommand = originalAuthorize;
+      }
+    }),
+  );
+
+  it(
+    "returns authorization failures as rejected promises",
+    withFixture(async ({ tools, context, directory }) => {
+      await assert.rejects(
+        tools
+          .get("read")!
+          .execute("deny", { path: join(directory, "denied") }, undefined, undefined, context),
+        /Access denied:/,
+      );
+    }),
+  );
+
+  it(
+    "keeps parallel results associated with the calling tool",
+    withFixture(async ({ tools, context }) => {
+      const originalRun = WorkerPool.prototype.runTool;
+      const first = Promise.withResolvers<void>();
+      WorkerPool.prototype.runTool = async (_name, params) => {
+        const command = (params as { command: string }).command;
+        if (command === "echo first") await first.promise;
+        return { content: [{ type: "text", text: command }], details: {} };
+      };
+      try {
+        const pending = tools
+          .get("bash")!
+          .execute("first", { command: "echo first" }, undefined, undefined, context);
+        const second = await tools
+          .get("bash")!
+          .execute("second", { command: "echo second" }, undefined, undefined, context);
+        assert.deepEqual(second.content, [{ type: "text", text: "echo second" }]);
+        first.resolve();
+        assert.deepEqual((await pending).content, [{ type: "text", text: "echo first" }]);
+      } finally {
+        first.resolve();
+        WorkerPool.prototype.runTool = originalRun;
+      }
+    }),
+  );
+
+  it(
+    "reads through the initialized API and the real sandbox",
+    withFixture(async ({ tools, context, directory }) => {
+      const path = join(directory, "input.txt");
+      writeFileSync(path, "through bwrap\n");
+      const result = await tools
+        .get("read")!
+        .execute("real", { path }, undefined, undefined, context);
+      assert.deepEqual(result.content, [{ type: "text", text: "through bwrap\n" }]);
+    }),
+  );
+
+  for (const options of [{}, { offset: 2 }, { limit: 1 }, { offset: 99999, limit: 0 }]) {
+    it(
+      `returns only the complete SKILL.md text for options ${JSON.stringify(options)}`,
+      withFixture(async ({ tools, context, directory }) => {
+        const path = join(directory, "SKILL.md");
+        const body = "\uFEFF# Skill\r\n\r\n日本語 text\r\n";
+        writeFileSync(path, body);
+        const result = await tools
+          .get("read")!
+          .execute("skill", { path, ...options }, undefined, undefined, context);
+        assert.deepEqual(result.content, [{ type: "text", text: body }]);
+        assert.equal(result.structuredContent, body);
+        assert.equal(result.details, undefined);
+        assert.deepEqual(Object.keys(result).sort(), ["content", "structuredContent"]);
+      }),
+    );
+  }
+
+  for (const [name, body] of [
+    ["over 2000 lines", "line\n".repeat(2001)],
+    ["over 50 KiB", "日本語 text\n".repeat(6000)],
+    ["one line over 50 KiB", "あ".repeat(18000)],
+    ["empty", ""],
+    ["without a final newline", "first\nlast"],
+  ]) {
+    it(
+      `returns the exact SKILL.md body when ${name}`,
+      withFixture(async ({ tools, context, directory }) => {
+        const path = join(directory, "SKILL.md");
+        writeFileSync(path, body!);
+        const result = await tools
+          .get("read")!
+          .execute("skill-size", { path, offset: 2, limit: 1 }, undefined, undefined, context);
+        assert.deepEqual(result.content, [{ type: "text", text: body }]);
+        assert.equal(result.structuredContent, body);
+        assert.equal(result.details, undefined);
+      }),
+    );
+  }
+
+  it(
+    "recognizes normalized absolute, relative, at-prefixed, and home paths",
+    withFixture(async ({ tools, context, directory }) => {
+      const path = join(directory, "SKILL.md");
+      const body = "first\nlast\n";
+      writeFileSync(path, body);
+      const paths = [
+        path,
+        `@${path}`,
+        relative(process.cwd(), path),
+        `${directory}/unused/../SKILL.md`,
+        `~/${relative(homedir(), path)}`,
+        `@~/${relative(homedir(), path)}`,
+      ];
+      for (const input of paths) {
+        const result = await tools
+          .get("read")!
+          .execute(
+            "skill-path",
+            { path: input, offset: 2, limit: 1 },
+            undefined,
+            undefined,
+            context,
+          );
+        assert.deepEqual(result.content, [{ type: "text", text: body }], input);
+        assert.equal(result.structuredContent, body, input);
+      }
+    }),
+    20_000,
+  );
+
+  it(
+    "reads the complete SKILL.md through environment variable paths",
+    withFixture(async ({ tools, context, directory }) => {
+      const variableName = "GUARDRAIL_TEST_SKILL_PATH";
+      const previousPath = process.env[variableName];
+      const path = join(directory, "SKILL.md");
+      const body = "first\nlast\n";
+      writeFileSync(path, body);
+      try {
+        process.env[variableName] = path;
+        for (const input of [`$${variableName}`, `\${${variableName}}`, `@\${${variableName}}`]) {
+          const result = await tools
+            .get("read")!
+            .execute(
+              "skill-env",
+              { path: input, offset: 2, limit: 1 },
+              undefined,
+              undefined,
+              context,
+            );
+          assert.deepEqual(result.content, [{ type: "text", text: body }], input);
+          assert.equal(result.structuredContent, body, input);
+        }
+      } finally {
+        if (previousPath === undefined) delete process.env[variableName];
+        else process.env[variableName] = previousPath;
+      }
+    }),
+  );
+
+  it(
+    "uses the requested filename rather than a symlink target name",
+    withFixture(async ({ tools, context, directory }) => {
+      const body = "first\nlast";
+      const target = join(directory, "reference.md");
+      writeFileSync(target, body);
+      const skill = join(directory, "SKILL.md");
+      symlinkSync(target, skill);
+      const full = await tools
+        .get("read")!
+        .execute("skill-link", { path: skill, offset: 2, limit: 1 }, undefined, undefined, context);
+      assert.deepEqual(full.content, [{ type: "text", text: body }]);
+      const alias = join(directory, "alias.md");
+      symlinkSync(skill, alias);
+      const partial = await tools
+        .get("read")!
+        .execute("alias-link", { path: alias, offset: 2, limit: 1 }, undefined, undefined, context);
+      assert.deepEqual(partial.content, [{ type: "text", text: "last" }]);
+    }),
+  );
+
+  for (const referenceDirectory of ["references", "references/catalog"]) {
+    it(
+      `returns the complete text from a skill's ${referenceDirectory}/`,
+      withFixture(async ({ tools, context, directory }) => {
+        writeFileSync(join(directory, "SKILL.md"), "# Skill\n");
+        const references = join(directory, referenceDirectory);
+        mkdirSync(references, { recursive: true });
+        const path = join(references, "readable-coding.md");
+        const body = "# Catalog\r\n" + "日本語 text\r\n".repeat(6000) + "Last rule";
+        writeFileSync(path, body);
+        const inputPath = `@${relative(process.cwd(), path)}`;
+        const result = await tools
+          .get("read")!
+          .execute(
+            "skill-reference",
+            { path: inputPath, offset: 3, limit: 1 },
+            undefined,
+            undefined,
+            context,
+          );
+        assert.deepEqual(result, {
+          content: [{ type: "text", text: body }],
+          structuredContent: body,
+        });
+      }),
+    );
+  }
+
+  it(
+    "recognizes a skill whose SKILL.md is a symlink to a regular file",
+    withFixture(async ({ tools, context, directory }) => {
+      const entrance = join(directory, "entry.md");
+      writeFileSync(entrance, "# Skill\n");
+      symlinkSync(entrance, join(directory, "SKILL.md"));
+      const references = join(directory, "references");
+      mkdirSync(references);
+      const path = join(references, "guide.md");
+      const body = "first\nlast";
+      writeFileSync(path, body);
+      const result = await tools
+        .get("read")!
+        .execute(
+          "linked-skill-reference",
+          { path, offset: 2, limit: 1 },
+          undefined,
+          undefined,
+          context,
+        );
+      assert.deepEqual(result.content, [{ type: "text", text: body }]);
+    }),
+  );
+
+  it(
+    "preserves partial reads when a symlink loop does not identify a skill",
+    withFixture(async ({ tools, context, directory }) => {
+      symlinkSync("SKILL.md", join(directory, "SKILL.md"));
+      const references = join(directory, "references");
+      mkdirSync(references);
+      const path = join(references, "guide.md");
+      writeFileSync(path, "first\nlast");
+      const result = await tools
+        .get("read")!
+        .execute(
+          "invalid-skill-link",
+          { path, offset: 2, limit: 1 },
+          undefined,
+          undefined,
+          context,
+        );
+      assert.deepEqual(result.content, [{ type: "text", text: "last" }]);
+    }),
+  );
+
+  for (const name of ["reference.md", "skill.md", "SKILL.md.txt", "references/reference.md"]) {
+    it(
+      `preserves standard partial reads for ${name}`,
+      withFixture(async ({ tools, context, directory }) => {
+        mkdirSync(join(directory, "references"));
+        const path = join(directory, name);
+        writeFileSync(path, "first\nlast");
+        const result = await tools.get("read")!.execute(
+          "partial",
+          {
+            path,
+            offset: 2,
+            limit: 1,
+            readMode: "full",
+            executor: { entrypoint: "/missing.ts" },
+            entrypoint: "/missing.ts",
+          },
+          undefined,
+          undefined,
+          context,
+        );
+        assert.deepEqual(result.content, [{ type: "text", text: "last" }]);
+        assert.equal(result.details, undefined);
+      }),
+    );
+  }
+
+  for (const body of ["line\n".repeat(2001), "a".repeat(52000)]) {
+    it(
+      `preserves standard truncation for a non-skill reference of ${body.length} characters`,
+      withFixture(async ({ tools, context, directory }) => {
+        mkdirSync(join(directory, "references"));
+        const path = join(directory, "references", "reference.md");
+        writeFileSync(path, body);
+        const result = await tools
+          .get("read")!
+          .execute("truncated", { path }, undefined, undefined, context);
+        assert.notDeepEqual(result.content, [{ type: "text", text: body }]);
+        assert.equal(
+          (result.details as { truncation: { truncated: boolean } }).truncation.truncated,
+          true,
+        );
+      }),
+    );
+  }
+
+  for (const denied of ["denied", "credential"]) {
+    it(
+      `rejects a SKILL.md read under ${denied}`,
+      withFixture(async ({ tools, context, directory }) => {
+        mkdirSync(join(directory, denied));
+        const path = join(directory, denied, "SKILL.md");
+        writeFileSync(path, "never disclose");
+        await assert.rejects(
+          tools
+            .get("read")!
+            .execute("denied-skill", { path, offset: 2, limit: 1 }, undefined, undefined, context),
+          /Access denied(?::| for credential path:)/,
+        );
+      }),
+    );
+  }
+
+  it(
+    "keeps sandbox masks on a full read through an allowed symlink",
+    withFixture(async ({ tools, context, directory }) => {
+      const target = join(directory, "denied");
+      writeFileSync(target, "never disclose");
+      const path = join(directory, "SKILL.md");
+      symlinkSync(target, path);
+      await assert.rejects(
+        tools.get("read")!.execute("masked-skill", { path }, undefined, undefined, context),
+        /EACCES|ENOENT/,
+      );
+    }),
+  );
+
+  it(
+    "does not read SKILL.md when already cancelled",
+    withFixture(async ({ tools, context, directory }) => {
+      const controller = new AbortController();
+      controller.abort(new Error("cancelled skill"));
+      await assert.rejects(
+        tools
+          .get("read")!
+          .execute(
+            "cancel-skill",
+            { path: join(directory, "SKILL.md") },
+            controller.signal,
+            undefined,
+            context,
+          ),
+        /cancelled skill/,
+      );
+    }),
+  );
+
+  it(
+    "keeps image reads ahead of the Tools worker even with a SKILL.md filename",
+    withFixture(async ({ tools, context, directory }) => {
+      const path = join(directory, "SKILL.md");
+      const image = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+        "base64",
+      );
+      writeFileSync(path, image);
+      const result = await tools
+        .get("read")!
+        .execute("image-skill", { path, offset: 2, limit: 1 }, undefined, undefined, {
+          ...context,
+          model: { input: ["text", "image"] },
+        } as ExtensionToolContext);
+      assert.deepEqual(result.content, [
+        { type: "image", data: image.toString("base64"), mimeType: "image/png" },
+      ]);
+    }),
+  );
+
+  it("refuses tools before preparation and updates permissions after non-warm startup", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "guardrails-pending-"));
+    const prepare = Guardrail.prepare;
+    const rtkDisabled = process.env.RTK_DISABLED;
+    const startupMode = process.env.PI_TMUX_STARTUP_MODE;
+    delete process.env.RTK_DISABLED;
+    delete process.env.PI_TMUX_STARTUP_MODE;
+    const started = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    Guardrail.prepare = async (...args) => {
+      started.resolve();
+      await resume.promise;
+      return prepare(...args);
+    };
+    try {
+      let rtkCalls = 0;
+      const config = join(directory, "guardrails.yaml");
+      const { api, tools, emit } = createToolRegistry();
+      const context = {
+        mode: "tui",
+        sessionManager: { getSessionId: () => "fixture" },
+        executeTool() {
+          rtkCalls++;
+          throw new Error("Unexpected RTK call");
+        },
+        ui: {
+          setWidget(_key: string, factory?: (tui: unknown) => unknown) {
+            factory?.({
+              renderNow() {
+                writeFileSync(config, `write:\n  - allow: ${JSON.stringify(directory)}\n`);
+              },
+            });
+          },
+        },
+      } as unknown as ExtensionToolContext;
+      toolsExtension(api, config);
+
+      async function assertPendingToolsRefuse(): Promise<void> {
+        for (const toolName of [...guardedToolNames, "ask_permission"]) {
+          const input = toolName === "bash" ? { command: "echo hello" } : {};
+          await assert.rejects(
+            tools.get(toolName)!.execute("pending", input, undefined, undefined, context),
+            /Guardrails is still initializing/,
+          );
+        }
+        assert.equal(rtkCalls, 0);
+      }
+
+      await assertPendingToolsRefuse();
+      const sessionStart = emit("session_start", context);
+      try {
+        await started.promise;
+        await assertPendingToolsRefuse();
+      } finally {
+        resume.resolve();
+        await sessionStart;
+      }
+      assert.ok(
+        tools.get("ask_permission")!.promptGuidelines?.some((line) => line.includes(directory)),
+      );
+      await emit("session_shutdown", context);
+    } finally {
+      Guardrail.prepare = prepare;
+      if (rtkDisabled === undefined) delete process.env.RTK_DISABLED;
+      else process.env.RTK_DISABLED = rtkDisabled;
+      if (startupMode === undefined) delete process.env.PI_TMUX_STARTUP_MODE;
+      else process.env.PI_TMUX_STARTUP_MODE = startupMode;
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("does not pass input through a Guardrails generation stopped during preparation", async () => {
+    const { api, emit, handlers } = createToolRegistry();
+    const prepare = Guardrail.prepare;
+    const started = Promise.withResolvers<void>();
+    Guardrail.prepare = async (_cwd, _config, options) => {
+      const signal = options!.signal!;
+      const stopped = new Promise<void>((resolve) => {
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      started.resolve();
+      await stopped;
+      signal.throwIfAborted();
+      throw new Error("The fixture must stop during preparation");
+    };
+    const context = { mode: "tui" } as ExtensionToolContext;
+    try {
+      toolsExtension(api, "not-read-by-fixture");
+      const [handleInput] = handlers.get("input")!;
+      const input = handleInput!({ type: "input", text: "Local fixture message" }, context);
+      await started.promise;
+      await emit("session_shutdown", context);
+      assert.deepEqual(await input, { action: "handled" });
+    } finally {
+      Guardrail.prepare = prepare;
+    }
+  });
+
+  it("keeps every overridden tool unavailable when configuration initialization fails", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "guardrails-invalid-"));
+    try {
+      const config = join(directory, "invalid.yaml");
+      writeFileSync(config, "read: invalid\n");
+      const { api, tools, emit } = createToolRegistry();
+      const notifications: string[] = [];
+      const context = {
+        mode: "print",
+        sessionManager: { getSessionId: () => "fixture" },
+        ui: {
+          notify(message: string) {
+            notifications.push(message);
+          },
+        },
+      } as unknown as ExtensionToolContext;
+      toolsExtension(api, config);
+      await emit("session_start", context);
+      assert.equal(notifications.length, 1);
+      assert.match(notifications[0]!, /guardrails.yaml.*schema violation/);
+      for (const toolName of [...guardedToolNames, "ask_permission"]) {
+        await assert.rejects(
+          tools.get(toolName)!.execute("invalid", {}, undefined, undefined, context),
+          { message: notifications[0] },
+        );
+      }
+      assert.equal(tools.get("ask_permission")?.exposure, "hidden");
+      await emit("session_shutdown", context);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it(
+    "does not adopt model executor fields for SKILL.md",
+    withFixture(async ({ tools, context, directory }) => {
+      const path = join(directory, "SKILL.md");
+      const body = "first\nlast";
+      writeFileSync(path, body);
+      const result = await tools.get("read")!.execute(
+        "injection",
+        {
+          path,
+          offset: 2,
+          limit: 1,
+          executor: { entrypoint: "/missing.ts" },
+          entrypoint: "/missing.ts",
+          readMode: "standard",
+        },
+        undefined,
+        undefined,
+        context,
+      );
+      assert.deepEqual(result.content, [{ type: "text", text: body }]);
+      assert.equal(result.structuredContent, body);
+    }),
+  );
+
+  it("keeps Guardrails independent of Tools workers and read policy", () => {
+    const directory = new URL("../guardrails/", import.meta.url);
+    const implementations = readdirSync(directory).filter(
+      (name) => name.endsWith(".ts") && !name.endsWith(".test.ts"),
+    );
+    for (const name of implementations) {
+      const source = readFileSync(new URL(name, directory), "utf8");
+      assert.doesNotMatch(
+        source,
+        /readMode|SKILL\.md|full-read|wasmagic|imageMimeType|supportsImages|vision agent|from ["']\.\.\/tools\//,
+        name,
+      );
+    }
+  });
+
+  it("uses the direct Guardrails API without a background boundary", () => {
+    const source = readFileSync(new URL("./extension.ts", import.meta.url), "utf8");
+    assert.match(source, /from "\.\.\/guardrails\/api\.ts"/);
+    assert.doesNotMatch(source, /guardrails\/(?:guardrail|execute|sandbox|config)\./);
+    assert.doesNotMatch(source, /background-bash|registerBackgroundBash/);
+    assert.doesNotMatch(source, /guardrails:execute|shared\/execution-events/);
+  });
+});
+
+describe("registered Bash RTK authorization", () => {
+  it(
+    "uses the sandboxed Bash for rewrite and main execution without recursive rewrites",
+    withFixture(async ({ tools, context, directory }) => {
+      const marker = join(directory, "must-not-exist");
+      const command = `git log --format='日本語'; $(touch ${quote([marker])})\nprintf '$HOME'`;
+      const rewritten = "printf rewritten";
+      const input = { command, timeout: 10 };
+      const originalRun = WorkerPool.prototype.runTool;
+      const originalAuthorize = Guardrail.prototype.authorizeCommand;
+      const authorized: string[] = [];
+      const executed: string[] = [];
+      Guardrail.prototype.authorizeCommand = async function (command, context) {
+        authorized.push(command);
+        return originalAuthorize.call(this, command, context);
+      };
+      WorkerPool.prototype.runTool = async function (name, params, options) {
+        const command = (params as { command: string }).command;
+        executed.push(command);
+        if (!command.startsWith("rtk rewrite "))
+          return originalRun.call(this, name, params, options);
+        const stub =
+          `rtk() { [ "$#" = 2 ] && [ "$1" = rewrite ] && [ "$2" = ${quote([input.command])} ] || return 2; ` +
+          `printf '%s\\n' ${quote([rewritten])}; printf diagnostic >&2; return 3; }; `;
+        return originalRun.call(
+          this,
+          name,
+          { ...(params as Record<string, unknown>), command: stub + command },
+          options,
+        );
+      };
+      try {
+        const result = await tools
+          .get("bash")!
+          .execute("rtk", input, undefined, undefined, context);
+        const rewriteCommand = `${quote(["rtk", "rewrite", command])} 2>/dev/null`;
+        assert.deepEqual(authorized, [rewriteCommand, rewritten]);
+        assert.deepEqual(executed, [rewriteCommand, rewritten]);
+        assert.deepEqual(result.content, [{ type: "text", text: "rewritten" }]);
+        assert.deepEqual(input, { command, timeout: 10 });
+        assert.equal(existsSync(marker), false);
+      } finally {
+        WorkerPool.prototype.runTool = originalRun;
+        Guardrail.prototype.authorizeCommand = originalAuthorize;
+      }
+    }, "registered"),
+  );
+
+  it(
+    "authorizes the original command normally when rewriting is denied",
+    withFixture(async ({ tools, context }) => {
+      const originalRun = WorkerPool.prototype.runTool;
+      const originalAuthorize = Guardrail.prototype.authorizeCommand;
+      const authorized: string[] = [];
+      const executed: string[] = [];
+      Guardrail.prototype.authorizeCommand = async function (command, context) {
+        authorized.push(command);
+        if (command.startsWith("rtk rewrite ")) throw new Error("Access denied: rewrite");
+        return originalAuthorize.call(this, command, context);
+      };
+      WorkerPool.prototype.runTool = async (_name, params) => {
+        executed.push((params as { command: string }).command);
+        return { content: [{ type: "text", text: "original" }], details: {} };
+      };
+      try {
+        await tools
+          .get("bash")!
+          .execute("rewrite-denied", { command: "printf original" }, undefined, undefined, context);
+        assert.equal(authorized.length, 2);
+        assert.match(authorized[0]!, /^rtk rewrite /);
+        assert.equal(authorized[1], "printf original");
+        assert.deepEqual(executed, ["printf original"]);
+      } finally {
+        WorkerPool.prototype.runTool = originalRun;
+        Guardrail.prototype.authorizeCommand = originalAuthorize;
+      }
+    }, "registered"),
+  );
+
+  it(
+    "does not fall back to the original command when main authorization rejects the rewrite",
+    withFixture(async ({ tools, context }) => {
+      const originalRun = WorkerPool.prototype.runTool;
+      const originalAuthorize = Guardrail.prototype.authorizeCommand;
+      const executed: string[] = [];
+      Guardrail.prototype.authorizeCommand = async function (command, context) {
+        if (command === "printf rewritten") throw new Error("Access denied: rewritten main");
+        return originalAuthorize.call(this, command, context);
+      };
+      WorkerPool.prototype.runTool = async (_name, params) => {
+        executed.push((params as { command: string }).command);
+        return {
+          content: [],
+          details: {},
+          structuredContent: { output: "printf rewritten", exit_code: 0, truncated: false },
+        };
+      };
+      try {
+        await assert.rejects(
+          tools
+            .get("bash")!
+            .execute("main-denied", { command: "printf original" }, undefined, undefined, context),
+          /Access denied: rewritten main/,
+        );
+        assert.equal(executed.length, 1);
+        assert.match(executed[0]!, /^rtk rewrite /);
+      } finally {
+        WorkerPool.prototype.runTool = originalRun;
+        Guardrail.prototype.authorizeCommand = originalAuthorize;
+      }
+    }, "registered"),
+  );
+
+  it(
+    "discards partial rewrite stdout on the real two-second Bash timeout",
+    withFixture(async ({ tools, context }) => {
+      const originalRun = WorkerPool.prototype.runTool;
+      const executed: Record<string, unknown>[] = [];
+      WorkerPool.prototype.runTool = async function (name, params, options) {
+        executed.push(params as Record<string, unknown>);
+        const command = (params as { command: string }).command;
+        const stub = "rtk() { printf 'printf partial'; sleep 3; }; ";
+        return originalRun.call(
+          this,
+          name,
+          command.startsWith("rtk rewrite ")
+            ? { ...(params as Record<string, unknown>), command: stub + command }
+            : params,
+          options,
+        );
+      };
+      try {
+        const result = await tools
+          .get("bash")!
+          .execute("timeout", { command: "printf original" }, undefined, undefined, context);
+        assert.deepEqual(result.content, [{ type: "text", text: "original" }]);
+        assert.equal(executed.length, 2);
+        assert.equal(executed[0]!.timeout, 2);
+        assert.equal(executed[1]!.command, "printf original");
+      } finally {
+        WorkerPool.prototype.runTool = originalRun;
+      }
+    }, "registered"),
+  );
+
+  it(
+    "does not execute either main command after cancellation during rewriting",
+    withFixture(async ({ tools, context }) => {
+      const originalRun = WorkerPool.prototype.runTool;
+      const executed: string[] = [];
+      const controller = new AbortController();
+      WorkerPool.prototype.runTool = async (_name, params, options) => {
+        executed.push((params as { command: string }).command);
+        assert.strictEqual(options.signal, controller.signal);
+        controller.abort(new Error("cancelled rewrite"));
+        return {
+          content: [],
+          details: {},
+          structuredContent: { output: "printf rewritten", exit_code: 0, truncated: false },
+        };
+      };
+      try {
+        await assert.rejects(
+          tools
+            .get("bash")!
+            .execute(
+              "cancel-rewrite",
+              { command: "printf original" },
+              controller.signal,
+              undefined,
+              context,
+            ),
+          /cancelled rewrite/,
+        );
+        assert.equal(executed.length, 1);
+        assert.match(executed[0]!, /^rtk rewrite /);
+      } finally {
+        WorkerPool.prototype.runTool = originalRun;
+      }
+    }, "registered"),
+  );
+});
+
+const guardedToolNames = ["read", "write", "edit", "grep", "find", "ls", "bash"];
+
+function createToolRegistry() {
+  const tools = new Map<string, ToolDefinition>();
+  const registered: string[] = [];
+  const handlers = new Map<string, ((event: unknown, context: unknown) => unknown)[]>();
+  const api = {
+    events: createEventBus(),
+    getThinkingLevel() {
+      return "off";
+    },
+    registerTool(tool: ToolDefinition) {
+      registered.push(tool.name);
+      tools.set(tool.name, tool);
+    },
+    on(event: string, handler: (event: unknown, context: unknown) => unknown) {
+      handlers.set(event, [...(handlers.get(event) ?? []), handler]);
+    },
+  } as unknown as ExtensionAPI;
+  return {
+    api,
+    tools,
+    registered,
+    handlers,
+    async emit(type: "session_start" | "session_shutdown", context: ExtensionToolContext) {
+      for (const handler of handlers.get(type) ?? [])
+        await handler({ type, reason: "startup" }, context);
+    },
+  };
+}
+
+function withFixture(
+  test: (fixture: Fixture) => Promise<void>,
+  rtkMode: "stub" | "registered" = "stub",
+): () => Promise<void> {
+  return async () => {
+    const directory = mkdtempSync(join(tmpdir(), "guardrails-direct-"));
+    try {
+      const config = join(directory, "config.yaml");
+      writeFileSync(
+        config,
+        `read:\n  - allow: "*"\n  - deny: "${directory}/denied"\ncredentials:\n  - "${directory}/credential"\ncommands:\n  - .*:\n      - allow: []\n`,
+      );
+      const { api, tools, registered, emit } = createToolRegistry();
+      const context = {
+        mode: "print",
+        hasUI: false,
+        sessionManager: { getSessionId: () => "fixture" },
+        async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+          assert.equal(name, "bash");
+          const toolCall = {
+            type: "toolCall" as const,
+            id: "fixture-bash",
+            name,
+            arguments: args,
+          };
+          if (
+            rtkMode === "stub" &&
+            (args as { command: string }).command.startsWith("rtk rewrite ")
+          )
+            return {
+              toolCall,
+              result: {
+                content: [],
+                details: {},
+                structuredContent: { output: "", exit_code: 1, truncated: false },
+                isError: true,
+              },
+              isError: true,
+            };
+          try {
+            const result = await tools
+              .get("bash")!
+              .execute(
+                toolCall.id,
+                args as never,
+                options?.signal,
+                undefined,
+                context as ExtensionToolContext,
+              );
+            return { toolCall, result, isError: result.isError === true };
+          } catch (error) {
+            return {
+              toolCall,
+              result: {
+                content: [{ type: "text" as const, text: String(error) }],
+                details: {},
+                isError: true,
+              },
+              isError: true,
+            };
+          }
+        },
+      } as ExtensionToolContext;
+      toolsExtension(api, config);
+      await emit("session_start", context);
+      try {
+        await test({ tools, registered, directory, context });
+      } finally {
+        await emit("session_shutdown", context);
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  };
+}
+
+type Fixture = {
+  tools: Map<string, ToolDefinition>;
+  registered: string[];
+  directory: string;
+  context: ExtensionToolContext;
+};

@@ -33,7 +33,7 @@
 # `addendum` is intentionally not defined: pi fills it from
 # --append-system-prompt. Defining it here would pin that text.
 #
-# Spec: dotfiles/.pi/agent/extensions.exact/system-prompt/SPEC.md
+# Spec: dotfiles/.pi/agent/extensions.exact/pi-extensions/system-prompt/SPEC.md
 
 # variables:
 #   LANGUAGE: ja

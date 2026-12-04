@@ -144,8 +144,8 @@ class HistoryCacheFixture {
     const bin = join(this.directory, "bin");
     mkdirSync(bin);
     this.env.PATH = `${bin}:${this.env.PATH}`;
-    mkdirSync(join(this.agentDir, "extensions", "pi-mux-bridge"), { recursive: true });
-    writeFileSync(join(this.agentDir, "extensions", "pi-mux-bridge", "index.ts"), "");
+    mkdirSync(join(this.agentDir, "extensions", "pi-extensions"), { recursive: true });
+    writeFileSync(join(this.agentDir, "extensions", "pi-extensions", "index.ts"), "");
     mkdirSync(join(this.env.HOME!, ".config", "tmux"), { recursive: true });
     writeFileSync(join(this.env.HOME!, ".config", "tmux", "pi.conf"), "");
     writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });

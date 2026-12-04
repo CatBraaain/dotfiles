@@ -130,7 +130,7 @@ class NativeFixture {
   };
 
   constructor() {
-    const extension = join(this.agent, "extensions", "pi-mux-bridge");
+    const extension = join(this.agent, "extensions", "pi-extensions");
     for (const directory of [
       dirname(this.conf),
       extension,

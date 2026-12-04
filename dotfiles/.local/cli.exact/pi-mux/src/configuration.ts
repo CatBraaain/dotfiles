@@ -71,7 +71,7 @@ export function resolveAgentDirectory(): string {
 export function tmuxConfiguration() {
   const directory = join(platform.runtimeStateRoot(), "pi-tmux");
   const agentDir = resolveAgentDirectory();
-  const extension = join(agentDir, "extensions", "pi-mux-bridge", "index.ts");
+  const extension = join(agentDir, "extensions", "pi-extensions", "index.ts");
   const tmuxConfig = join(homedir(), ".config", platform.windows ? "psmux" : "tmux", "pi.conf");
   const env = Object.fromEntries(
     Object.entries(process.env).filter(

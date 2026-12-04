@@ -163,13 +163,13 @@ class EarlyAttachFixture {
       "bin",
       "home/.config/tmux",
       "run/pi-tmux",
-      "agent/extensions/pi-mux-bridge",
+      "agent/extensions/pi-extensions",
       "agent/sessions",
       "workspace",
     ])
       mkdirSync(join(this.directory, directory), { recursive: true, mode: 0o700 });
     writeFileSync(this.config, "set -g exit-empty off\nset -g detach-on-destroy off\n");
-    writeFileSync(join(this.directory, "agent/extensions/pi-mux-bridge/index.ts"), "");
+    writeFileSync(join(this.directory, "agent/extensions/pi-extensions/index.ts"), "");
     writeFileSync(join(this.directory, "bin/pi"), fixturePi, { mode: 0o700 });
   }
 

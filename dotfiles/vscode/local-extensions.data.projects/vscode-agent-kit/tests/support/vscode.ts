@@ -683,10 +683,10 @@ export class VSCodeFixture {
       "bin",
       "runtime",
       "home/.config/tmux",
-      "agent/extensions/pi-mux-bridge",
-      "agent/extensions/agents",
-      "agent/extensions/send-delay",
-      "agent/extensions/tools",
+      "agent/extensions/pi-extensions/pi-mux-bridge",
+      "agent/extensions/pi-extensions/agents",
+      "agent/extensions/pi-extensions/send-delay",
+      "agent/extensions/pi-extensions/tools",
     ]) {
       mkdirSync(join(this.directory, directory), { recursive: true, mode: 0o700 });
     }
@@ -723,20 +723,24 @@ exec '${realTmux}' -N "$@"
     // Copy every bridge source file, not a fixed list: the extension imports
     // sibling modules (e.g. messages.ts), and a missing copy makes Pi crash
     // before startup inside the fixture (ticket 20261121-134009).
-    const bridgeSource = join(agentSource, "extensions.exact/pi-mux-bridge");
+    const bridgeSource = join(agentSource, "extensions.exact/pi-extensions/pi-mux-bridge");
     for (const name of readdirSync(bridgeSource).filter(
       (name) => name.endsWith(".ts") && !name.endsWith(".test.ts"),
     ))
       copyFileSync(
         join(bridgeSource, name),
-        join(this.directory, "agent/extensions/pi-mux-bridge", name),
+        join(this.directory, "agent/extensions/pi-extensions/pi-mux-bridge", name),
       );
     for (const dependency of ["agents/session-path.ts", "send-delay/status.ts"]) {
       copyFileSync(
-        join(agentSource, "extensions.exact", dependency),
-        join(this.directory, "agent/extensions", dependency),
+        join(agentSource, "extensions.exact/pi-extensions", dependency),
+        join(this.directory, "agent/extensions/pi-extensions", dependency),
       );
     }
+    write(
+      join(this.directory, "agent/extensions/pi-extensions/index.ts"),
+      `export { default } from "./pi-mux-bridge/extension.ts";\n`,
+    );
     const sourceModules = join(agentSource, "node_modules");
     const installedModules = join(homedir(), ".pi/agent/node_modules");
     symlinkSync(
@@ -750,7 +754,7 @@ exec '${realTmux}' -N "$@"
     );
     write(
       join(this.directory, "agent/extensions/fixture-tools.ts"),
-      `import tools from ${JSON.stringify(join(agentSource, "extensions.exact/tools/index.ts"))};\nexport default function (pi) { tools(pi, ${JSON.stringify(guardrails)}); }\n`,
+      `import tools from ${JSON.stringify(join(agentSource, "extensions.exact/pi-extensions/tools/extension.ts"))};\nexport default function (pi) { tools(pi, ${JSON.stringify(guardrails)}); }\n`,
     );
     write(
       join(this.directory, "agent/settings.json"),
