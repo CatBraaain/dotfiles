@@ -6,6 +6,7 @@ import type { Operation } from "./cli-arguments";
 import { type Config, prepareDirectory, type TmuxConfig } from "./configuration";
 import { windowsClaimLock, withLock } from "./locks";
 import {
+  hasDrainedStartupInput,
   initializingPanes,
   livePanes,
   managedSessions,
@@ -65,7 +66,8 @@ function paneWaitReason(
   encodedState: string | undefined,
 ): BusyPi | undefined {
   if (blocked) return { id: pane.id, state: "blocked" };
-  if (pane.startup === "accepted") return { id: pane.id, state: "startup" };
+  if (pane.startup === "accepted" && !hasDrainedStartupInput(pane))
+    return { id: pane.id, state: "startup" };
   const phase = parseSessionState(encodedState, pane.id);
   if (phase === "waiting-user" && blocked === false) return;
   return {

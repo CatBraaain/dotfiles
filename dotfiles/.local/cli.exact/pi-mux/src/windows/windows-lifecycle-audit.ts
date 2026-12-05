@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import type { TmuxConfig } from "../configuration";
 import {
+  launchHasInitialRequest,
   launchRecordToken,
   matchesLaunch,
   PANE_FORMAT,
@@ -194,10 +195,14 @@ export function windowsRestartReadiness(
     if (!pi && !entry.unresolved && !entry.launch && !entry.right) continue;
     readiness.total++;
     const starting = startingConversationId(entry);
+    const requestPiDrained =
+      pi !== undefined &&
+      launchHasInitialRequest(entry.launch, pi) &&
+      pi.reloadReadiness === "drained";
     const state = blocker
       ? "blocked"
       : startingEntries.has(entry) ||
-          pi?.startup === "accepted" ||
+          (pi?.startup === "accepted" && !requestPiDrained) ||
           (starting && (!observedId || starting === observedId))
         ? "startup"
         : (windowsPublishedState(config, entry) ?? "unpublished");

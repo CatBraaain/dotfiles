@@ -6488,6 +6488,78 @@ describe("restart", () => {
     }, 20000);
   }
 
+  function publishRequestedStartupMetadata(
+    fixture: SessionFixture,
+    pane: string,
+    id: string,
+    reloadReadiness: "pending" | "drained",
+  ): void {
+    const pid = Number(fixture.tmux(["display-message", "-p", "-t", pane, "#{pane_pid}"]));
+    const encoded = fixture.tmux(["show-options", "-pqv", "-t", pane, "@pi-tmux-session"]);
+    const metadata = JSON.parse(Buffer.from(encoded, "base64").toString());
+    fixture.tmux([
+      "set-option",
+      "-p",
+      "-t",
+      pane,
+      "@pi-tmux-session",
+      Buffer.from(JSON.stringify({ ...metadata, startup: "accepted", reloadReadiness })).toString(
+        "base64",
+      ),
+    ]);
+    fixture.tmux([
+      "set-option",
+      "-p",
+      "-t",
+      pane,
+      "@pi-mux-launch",
+      JSON.stringify({ id, pid, token: metadata.token, request: true }),
+    ]);
+  }
+
+  it("proceeds when a drained initial-request pi is waiting-user with accepted startup", async () => {
+    const fixture = new SessionFixture();
+    try {
+      prepareManagedPi(fixture);
+      const readyId = addManagedSession(fixture, "ready", "waiting-user");
+      const requestedId = addManagedSession(fixture, "requested", "waiting-user");
+      const pane = fixture.tmux(["display-message", "-p", "-t", "requested", "#{pane_id}"]);
+      publishRequestedStartupMetadata(fixture, pane, requestedId, "drained");
+      const result = fixture.run(["restart"]);
+      assert.equal(result.status, 0, result.stderr);
+      const listed = JSON.parse(fixture.run(["list", "--active", "--json"]).stdout);
+      assert.deepEqual(
+        listed[0].sessions.map((entry: { id: string }) => entry.id).toSorted(),
+        [readyId, requestedId].toSorted(),
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20000);
+
+  it("waits for an initial-request pi with accepted startup until its input proof drains", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startRestart> | undefined;
+    try {
+      prepareManagedPi(fixture);
+      addManagedSession(fixture, "ready", "waiting-user");
+      const id = addManagedSession(fixture, "requested", "waiting-user");
+      const pane = fixture.tmux(["display-message", "-p", "-t", "requested", "#{pane_id}"]);
+      publishRequestedStartupMetadata(fixture, pane, id, "pending");
+      child = startRestart(fixture);
+      const stderr = lifecycleStderr(child);
+      const prefix = `pi-mux: restart: waiting for waiting-user: 1/2 busy: ${id}`;
+      await stderr.waitFor(`${prefix} (startup)`);
+      assert.equal(child.exitCode, null);
+      publishRequestedStartupMetadata(fixture, pane, id, "drained");
+      await stderr.finish();
+    } finally {
+      child?.kill();
+      if (child) await child.exited;
+      await fixture.cleanup();
+    }
+  }, 20000);
+
   it.each(["batch", "phase", "blocker"])(
     "keeps both known wait targets on a %s query failure",
     async (failure) => {

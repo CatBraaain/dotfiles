@@ -268,6 +268,12 @@ export function launchHasInitialRequest(
   }
 }
 
+export function hasDrainedStartupInput(
+  pane: Pick<Pane, "launchRequest" | "reloadReadiness">,
+): boolean {
+  return pane.launchRequest === true && pane.reloadReadiness === "drained";
+}
+
 export async function waitForSession(
   config: Config,
   target: string,
@@ -475,6 +481,13 @@ export function parseLivePaneRows(
             currentLaunchToken(launch, metadata.id, Number(pid), metadata.token),
           )
         : undefined;
+    const carriedInitialRequest =
+      !auditedSessions &&
+      launchHasInitialRequest(launch, {
+        id: metadata.id,
+        panePid: Number(pid),
+        metadata: encoded,
+      });
     return [
       {
         pane,
@@ -493,6 +506,7 @@ export function parseLivePaneRows(
             : undefined,
         warm: metadata.warm === true,
         metadata: encoded,
+        ...(carriedInitialRequest ? { launchRequest: true as const } : {}),
         ...(reloadedAt === undefined ? {} : { reloadedAt }),
         ...(sendDelayDeadlineMs === undefined ? {} : { sendDelayDeadlineMs }),
       },

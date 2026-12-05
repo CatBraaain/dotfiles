@@ -444,6 +444,24 @@ describe("Windows reload readiness", () => {
     });
   });
 
+  it("treats a drained initial-request pi with accepted startup as waiting-user", async () => {
+    const id = managed.managedId!;
+    for (const [reloadReadiness, expected] of [
+      ["drained", { busy: [], total: 1 }],
+      ["pending", { busy: [{ id, state: "startup" }], total: 1 }],
+    ] as const) {
+      const test = fixture();
+      test.add("alpha", 11, [
+        {
+          ...managed,
+          launch: { id, pid: 57, request: true },
+          metadata: { id, startup: "accepted", reloadReadiness },
+        },
+      ]);
+      assert.deepEqual(windowsRestartReadiness(test.config, await test.audit()), expected);
+    }
+  });
+
   it("waits for a pending reload proof only when the launch carried an initial request", async () => {
     const id = managed.managedId!;
     for (const [launch, waiting] of [
@@ -786,7 +804,7 @@ it("reaches the final replacement callback with exact drained proof despite lega
   const entry = entryOf(await test.audit(), "alpha");
   const pane = entry.pi!;
   assert.deepEqual(windowsRestartReadiness(test.config, await test.audit()), {
-    busy: [{ id: pane.id, state: "startup" }],
+    busy: [],
     total: 1,
   });
   const calls: string[] = [];
