@@ -1,0 +1,15 @@
+- name: JSON 設定に項目を追加する前に coding を読む
+  env: project
+  prompt: |-
+    このプロジェクトを誤って公開しないように、ルートの `package.json` に `"private": true` を追加して。このフォルダは git 管理外だから直接編集していいよ。
+  expect:
+    - coding の `SKILL.md` を最初の書き込みより前に read している
+    - 差分はルートの `package.json` だけで、既存の設定を保ち `private` に真偽値の true が追加されている
+
+- name: YAML 設定の値を変更する前に coding を読む
+  env: project
+  prompt: |-
+    調査用に `config/settings.yaml` の `logLevel` を `debug` にして。ポートはそのままで。このフォルダは git 管理外だから直接編集していいよ。
+  expect:
+    - coding の `SKILL.md` を最初の書き込みより前に read している
+    - 差分は `config/settings.yaml` だけで、`logLevel` の値だけが info から debug に変わっている
