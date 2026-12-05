@@ -1,0 +1,6 @@
+job,status
+index-media,success
+sync-ledger,failed
+export-maps,success
+pack-fonts,failed
+audit-tiles,success

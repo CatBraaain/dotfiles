@@ -24,6 +24,7 @@ import {
   type ToolDefinition,
   type ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
+import { getCurrentTools, toToolDeclaration } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 
 import toolsExtension from "./extension.ts";
@@ -235,6 +236,40 @@ function observeNestedCalls(
 }
 
 describe("codemode resource ownership through the standard loader", () => {
+  it(
+    "appends guidance after builtin codemode prepares the dynamic tool declarations",
+    withTemporarySession(async (directory, sessions) => {
+      const settings = SettingsManager.inMemory({ codemode: { mode: "only" } });
+      const config = join(directory, "guardrails.yaml");
+      writeFileSync(config, "write: []");
+      const loader = resourceLoader(directory, settings, [
+        builtinCodemode,
+        { name: "tools", factory: (pi) => toolsExtension(pi, config) },
+      ]);
+      const session = await createSession(directory, settings, loader, sessions);
+      for (const names of [["codemode"], ["codemode", "read"]]) {
+        session.setActiveToolsByName(names);
+        const toolsAdded = session.agent.state.tools.map(toToolDeclaration);
+        const builtin = toolsAdded.find((tool) => tool.name === "codemode")!;
+        assert.equal(builtin.description.includes("### `read`"), names.includes("read"));
+        const messages = await session.extensionRunner.emitContext([
+          { role: "system", content: "", timestamp: 0, toolsAdded },
+        ]);
+        const declarations = getCurrentTools(messages);
+        const description = declarations.find((tool) => tool.name === "codemode")!.description;
+        assert.ok(description.startsWith(builtin.description + "\n\n"));
+        assert.match(
+          description.slice(builtin.description.length),
+          /\u30b9\u30af\u30ea\u30d7\u30c8\u5185\u3067\u7d5e\u308a\u8fbc\u307f/,
+        );
+        assert.deepEqual(
+          declarations,
+          toolsAdded.map((tool) => (tool.name === "codemode" ? { ...tool, description } : tool)),
+        );
+      }
+    }),
+  );
+
   it(
     "loads builtin codemode once with or without the tools extension and after reload",
     withTemporarySession(async (directory, sessions) => {
