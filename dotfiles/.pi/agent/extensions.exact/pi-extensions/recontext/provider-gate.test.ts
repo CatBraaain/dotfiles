@@ -5,6 +5,7 @@ import {
   createAssistantMessageEventStream,
   normalizeContext,
   type Api,
+  type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import {
   AUTO_COMPACTION_REQUEST,
@@ -13,12 +14,7 @@ import {
   type AutoCompactionRequest,
 } from "./provider-gate.ts";
 import { pendingProjection, REPLACEMENT_STATE } from "./projection.ts";
-import {
-  SUMMARY_INSTRUCTION,
-  outputBudget,
-  requestFits,
-  type CompactionOptions,
-} from "./auto-compaction.ts";
+import { SUMMARY_INSTRUCTION, estimateInput, remainingTokens } from "./auto-compaction.ts";
 import {
   assistant,
   commitDrafts,
@@ -29,7 +25,7 @@ import {
 
 async function send(
   h: Awaited<ReturnType<typeof gateFixture>>,
-  options: Omit<CompactionOptions, "toolChoice"> = {},
+  options: SimpleStreamOptions = {},
   simple = true,
 ) {
   const context = normalizeContext({
@@ -220,7 +216,7 @@ describe("final provider preflight", () => {
     const h = await gateFixture();
     try {
       seedConversation(h.manager, 12_500);
-      h.state.summaryText = "x".repeat(100_000);
+      h.state.summaryText = "x".repeat(150_000);
       assert.equal((await send(h)).stopReason, "aborted");
       assert.deepEqual(
         h.state.requests.map((request) => request.kind),
@@ -305,7 +301,7 @@ describe("final provider preflight", () => {
     try {
       h.manager.appendMessage({
         role: "user",
-        content: "new input" + "x".repeat(100_000),
+        content: "new input" + "x".repeat(150_000),
         timestamp: 1,
       });
       const raw = h.manager.getEntries();
@@ -360,121 +356,195 @@ describe("final provider preflight", () => {
   });
 });
 
-describe("effective cap preflight", () => {
-  for (const [api, field] of [
-    ["openai-responses", "max_output_tokens"],
-    ["azure-openai-responses", "max_output_tokens"],
-    ["openai-completions", "max_completion_tokens"],
-  ] as const) {
-    for (const simple of [true, false]) {
-      it(`passes a first ${api} ${simple ? "simple" : "raw"} request once without summary when the model sampling cap fits`, async () => {
-        const h = await gateFixture({
-          api,
-          contextWindow: 16_000,
-          maxTokens: 10_000,
-          samplingParams: { [field]: 1_000 },
-        });
-        try {
-          const content = "x".repeat(14_000);
-          h.manager.appendMessage({ role: "user", content, timestamp: 1 });
-          assert.equal((await send(h, { maxTokens: 10_000 }, simple)).stopReason, "stop");
-          assert.deepEqual(
-            h.state.requests.map((request) => request.kind),
-            ["normal"],
-          );
-          assert.equal(outputBudget(h.model, h.state.requests[0]!.options, simple), 1_000);
-          assert.equal(h.state.requests[0]!.context.messages[0]!.content, content);
-          assert.deepEqual(states(h), []);
-          assert.deepEqual(h.notices, []);
-        } finally {
-          h.gates.close();
-        }
-      });
-    }
-  }
+describe("model-independent compaction", () => {
+  const model = { api: "anthropic-messages", contextWindow: 12_000, maxTokens: 8_000 } as const;
 
-  for (const simple of [true, false]) {
-    for (const source of ["thinking", "request"] as const) {
-      it(`passes a fitting ${simple ? "simple" : "raw"} ${source} override with its original input`, async () => {
-        const h = await gateFixture({
-          contextWindow: 16_000,
-          maxTokens: 10_000,
-          reasoning: true,
-          samplingParams: { max_output_tokens: 10_000 },
-          samplingParamsByThinkingLevel: {
-            low: { max_output_tokens: source === "thinking" ? 1_000 : 10_000 },
-          },
-        });
-        try {
-          h.manager.appendMessage({ role: "user", content: "x".repeat(14_000), timestamp: 1 });
-          const level = simple
-            ? { reasoning: "low" as const }
-            : { reasoningEffort: "low" as const };
-          const options = {
-            ...level,
-            ...(source === "request" ? { samplingParams: { max_output_tokens: 1_000 } } : {}),
-          };
-          assert.equal((await send(h, options, simple)).stopReason, "stop");
-          assert.deepEqual(
-            h.state.requests.map((request) => request.kind),
-            ["normal"],
-          );
-          assert.equal(outputBudget(h.model, options, simple), 1_000);
-          assert.deepEqual(states(h), []);
-        } finally {
-          h.gates.close();
-        }
-      });
-    }
-
-    it(`blocks all lower sends when a ${simple ? "simple" : "raw"} sampling override raises the effective ceiling`, async () => {
-      const h = await gateFixture({
-        contextWindow: 16_000,
-        maxTokens: 1_000,
-        samplingParams: { max_output_tokens: 1_000 },
-      });
+  for (const fits of [true, false]) {
+    it(`checks the actual summary for reply room: ${fits ? "applies" : "rejects"}`, async () => {
+      const h = await gateFixture(model);
       try {
-        h.manager.appendMessage({ role: "user", content: "x".repeat(14_000), timestamp: 1 });
-        assert.equal(
-          (await send(h, { maxTokens: 500, samplingParams: { max_output_tokens: 15_000 } }, simple))
-            .stopReason,
-          "aborted",
+        seedConversation(h.manager, 14_800);
+        h.manager.appendMessage({ role: "user", content: "p".repeat(24_500), timestamp: 7 });
+        h.state.summaryText = "s".repeat(fits ? 10_000 : 17_500);
+        const options = { maxTokens: 7_000, samplingParams: { max_output_tokens: 6_500 } };
+        const result = await send(h, options);
+        assert.deepEqual(
+          h.state.requests.map((request) => request.kind),
+          fits ? ["summary", "normal"] : ["summary"],
         );
-        assert.deepEqual(h.state.requests, []);
-        assert.deepEqual(states(h), []);
+        const [summary, normal] = h.state.requests;
+        assert.ok(remainingTokens(h.model, summary!.context.messages) < 32_768);
+        assert.equal(summary!.options.maxTokens, options.maxTokens);
+        assert.deepEqual(summary!.options.samplingParams, options.samplingParams);
+        assert.equal(result.stopReason, fits ? "stop" : "aborted");
+        assert.equal(states(h).length, fits ? 1 : 0);
+        if (normal) {
+          assert.strictEqual(summary!.model, normal.model);
+          assert.equal(normal.options.maxTokens, options.maxTokens);
+          assert.ok(remainingTokens(h.model, normal.context.messages) < 32_768);
+          assert.doesNotMatch(JSON.stringify(normal.context), /OLD /);
+          assert.match(JSON.stringify(normal.context), /RECENT/);
+        }
       } finally {
         h.gates.close();
       }
     });
+  }
 
-    for (const oversizedSummary of [false, true]) {
-      it(`uses effective caps before and after a ${simple ? "simple" : "raw"} summary (${oversizedSummary ? "rejects oversized output" : "continues"})`, async () => {
-        const h = await gateFixture({
-          contextWindow: 12_000,
-          maxTokens: 10_000,
-          samplingParams: { max_output_tokens: 1_000 },
+  it("accepts a summary longer than 32,768 tokens without adding output limits to either request", async () => {
+    const h = await gateFixture({ ...model, contextWindow: 80_000, maxTokens: 64_000 });
+    try {
+      seedConversation(h.manager, 75_000);
+      h.manager.appendMessage({ role: "user", content: "p".repeat(35_000), timestamp: 7 });
+      h.state.summaryText = "s".repeat(33_000 * 3.5);
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map((request) => request.kind),
+        ["summary", "normal"],
+      );
+      for (const { options } of h.state.requests) {
+        assert.equal(options.maxTokens, undefined);
+        assert.equal(options.samplingParams, undefined);
+      }
+      assert.ok(JSON.stringify(h.state.requests[1]!.context).includes(h.state.summaryText));
+      assert.equal(states(h).length, 1);
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  for (const failure of ["context_length_exceeded", "length"] as const) {
+    it(`keeps the original messages and does not retry or send normally after summary ${failure}`, async () => {
+      const h = await gateFixture(model);
+      try {
+        seedConversation(h.manager);
+        h.manager.appendMessage(assistant(h.model, "finished", "stop", 7));
+        const original = h.manager.buildSessionProjection().messages;
+        if (failure === "length") h.state.summaryReason = "length";
+        else
+          h.state.beforeReply = () => {
+            throw new Error(failure);
+          };
+        assert.equal((await send(h)).stopReason, "aborted");
+        assert.deepEqual(
+          h.state.requests.map((request) => request.kind),
+          ["summary"],
+        );
+        assert.deepEqual(states(h), []);
+        assert.deepEqual(h.manager.buildSessionProjection().messages, original);
+        assert.equal(h.notices.length, 1);
+        assert.ok(h.notices[0]!.includes(failure));
+        assert.equal(
+          requestLogs(h)[0]?.reason,
+          failure === "length" ? "stop_length" : "stop_error",
+        );
+      } finally {
+        h.gates.close();
+      }
+    });
+  }
+
+  for (const error of [
+    undefined,
+    "context_length_exceeded: input exceeds the context window",
+    "insufficient_quota: You exceeded your current quota",
+  ]) {
+    it(`sends the original just-under-limit input once and forwards ${error ?? "success"}`, async () => {
+      const h = await gateFixture(model);
+      try {
+        const content = "x".repeat((model.contextWindow - 1) * 3.5);
+        h.manager.appendMessage({ role: "user", content, timestamp: 1 });
+        if (error)
+          h.state.beforeReply = () => {
+            throw new Error(error);
+          };
+        const result = await send(h, { maxTokens: 7_000 });
+        assert.deepEqual(
+          h.state.requests.map((request) => request.kind),
+          ["normal"],
+        );
+        const normal = h.state.requests[0]!;
+        assert.equal(normal.context.messages.at(-1)?.content, content);
+        assert.equal(normal.options.maxTokens, 7_000);
+        assert.equal(result.stopReason, error ? "error" : "stop");
+        assert.equal(result.errorMessage, error ? `Error: ${error}` : undefined);
+        assert.deepEqual(h.notices, []);
+        assert.deepEqual(requestLogs(h), []);
+      } finally {
+        h.gates.close();
+      }
+    });
+  }
+
+  for (const excess of [0, 1]) {
+    it(`does not send candidate-free input at context limit + ${excess}`, async () => {
+      const h = await gateFixture(model);
+      try {
+        h.manager.appendMessage({
+          role: "user",
+          content: "x".repeat(model.contextWindow * 3.5 + excess),
+          timestamp: 1,
         });
+        assert.equal((await send(h)).stopReason, "aborted");
+        assert.deepEqual(h.state.requests, []);
+        assert.equal(h.notices.length, 1);
+        assert.match(h.notices[0]!, /context limit/);
+      } finally {
+        h.gates.close();
+      }
+    });
+  }
+
+  it("does not send the candidate-free fallback if the session is cancelled just before dispatch", async () => {
+    const h = await gateFixture(model);
+    const unregister = registerProviderDispatchLayer({
+      name: "cancel-fallback",
+      appliesTo: (_, options) => options.sessionId === h.manager.getSessionId(),
+      wrap: (_model, _options, next) => {
+        h.controller.abort();
+        return next();
+      },
+    });
+    try {
+      h.manager.appendMessage({ role: "user", content: "x".repeat(30_000), timestamp: 1 });
+      assert.equal((await send(h)).stopReason, "aborted");
+      assert.deepEqual(h.state.requests, []);
+      assert.match(h.notices[0]!, /cancelled before normal dispatch/);
+    } finally {
+      unregister();
+      h.gates.close();
+    }
+  });
+});
+
+describe("model-independent compaction threshold", () => {
+  for (const [api, maxTokens] of [
+    ["openai-codex-responses", 128_000],
+    ["openai-responses", 16_384],
+    ["anthropic-messages", 64_000],
+  ] as const) {
+    for (const remaining of [32_767, 32_768]) {
+      it(`${api} with ${remaining} remaining tokens ${remaining < 32_768 ? "compacts" : "passes through"}`, async () => {
+        const h = await gateFixture({ api, contextWindow: 272_000, maxTokens });
         try {
-          seedConversation(h.manager, 12_500);
-          if (oversizedSummary) h.state.summaryText = "x".repeat(40_000);
-          const result = await send(h, {}, simple);
-          assert.equal(result.stopReason, oversizedSummary ? "aborted" : "stop");
+          seedConversation(h.manager);
+          const messages = convertToLlm(h.manager.buildSessionProjection().messages);
+          const padding = h.model.contextWindow - remaining - estimateInput(messages);
+          h.manager.appendMessage({
+            role: "user",
+            content: "x".repeat(Math.floor(padding * 3.5)),
+            timestamp: 7,
+          });
+          const options = { maxTokens: 1_000, samplingParams: { max_output_tokens: 500 } };
+          assert.equal((await send(h, options, api !== "openai-responses")).stopReason, "stop");
           assert.deepEqual(
-            h.state.requests.map((request) => request.kind),
-            oversizedSummary ? ["summary"] : ["summary", "normal"],
+            h.state.requests.map(({ kind }) => kind),
+            remaining < 32_768 ? ["summary", "normal"] : ["normal"],
           );
-          const summary = h.state.requests[0]!;
-          assert.equal(
-            summary.options.samplingParams?.max_output_tokens,
-            summary.options.maxTokens,
-          );
-          assert.equal(requestFits(h.model, summary.context, summary.options, simple), true);
-          assert.equal(outputBudget(h.model, summary.options, simple), summary.options.maxTokens);
-          assert.equal(states(h).length, oversizedSummary ? 0 : 1);
-          if (!oversizedSummary) {
-            const normal = h.state.requests[1]!;
-            assert.equal(outputBudget(h.model, normal.options, simple), 1_000);
-            assert.equal(requestFits(h.model, normal.context, normal.options, simple), true);
+          for (const capture of h.state.requests) {
+            assert.equal(capture.options.maxTokens, options.maxTokens);
+            assert.deepEqual(capture.options.samplingParams, options.samplingParams);
+            assert.equal(capture.model.maxTokens, maxTokens);
           }
         } finally {
           h.gates.close();
@@ -754,7 +824,7 @@ describe("automatic compaction request history", () => {
 
   for (const [text, reason] of [
     [" \n", "empty_summary"],
-    ["x".repeat(100_000), "summary_over_budget"],
+    ["x".repeat(150_000), "summary_over_budget"],
   ]) {
     it(`keeps usage when the summary is not adopted: ${reason}`, async () => {
       const h = await gateFixture();

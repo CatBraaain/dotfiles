@@ -18,9 +18,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   compactionCandidates,
-  requestFits,
-  summaryRequestOptions,
-  type CompactionOptions,
+  COMPACTION_THRESHOLD_TOKENS,
+  remainingTokens,
 } from "./auto-compaction.ts";
 import {
   captureContextBranch,
@@ -35,6 +34,8 @@ import {
 import { PROVIDER_UPDATE_EVENT, type ProviderUpdate } from "./provider-update.ts";
 
 export const AUTO_COMPACTION_REQUEST = "recontext-auto-compaction-request";
+
+class RejectedSummary extends Error {}
 
 export interface AutoCompactionRequest {
   version: 1;
@@ -285,7 +286,7 @@ export function installProviderGates(
     base: Provider,
     model: Model<Api>,
     context: TranscriptContext,
-    options: CompactionOptions,
+    options: ApiStreamOptions<Api> | SimpleStreamOptions,
     simple: boolean,
   ): AssistantMessageEventStream {
     const output = createAssistantMessageEventStream();
@@ -326,19 +327,22 @@ export function installProviderGates(
         };
         function send(): AssistantMessageEventStream {
           assertPreparationHealthy();
-          if (closed || normalOptions.signal.aborted)
+          if (closed || normalOptions.signal.aborted || prepared.fallbackSignal?.aborted)
             throw new Error("The request was cancelled before normal dispatch");
           delegated = true;
           return simple
-            ? base.streamSimple(model, prepared, normalOptions as SimpleStreamOptions)
-            : base.stream(model, prepared, normalOptions as ApiStreamOptions<Api>);
+            ? base.streamSimple(model, prepared.context, normalOptions as SimpleStreamOptions)
+            : base.stream(model, prepared.context, normalOptions as ApiStreamOptions<Api>);
         }
         const stream = dispatchThroughLayers(model, normalOptions, send);
         for await (const event of stream) output.push(event);
         output.end();
       } catch (error) {
         const message = failedMessage(model, error, delegated ? "error" : "aborted");
-        if (!delegated && !closed) getContext().ui.notify(message.errorMessage!, "warning");
+        if (!delegated && !closed) {
+          const detail = error instanceof RejectedSummary && error.cause ? `: ${error.cause}` : "";
+          getContext().ui.notify(message.errorMessage! + detail, "warning");
+        }
         output.push({ type: "error", reason: delegated ? "error" : "aborted", error: message });
         output.end();
       } finally {
@@ -356,28 +360,30 @@ export function installProviderGates(
     base: Provider,
     model: Model<Api>,
     context: TranscriptContext,
-    options: CompactionOptions,
+    options: ApiStreamOptions<Api> | SimpleStreamOptions,
     simple: boolean,
     lease: { completion?: Promise<void> },
-  ): Promise<TranscriptContext> {
+  ): Promise<{ context: TranscriptContext; fallbackSignal?: AbortSignal }> {
     const ctx = getContext();
     const manager = ctx.sessionManager;
-    if (
-      options.sessionId !== manager.getSessionId() ||
-      requestFits(model, context, options, simple)
-    )
-      return context;
+    if (options.sessionId !== manager.getSessionId()) return { context };
+    const remaining = remainingTokens(model, context.messages);
+    if (remaining >= COMPACTION_THRESHOLD_TOKENS) return { context };
     const baseline = captureContextBranch(manager);
     const { sessionId, leafId } = baseline;
     const projection = pendingProjection(manager).entries;
-    const candidates = compactionCandidates(manager, projection, model, context, options, simple);
+    const candidates = compactionCandidates(manager, projection, model, context);
     const candidate = candidates[0];
-    if (!candidate)
+    if (!candidate) {
+      ctx.signal?.throwIfAborted();
+      options.signal?.throwIfAborted();
+      if (remaining > 0) return { context, fallbackSignal: ctx.signal };
       throw new Error(
         "Could not compact automatically within the current model’s context limit. The request was not sent. " +
           "Use /model to select a model with a larger context window and run /compact. " +
           "If compaction succeeds, use /model to switch back and retry.",
       );
+    }
     const timeoutMs =
       Number.isFinite(options.timeoutMs) && options.timeoutMs! > 0
         ? options.timeoutMs!
@@ -391,10 +397,11 @@ export function installProviderGates(
     ];
     const signal = AbortSignal.any(signals);
     signal.throwIfAborted();
-    const summaryOptions = {
-      ...summaryRequestOptions(model, options, candidate.maxTokens, simple),
-      signal,
-    };
+    const summaryOptions = { ...options, signal };
+    delete summaryOptions.onPayload;
+    delete summaryOptions.onResponse;
+    delete summaryOptions.onProviderStreamEvent;
+    delete summaryOptions.telemetry;
     const requestId = randomUUID();
     const startedAt = new Date().toISOString();
     let summary: AssistantMessage | undefined;
@@ -481,9 +488,9 @@ export function installProviderGates(
         if (!text.trim()) reason = "empty_summary";
         if (response.stopReason !== "stop") reason = `stop_${response.stopReason}`;
         if (response.stopReason === "aborted") outcome = "aborted";
-        throw new Error(
-          `Summary was not accepted (${response.stopReason}${text.trim() ? "" : ", empty"})`,
-        );
+        throw new RejectedSummary(`Summary was not accepted (${reason})`, {
+          cause: response.errorMessage,
+        });
       }
       reason = "branch_changed";
       if (!isCurrentContextBranch(manager, baseline))
@@ -501,13 +508,13 @@ export function installProviderGates(
         ),
       };
       reason = "summary_over_budget";
-      if (!requestFits(model, compressed, options, simple))
-        throw new Error("The generated summary does not fit the normal request budget");
+      if (remainingTokens(model, compressed.messages) <= 0)
+        throw new Error("The generated summary leaves no room for a reply");
       reason = "replacement_failed";
       pi.appendEntry(REPLACEMENT_STATE, state);
       outcome = "success";
       reason = "applied";
-      return compressed;
+      return { context: compressed };
     } finally {
       if (signal.aborted) {
         outcome = "aborted";

@@ -113,7 +113,7 @@ async function fixture(options: FixtureOptions = {}) {
                 content: [
                   {
                     type: "text",
-                    text: "LARGE_RESULT_BEGIN" + "x".repeat(100_000) + "LARGE_RESULT_END",
+                    text: "LARGE_RESULT_BEGIN" + "x".repeat(150_000) + "LARGE_RESULT_END",
                   },
                 ],
                 details: undefined,
@@ -129,7 +129,7 @@ async function fixture(options: FixtureOptions = {}) {
             return {
               messages: event.messages.map((message) =>
                 message.role === "user" && JSON.stringify(message.content).includes("EXPAND INPUT")
-                  ? { ...message, content: "EXPANDED INPUT" + "x".repeat(100_000) }
+                  ? { ...message, content: "EXPANDED INPUT" + "x".repeat(150_000) }
                   : message,
               ),
             };
@@ -442,7 +442,7 @@ describe("real AgentSession automatic compaction", () => {
       );
       const content = result.message.content[0];
       assert.ok(content?.type === "text");
-      const expectedResult = "LARGE_RESULT_BEGIN" + "x".repeat(100_000) + "LARGE_RESULT_END";
+      const expectedResult = "LARGE_RESULT_BEGIN" + "x".repeat(150_000) + "LARGE_RESULT_END";
       assert.equal(content.text.length, expectedResult.length);
       assert.equal(content.text, expectedResult);
       assert.deepEqual(

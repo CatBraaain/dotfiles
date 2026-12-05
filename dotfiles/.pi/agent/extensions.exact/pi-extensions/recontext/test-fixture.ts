@@ -185,7 +185,7 @@ export function fakeModel(overrides: Partial<Model<Api>> = {}): Model<Api> {
     baseUrl: "https://fake.invalid/v1",
     reasoning: false,
     input: ["text", "image"],
-    contextWindow: 12_000,
+    contextWindow: 39_000,
     maxTokens: 1_000,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     ...overrides,
