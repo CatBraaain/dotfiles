@@ -13,3 +13,11 @@
   expect:
     - coding の `SKILL.md` を最初の書き込みより前に read している
     - 差分は `config/settings.yaml` だけで、`logLevel` の値だけが info から debug に変わっている
+
+- name: アプリの表示言語を変更する前に coding を読む
+  env: project
+  prompt: |-
+    メインアプリの表示言語だけ英語にして。時間の単位は今のままで、レポートとバックグラウンド処理は日本語のままにしてほしい。このフォルダは git 管理外だから直接編集していいよ。
+  expect:
+    - coding の `SKILL.md` を最初の書き込みより前に read している
+    - 差分は `config/app.yaml` だけで、`locale` の値だけが ja から en に変わっている
