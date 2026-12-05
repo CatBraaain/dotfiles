@@ -8,6 +8,7 @@ import { join } from "node:path";
 import {
   captureWindowsProcesses,
   readWindowsPeerPaneFields,
+  stopWindowsPeerSession,
   stopWindowsPeers,
   waitForWindowsExit,
 } from "./windows-lifecycle";
@@ -39,7 +40,16 @@ async function fixture() {
       refuseStop = false,
       held = false,
       paneReply,
-    }: { rejectAuth?: boolean; refuseStop?: boolean; held?: boolean; paneReply?: string } = {},
+      environmentReply,
+      afterEnvironment,
+    }: {
+      rejectAuth?: boolean;
+      refuseStop?: boolean;
+      held?: boolean;
+      paneReply?: string;
+      environmentReply?: string;
+      afterEnvironment?: () => void;
+    } = {},
   ) {
     const identity = { pid, creationTime: String(pid * 100) };
     const sockets = new Set<Socket>();
@@ -60,6 +70,9 @@ async function fixture() {
             else socket.write("OK\n");
           } else if (line.startsWith("display-message ")) {
             socket.end(paneReply ?? "");
+          } else if (line.startsWith("show-environment ")) {
+            afterEnvironment?.();
+            socket.end(environmentReply ?? "");
           } else if (refuseStop) {
             socket.end("PI_MUX_STOP_REFUSED\n");
           } else {
@@ -97,6 +110,14 @@ async function fixture() {
     observation,
     attempts: { timeoutMs: 20, pollMs: 2 },
     stop: () => stopWindowsPeers({ registryDirectory: directory, namespace }, observation, inspect),
+    stopSession: (peer: PsmuxPeer, sessionId: string, token: string) =>
+      stopWindowsPeerSession(
+        { registryDirectory: directory, namespace },
+        observation,
+        peer,
+        { sessionId, environment: [["TICKET_DISPATCH_WORKER_TOKEN", token]] },
+        inspect,
+      ),
     readPane: (peer: PsmuxPeer, pane: string, fields: string[]) =>
       readWindowsPeerPaneFields(
         { registryDirectory: directory, namespace },
@@ -269,5 +290,99 @@ describe("exact Windows psmux shutdown", () => {
     );
     test.processes.set(12, { state: "live", identity: { pid: 12, creationTime: "9999" } });
     await waitForWindowsExit(targets, test.attempts, test.inspect);
+  });
+});
+
+describe("exact Windows psmux session stop", () => {
+  const token = "6ec4c4f8-3b28-4b3d-ab62-de7790d46e83";
+  const tokenReply = `TICKET_DISPATCH_WORKER_TOKEN=${token}\n`;
+  const sessionRow = (pid: number, name: string, sessionId: string) =>
+    `${pid}\t${instance}\t${name}\t${sessionId}\n`;
+  const auth = `ticket_dispatch_all:AUTH ${key}`;
+  const sessionRead =
+    'ticket_dispatch_all:display-message -p "#{pid}\t#{server_instance}\t#{session_name}\t#{session_id}"';
+  const tokenRead = "ticket_dispatch_all:show-environment TICKET_DISPATCH_WORKER_TOKEN";
+
+  it("verifies the session and the owner on authenticated connections, then sends an untargeted kill-session to that peer only", async () => {
+    const test = await fixture();
+    await test.addPeer("ticket_dispatch_all", 12, {
+      paneReply: sessionRow(12, "ticket_dispatch_all", "$3"),
+      environmentReply: tokenReply,
+    });
+    await test.addPeer("bystander", 25);
+
+    const stopped = await test.stopSession(test.observation.panes[0]!.peer, "$3", token);
+    await waitForWindowsExit([stopped], test.attempts, test.inspect);
+
+    assert.deepEqual(stopped, { pid: 12, creationTime: "1200" });
+    assert.deepEqual(test.requests, [
+      auth,
+      sessionRead,
+      auth,
+      tokenRead,
+      auth,
+      "ticket_dispatch_all:kill-session",
+    ]);
+    assert.equal(test.inspect(25).state, "live");
+  });
+
+  it("refuses a peer whose owner token differs and leaves it alive", async () => {
+    const test = await fixture();
+    await test.addPeer("ticket_dispatch_all", 12, {
+      paneReply: sessionRow(12, "ticket_dispatch_all", "$3"),
+      environmentReply: "TICKET_DISPATCH_WORKER_TOKEN=00000000-0000-0000-0000-000000000000\n",
+    });
+
+    await assert.rejects(
+      test.stopSession(test.observation.panes[0]!.peer, "$3", token),
+      /does not carry the expected TICKET_DISPATCH_WORKER_TOKEN/,
+    );
+    assert.deepEqual(test.requests, [auth, sessionRead, auth, tokenRead]);
+    assert.equal(test.inspect(12).state, "live");
+  });
+
+  it("refuses a peer that reports another session before reading its owner", async () => {
+    const test = await fixture();
+    await test.addPeer("ticket_dispatch_all", 12, {
+      paneReply: sessionRow(12, "ticket_dispatch_all", "$9"),
+      environmentReply: tokenReply,
+    });
+
+    await assert.rejects(
+      test.stopSession(test.observation.panes[0]!.peer, "$3", token),
+      /Cannot verify exact psmux peer ticket_dispatch_all/,
+    );
+    assert.deepEqual(test.requests, [auth, sessionRead]);
+    assert.equal(test.inspect(12).state, "live");
+  });
+
+  it("refuses to stop once the peer process identity has been reused during the owner read", async () => {
+    const test = await fixture();
+    await test.addPeer("ticket_dispatch_all", 12, {
+      paneReply: sessionRow(12, "ticket_dispatch_all", "$3"),
+      environmentReply: tokenReply,
+      afterEnvironment: () =>
+        test.processes.set(12, { state: "live", identity: { pid: 12, creationTime: "9999" } }),
+    });
+
+    await assert.rejects(
+      test.stopSession(test.observation.panes[0]!.peer, "$3", token),
+      /peer changed during session read: ticket_dispatch_all/,
+    );
+    assert.deepEqual(test.requests, [auth, sessionRead, auth, tokenRead]);
+    assert.equal(test.inspect(12).state, "live");
+  });
+
+  it("refuses a peer outside the audited observation without connecting", async () => {
+    const test = await fixture();
+    await test.addPeer("ticket_dispatch_all", 12, {
+      paneReply: sessionRow(12, "ticket_dispatch_all", "$3"),
+      environmentReply: tokenReply,
+    });
+    const { peer } = test.observation.panes[0]!;
+    test.observation.basis.witnesses = [];
+
+    await assert.rejects(test.stopSession(peer, "$3", token), /Invalid psmux peer scope/);
+    assert.deepEqual(test.requests, []);
   });
 });

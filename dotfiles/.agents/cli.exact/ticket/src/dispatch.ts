@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, mkdirSync } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -10,14 +10,11 @@ import lockedPromptPath from "../dispatch-locked-prompt.md" with { type: "file" 
 import { LockHistory, type LockHistoryOwner, type LockHistoryTarget } from "./lock-history";
 import { storeRoot } from "./store";
 import {
+  piMuxEnvironment,
   requireWindowsManagement,
-  runWindowsInspection,
+  runPiMuxInspection,
   windowsDispatchDirectory,
-  windowsPsmuxEnvironment,
-  WindowsWorkerRights,
-  windowsWorkerSocket,
-  WORKER_TOKEN_ENV,
-} from "./windows-dispatch";
+} from "./pi-mux";
 
 const START_OPTIONS = ["--max", "--status", "--include", "--exclude"];
 const DEFAULT_MAX = 5;
@@ -301,7 +298,7 @@ export function tmux(socket: string, args: string[]) {
     process.platform === "win32"
       ? spawnSync("psmux.exe", ["-S", socket, ...args], {
           encoding: "utf8",
-          env: windowsPsmuxEnvironment(),
+          env: piMuxEnvironment(),
           timeout: INSPECT_TIMEOUT_MS,
           windowsHide: true,
         })
@@ -430,8 +427,6 @@ async function withDispatcherLock<T>(socket: string, operation: () => Promise<T>
   }
 }
 
-const SETTINGS_ENV = "TICKET_DISPATCH_SETTINGS";
-
 function serializeSettings(options: DispatchOptions): string {
   return JSON.stringify({
     max: options.max,
@@ -479,96 +474,100 @@ function parseSettings(serialized: string): DispatcherSettings {
   };
 }
 
-interface LinuxSession {
+interface DispatchWorker {
   name: string;
-  id: string;
-  server: string;
+  live: boolean;
+  settings: string | null;
 }
 
-function listLinuxSessionIds(socket: string): LinuxSession[] {
-  const result = tmux(socket, [
-    "list-sessions",
-    "-F",
-    "#{pid}:#{start_time}\t#{session_id}\t#{session_name}",
-  ]);
-  if (!result.ok) {
-    if (isMissingTmuxServer(result.stderr)) return [];
-    throw new Error(`cannot list dispatcher sessions: ${result.stderr.trim()}`);
-  }
-  return result.stdout
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => {
-      const match = /^(\d+:\d+)\t(\$\d+)\t(.+)$/.exec(line);
-      if (!match) throw new Error("Invalid dispatcher session list");
-      return { server: match[1]!, id: match[2]!, name: match[3]! };
-    });
-}
+type DispatchWorkerLaunch = {
+  generation: string;
+  name: string;
+  project: string | null;
+  token: string;
+  settings: string;
+  locked: boolean;
+};
 
-function readLinuxDispatcherEnv(socket: string, id: string, key: string): string | undefined {
-  const result = tmux(socket, ["show-environment", "-t", id, key]);
-  const prefix = `${key}=`;
-  if (result.ok && result.stdout.startsWith(prefix))
-    return result.stdout.slice(prefix.length).replace(/\n$/, "");
-  if (result.ok && result.stdout.trimEnd() === "-" + key) return undefined;
-  if (!result.ok && result.stderr.trimEnd() === "unknown variable: " + key) return undefined;
-  if (!result.ok && !listLinuxSessionIds(socket).some((session) => session.id === id))
-    return undefined;
-  throw new Error(`cannot verify dispatcher session ${id}: ${result.stderr.trim() || key}`);
-}
-
-function findLinuxDispatchers(socket: string): LinuxSession[] {
-  return listLinuxSessionIds(socket).filter(({ id, name }) => {
-    if (!/^ticket_dispatch_(all|[a-f0-9]+)$/.test(name)) return false;
-    if (readLinuxDispatcherEnv(socket, id, ROLE_ENV) !== "dispatcher") return false;
-    const owner = readLinuxDispatcherEnv(socket, id, PROJECT_ENV);
-    if (owner !== undefined) return dispatcherName(owner === "" ? null : owner) === name;
-    if (!listLinuxSessionIds(socket).some((session) => session.id === id)) return false;
-    throw new Error(`cannot verify dispatcher ownership: ${name}`);
+export function parseDispatchWorkers(stdout: string): DispatchWorker[] {
+  const data: unknown = JSON.parse(stdout);
+  if (
+    !data ||
+    typeof data !== "object" ||
+    !("dispatchers" in data) ||
+    !Array.isArray(data.dispatchers)
+  )
+    throw new Error("Malformed pi-mux dispatcher status");
+  const names = new Set<string>();
+  return data.dispatchers.map((value: Partial<DispatchWorker> | null) => {
+    if (
+      !value ||
+      typeof value.name !== "string" ||
+      !/^[A-Za-z0-9_-]+$/.test(value.name) ||
+      typeof value.live !== "boolean" ||
+      !(value.settings === null || (typeof value.settings === "string" && value.settings !== "")) ||
+      names.has(value.name)
+    )
+      throw new Error("Malformed or duplicate pi-mux dispatcher status entry");
+    names.add(value.name);
+    return { name: value.name, live: value.live, settings: value.settings };
   });
 }
 
-function stopLinuxDispatchers(socket: string): boolean {
-  const dispatchers = findLinuxDispatchers(socket);
-  for (const { id, name, server } of dispatchers) {
-    const result = tmux(socket, [
-      "if-shell",
-      "-F",
-      "-t",
-      id,
-      `#{==:#{pid}:#{start_time},${server}}`,
-      `kill-session -t '${id}'`,
-      "display-message -p Dispatcher server changed",
-    ]);
-    if (result.stdout.trim() === "Dispatcher server changed")
-      throw new Error(`dispatcher server changed before stopping ${name}`);
-    if (!result.ok && listLinuxSessionIds(socket).some((entry) => entry.id === id))
-      throw new Error(`dispatcher stop failed for ${name}: ${result.stderr.trim()}`);
-  }
-  return dispatchers.length > 0;
+async function readDispatchWorkers(socket: string): Promise<DispatchWorker[]> {
+  const result = await runPiMuxInspection(["--dispatch-status", socket], INSPECT_TIMEOUT_MS);
+  if (result.exitCode !== 0 || result.stderr.trim())
+    throw new Error(
+      `cannot verify dispatcher sessions: ${result.stderr.trim() || "pi-mux rejected the status request"}`,
+    );
+  return parseDispatchWorkers(result.stdout);
+}
+
+async function stopDispatchers(socket: string): Promise<string[]> {
+  const result = await runPiMuxInspection(["--stop-dispatch-worker", socket]);
+  if (result.exitCode !== 0)
+    throw new Error(
+      `dispatcher stop failed: ${result.stderr.trim() || "pi-mux rejected the stop request"}`,
+    );
+  const stopped: unknown = JSON.parse(result.stdout).stopped;
+  if (!Array.isArray(stopped) || !stopped.every((name) => typeof name === "string"))
+    throw new Error("Malformed pi-mux dispatcher stop response");
+  return stopped as string[];
+}
+
+async function createDispatchWorker(
+  socket: string,
+  launch: DispatchWorkerLaunch,
+  command: string[],
+): Promise<void> {
+  const result = await runPiMuxInspection([
+    "--create-dispatch-worker",
+    socket,
+    launch.generation,
+    launch.name,
+    launch.project ?? "",
+    launch.token,
+    launch.settings,
+    launch.locked ? "1" : "0",
+    process.cwd(),
+    Buffer.from(JSON.stringify(command)).toString("base64"),
+  ]);
+  if (result.exitCode !== 0)
+    throw new Error(`dispatcher start failed for ${launch.name}: ${result.stderr.trim()}`);
 }
 
 export async function readDispatcherSettings(
   socket: string,
 ): Promise<DispatcherSettings | undefined> {
-  return withDispatcherLock(socket, async () => {
-    const serialized =
-      process.platform === "win32"
-        ? await new WindowsWorkerRights(windowsDispatchDirectory(socket)).readSettings(socket)
-        : readLinuxDispatcherSettings(socket);
-    return serialized === undefined ? undefined : parseSettings(serialized);
+  return await withDispatcherLock(socket, async () => {
+    const live = (await readDispatchWorkers(socket)).filter(({ live }) => live);
+    const [worker] = live;
+    if (worker === undefined) return undefined;
+    if (live.length !== 1 || worker.name !== dispatcherName(null))
+      throw new Error("Cannot verify running dispatcher settings");
+    if (worker.settings === null) throw new Error("Cannot verify running dispatcher settings");
+    return parseSettings(worker.settings);
   });
-}
-
-function readLinuxDispatcherSettings(socket: string): string | undefined {
-  const dispatchers = findLinuxDispatchers(socket);
-  if (dispatchers.length === 0) return undefined;
-  if (dispatchers.length === 1 && dispatchers[0]?.name === dispatcherName(null)) {
-    const settings = readLinuxDispatcherEnv(socket, dispatchers[0].id, SETTINGS_ENV);
-    if (settings !== undefined) return settings;
-    if (findLinuxDispatchers(socket).length === 0) return undefined;
-  }
-  throw new Error("Cannot verify running dispatcher settings");
 }
 
 interface StartDispatcherInput {
@@ -582,74 +581,36 @@ export async function startDispatcher(input: StartDispatcherInput): Promise<void
   const name = dispatcherName(null);
   const options = input.options ?? { max: DEFAULT_MAX };
   await withDispatcherLock(socket, async () => {
-    const windows = process.platform === "win32";
-    const generation = windows ? await requireWindowsManagement(socket) : undefined;
     const openEnabled = includesStatus(options, "open");
     const lockedEnabled = includesStatus(options, "locked");
     if (openEnabled) await Bun.file(dispatchPromptPath).text();
     if (lockedEnabled) await Bun.file(lockedPromptPath).text();
     const tickets = await input.loadSnapshot();
-    const started = windows
-      ? new Set(
-          (await readWindowsDispatchInventory(socket)).map(({ project, ticketId }) =>
-            `${project}/${ticketId}`.toLowerCase(),
-          ),
-        )
-      : new Set(readPiSessions(socket, null).values());
+    const { generation, sessions } = await readDispatchInventory(socket);
+    const started = new Set(
+      sessions.map(({ project, ticketId }) => `${project}/${ticketId}`.toLowerCase()),
+    );
     await validateCwds(
       tickets,
       (ticket) =>
-        !started.has(windows ? ticket.id.toLowerCase() : ticket.id) &&
+        !started.has(ticket.id.toLowerCase()) &&
         ((openEnabled && ticket.actionable) ||
           (lockedEnabled && lockedTarget(ticket, null, process.cwd()) !== undefined)),
       console.log,
     );
-
-    if (generation !== undefined) {
-      if ((await requireWindowsManagement(socket)) !== generation)
-        throw new Error("Windows pi-mux management changed before dispatcher start");
-      const rights = new WindowsWorkerRights(windowsDispatchDirectory(socket));
-      const restarted = await rights.start(
-        socket,
-        { project: null, name, generation, settings: serializeSettings(options) },
-        input.command,
-      );
-      console.log(`dispatcher ${restarted ? "restarted" : "started"}: ${name}`);
-      return;
-    }
-
-    const restarted = stopLinuxDispatchers(socket);
-    const sessionDirKey = "PI_CODING_AGENT_SESSION_DIR";
-    const sessionDir = process.env[sessionDirKey];
-    const sessionDirSetup =
-      sessionDir === undefined
-        ? `unset ${sessionDirKey}`
-        : `export ${sessionDirKey}=${shQuote(sessionDir)}`;
-    const workerCommand = `exec ${input.command.map(shQuote).join(" ")}`;
-    const paneCommand = lockedEnabled
-      ? ["/bin/sh", "-c", `${sessionDirSetup}; ${workerCommand}`]
-      : [workerCommand];
-    const result = tmux(socket, [
-      "new-session",
-      "-d",
-      "-s",
-      name,
-      "-c",
-      process.cwd(),
-      ...sessionEnvArgs(null, "dispatcher"),
-      "-e",
-      `${SETTINGS_ENV}=${serializeSettings(options)}`,
-      ...(lockedEnabled
-        ? [
-            "-e",
-            `XDG_RUNTIME_DIR=${process.env.XDG_RUNTIME_DIR ?? ""}`,
-            "-e",
-            `PI_CODING_AGENT_DIR=${process.env.PI_CODING_AGENT_DIR ?? ""}`,
-          ]
-        : []),
-      ...paneCommand,
-    ]);
-    if (!result.ok) throw new Error(`dispatcher start failed for ${name}: ${result.stderr.trim()}`);
+    const restarted = (await stopDispatchers(socket)).length > 0;
+    await createDispatchWorker(
+      socket,
+      {
+        generation,
+        name,
+        project: null,
+        token: randomUUID(),
+        settings: serializeSettings(options),
+        locked: lockedEnabled,
+      },
+      input.command,
+    );
     console.log(`dispatcher ${restarted ? "restarted" : "started"}: ${name}`);
   });
 }
@@ -657,10 +618,7 @@ export async function startDispatcher(input: StartDispatcherInput): Promise<void
 export async function stopDispatcher(): Promise<void> {
   const socket = dispatchSocket();
   await withDispatcherLock(socket, async () => {
-    const stopped =
-      process.platform === "win32"
-        ? await new WindowsWorkerRights(windowsDispatchDirectory(socket)).stopAll(socket)
-        : stopLinuxDispatchers(socket);
+    const stopped = (await stopDispatchers(socket)).length > 0;
     console.log(`dispatcher ${stopped ? "stopped" : "already stopped"}: ${dispatcherName(null)}`);
   });
 }
@@ -694,7 +652,9 @@ function readPiSessions(socket: string, project: string | null): Map<string, str
 }
 
 function isMissingTmuxServer(stderr: string): boolean {
-  return /^no server running on |^error connecting to .*\(No such file or directory\)/.test(stderr);
+  return /^(?:psmux: )?no server running on |^error connecting to .*\(No such file or directory\)/.test(
+    stderr,
+  );
 }
 
 type PiSessionInventory = Map<string, Map<string, string> | undefined>;
@@ -741,14 +701,24 @@ function readPiSessionIds(socket: string): PiSessionInventory {
 
 type DispatchSession = { name: string; project: string; ticketId: string; created: number };
 
+type DispatchInventory = { generation: string; sessions: DispatchSession[] };
+
 export class DispatchInventoryUnavailable extends Error {}
 
-export function parseWindowsDispatchInventory(stdout: string): DispatchSession[] {
+export function parseDispatchInventory(stdout: string): DispatchInventory {
   const data: unknown = JSON.parse(stdout);
-  if (!data || typeof data !== "object" || !("sessions" in data) || !Array.isArray(data.sessions))
+  if (
+    !data ||
+    typeof data !== "object" ||
+    !("sessions" in data) ||
+    !Array.isArray(data.sessions) ||
+    !("generation" in data) ||
+    typeof data.generation !== "string" ||
+    /[\0\r\n]/.test(data.generation)
+  )
     throw new Error("Malformed pi-mux dispatch inventory");
   const names = new Set<string>();
-  return data.sessions.map((value: Partial<DispatchSession> | null) => {
+  const sessions = data.sessions.map((value: Partial<DispatchSession> | null) => {
     if (
       !value ||
       typeof value.name !== "string" ||
@@ -759,7 +729,7 @@ export function parseWindowsDispatchInventory(stdout: string): DispatchSession[]
       value.project === "." ||
       value.project === ".." ||
       typeof value.ticketId !== "string" ||
-      !/^[0-9]{8}-[0-9]{6}(?:[-._][A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(value.ticketId) ||
+      !value.ticketId ||
       typeof value.created !== "number" ||
       !Number.isSafeInteger(value.created) ||
       value.created <= 0 ||
@@ -770,17 +740,18 @@ export function parseWindowsDispatchInventory(stdout: string): DispatchSession[]
     names.add(name);
     return { name, project, ticketId, created };
   });
+  return { generation: data.generation, sessions };
 }
 
-async function readWindowsDispatchInventory(socket: string): Promise<DispatchSession[]> {
+async function readDispatchInventory(socket: string): Promise<DispatchInventory> {
   try {
-    const result = await runWindowsInspection(["--dispatch-inventory", socket], INSPECT_TIMEOUT_MS);
+    const result = await runPiMuxInspection(["--dispatch-inventory", socket], INSPECT_TIMEOUT_MS);
     if (result.exitCode !== 0 || result.stderr.trim())
       throw new Error(result.stderr.trim() || "pi-mux rejected inventory request");
-    return parseWindowsDispatchInventory(result.stdout);
+    return parseDispatchInventory(result.stdout);
   } catch (error) {
     throw new DispatchInventoryUnavailable(
-      "cannot verify Windows dispatch inventory: " + (error as Error).message,
+      "cannot verify dispatch inventory: " + (error as Error).message,
     );
   }
 }
@@ -793,7 +764,7 @@ function windowsPiSessions(socket: string, project: string | null) {
       return name;
     },
     async read(snapshot: TicketSnapshot[]): Promise<ReadonlyMap<string, string>> {
-      const rows = await readWindowsDispatchInventory(socket);
+      const { sessions: rows } = await readDispatchInventory(socket);
       const ticketIds = new Map(snapshot.map(({ id }) => [id.toLowerCase(), id]));
       const sessions = new Map<string, string>();
       for (const { name, project: owner, ticketId, created } of rows) {
@@ -821,14 +792,7 @@ export async function dispatchWorker(
   loadSnapshot: LoadSnapshot,
   loadExcludedRunning: LoadExcludedRunning,
 ): Promise<void> {
-  if (process.platform !== "win32")
-    return dispatch(options, loadSnapshot, loadExcludedRunning, dispatchSocket());
-  const socket = windowsWorkerSocket();
-  if (!socket) throw new Error("Missing Windows dispatcher worker socket");
-  const rights = new WindowsWorkerRights(windowsDispatchDirectory(socket));
-  await rights.runWorker(socket, null, process.env[WORKER_TOKEN_ENV] ?? "", () =>
-    dispatch(options, loadSnapshot, loadExcludedRunning, socket),
-  );
+  return dispatch(options, loadSnapshot, loadExcludedRunning, dispatchSocket());
 }
 
 interface LockedAssignment {
@@ -1260,7 +1224,7 @@ async function startPiMuxSession(input: {
   try {
     let response: { exitCode: number; stdout: string; stderr: string };
     if (process.platform === "win32") {
-      response = await runWindowsInspection(args);
+      response = await runPiMuxInspection(args);
     } else {
       const child = Bun.spawn(["pi-mux", "inspect", ...args], { stdout: "pipe", stderr: "pipe" });
       const [exitCode, stdout, stderr] = await Promise.all([

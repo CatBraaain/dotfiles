@@ -269,6 +269,39 @@ export function platformFor(platformName: string) {
       });
       return [...assignments, ...invocation.map(shLiteral)].join(" ");
     },
+    dispatcherPaneCommand(
+      command: string[],
+      {
+        windowsEnvironment,
+        locked,
+      }: { windowsEnvironment: Record<string, string | undefined>; locked: boolean },
+    ): string[] {
+      if (windows) {
+        const setup = Object.entries(windowsEnvironment).map(([key, value]) =>
+          value ? `$env:${key}=${powerShellLiteral(value)}` : `$env:${key}=$null`,
+        );
+        const script = [
+          ...setup,
+          ["&", ...command.map(powerShellLiteral)].join(" "),
+          "exit $LASTEXITCODE",
+        ];
+        return [
+          windowsPowerShell,
+          "-NoProfile",
+          "-NonInteractive",
+          "-EncodedCommand",
+          encodePowerShell(script.join("; ")),
+        ];
+      }
+      const worker = `exec ${command.map(shLiteral).join(" ")}`;
+      if (!locked) return [worker];
+      const sessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
+      const setup =
+        sessionDir === undefined
+          ? "unset PI_CODING_AGENT_SESSION_DIR; "
+          : `export PI_CODING_AGENT_SESSION_DIR=${shLiteral(sessionDir)}; `;
+      return ["/bin/sh", "-c", `${setup}${worker}`];
+    },
   };
 }
 

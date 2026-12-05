@@ -38,13 +38,14 @@ import { closeSession, unregisterWorkspace } from "./session-removal";
 import { printDetachedSession, startSession } from "./session-start";
 import { notifySendDelay, notifyStartupInputDrained, notifyState } from "./state-notification";
 import { windowsManagement } from "./mux";
-import { displayedSessions, SwitchResolutionError, switchSession } from "./tmux-clients";
 import {
-  claimWindowsLaunch,
-  claimWindowsInitialRequest,
-  createWindowsDispatchWorker,
-  auditWindowsDispatchInventory,
-} from "./windows/windows-launch";
+  createDispatchWorker,
+  readDispatchInventory,
+  readDispatchStatus,
+  stopDispatchWorkers,
+} from "./dispatch-lifecycle";
+import { displayedSessions, SwitchResolutionError, switchSession } from "./tmux-clients";
+import { claimWindowsLaunch, claimWindowsInitialRequest } from "./windows/windows-launch";
 import { claimWindowsReload } from "./windows/windows-reload";
 import { getWorktreeSnapshot } from "./worktree-snapshot";
 
@@ -117,21 +118,27 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     }
     if (
       operation.kind === "inspect-dispatch-inventory" ||
-      operation.kind === "inspect-create-dispatch-worker"
+      operation.kind === "inspect-dispatch-status" ||
+      operation.kind === "inspect-create-dispatch-worker" ||
+      operation.kind === "inspect-stop-dispatch-worker"
     ) {
-      if (!platform.windows) throw new Error("This dispatch operation requires Windows");
-      const config = { ...tmuxConfiguration(), noStart: true } as const;
+      const config = tmuxConfiguration();
       if (operation.socket !== config.socket)
         throw new Error("Ticket dispatch socket does not match pi-mux");
+      prepareDirectory(config.stateDirectory);
+      const startsServer = !platform.windows && operation.kind === "inspect-create-dispatch-worker";
       await withLock(
-        config,
+        startsServer ? config : { ...config, noStart: true },
         async () => {
-          if (operation.kind === "inspect-dispatch-inventory") {
-            const { sessions } = await auditWindowsDispatchInventory(config);
-            console.log(JSON.stringify({ sessions }));
-          } else await createWindowsDispatchWorker(config, operation);
+          if (operation.kind === "inspect-dispatch-inventory")
+            console.log(JSON.stringify(await readDispatchInventory(config)));
+          else if (operation.kind === "inspect-dispatch-status")
+            console.log(JSON.stringify({ dispatchers: await readDispatchStatus(config) }));
+          else if (operation.kind === "inspect-stop-dispatch-worker")
+            console.log(JSON.stringify({ stopped: await stopDispatchWorkers(config) }));
+          else await createDispatchWorker(config, operation);
         },
-        "try",
+        operation.kind === "inspect-create-dispatch-worker" ? "try" : "wait",
       );
       return 0;
     }

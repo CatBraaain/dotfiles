@@ -8,6 +8,20 @@ import { dispatcherName } from "./dispatch";
 const psmux = process.platform === "win32" ? Bun.which("psmux.exe") : null;
 const main = join(import.meta.dir, "main.ts");
 const ticketId = "20260626-123456";
+const token = "6ec4c4f8-3b28-4b3d-ab62-de7790d46e83";
+const role = ["-e", "TICKET_DISPATCH_ROLE=dispatcher"];
+const sleepSeconds = 180;
+
+type Fixture = {
+  env: NodeJS.ProcessEnv;
+  root: string;
+  ticket(...args: string[]): ReturnType<typeof run>;
+  tmux(...args: string[]): ReturnType<typeof run>;
+  keep(name: string, ...args: string[]): Promise<void>;
+  hasSession(name: string): Promise<boolean>;
+  sessionWindows(name: string): Promise<number>;
+  paneDead(name: string): Promise<boolean>;
+};
 
 async function run(argv: string[], env: NodeJS.ProcessEnv, cwd: string) {
   const child = Bun.spawn(argv, { env, cwd, stdout: "pipe", stderr: "pipe", windowsHide: true });
@@ -25,13 +39,8 @@ function successful(out: Awaited<ReturnType<typeof run>>): string {
 }
 
 async function nativeFixture(
-  work: (fixture: {
-    env: NodeJS.ProcessEnv;
-    root: string;
-    ticket(...args: string[]): ReturnType<typeof run>;
-    tmux(...args: string[]): ReturnType<typeof run>;
-    keep(name: string, ...args: string[]): Promise<void>;
-  }) => Promise<void>,
+  work: (fixture: Fixture) => Promise<void>,
+  { remainOnExit = false, sleepingWorker = false } = {},
 ) {
   assert.ok(psmux);
   const root = mkdtempSync(join(tmpdir(), "ticket-dispatch-native-"));
@@ -41,7 +50,11 @@ async function nativeFixture(
   mkdirSync(data);
   const socket = join(root, "isolated.sock");
   const config = join(root, "psmux.conf");
-  writeFileSync(config, "set -g warm off\n");
+  // Production-equivalent psmux options: a finished worker leaves its session without panes.
+  writeFileSync(
+    config,
+    `set -g exit-empty off\nset -g destroy-unattached off\nset -g warm off\n${remainOnExit ? "set -g remain-on-exit on\n" : ""}`,
+  );
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     USERPROFILE: root,
@@ -80,7 +93,9 @@ async function nativeFixture(
       "v1.0",
       "powershell.exe",
     );
-    const command = Buffer.from("Start-Sleep -Seconds 180", "utf16le").toString("base64");
+    const command = Buffer.from(`Start-Sleep -Seconds ${sleepSeconds}`, "utf16le").toString(
+      "base64",
+    );
     successful(
       await tmux(
         "new-session",
@@ -97,14 +112,29 @@ async function nativeFixture(
       ),
     );
   }
+  async function hasSession(name: string): Promise<boolean> {
+    return (await tmux("has-session", "-t", `=${name}`)).code === 0;
+  }
+  async function sessionWindows(name: string): Promise<number> {
+    const session = await tmux("display-message", "-p", "-t", `=${name}`, "#{session_windows}");
+    assert.equal(session.code, 0, JSON.stringify(session));
+    return Number(session.stdout);
+  }
+  async function paneDead(name: string): Promise<boolean> {
+    const pane = await tmux("display-message", "-p", "-t", `=${name}`, "#{pane_dead}");
+    assert.equal(pane.code, 0, JSON.stringify(pane));
+    return pane.stdout === "1";
+  }
   try {
     const mock = join(root, "mock.ts");
     writeFileSync(
       mock,
       `
 import assert from "node:assert/strict";
+import { join } from "node:path";
 const [inspect, action, socket, ...args] = process.argv.slice(2);
 assert.equal(inspect, "inspect");
+assert.equal(socket, ${JSON.stringify(socket)});
 function query(...args) {
   return Bun.spawnSync(["psmux.exe", "-S", socket, ...args], {windowsHide: true});
 }
@@ -116,43 +146,81 @@ function managementGeneration() {
   }
   return generation;
 }
+function environment(name, key) {
+  const result = query("show-environment", "-t", "=" + name, key);
+  const value = result.stdout.toString().trimEnd();
+  if (result.exitCode === 0 && value.startsWith(key + "=")) return value.slice(key.length + 1);
+}
+function sessions() {
+  const result = query("list-sessions", "-F", "#{session_id} #{session_name} #{session_created}");
+  if (result.exitCode !== 0) {
+    assert.match(result.stderr.toString(), /no server running/);
+    return [];
+  }
+  return result.stdout.toString().trim().split(/\\r?\\n/).filter(Boolean).map((line) => {
+    const [sessionId, name, created] = line.split(" ");
+    return { sessionId, name, created: Number(created) };
+  });
+}
+function dispatchers() {
+  const workers = [];
+  for (const { sessionId, name } of sessions()) {
+    if (!/^ticket_dispatch_(?:all|[a-f0-9]+)$/.test(name)) continue;
+    const owner = environment(name, "TICKET_DISPATCH_PROJECT");
+    if (environment(name, "TICKET_DISPATCH_ROLE") !== "dispatcher") continue;
+    if (owner === undefined || name !== "ticket_dispatch_" + (owner ? Buffer.from(owner).toString("hex") : "all")) continue;
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(environment(name, "TICKET_DISPATCH_WORKER_TOKEN") ?? "")) continue;
+    const panes = query("list-panes", "-s", "-t", sessionId, "-F", "#{pane_dead}").stdout.toString().split(/\\r?\\n/);
+    workers.push({ sessionId, name, live: panes.includes("0") });
+  }
+  return workers;
+}
 if (action === "--management") {
   if (process.env.TICKET_TEST_MANAGEMENT_READY === "0") {
     console.error("initial restoration pending"); process.exit(1);
   }
   console.log(JSON.stringify({state: "ready", generation: managementGeneration()}));
+} else if (action === "--dispatch-inventory") {
+  if (process.env.TICKET_TEST_MANAGEMENT_READY === "0") {
+    console.error("initial restoration pending"); process.exit(1);
+  }
+  if (process.env.TICKET_TEST_INVALID_INVENTORY === "1") {
+    console.error("incomplete peer inventory"); process.exit(1);
+  }
+  const pi = sessions().filter(({ name }) => environment(name, "TICKET_DISPATCH_ROLE") === "pi");
+  console.log(JSON.stringify({ generation: managementGeneration(), sessions: pi.map(({ name, created }) => ({ name, created,
+    project: environment(name, "TICKET_DISPATCH_PROJECT"), ticketId: environment(name, "TICKET_DISPATCH_ID") })) }));
+} else if (action === "--dispatch-status") {
+  const workers = dispatchers().map(({ name, live }) => ({ name, live,
+    settings: live ? environment(name, "TICKET_DISPATCH_SETTINGS") ?? null : null }));
+  console.log(JSON.stringify({ dispatchers: workers }));
+} else if (action === "--stop-dispatch-worker") {
+  assert.equal(args.length, 0);
+  const workers = dispatchers();
+  for (const { name } of workers) query("kill-session", "-t", "=" + name);
+  console.log(JSON.stringify({ stopped: workers.map(({ name }) => name) }));
 } else if (action === "--create-dispatch-worker") {
-  assert.equal(args.length, 7);
-  const [generation, name, project, token, cwd, powershell, encoded] = args;
+  assert.equal(args.length, 8);
+  const [generation, name, project, token, settings, locked, cwd, command] = args;
   assert.equal(generation, managementGeneration());
   assert.equal(name, "ticket_dispatch_" + (project ? Buffer.from(project).toString("hex") : "all"));
   assert.match(token, /^[0-9a-f-]{36}$/);
+  assert.ok(JSON.parse(settings).max > 0);
+  assert.ok(locked === "0" || locked === "1");
+  const worker = JSON.parse(Buffer.from(command, "base64").toString("utf8"));
+  const invocation = "& " + worker.map((arg) => "'" + arg.replaceAll("'", "''") + "'").join(" ") + "; exit $LASTEXITCODE";
+  const encoded = ${sleepingWorker}
+    ? Buffer.from("Start-Sleep -Seconds ${sleepSeconds}", "utf16le").toString("base64")
+    : Buffer.from(invocation, "utf16le").toString("base64");
+  const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const result = query("new-session", "-d", "-s", name, "-c", cwd,
     "-e", "TICKET_DISPATCH_WORKER_TOKEN=" + token,
     "-e", "TICKET_DISPATCH_ROLE=dispatcher",
     "-e", "TICKET_DISPATCH_PROJECT=" + project,
+    "-e", "TICKET_DISPATCH_SETTINGS=" + settings,
     "--", powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded);
   if (result.exitCode !== 0) console.error(result.stderr.toString());
   process.exit(result.exitCode ?? 1);
-} else if (action === "--dispatch-inventory") {
-  if (process.env.TICKET_TEST_INVALID_INVENTORY === "1") {
-    console.error("incomplete peer inventory"); process.exit(1);
-  }
-  const listed = query("list-sessions", "-F", "#{session_name} #{session_created}");
-  assert.equal(listed.exitCode, 0);
-  function environment(name, key) {
-    const result = query("show-environment", "-t", "=" + name, key);
-    const value = result.stdout.toString().trimEnd();
-    if (result.exitCode === 0 && value.startsWith(key + "=")) return value.slice(key.length + 1);
-  }
-  const sessions = [];
-  for (const line of listed.stdout.toString().trim().split(/\\r?\\n/)) {
-    const [name, created] = line.split(" ");
-    if (environment(name, "TICKET_DISPATCH_ROLE") !== "pi") continue;
-    sessions.push({ name, created: Number(created),
-      project: environment(name, "TICKET_DISPATCH_PROJECT"), ticketId: environment(name, "TICKET_DISPATCH_ID") });
-  }
-  console.log(JSON.stringify({ sessions }));
 } else {
   console.error("Unexpected pi-mux invocation: " + JSON.stringify([inspect, action, socket, ...args])); process.exit(1);
 }
@@ -165,7 +233,7 @@ if (action === "--management") {
         root,
       ),
     );
-    await work({ env, root, ticket, tmux, keep });
+    await work({ env, root, ticket, tmux, keep, hasSession, sessionWindows, paneDead });
   } finally {
     await tmux("kill-server");
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
@@ -179,9 +247,17 @@ function seedProject(root: string, project: string): void {
   writeFileSync(join(store, `${ticketId}.md`), "---\nstatus: locked\n---\n\n# Test ticket\n");
 }
 
+async function waitUntil(condition: () => Promise<boolean>, message: string): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  while (!(await condition())) {
+    if (Date.now() >= deadline) assert.fail(message);
+    await Bun.sleep(50);
+  }
+}
+
 describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namespace", () => {
   it("requires restored management even on an empty store and never stops an external worker name", async () => {
-    await nativeFixture(async ({ env, root, ticket, tmux, keep }) => {
+    await nativeFixture(async ({ env, root, ticket, tmux, keep, hasSession, sessionWindows }) => {
       const project = "empty";
       mkdirSync(join(root, ".agents", "tickets", project), { recursive: true });
       mkdirSync(join(root, "projects", project), { recursive: true });
@@ -189,6 +265,11 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
       const absent = await ticket(...start);
       assert.equal(absent.code, 1, JSON.stringify(absent));
       assert.equal((await tmux("list-sessions")).code, 1);
+      assert.match(successful(await ticket("stop")), /already stopped/);
+      assert.deepEqual(JSON.parse(successful(await ticket("status", "--json"))), {
+        running: false,
+        projects: [{ name: project, included: null }],
+      });
       await keep("anchor");
       env.TICKET_TEST_MANAGEMENT_READY = "0";
       for (const args of [
@@ -208,12 +289,16 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
       assert.match(incomplete.stderr, /incomplete peer inventory/);
       assert.equal(successful(await tmux("list-sessions", "-F", "#{session_name}")), "anchor");
       delete env.TICKET_TEST_INVALID_INVENTORY;
-      assert.match(successful(await ticket(...start)), /dispatcher started/);
-      const deadline = Date.now() + 8_000;
       const name = dispatcherName(null);
-      while ((await tmux("has-session", "-t", `=${name}`)).code === 0 && Date.now() < deadline)
-        await Bun.sleep(50);
-      assert.notEqual((await tmux("has-session", "-t", `=${name}`)).code, 0);
+      assert.match(successful(await ticket(...start)), /dispatcher started/);
+      await waitUntil(
+        async () => (await sessionWindows(name)) === 0,
+        "the dispatcher did not finish",
+      );
+      assert.equal(await hasSession(name), true);
+      assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, false);
+      assert.equal(successful(await ticket("stop")), `dispatcher stopped: ${name}`);
+      assert.equal(await hasSession(name), false);
       const compiled = join(root, "ticket.exe");
       successful(
         await run([process.execPath, "build", "--compile", main, "--outfile", compiled], env, root),
@@ -222,16 +307,22 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
         successful(await run([compiled, "dispatch", ...start], env, root)),
         /dispatcher started/,
       );
-      const compiledDeadline = Date.now() + 8_000;
-      while (
-        (await tmux("has-session", "-t", `=${name}`)).code === 0 &&
-        Date.now() < compiledDeadline
-      )
-        await Bun.sleep(50);
-      assert.notEqual((await tmux("has-session", "-t", `=${name}`)).code, 0);
+      await waitUntil(
+        async () => (await sessionWindows(name)) === 0,
+        "the compiled dispatcher did not finish",
+      );
+      assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, false);
+      assert.equal(successful(await ticket("stop")), `dispatcher stopped: ${name}`);
+      assert.equal(await hasSession(name), false);
       await keep(name);
       assert.match(successful(await ticket("stop")), /already stopped/);
-      successful(await tmux("has-session", "-t", `=${name}`));
+      assert.equal(await hasSession(name), true);
+      assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, false);
+      const occupied = await ticket(...start);
+      assert.equal(occupied.code, 1, JSON.stringify(occupied));
+      assert.match(occupied.stderr, /dispatcher start failed for ticket_dispatch_all/);
+      assert.equal(await hasSession(name), true);
+      assert.equal(await hasSession("anchor"), true);
     });
   }, 60_000);
 
@@ -332,4 +423,195 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
       successful(await tmux("has-session", "-t", "=handle_retained_1"));
     });
   }, 90_000);
+
+  it("returns from start once the session exists, without waiting for its worker", async () => {
+    await nativeFixture(
+      async ({ root, ticket, keep, hasSession, paneDead }) => {
+        const project = "empty";
+        mkdirSync(join(root, ".agents", "tickets", project), { recursive: true });
+        mkdirSync(join(root, "projects", project), { recursive: true });
+        await keep("anchor");
+        const name = dispatcherName(null);
+        const started = await ticket("start", "--status", "locked", "--include", project);
+        assert.equal(started.code, 0, JSON.stringify(started));
+        assert.equal(started.stdout, `dispatcher started: ${name}`);
+        assert.equal(await hasSession(name), true);
+        assert.equal(await paneDead(name), false);
+        assert.deepEqual(JSON.parse(successful(await ticket("status", "--json"))), {
+          running: true,
+          max: 5,
+          include: [project],
+          exclude: [],
+          statuses: ["locked"],
+          projects: [{ name: project, included: true }],
+        });
+        assert.equal(successful(await ticket("stop")), `dispatcher stopped: ${name}`);
+        assert.equal(await hasSession(name), false);
+        assert.equal(await hasSession("anchor"), true);
+      },
+      { sleepingWorker: true },
+    );
+  }, 60_000);
+
+  it("replaces the session a finished dispatcher left without panes, then removes it by stop", async () => {
+    await nativeFixture(
+      async ({ root, ticket, tmux, keep, hasSession, sessionWindows, paneDead }) => {
+        const project = "empty";
+        mkdirSync(join(root, ".agents", "tickets", project), { recursive: true });
+        mkdirSync(join(root, "projects", project), { recursive: true });
+        await keep("anchor");
+        const name = dispatcherName(null);
+        const start = ["start", "--status", "locked", "--include", project];
+        assert.match(successful(await ticket(...start)), /dispatcher started/);
+        await waitUntil(
+          async () => (await sessionWindows(name)) === 0,
+          "the dispatcher did not finish",
+        );
+        assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, false);
+        assert.match(successful(await ticket(...start)), /dispatcher restarted/);
+        assert.equal(await paneDead(name), false);
+        assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, true);
+        await waitUntil(
+          async () => (await sessionWindows(name)) === 0,
+          "the dispatcher did not finish",
+        );
+        const legacy = dispatcherName(project);
+        successful(
+          await tmux(
+            "new-session",
+            "-d",
+            "-s",
+            legacy,
+            ...role,
+            "-e",
+            `TICKET_DISPATCH_PROJECT=${project}`,
+            "-e",
+            `TICKET_DISPATCH_WORKER_TOKEN=${token}`,
+            "--",
+            "cmd.exe",
+            "/c",
+            "exit",
+            "0",
+          ),
+        );
+        await waitUntil(
+          async () => (await sessionWindows(legacy)) === 0,
+          "legacy worker still alive",
+        );
+        assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, false);
+        assert.equal(successful(await ticket("stop")), `dispatcher stopped: ${name}`);
+        assert.equal(await hasSession(name), false);
+        assert.equal(await hasSession(legacy), false);
+        assert.equal(await hasSession("anchor"), true);
+        assert.match(successful(await ticket("stop")), /already stopped/);
+      },
+    );
+  }, 90_000);
+
+  it("reports a dispatcher whose worker exited as stopped, and replaces its leftover session", async () => {
+    await nativeFixture(
+      async ({ root, ticket, keep, hasSession, paneDead }) => {
+        const project = "empty";
+        mkdirSync(join(root, ".agents", "tickets", project), { recursive: true });
+        mkdirSync(join(root, "projects", project), { recursive: true });
+        await keep("anchor");
+        const name = dispatcherName(null);
+        const start = ["start", "--status", "locked", "--include", project];
+        assert.match(successful(await ticket(...start)), /dispatcher started/);
+        await waitUntil(() => paneDead(name), `pane of ${name} is still alive`);
+        assert.equal(await hasSession(name), true);
+        assert.deepEqual(JSON.parse(successful(await ticket("status", "--json"))), {
+          running: false,
+          projects: [{ name: project, included: null }],
+        });
+        assert.match(successful(await ticket(...start)), /dispatcher restarted/);
+        assert.equal(await paneDead(name), false);
+        assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, true);
+        await waitUntil(() => paneDead(name), `pane of ${name} is still alive`);
+        assert.equal(successful(await ticket("stop")), `dispatcher stopped: ${name}`);
+        assert.equal(await hasSession(name), false);
+        assert.equal(await hasSession("anchor"), true);
+      },
+      { remainOnExit: true },
+    );
+  }, 90_000);
+
+  it("stops only the sessions whose role, token and project mark them as its own dispatchers", async () => {
+    await nativeFixture(async ({ root, ticket, keep, hasSession }) => {
+      const project = "legacy";
+      mkdirSync(join(root, "projects", project), { recursive: true });
+      await keep("anchor");
+      const legacy = dispatcherName(project);
+      await keep(
+        legacy,
+        ...role,
+        "-e",
+        `TICKET_DISPATCH_PROJECT=${project}`,
+        "-e",
+        `TICKET_DISPATCH_WORKER_TOKEN=${token}`,
+      );
+      const unverified: Record<string, string[]> = {
+        "pi-role": [
+          "-e",
+          "TICKET_DISPATCH_ROLE=pi",
+          "-e",
+          "TICKET_DISPATCH_PROJECT=pi-role",
+          "-e",
+          `TICKET_DISPATCH_WORKER_TOKEN=${token}`,
+        ],
+        "other-project": [
+          ...role,
+          "-e",
+          "TICKET_DISPATCH_PROJECT=other",
+          "-e",
+          `TICKET_DISPATCH_WORKER_TOKEN=${token}`,
+        ],
+        "bad-token": [
+          ...role,
+          "-e",
+          "TICKET_DISPATCH_PROJECT=bad-token",
+          "-e",
+          "TICKET_DISPATCH_WORKER_TOKEN=not-a-token",
+        ],
+        "no-token": [...role, "-e", "TICKET_DISPATCH_PROJECT=no-token"],
+      };
+      for (const [label, markers] of Object.entries(unverified))
+        await keep(dispatcherName(label), ...markers);
+
+      const unverifiedStatus = await ticket("status", "--json");
+      assert.equal(unverifiedStatus.code, 1, JSON.stringify(unverifiedStatus));
+      assert.match(unverifiedStatus.stderr, /Cannot verify running dispatcher settings/);
+      assert.match(successful(await ticket("stop")), /dispatcher stopped/);
+      assert.equal(await hasSession(legacy), false);
+      for (const label of Object.keys(unverified))
+        assert.equal(await hasSession(dispatcherName(label)), true, label);
+      assert.equal(await hasSession("anchor"), true);
+      assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, false);
+      assert.equal(
+        successful(await ticket("stop")),
+        `dispatcher already stopped: ${dispatcherName(null)}`,
+      );
+    });
+  }, 90_000);
+
+  it("fails closed on a live dispatcher session that carries no settings, and still stops it", async () => {
+    await nativeFixture(async ({ ticket, keep, hasSession }) => {
+      await keep("anchor");
+      const name = dispatcherName(null);
+      await keep(
+        name,
+        ...role,
+        "-e",
+        "TICKET_DISPATCH_PROJECT=",
+        "-e",
+        `TICKET_DISPATCH_WORKER_TOKEN=${token}`,
+      );
+      const unknown = await ticket("status", "--json");
+      assert.equal(unknown.code, 1, JSON.stringify(unknown));
+      assert.match(unknown.stderr, /Cannot verify running dispatcher settings/);
+      assert.equal(successful(await ticket("stop")), `dispatcher stopped: ${name}`);
+      assert.equal(await hasSession(name), false);
+      assert.equal(await hasSession("anchor"), true);
+    });
+  }, 60_000);
 });

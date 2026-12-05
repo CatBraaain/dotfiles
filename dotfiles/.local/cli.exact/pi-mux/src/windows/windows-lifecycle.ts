@@ -109,6 +109,46 @@ export async function stopWindowsPeers(
   }
 }
 
+export async function stopWindowsPeerSession(
+  scope: Scope,
+  observation: PsmuxObservation,
+  peer: PsmuxPeer,
+  expected: { sessionId: string; environment: readonly EnvironmentExpectation[] },
+  inspect: InspectWindowsProcess = inspectWindowsProcess,
+): Promise<WindowsProcessIdentity> {
+  const identity = auditedPeerIdentity(scope, observation, peer);
+  const { basis } = observation;
+  if (
+    !/^\$\d+$/.test(expected.sessionId) ||
+    expected.environment.some(([key, value]) => !PANE_FIELD.test(key) || /[\r\n]/.test(value))
+  )
+    throw new Error("Invalid psmux session stop expectation");
+  const row = await verifiedPeerExchange(
+    scope,
+    peer,
+    identity,
+    `display-message -p ${wireArgument("#{pid}\t#{server_instance}\t#{session_name}\t#{session_id}")}\n`,
+    "session read",
+    inspect,
+  );
+  if (row !== `${identity.pid}\t${basis.instance}\t${peer.name}\t${expected.sessionId}\n`)
+    throw new Error(`Cannot verify exact psmux peer ${peer.name}`);
+  for (const [key, value] of expected.environment) {
+    const environment = await verifiedPeerExchange(
+      scope,
+      peer,
+      identity,
+      `show-environment ${key}\n`,
+      "session read",
+      inspect,
+    );
+    if (environment !== `${key}=${value}\n`)
+      throw new Error(`psmux peer ${peer.name} does not carry the expected ${key}`);
+  }
+  await verifiedPeerExchange(scope, peer, identity, "kill-session\n", "session stop", inspect);
+  return identity;
+}
+
 async function authenticate(scope: Scope, peer: PsmuxPeer, signal?: AbortSignal): Promise<Socket> {
   signal?.throwIfAborted();
   if (
@@ -164,9 +204,19 @@ function wireArgument(value: string): string {
 
 function auditedPaneIdentity(
   scope: Scope,
-  { basis, panes }: PsmuxObservation,
+  observation: PsmuxObservation,
   peer: PsmuxPeer,
   pane: string,
+): WindowsProcessIdentity {
+  const identity = auditedPeerIdentity(scope, observation, peer);
+  if (!PANE_ID.test(pane)) throw new Error("Invalid psmux pane scope");
+  return identity;
+}
+
+function auditedPeerIdentity(
+  scope: Scope,
+  { basis, panes }: PsmuxObservation,
+  peer: PsmuxPeer,
 ): WindowsProcessIdentity {
   const matches = panes.filter(({ peer: observed }) => observed.identity === peer.identity);
   if (
@@ -177,12 +227,43 @@ function auditedPaneIdentity(
     matches[0]!.peer.name !== peer.name ||
     matches[0]!.peer.port !== peer.port ||
     matches[0]!.peer.held ||
-    peer.held ||
-    !PANE_ID.test(pane)
+    peer.held
   )
-    throw new Error("Invalid psmux pane scope");
+    throw new Error("Invalid psmux peer scope");
   return peerIdentity(peer);
 }
+
+async function verifiedPeerExchange(
+  scope: Scope,
+  peer: PsmuxPeer,
+  identity: WindowsProcessIdentity,
+  request: string,
+  step: "session read" | "session stop",
+  inspect: InspectWindowsProcess,
+): Promise<string> {
+  const socket = await authenticate(scope, peer);
+  try {
+    if (observeWindowsIdentity(identity, inspect) !== "present")
+      throw new Error(`psmux peer changed before ${step}: ${peer.name}`);
+    let response: string;
+    try {
+      response = await exchange(
+        socket,
+        request,
+        step === "session stop" ? "shutdown" : "instance-read",
+      );
+    } catch (error) {
+      throw new Error(`Cannot confirm ${step} for psmux peer ${peer.name}`, { cause: error });
+    }
+    if (step === "session read" && observeWindowsIdentity(identity, inspect) !== "present")
+      throw new Error(`psmux peer changed during ${step}: ${peer.name}`);
+    return response;
+  } finally {
+    socket.destroy();
+  }
+}
+
+type EnvironmentExpectation = readonly [key: string, value: string];
 
 export async function readWindowsPeerPaneFields(
   scope: Scope,

@@ -235,6 +235,47 @@ warm会話の初回送信は、稼働中のpiプロセスで通常のpi入力と
 
 同名セッションがあれば既存セッションを維持し、起動失敗を返す。Linux では監査したサーバーが停止または世代交代した場合は起動に失敗し、別サーバーに切り替えたりサーバーを新設したりしない。Windows では「管理先と起動権」の規則に従う。呼び出し元は完全一致で同名セッションの有無を確認し、衝突時は起動を再試行しない。Linux ではロックを tmux の起動コマンドが完了するまで保持する。Windows では不在の最終確認から起動の確定または起動権の失効まで、同じチケットを起動する操作を排他する。所有者を指定した場合は担当会話を開く操作も排他する。呼び出し元はこの内部起動にタイムアウトを設けず、実行中のプロセスを終了させない。
 
+#### チケットディスパッチ用の dispatcher lifecycle
+
+`ticket` CLI の dispatcher（`ticket dispatch` の start・stop・status）は、tmux や psmux を直接操作せず、次の内部インターフェースを呼ぶ。Linux と Windows の違いはここで吸収する。dispatcher用セッションの名前は `ticket_dispatch_all` または `ticket_dispatch_<projectのUTF-8小文字16進表記>` で、セッション環境に `TICKET_DISPATCH_ROLE=dispatcher`・`TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_WORKER_TOKEN`・`TICKET_DISPATCH_SETTINGS` を持つ。
+
+| インターフェース | 役割 |
+| --- | --- |
+| `pi-mux inspect --dispatch-inventory <socket>` | 専用サーバーを識別する値と、起動済み pi の一覧を返す |
+| `pi-mux inspect --dispatch-status <socket>` | 所有を認定した dispatcher用セッションごとに、生存中の pane の有無と設定を返す |
+| `pi-mux inspect --create-dispatch-worker <socket> <server> <name> <project> <token> <settings> <locked> <absolute-cwd> <command>` | dispatcher用セッションを作る |
+| `pi-mux inspect --stop-dispatch-worker <socket>` | 所有を認定した dispatcher用セッションをすべて終了する |
+
+| 引数 | 条件 |
+| --- | --- |
+| `socket` | pi-mux の設定済み専用socketと完全一致 |
+| `server` | `--dispatch-inventory` が返した値と同じ。Windows では管理先の世代、Linux では server の `pid:start_time` または空文字 |
+| `name` | `ticket_dispatch_` に、`project` が空なら `all`、空でなければ `project` のUTF-8小文字16進表記を続けたもの |
+| `project` | 空、または `.`・`..` ではない1個のパス要素。`/`・`\`・NUL を含まない |
+| `token` | `^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$` に完全一致する値 |
+| `settings` | 空でなく NUL・CR・LF を含まない文字列。呼出元の設定をそのまま `TICKET_DISPATCH_SETTINGS` へ渡す |
+| `locked` | `0` または `1` |
+| `absolute-cwd` | 実在するディレクトリの絶対パス |
+| `command` | base64化した JSON配列。先頭は絶対パスで、各要素は NUL を含まない文字列 |
+
+すべてのインターフェースで、専用の状態ディレクトリを用意してからライフサイクルロックを取得する。`--create-dispatch-worker` は取得できなければ即座に失敗し、ほかは待機して取得する。
+
+`--dispatch-inventory` は、Windows では「チケットディスパッチ用の内部起動」と同じ監査で起動済み pi を集め、管理先の世代を `server` として返す。Linux では `TICKET_DISPATCH_ROLE=pi` のセッションを `TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_ID` とともに列挙し、server の `#{pid}:#{start_time}` を `server` として返す。server が停止している場合は `server` を空文字、pi を空の一覧として返し、server を起動しない。
+
+`--dispatch-status` と `--stop-dispatch-worker` の所有の認定では、一覧した dispatcher用セッションの session ID と名前を照合し、`TICKET_DISPATCH_ROLE` が `dispatcher`、`TICKET_DISPATCH_PROJECT` から導いた名前がセッション名と一致することを確認する。Windows では `TICKET_DISPATCH_WORKER_TOKEN` が引数の表の形式であることも確認し、Linux では値があれば形式を確認する。認定したセッションの生存中の pane は `pane_dead` が `0` の pane の有無で判定する。`--dispatch-status` は生存中のセッションについてだけ `TICKET_DISPATCH_SETTINGS` を読み、未設定なら `settings` を `null` として返す。照合の途中で一覧から消えたセッションは結果に含めない。
+
+`--create-dispatch-worker` は、Windows では管理先を監査して初期復元済みで稼働中であることと `server` が管理先の世代と一致することを確認し、同名セッションがなければ `TICKET_DISPATCH_WORKER_TOKEN`・`TICKET_DISPATCH_ROLE`・`TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_SETTINGS` をセッション環境に置き、呼出元の `HOME`・`USERPROFILE`・`PATH`・`PSMUX_DATA_DIR`・`TICKET_TEST_TMUX_SOCKET`・`TICKET_TEST_TICK_MS`・`PI_CODING_AGENT_DIR`・`PI_CODING_AGENT_SESSION_DIR` を PowerShell の `-EncodedCommand` で設定してから `command` を起動するセッションを作り、作成後に管理先が同じ世代であることを再確認する。Linux では `server` が空でなければ現在の server と一致することを確認し、同名セッションがなければ `HOME`・`PATH`・`TICKET_TEST_TMUX_SOCKET`・`TICKET_TEST_TICK_MS` と上記の4変数をセッション環境に置き、`locked` が `1` なら `XDG_RUNTIME_DIR`・`PI_CODING_AGENT_DIR` も置いて `PI_CODING_AGENT_SESSION_DIR` を設定または除去してから `command` を `exec` する `/bin/sh -c` を、`0` なら `command` を `exec` する文字列を pane として起動する。server が停止している場合は server を起動する。
+
+`--stop-dispatch-worker` は、Windows では「管理先と起動権」の監査で終了対象のセッションを受け持つ server process を特定し、その process への認証済み接続で session ID と `TICKET_DISPATCH_WORKER_TOKEN` を再照合してから、同じ接続先にだけ `kill-session` を送り、process の終了と session が一覧から消えることを確認する。照合後に process が変わった場合は停止しない。Linux では終了対象の server を `#{pid}:#{start_time}` で照合し、一致した場合だけ `kill-session` を送り、session が一覧から消えることを確認する。一致しなければ停止しない。終了対象が照合の途中で消えた場合はそのセッションを終了済みとして扱う。
+
+| 結果 | 出力 |
+| --- | --- |
+| `--dispatch-inventory` が成功 | 終了コード0。標準出力に `{"generation":...,"sessions":[{"name":"<セッション名>","project":...,"ticketId":...,"created":<整数>}]}` |
+| `--dispatch-status` が成功 | 終了コード0。標準出力に `{"dispatchers":[{"name":"<セッション名>","live":<真偽値>,"settings":<文字列またはnull>}]}` |
+| `--stop-dispatch-worker` が成功 | 終了コード0。標準出力に `{"stopped":["<セッション名>"]}`。認定したセッションがなければ空配列 |
+| `--create-dispatch-worker` が成功 | 終了コード0。標準出力なし |
+| 不正な引数、ロックの競合、管理先・server の不一致、所有の照合または作成・終了の失敗 | 標準出力なし。非0終了し、理由を標準エラーに出す |
+
 ### state
 
 会話IDは `open` と同じ完全一致形式で指定する。`<state>` は `running`・`waiting-approval`・`waiting-user` のいずれかとする。`--source` と `--title` はそれぞれ1個のJSON引数で、順序は入れ替えられる。`--title` は文字列または `null` を受け付け、引用符・改行・tmux formatに見える文字列も文字通りの値として公開する。`--clear` にはstateとtitleを指定しない。引数の不足・過剰・重複、不正JSON、不正な型は、変更せずエラーにする。

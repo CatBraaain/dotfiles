@@ -1,11 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, win32 } from "node:path";
-import {
-  DISPATCH_TICKET_ID_MAX_LENGTH,
-  DISPATCH_TICKET_ID_PATTERN,
-  type WindowsCreateDispatchWorker,
-} from "../cli-arguments";
+import { isAbsolute, win32 } from "node:path";
+import { DISPATCH_TICKET_ID_MAX_LENGTH, DISPATCH_TICKET_ID_PATTERN } from "../cli-arguments";
 import {
   cliInvocation,
   GENERATED_ENV_KEYS,
@@ -335,50 +330,6 @@ export async function startWindowsLaunch(
       files?.cancel(token);
     }
   }
-}
-
-export async function createWindowsDispatchWorker(
-  config: TmuxConfig,
-  worker: WindowsCreateDispatchWorker,
-): Promise<void> {
-  const powershell = join(
-    process.env.SystemRoot || "C:\\Windows",
-    "System32",
-    "WindowsPowerShell",
-    "v1.0",
-    "powershell.exe",
-  );
-  if (win32.normalize(worker.powershell).toLowerCase() !== powershell.toLowerCase())
-    throw new Error("Unexpected Windows dispatcher worker shell");
-  const cwd = realpathSync(worker.cwd);
-  if (!statSync(cwd).isDirectory()) throw new Error("Invalid Windows dispatcher workspace");
-  const management = windowsManagement(config);
-  const audit = await management.audit("#{session_id}");
-  if (audit.basis.instance !== worker.generation)
-    throw new Error("Windows pi-mux management changed before dispatcher creation");
-  if (audit.panes.some(({ peer }) => peer.name === worker.name))
-    throw new Error(`Dispatcher session already exists: ${worker.name}`);
-  await tmux(config, [
-    "new-session",
-    "-d",
-    "-s",
-    worker.name,
-    "-c",
-    cwd.replaceAll("#", "##"),
-    "-e",
-    `TICKET_DISPATCH_WORKER_TOKEN=${worker.token}`,
-    "-e",
-    "TICKET_DISPATCH_ROLE=dispatcher",
-    "-e",
-    `TICKET_DISPATCH_PROJECT=${worker.project}`,
-    "--",
-    powershell,
-    "-NoProfile",
-    "-NonInteractive",
-    "-EncodedCommand",
-    worker.command,
-  ]);
-  await management.assertLive(audit.basis);
 }
 
 class StaleWindowsLaunchInventory extends Error {}

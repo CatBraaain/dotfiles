@@ -86,6 +86,12 @@ if (id !== "b") {
     `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(stub)} -- "$@"\n`,
   );
   chmodSync(join(bin, "pi"), 0o755);
+  const mux = join(import.meta.dir, "../../../../.local/cli.exact/pi-mux/src/main.ts");
+  writeFileSync(
+    join(bin, "pi-mux"),
+    `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(mux)} "$@"\n`,
+    { mode: 0o700 },
+  );
   const env = {
     ...process.env,
     HOME: home,
@@ -189,6 +195,11 @@ const answer = (value) => console.log(JSON.stringify(value));
 assert.equal(command, "inspect");
 assert.equal(process.env.XDG_RUNTIME_DIR, ${JSON.stringify(fixture.env.XDG_RUNTIME_DIR)});
 assert.equal(process.env.PI_CODING_AGENT_DIR, ${JSON.stringify(fixture.env.PI_CODING_AGENT_DIR)});
+const lifecycle = ["--dispatch-inventory", "--dispatch-status", "--create-dispatch-worker", "--stop-dispatch-worker"];
+if (lifecycle.includes(mode)) {
+  const delegated = spawnSync(${JSON.stringify(process.execPath)}, [${JSON.stringify(join(import.meta.dir, "../../../../.local/cli.exact/pi-mux/src/main.ts"))}, command, mode, ...args], { stdio: "inherit" });
+  process.exit(delegated.status ?? 1);
+}
 if (mode !== "--dispatch-ticket") {
   assert.equal(args.length, 0);
   const alreadyProbed = existsSync(log) && readFileSync(log, "utf8").includes("preflight " + mode + "\\n");
@@ -353,13 +364,7 @@ describe("ticket dispatch with real pi-mux", () => {
           writeFileSync(join(directory, "index.ts"), "export default function () {}\n");
         }
 
-        const mux = join(import.meta.dir, "../../../../.local/cli.exact/pi-mux/src/main.ts");
         const muxCommand = join(fixture.root, "stub-bin", "pi-mux");
-        writeFileSync(
-          muxCommand,
-          `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(mux)} "$@"\n`,
-          { mode: 0o700 },
-        );
         startServer(fixture, { ...env, [sessionDirKey]: staleRoot });
         const initialized = isolatedTmux(
           fixture.socket,

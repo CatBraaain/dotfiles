@@ -8,7 +8,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import assert from "node:assert/strict";
 import {
   buildPrompt,
@@ -16,7 +16,7 @@ import {
   DispatchInventoryUnavailable,
   hasSession,
   parseDispatchArgs,
-  parseWindowsDispatchInventory,
+  parseDispatchInventory,
   planTick,
   run,
   sessionName,
@@ -25,17 +25,22 @@ import {
   type TicketSnapshot,
 } from "./dispatch";
 
-describe("Windows dispatch inventory", () => {
-  it("rejects a partial or duplicate result instead of reducing the tracked session count", () => {
+describe("dispatch inventory", () => {
+  it("keeps the management generation and rejects a partial or duplicate result instead of reducing the tracked session count", () => {
     const session = { name: "handle_old", project: "a", ticketId: "20260626-123456", created: 17 };
-    const inventory = (sessions: unknown[]) => JSON.stringify({ sessions });
-    assert.deepEqual(parseWindowsDispatchInventory(inventory([session])), [session]);
+    const inventory = (sessions: unknown[], generation = "0123456789abcdef") =>
+      JSON.stringify({ generation, sessions });
+    assert.deepEqual(parseDispatchInventory(inventory([session])), {
+      generation: "0123456789abcdef",
+      sessions: [session],
+    });
+    assert.deepEqual(parseDispatchInventory(inventory([], "")), { generation: "", sessions: [] });
     assert.throws(
-      () => parseWindowsDispatchInventory(inventory([session, { name: "handle_other" }])),
+      () => parseDispatchInventory(inventory([session, { name: "handle_other" }])),
       /Malformed/,
     );
-    assert.throws(() => parseWindowsDispatchInventory(inventory([session, session])), /duplicate/);
-    assert.throws(() => parseWindowsDispatchInventory("{}"), /Malformed/);
+    assert.throws(() => parseDispatchInventory(inventory([session, session])), /duplicate/);
+    assert.throws(() => parseDispatchInventory(JSON.stringify({ sessions: [] })), /Malformed/);
   });
 
   it("defers releasing capacity and launching until an authoritative inventory returns", async () => {
@@ -541,10 +546,7 @@ describe("fixed prompt asset", () => {
     mkdirSync(sourceDir);
     copyFileSync(join(import.meta.dir, "dispatch.ts"), join(sourceDir, "dispatch.ts"));
     copyFileSync(join(import.meta.dir, "lock-history.ts"), join(sourceDir, "lock-history.ts"));
-    copyFileSync(
-      join(import.meta.dir, "windows-dispatch.ts"),
-      join(sourceDir, "windows-dispatch.ts"),
-    );
+    copyFileSync(join(import.meta.dir, "pi-mux.ts"), join(sourceDir, "pi-mux.ts"));
     copyFileSync(join(import.meta.dir, "store.ts"), join(sourceDir, "store.ts"));
     copyFileSync(join(import.meta.dir, "../dispatch-prompt.md"), join(home, "dispatch-prompt.md"));
     copyFileSync(
@@ -944,14 +946,22 @@ try {
 const fixtures: Array<{ home: string; socket: string }> = [];
 const TEMP_ROOT = "/tmp/work/dotfiles/remove-dispatch-artifacts";
 const CLI = join(import.meta.dir, "main.ts");
+const MUX = join(import.meta.dir, "../../../../.local/cli.exact/pi-mux/src/main.ts");
+const DEFAULT_SOCKET = "r/pi-tmux/server.sock";
 
 function fixture() {
   mkdirSync(TEMP_ROOT, { recursive: true });
   const home = mkdtempSync(join(TEMP_ROOT, "ticket-dispatch-unit-"));
-  const socket = join(home, "isolated.sock");
+  const socket = join(home, DEFAULT_SOCKET);
   fixtures.push({ home, socket });
   const store = join(home, ".agents", "tickets", basename(home));
   mkdirSync(store, { recursive: true });
+  mkdirSync(dirname(socket), { recursive: true });
+  writeFileSync(
+    join(home, "pi-mux"),
+    `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(MUX)} "$@"\n`,
+    { mode: 0o700 },
+  );
   const options = parseDispatchArgs(["--max", "2"]).options!;
   return { home, store, options, socket };
 }
@@ -959,7 +969,7 @@ function fixture() {
 function invoke(
   home: string,
   args: string[],
-  socket = join(home, "isolated.sock"),
+  socket = join(home, DEFAULT_SOCKET),
   extraEnv: Record<string, string> = {},
 ) {
   const command = process.env.TICKET_DISPATCH_BIN
@@ -967,7 +977,14 @@ function invoke(
     : [process.execPath, CLI];
   const result = Bun.spawnSync([...command, "dispatch", ...args], {
     cwd: home,
-    env: { ...process.env, HOME: home, TICKET_TEST_TMUX_SOCKET: socket, ...extraEnv },
+    env: {
+      ...process.env,
+      HOME: home,
+      TICKET_TEST_TMUX_SOCKET: socket,
+      XDG_RUNTIME_DIR: dirname(dirname(socket)),
+      PATH: `${home}:${process.env.PATH ?? ""}`,
+      ...extraEnv,
+    },
     stdout: "pipe",
     stderr: "pipe",
     timeout: 5000,
@@ -1133,10 +1150,11 @@ describe("dispatch CLI", () => {
       writeFileSync(
         join(home, "tmux"),
         `#!/bin/sh
-case "$3:$5" in
-  list-sessions:*session_name*) printf '31:123\\t$1\\tticket_dispatch_616c706861\\n' ;;
-  list-sessions:*) printf '$1\\n' ;;
-  show-environment:*) printf 'socket read denied\\n' >&2; exit 1 ;;
+while [ "$1" != "\${1#-}" ]; do case "$1" in -N) shift;; *) shift 2;; esac; done
+case "$1" in
+  list-sessions) printf '$1\\t1700000000\\tticket_dispatch_616c706861\\n' ;;
+  display-message) printf '%s ticket_dispatch_616c706861\\n' "$4" ;;
+  show-environment) printf 'socket read denied\\n' >&2; exit 1 ;;
   *) exit 77 ;;
 esac
 `,
@@ -1159,17 +1177,27 @@ esac
       writeFileSync(
         join(home, "tmux"),
         `#!/bin/sh
-case "$3" in
-  list-sessions) printf '31:123\\t$1\\tticket_dispatch_616c706861\\n' ;;
+while [ "$1" != "\${1#-}" ]; do case "$1" in -N) shift;; *) shift 2;; esac; done
+case "$1" in
+  list-sessions) printf '$1\\t1700000000\\tticket_dispatch_616c706861\\n' ;;
+  display-message)
+    [ "$2" = -p ] && [ "$3" = -t ] && [ "$4" = '$1' ] || exit 77
+    case "$5" in
+      '#{pid}:#{start_time}') printf '31:123\\n' ;;
+      *) printf '$1 ticket_dispatch_616c706861\\n' ;;
+    esac ;;
   show-environment)
-    case "$6" in
+    case "$4" in
       TICKET_DISPATCH_ROLE) printf 'TICKET_DISPATCH_ROLE=dispatcher\\n' ;;
       TICKET_DISPATCH_PROJECT) printf 'TICKET_DISPATCH_PROJECT=alpha\\n' ;;
+      TICKET_DISPATCH_WORKER_TOKEN) printf 'unknown variable: TICKET_DISPATCH_WORKER_TOKEN\\n' >&2; exit 1 ;;
       *) exit 77 ;;
     esac ;;
+  list-panes) printf '0\\n' ;;
   if-shell)
-    [ "$4" = -F ] && [ "$5" = -t ] && [ "$6" = '$1' ] || exit 77
-    [ "$7" = '#{==:#{pid}:#{start_time},31:123}' ] || exit 77
+    [ "$2" = -F ] && [ "$3" = -t ] && [ "$4" = '$1' ] || exit 77
+    [ "$5" = '#{==:#{pid}:#{start_time},31:123}' ] || exit 77
+    [ "$6" = "kill-session -t '\\$1'" ] || exit 77
     printf 'Dispatcher server changed\\n' ;;
   *) exit 77 ;;
 esac
@@ -1302,7 +1330,7 @@ esac
 
   it("returns code 1 when tmux cannot create the detached dispatcher session", () => {
     const { home } = fixture();
-    const unavailableSocket = join(home, "missing-parent", "tmux.sock");
+    const unavailableSocket = join(home, "m", "pi-tmux", "server.sock");
     const result = invoke(home, [], unavailableSocket);
     assert.equal(result.code, 1);
     assert.match(result.stderr, /^I\/O error: dispatcher start failed for ticket_dispatch_/);

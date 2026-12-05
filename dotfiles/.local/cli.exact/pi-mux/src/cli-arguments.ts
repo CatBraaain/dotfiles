@@ -31,7 +31,7 @@ export type Operation =
   | { kind: "inspect"; id: string }
   | { kind: "inspect-management"; socket: string }
   | { kind: "inspect-dispatch-inventory"; socket: string }
-  | WindowsCreateDispatchWorker
+  | DispatchWorkerOperation
   | { kind: "claim-initial-request"; token: string }
   | { kind: "claim-reload"; token: string }
   | { kind: "windows-claim-launch"; token: string; command: string[]; cwd: string }
@@ -65,17 +65,21 @@ export type DispatchTicketOperation = {
   prompt: string;
 };
 
-export type WindowsCreateDispatchWorker = {
-  kind: "inspect-create-dispatch-worker";
-  socket: string;
-  generation: string;
-  name: string;
-  project: string;
-  token: string;
-  cwd: string;
-  powershell: string;
-  command: string;
-};
+export type DispatchWorkerOperation =
+  | { kind: "inspect-dispatch-status"; socket: string }
+  | { kind: "inspect-stop-dispatch-worker"; socket: string }
+  | {
+      kind: "inspect-create-dispatch-worker";
+      socket: string;
+      generation: string;
+      name: string;
+      project: string;
+      token: string;
+      settings: string;
+      locked: boolean;
+      cwd: string;
+      command: string[];
+    };
 
 export const DISPATCH_TICKET_ID_PATTERN = /^[0-9]{8}-[0-9]{6}(?:[-._][A-Za-z0-9][A-Za-z0-9._-]*)?$/;
 
@@ -213,7 +217,20 @@ export function parseOperation(argv: string[]): Operation {
       !argv[2]!.includes("\0")
     )
       return { kind: "inspect-dispatch-inventory", socket: argv[2]! };
-    if (id === "--create-dispatch-worker") return parseWindowsCreateDispatchWorker(argv.slice(2));
+    if (id === "--create-dispatch-worker") return parseCreateDispatchWorker(argv.slice(2));
+    if (
+      (id === "--stop-dispatch-worker" || id === "--dispatch-status") &&
+      argv.length === 3 &&
+      isAbsolute(argv[2]!) &&
+      !argv[2]!.includes("\0")
+    )
+      return {
+        kind:
+          id === "--stop-dispatch-worker"
+            ? "inspect-stop-dispatch-worker"
+            : "inspect-dispatch-status",
+        socket: argv[2]!,
+      };
   }
   if (
     argv[0] === "claim-initial-request" &&
@@ -406,37 +423,49 @@ function parseStateOperation(argv: string[]): Operation {
   }
 }
 
-function parseWindowsCreateDispatchWorker(args: string[]): WindowsCreateDispatchWorker {
-  const [socket, generation, name, project, token, cwd, powershell, command] = args;
+function parseCreateDispatchWorker(args: string[]): DispatchWorkerOperation {
+  const [socket, generation, name, project, token, settings, locked, cwd, encoded] = args;
+  let command: unknown;
+  try {
+    command = JSON.parse(Buffer.from(encoded ?? "", "base64").toString("utf8"));
+  } catch {
+    command = undefined;
+  }
   if (
-    args.length !== 8 ||
+    args.length !== 9 ||
     !socket ||
-    !generation ||
-    !/^[0-9a-f]{16}$/.test(generation) ||
+    !isAbsolute(socket) ||
+    socket.includes("\0") ||
+    generation === undefined ||
+    !(generation === "" || /^[0-9a-f]{16}$/.test(generation) || /^\d+:\d+$/.test(generation)) ||
     project === undefined ||
     [".", ".."].includes(project) ||
     /[\\/\0\t\r\n]/.test(project) ||
     name !== `ticket_dispatch_${project ? Buffer.from(project).toString("hex") : "all"}` ||
     !token ||
     !UUID.test(token) ||
+    !settings ||
+    /[\0\r\n]/.test(settings) ||
+    (locked !== "0" && locked !== "1") ||
     !cwd ||
     !isAbsolute(cwd) ||
     cwd.includes("\0") ||
-    !powershell ||
-    !command ||
-    !/^[A-Za-z0-9+/]+={0,2}$/.test(command)
+    !Array.isArray(command) ||
+    !isAbsolute(command[0] ?? "") ||
+    !command.every((arg) => typeof arg === "string" && !arg.includes("\0"))
   )
-    throw new Error("Invalid Windows dispatcher worker arguments");
+    throw new Error("Invalid dispatcher worker arguments");
   return {
     kind: "inspect-create-dispatch-worker",
     socket,
     generation,
-    name,
-    project,
-    token,
-    cwd,
-    powershell,
-    command,
+    name: name!,
+    project: project!,
+    token: token!,
+    settings: settings!,
+    locked: locked === "1",
+    cwd: cwd!,
+    command: command as string[],
   };
 }
 

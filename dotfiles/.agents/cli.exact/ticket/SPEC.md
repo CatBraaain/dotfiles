@@ -154,13 +154,15 @@ include・exclude の値は「ストアと安全境界」のproject名の制約�
 | --- | --- |
 | dispatcher が起動済みで start | 新しい設定を事前検証し、既存の dispatcher用セッションだけを終了して作り直す。成功時は `dispatcher restarted: <セッション名>` を stdout へ出す。事前検証が失敗した場合は稼働中の dispatcher を保持する |
 | dispatcher が未起動で start | 固定本文・対象範囲の ticket store を事前確認し、detached tmuxセッション `ticket_dispatch_all` を作る。成功時はセッション名を stdout へ出す |
-| dispatcher の起動確定 | 終了コード0で戻る。起動確定は Windows 以外では dispatcher用tmuxセッションの作成成功、Windows では開始した worker の照合を指す。全ticket の完了を待たない |
+| dispatcher の起動確定 | 終了コード0で戻る。起動確定は dispatcher用セッションの作成成功を指す。dispatcher 本体の開始と全ticket の完了は待たない |
 | dispatcher が起動中で stop | dispatcher用セッションだけを終了し、停止した旨を stdout へ出して終了コード0。起動済みpi は作業を続ける |
 | dispatcher が未起動で stop | 停止済みである旨を stdout へ出して終了コード0 |
 
 同じ socket の start は事前確認から起動確定までを直列化する。事前確認を通った時点で start を受理し、後から受理されて起動に成功した設定を有効にする。呼出元でコマンドを実行した時刻では順序を決めない。以前のバージョンの dispatcher が残っている場合も、start はこの CLI の dispatcher であると照合したものをすべて停止してから起動する。stop は起動先ディレクトリへの移動を行わず、ticket store と起動先ディレクトリに依存しない。
 
-Windows では start が同じ管理先の起動権を確保し、開始した worker を照合してから成功を返す。stop と start による置き換えでは、照合した worker への同じ接続にだけ停止を送る。切断後に名前で停止対象を引き直さない。worker が未起動か終了済みと確認できた場合だけ、停止成功や置き換えに進む。照合不能や一覧の空・部分結果だけでは不在と判定しない。
+dispatcher の start・stop・status は、OS ごとの tmux・psmux の操作を pi-mux の内部インターフェースに委ね、この CLI は pi-mux だけを呼ぶ。dispatcher用セッションの所有をセッション名の一致だけでは認定しない。セッション環境の `TICKET_DISPATCH_ROLE`・`TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_WORKER_TOKEN` から、この CLI が起動した dispatcher であり、セッション名に対応するproject の dispatcher であることを pi-mux が確認する。確認できないセッションは所有せず、停止も置き換えもしない。稼働中は、所有を認定した `ticket_dispatch_all` に生存中の pane があることとし、pane の process だけが終了した場合と、dispatcher の終了などで pane が1つも残っていない場合を停止中として扱う。照合の途中でそのセッションが一覧から消えた場合は、そのセッションを対象から外す。
+
+start は事前確認で専用サーバーを識別する値を pi-mux から受け取り、作成直前に同じサーバーであることを pi-mux が再確認する。stop と start による置き換えでは、所有を認定したセッションだけを終了し、名前やセッションIDで停止対象を引き直さない。Windows では、終了対象のセッションを受け持つ psmux の server process を管理先の監査で特定し、その process への認証済み接続でセッションIDと `TICKET_DISPATCH_WORKER_TOKEN` を再照合してから、同じ接続先にだけ停止を送る。照合後に接続先の process が変わった場合は停止しない。Linux では、終了対象の server を pid と起動時刻で照合し、変わっていれば停止しない。停止は対象の終了と、そのセッションIDが一覧から消えたことを確認してから完了し、置き換えでは確認の後に次の作成に進む。セッション一覧の取得や所有の照合に失敗した場合は、不在や停止成功として扱わずエラーとする。
 
 start は、全project の ticket CLI が起動した残存pi を起動済み・稼働中として引き継ぐ。引き継いだpi のセッション名と cwd は保持し、同じ ticket の pi は二重起動しない。絞り込みの対象外にあるpi も稼働数に含め、残存pi の数が今回の `--max` 以上なら、その数が上限未満になるまで自動補充を待つ。
 

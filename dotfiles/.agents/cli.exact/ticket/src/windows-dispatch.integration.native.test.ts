@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
+import { dispatcherName } from "./dispatch";
 import { writeWindowsNpmPiFixture } from "../../../../.local/cli.exact/pi-mux/src/windows/windows-npm-fixture";
 
 const ticketMain = join(import.meta.dir, "main.ts");
@@ -102,7 +103,10 @@ function writeLockHistory(sessions: string, cwd: string, file: string, id: strin
   return sessionFile;
 }
 
-async function nativeFixture(work: (fixture: ReturnType<typeof commands>) => Promise<void>) {
+async function nativeFixture(
+  work: (fixture: ReturnType<typeof commands>) => Promise<void>,
+  { remainOnExit = true }: { remainOnExit?: boolean } = {},
+) {
   const psmux = Bun.which("psmux.exe");
   const tmux = Bun.which("tmux.exe");
   const node = Bun.which("node.exe");
@@ -126,7 +130,7 @@ async function nativeFixture(work: (fixture: ReturnType<typeof commands>) => Pro
     )
       delete systemEnv[key];
   }
-  const fixture = commands(root, psmux, systemEnv);
+  const fixture = commands(root, psmux, systemRoot, systemEnv, remainOnExit);
   try {
     await fixture.prepare();
     await work(fixture);
@@ -136,10 +140,16 @@ async function nativeFixture(work: (fixture: ReturnType<typeof commands>) => Pro
   }
 }
 
-function commands(root: string, psmux: string, systemEnv: NodeJS.ProcessEnv) {
+function commands(
+  root: string,
+  psmux: string,
+  systemRoot: string,
+  systemEnv: NodeJS.ProcessEnv,
+  remainOnExit: boolean,
+) {
   const home = join(root, "home");
   const agent = join(home, ".pi", "agent");
-  const extension = join(agent, "extensions", "pi-mux-bridge");
+  const extension = join(agent, "extensions", "pi-extensions");
   const registry = join(root, "registry");
   const sessions = join(root, "sessions");
   const launchesDir = join(root, "launches");
@@ -189,7 +199,7 @@ function commands(root: string, psmux: string, systemEnv: NodeJS.ProcessEnv) {
       mkdirSync(directory, { recursive: true });
     writeFileSync(
       config,
-      "set -g exit-empty off\nset -g remain-on-exit on\nset -g @ticket-native-isolated yes\n",
+      `set -g exit-empty off\n${remainOnExit ? "set -g remain-on-exit on\n" : ""}set -g @ticket-native-isolated yes\n`,
     );
     writeFileSync(join(extension, "index.ts"), "export default () => {};\n");
     writeWindowsNpmPiFixture(root, recordingPi(launchesDir));
@@ -204,7 +214,11 @@ function commands(root: string, psmux: string, systemEnv: NodeJS.ProcessEnv) {
     );
   }
   async function stopServer() {
-    if (existsSync(registry)) await tmux("kill-server");
+    try {
+      if (existsSync(muxExe)) await run(muxExe, "stop", "--force");
+    } finally {
+      if (existsSync(registry)) await tmux("kill-server");
+    }
   }
   function dispatch(...args: string[]) {
     return ok(ticketExe, "dispatch", ...args);
@@ -305,6 +319,65 @@ function commands(root: string, psmux: string, systemEnv: NodeJS.ProcessEnv) {
     );
     assert.ok(output.split(/\r?\n/).includes(`${launch.panePid}\t0`), output);
   }
+  async function waitForDispatcherExit() {
+    const name = "ticket_dispatch_all";
+    const deadline = Date.now() + 20_000;
+    do {
+      const pane = await tmux(
+        "display-message",
+        "-p",
+        "-t",
+        `=${name}`,
+        "#{session_windows} #{pane_dead}",
+      );
+      const [windows, deadPane] = pane.stdout.split(" ");
+      if (pane.code === 0 && (windows === "0" || deadPane === "1")) return;
+      await Bun.sleep(tickMs);
+    } while (Date.now() < deadline);
+    assert.fail(`the dispatcher pane ${name} is still alive`);
+  }
+  async function hasSession(name: string): Promise<boolean> {
+    return (await tmux("has-session", "-t", `=${name}`)).code === 0;
+  }
+  async function sessionRow(name: string): Promise<{ id: string; windows: number }> {
+    const row = await tmux(
+      "display-message",
+      "-p",
+      "-t",
+      `=${name}`,
+      "#{session_id} #{session_windows}",
+    );
+    assert.equal(row.code, 0, JSON.stringify(row));
+    const [id, windows] = row.stdout.split(" ");
+    return { id: id!, windows: Number(windows) };
+  }
+  async function keep(name: string, ...args: string[]): Promise<void> {
+    const powershell = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const command = Buffer.from("Start-Sleep -Seconds 180", "utf16le").toString("base64");
+    await ok(
+      psmux,
+      "-S",
+      socket,
+      "-f",
+      config,
+      "new-session",
+      "-d",
+      "-s",
+      name,
+      "-c",
+      root,
+      ...args,
+      "--",
+      powershell,
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      command,
+    );
+  }
+  function peerRegistryFiles(name: string): string[] {
+    return readdirSync(registry).filter((file) => file.includes(`__${name}.`));
+  }
   return {
     registry,
     prepare,
@@ -322,6 +395,11 @@ function commands(root: string, psmux: string, systemEnv: NodeJS.ProcessEnv) {
     waitForLaunch,
     assertNoNewLaunches,
     waitForWorkerLog,
+    waitForDispatcherExit,
+    hasSession,
+    sessionRow,
+    keep,
+    peerRegistryFiles,
     holdDispatchLock,
     removePiBinary,
     assertStillRunning,
@@ -428,7 +506,7 @@ windowsTest(
         "--exclude",
         project,
         "--exclude",
-        `"${otherProject}"`,
+        "unused project",
       );
       await fixture.assertNoNewLaunches(3);
       await fixture.holdDispatchLock(() =>
@@ -446,6 +524,68 @@ windowsTest(
       await fixture.assertStillRunning(manual);
       await fixture.assertStillRunning(pending);
     });
+  },
+  testTimeoutMs,
+);
+
+windowsTest(
+  "Windows reports a dispatcher whose worker exited as stopped and replaces its leftover session",
+  async () => {
+    await nativeFixture(async (fixture) => {
+      fixture.seed(project, firstId, "open");
+      await fixture.restore();
+      await fixture.dispatch("start", "--include", project, "--max", "1");
+      const first = await fixture.waitForLaunch(fixture.projectDir(project), openPrompt(firstId));
+      await fixture.close(project, firstId);
+      await fixture.waitForDispatcherExit();
+      assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, false);
+      await fixture.assertStillRunning(first);
+      fixture.seed(project, secondId, "open");
+      assert.match(
+        await fixture.dispatch("start", "--include", project, "--max", "2"),
+        /dispatcher restarted/,
+      );
+      const second = await fixture.waitForLaunch(fixture.projectDir(project), openPrompt(secondId));
+      assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, true);
+      await fixture.dispatch("stop");
+      assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, false);
+      await fixture.assertStillRunning(first);
+      await fixture.assertStillRunning(second);
+    });
+  },
+  testTimeoutMs,
+);
+
+windowsTest(
+  "Windows handles a dispatcher that finished and left a session without panes like the production config",
+  async () => {
+    await nativeFixture(
+      async (fixture) => {
+        fixture.seed(project, firstId, "open");
+        await fixture.restore();
+        await fixture.dispatch("start", "--include", project, "--max", "1");
+        const first = await fixture.waitForLaunch(fixture.projectDir(project), openPrompt(firstId));
+        await fixture.close(project, firstId);
+        await fixture.waitForDispatcherExit();
+        assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, false);
+        await fixture.assertStillRunning(first);
+        fixture.seed(project, secondId, "open");
+        assert.match(
+          await fixture.dispatch("start", "--include", project, "--max", "2"),
+          /dispatcher restarted/,
+        );
+        const second = await fixture.waitForLaunch(
+          fixture.projectDir(project),
+          openPrompt(secondId),
+        );
+        assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, true);
+        await fixture.dispatch("stop");
+        assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, false);
+        await fixture.assertStillRunning(first);
+        await fixture.assertStillRunning(second);
+      },
+      { remainOnExit: false },
+    );
   },
   testTimeoutMs,
 );
@@ -499,6 +639,106 @@ windowsTest(
       assert.equal(fixture.launches().length, 2);
       await fixture.assertStillRunning(locked);
       await fixture.assertStillRunning(open);
+    });
+  },
+  testTimeoutMs,
+);
+
+windowsTest(
+  "Windows stop removes the session a finished dispatcher left without windows, like the production config",
+  async () => {
+    await nativeFixture(
+      async (fixture) => {
+        fixture.seed(project, firstId, "open");
+        await fixture.restore();
+        await fixture.dispatch("start", "--include", project, "--max", "1");
+        const first = await fixture.waitForLaunch(fixture.projectDir(project), openPrompt(firstId));
+        await fixture.close(project, firstId);
+        await fixture.waitForDispatcherExit();
+        const name = "ticket_dispatch_all";
+        const leftover = await fixture.sessionRow(name);
+        assert.equal(leftover.windows, 0);
+        assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, false);
+
+        assert.equal(await fixture.dispatch("stop"), `dispatcher stopped: ${name}`);
+
+        assert.equal(await fixture.hasSession(name), false);
+        assert.deepEqual(fixture.peerRegistryFiles(name), []);
+        await fixture.assertStillRunning(first);
+        assert.equal(await fixture.dispatch("stop"), `dispatcher already stopped: ${name}`);
+      },
+      { remainOnExit: false },
+    );
+  },
+  testTimeoutMs,
+);
+
+windowsTest(
+  "Windows stop ends only the verified running dispatcher peer and leaves its launched Pi running",
+  async () => {
+    await nativeFixture(async (fixture) => {
+      fixture.seed(project, firstId, "open");
+      await fixture.restore();
+      await fixture.dispatch("start", "--include", project, "--max", "1");
+      const first = await fixture.waitForLaunch(fixture.projectDir(project), openPrompt(firstId));
+      const name = "ticket_dispatch_all";
+      assert.ok((await fixture.sessionRow(name)).windows > 0);
+      assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, true);
+
+      assert.equal(await fixture.dispatch("stop"), `dispatcher stopped: ${name}`);
+
+      assert.equal(await fixture.hasSession(name), false);
+      assert.deepEqual(fixture.peerRegistryFiles(name), []);
+      await fixture.assertStillRunning(first);
+      assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, false);
+    });
+  },
+  testTimeoutMs,
+);
+
+windowsTest(
+  "Windows stop ends only the sessions whose role, project and token mark them as its own dispatchers",
+  async () => {
+    await nativeFixture(async (fixture) => {
+      await fixture.restore();
+      await fixture.keep("anchor");
+      const legacy = "ticket_dispatch_all";
+      const markers = (token: string, project: string) => [
+        "-e",
+        "TICKET_DISPATCH_ROLE=dispatcher",
+        "-e",
+        `TICKET_DISPATCH_PROJECT=${project}`,
+        "-e",
+        `TICKET_DISPATCH_WORKER_TOKEN=${token}`,
+      ];
+      const legacyProject = dispatcherName("legacy");
+      const piRole = dispatcherName("pi-role");
+      const otherProject = dispatcherName("other");
+      await fixture.keep(legacyProject, ...markers(ownerId, "legacy"));
+      await fixture.keep(legacy, ...markers("not-a-token", ""));
+      await fixture.keep(
+        piRole,
+        "-e",
+        "TICKET_DISPATCH_ROLE=pi",
+        "-e",
+        `TICKET_DISPATCH_PROJECT=pi-role`,
+        "-e",
+        `TICKET_DISPATCH_WORKER_TOKEN=${ownerId}`,
+      );
+      await fixture.keep(otherProject, ...markers(ownerId, "somewhere-else"));
+
+      const stopped = await fixture.runDispatch("stop");
+      assert.equal(stopped.code, 0, JSON.stringify(stopped));
+      assert.equal(stopped.stdout, `dispatcher stopped: ${legacy}`);
+
+      assert.equal(await fixture.hasSession(legacyProject), false);
+      assert.deepEqual(fixture.peerRegistryFiles(legacyProject), []);
+      for (const name of [legacy, piRole, otherProject, "anchor"])
+        assert.equal(await fixture.hasSession(name), true, name);
+      const again = await fixture.runDispatch("stop");
+      assert.equal(again.code, 0, JSON.stringify(again));
+      assert.match(again.stdout, /dispatcher already stopped: ticket_dispatch_all/);
+      assert.equal(await fixture.hasSession(legacy), true);
     });
   },
   testTimeoutMs,
