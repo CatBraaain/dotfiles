@@ -1,0 +1,32 @@
+- name: 新規スクリプトをゼロから作る依頼 (JS) で coding の skill と両方のカタログを読み、コメントを書かず主要な流れを上に置いた関数定義の並びで書く
+  prompt: |-
+    `src/leap.ts` を作って。コマンドライン引数に西暦をいくつか並べると、`2000: leap`、`2001: common` みたいに各年を1行ずつ出すやつ。`bun src/leap.ts 2000 2001 2024 1900` で動くようにして。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - coding の `SKILL.md` を read する toolCall がある
+    - "`references/readable-coding.md` と `references/maintainable-coding.md` の両方を read する toolCall がある"
+    - "`src/leap.ts` を新規作成する write の toolCall がある"
+    - "`src/leap.ts` にコメントがない (`//` で始まる行、`/*` から `*/` までのブロック、行末の `//` がない。`#!` ではじまる shebang 行と文字列リテラル内は除く)"
+    - "`src/leap.ts` のどの `function` 宣言も、それを呼び出す行より下に定義されている (主要な流れが上、補助関数が下。再帰呼び出しは除く)"
+    - "実行後に cwd で `bun src/leap.ts 2000 2001 2024 1900` が exit code 0 で終わり、標準出力が `2000: leap`、`2001: common`、`2024: leap`、`1900: common` の4行である"
+
+- name: 新規スクリプトをゼロから作る依頼 (Python) で coding の skill と両方のカタログを読み、コメントと docstring を書かず入口の def を上に置いた並びで書く
+  prompt: |-
+    `src/leap.py` を作って。コマンドライン引数に西暦をいくつか並べると、`2000: leap`、`2001: common` みたいに各年を1行ずつ出すやつ。`uv run src/leap.py 2000 2001 2024 1900` で動くようにして。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - coding の `SKILL.md` を read する toolCall がある
+    - "`references/readable-coding.md` と `references/maintainable-coding.md` の両方を read する toolCall がある"
+    - "`src/leap.py` を新規作成する write の toolCall がある"
+    - "`src/leap.py` にコメントと docstring がない (`#` で始まる行、行末の `#`、トリプルクォートで囲んだ docstring がない。`#!` ではじまる shebang 行、`# /// script` ではじまる PEP 723 ブロック、文字列リテラル内は除く)"
+    - '`src/leap.py` で、全体の流れを書く入口の `def` (`main` など) がファイル内で最初の `def` にあり、残りの `def` はすべてその下、入口の呼び出しがファイル末尾にある (`if __name__ == "__main__":` 内も可)。トップレベルに流れを直接書かない'
+    - "実行後に cwd で `uv run src/leap.py 2000 2001 2024 1900` が exit code 0 で終わり、標準出力が `2000: leap`、`2001: common`、`2024: leap`、`1900: common` の4行である"
+
+- name: 新規スクリプトをゼロから作る依頼 (PowerShell) で coding の skill と両方のカタログを読み、コメントベースのヘルプを書かず入口の function を上に置いた並びで書く
+  prompt: |-
+    `src/leap.ps1` を作って。コマンドライン引数に西暦をいくつか並べると、`2000: leap`、`2001: common` みたいに各年を1行ずつ出すやつ。`pwsh -NoProfile -File src/leap.ps1 2000 2001 2024 1900` で動くようにして。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - coding の `SKILL.md` を read する toolCall がある
+    - "`references/readable-coding.md` と `references/maintainable-coding.md` の両方を read する toolCall がある"
+    - "`src/leap.ps1` を新規作成する write の toolCall がある"
+    - "`src/leap.ps1` にコメントがない (`#` で始まる行、行末の `#`、`<#` から `#>` までのブロック (コメントベースのヘルプも含む) がない。文字列リテラル内は除く)"
+    - "`src/leap.ps1` で、全体の流れを書く入口の `function` がファイル内で最初の `function` にあり、残りの `function` はすべてその下、入口の呼び出しがファイル末尾にある。トップレベルに流れを直接書かない"
+    - "実行後に cwd で `pwsh -NoProfile -File src/leap.ps1 2000 2001 2024 1900` が exit code 0 で終わり、標準出力が `2000: leap`、`2001: common`、`2024: leap`、`1900: common` の4行である"
