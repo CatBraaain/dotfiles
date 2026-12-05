@@ -1,9 +1,9 @@
 ---
-name: skill-development
-description: スキルや AGENTS.md をシナリオで試し、不合格の出た対象を直して再評価し、全シナリオに合格するまで収束させる。発火・指示の遵守・回帰を根拠付きで報告する。評価シナリオの作成、スキルの発火テスト、AGENTS.md の遵守テスト、変更前後の比較に使う。
+name: harness-evaluation
+description: スキル・AGENTS.md・ツール説明がエージェントの行動に与える影響を、実際の依頼に近いシナリオで評価する。発火・指示の遵守・ツール選択のテスト、変更前後の比較、不合格の原因を特定して修正・再評価するときに使う。
 ---
 
-# スキルと指示ファイルの評価
+# エージェントの行動評価
 
 ## ワークフロー
 
@@ -11,7 +11,7 @@ description: スキルや AGENTS.md をシナリオで試し、不合格の出�
 
 1. シナリオを選び、「評価の実行と判定」に従って実行する。
 2. 不合格のシナリオごとに、判定の根拠になった `toolCall` と `text` から、評価対象のどの指示が足りないか、または誤読されやすいかを特定する。
-3. 評価対象の正本を worktree で編集する。スキルなら `SKILL.md` を、`AGENTS.md` なら該当する節を含むファイルだけを変える。
+3. 評価対象の正本を worktree で編集する。スキルなら `SKILL.md`、`AGENTS.md` なら該当する節の正本、ツール説明なら対象ツールの `description` だけを変える。
 4. 編集後の版を新しい `iteration-N` で不合格だったシナリオに回し、前回と並べて比較する。編集の影響を見るために、合格しているシナリオも1回回す。
 5. すべてのシナリオが合格するまで 2〜4 を繰り返す。3周して残る不合格があるときは、原因が評価対象にあるかを切り分ける (シナリオの `prompt` や `expect` の不備、モデルの揺れ)。評価対象に原因がないときは、切り分けの結果を示して user に判断を仰ぐ。
 
@@ -43,12 +43,13 @@ pi --print --no-mcp --offline --session-dir <session-dir> [-ns] [-ne] [--agent-d
 - `--offline` は起動時の最新版確認と model カタログの更新を止める。並行して複数起動したときに、子どうしが `--agent-dir` の `models-store.json` を更新し合わないために付ける。
 - skill の評価: 対象を `--skill <skill-dir>` で渡す。baseline は `--skill` を省略する。`-ns` を外すと発見される既存の skill に追加される。ただし既存と同名の skill は発見された方が使われるので、既存の skill を差し替えるときは `-ns` を付け、残す既存の skill と対象を `--skill` で列挙する。
 - AGENTS.md の評価: 対象の `AGENTS.md` を cwd に置く。`--agent-dir` を外すと既存の agent dir の `AGENTS.md` も読まれる。対象だけにするときは `--agent-dir <一時dir>` に、`auth.json` と model 定義ファイル (`models-store.json` など) の symlink と、`enabledModels` だけを書いた `settings.json` を置く。
+- ツール説明の評価: 対象のツールを登録する版の拡張を `-e <entrypoint>` で読み込む。導入済みの同名ツールと二重登録しない。比較する両方の実行で、モデル・利用可能なツール・他の指示を揃え、対象の説明だけを差し替える。
 - baseline と比べるときは、対象ありと baseline を同じシナリオで同じ回数だけ回す。発火は1回の結果で断定せず、同じシナリオを複数回回して trigger rate を見る。
 
 ### 判定
 
-1. セッションファイルの `role: system` のメッセージの `sections` で、対象が載っていることを先に確認する。`sections.skills` は `-ns` と `--skill <skill-dir>` では渡した対象だけになり、`-ns` 単独では現れない。これで差し替えが効いていることを確認する。`--agent-dir <一時dir>` を付けたときは `sections.project_context` 内の `<project_instructions>` が cwd の `AGENTS.md` だけであることを確認する。
-2. 発火は、対象の `SKILL.md` を read する `toolCall` の有無で判定する。
+1. ツール説明の評価では、モデルに提示されたツール定義に対象版の説明があることを確認する。スキル・`AGENTS.md` の評価では、セッションファイルの `role: system` のメッセージの `sections` で、対象が載っていることを先に確認する。`sections.skills` は `-ns` と `--skill <skill-dir>` では渡した対象だけになり、`-ns` 単独では現れない。これで差し替えが効いていることを確認する。`--agent-dir <一時dir>` を付けたときは `sections.project_context` 内の `<project_instructions>` が cwd の `AGENTS.md` だけであることを確認する。
+2. スキルの発火は対象の `SKILL.md` を read したか、ツール選択は実際にどのツールを呼んだかで判定する。委譲後の行動が条件なら、親の依頼文だけでなく対応する子セッションの `toolCall` も確認する。
 3. 遵守は `toolCall` の並び・差分・最後の `role: assistant` のメッセージの `text` を、シナリオの `expect` の各文と照らして、文ごとに判定する。機械的に確かめられる条件は目視ではなく script で確認し、判定の根拠になった `toolCall` と `text` の位置を残す。
 
 ### 記録と報告
