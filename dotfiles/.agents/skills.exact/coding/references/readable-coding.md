@@ -1139,6 +1139,43 @@ for (const input of cases) {
 }
 ```
 
+#### Test4 位置で対応するケース表
+
+同じテストを複数ケースで回すとき、配列と `%s`・`%i` で値を位置で対応させると、各値が何を意味するかが行から読めない。Vitest・Jest の `test.each` をテンプレートリテラルで呼び、1行目に列名、2行目以降に1ケース = 1行を置く。各ケースは列名をキーとしたオブジェクトとして渡り、テスト名は `$列名` で埋める。
+
+##### before
+
+```ts
+test.each([
+  ["uses no points when the balance is zero", 100, 0, 0],
+  ["limits point usage to the order total", 100, 120, 100],
+])(
+  "%s (order: %i yen, balance: %i points)",
+  (_scenario, orderTotalYen, availablePoints, expectedPointsUsed) => {
+    const used = calcPointsUsed(orderTotalYen, availablePoints);
+    assert.strictEqual(used, expectedPointsUsed);
+  },
+);
+```
+
+##### after
+
+```ts
+test.each`
+  orderTotalYen | availablePoints | expectedPointsUsed | scenario
+  ${100}        | ${0}            | ${0}               | ${"uses no points when the balance is zero"}
+  ${100}        | ${120}          | ${100}             | ${"limits point usage to the order total"}
+`(
+  "$scenario (order: $orderTotalYen yen, balance: $availablePoints points)",
+  ({ orderTotalYen, availablePoints, expectedPointsUsed }) => {
+    const used = calcPointsUsed(orderTotalYen, availablePoints);
+    assert.strictEqual(used, expectedPointsUsed);
+  },
+);
+```
+
+セルの `${}` 内は JS 式で、数値・配列をそのまま書ける。テスト名の `$列名` は Vitest のフォーマッタを通り、長い文字列は引用符付きのまま約 37 文字で `…` に切られる (vitest 4.0.17 で確認)。失敗した行の特定に必要な入力はテスト名に含める。
+
 ### Choice 選択と契約
 
 動作要件と安全境界を満たす、保守対象が最も小さいコードを選ぶ。最小化は、明示要求、信頼境界での入力検証、データ損失を防ぐエラーハンドリング、セキュリティ、アクセシビリティの基本に優先しない。
