@@ -37,5 +37,8 @@
     "commandcode/**",
     "openrouter/**/*:free"
   ],
-  "packages": ["npm:pi-commandcode-provider@0.7.12"]
+  "packages": ["npm:pi-commandcode-provider@0.7.12"],
+  "terminal": {
+    "hyperlinks": true
+  }
 }
