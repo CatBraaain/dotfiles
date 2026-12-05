@@ -29,7 +29,7 @@ type Reservation = {
   requireRestored: boolean;
 };
 export type SpawnReceipt = { claim: string; child: WindowsProcessIdentity };
-type SpawnedRight = Reservation & SpawnReceipt & { state: "spawned"; completed: boolean };
+export type SpawnedRight = Reservation & SpawnReceipt & { state: "spawned"; completed: boolean };
 export type LaunchRight =
   | (Reservation & { state: "reserved"; initialRequestSession?: string })
   | (Reservation & { state: "pending"; claim: string })
@@ -318,6 +318,13 @@ export class WindowsLaunchRights {
         rights.map((entry) => (entry === right ? completed : entry)),
       );
     });
+  }
+
+  inspectLiveLaunches(): SpawnedRight[] {
+    return readRights(this.access.path).filter(
+      (right): right is SpawnedRight =>
+        right.state === "spawned" && this.observeChild(right) === "present",
+    );
   }
 
   async fenceForRestart(allowLive: boolean): Promise<SpawnedRight[]> {

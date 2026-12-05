@@ -1,16 +1,32 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Operation } from "./cli-arguments";
 import { type Config, prepareDirectory, type TmuxConfig } from "./configuration";
 import { windowsClaimLock, withLock } from "./locks";
-import { initializingPanes, livePanes, managedSessions } from "./pane-inventory";
+import {
+  initializingPanes,
+  livePanes,
+  managedSessions,
+  launchMatchesManagedSession,
+  PANE_FORMAT,
+  parseLivePaneRows,
+} from "./pane-inventory";
 import { parseSessionState } from "./pane-state";
+import { type BusyPi, type RestartReadiness, RestartWaitStatus } from "./restart-wait-status";
 import { platform } from "./platform";
 import { setRestoringSessions, snapshotSessions, startAndRestore } from "./restoration";
 import { readSnapshot, uniqueCandidates, writeSnapshot } from "./restore-state";
 import { confirmedMissingSessionIds } from "./saved-sessions";
-import { errorMessage, type Pane, POLL_INTERVAL_MS, STARTUP_TIMEOUT_MS } from "./session-model";
+import {
+  errorMessage,
+  type ManagedSession,
+  type Pane,
+  POLL_INTERVAL_MS,
+  SESSION_ID_PATTERN,
+  STARTUP_TIMEOUT_MS,
+} from "./session-model";
 import {
   serverLifetime,
   tmux,
@@ -20,14 +36,14 @@ import {
   windowsManagement,
 } from "./mux";
 import {
-  conversationLaunchKey,
+  type WindowsLaunchRights,
   launchBasisStillLive,
   type WindowsManagementBasis,
 } from "./windows/windows-launch-rights";
 import {
   auditWindowsLifecycle,
   type WindowsLifecycleAudit,
-  windowsPaneIsWaiting,
+  windowsRestartReadiness,
 } from "./windows/windows-lifecycle-audit";
 import {
   captureWindowsProcesses,
@@ -36,8 +52,61 @@ import {
 } from "./windows/windows-lifecycle";
 import type { WindowsManagement } from "./windows/windows-management";
 
-function waitingUserStopChain(panes: string[], action: string, waitMarker: string): string {
-  const wait = tmuxArguments(["display-message", "-p", waitMarker]);
+const STOP_DEFERRED = "PI_MUX_STOP_CHECKED";
+const GLOBAL_RESTART_VETO_FORMAT =
+  "#{O/gs:#{?#{==:#{option_name},@pi-mux-restart-veto},#{option_value},}}";
+const SESSION_CONVERSATION_ID_FORMAT =
+  "#{V/s:#{?#{==:#{environ_name},PI_TMUX_SESSION_ID},#{environ_value},}}";
+const WAITING_USER_FORMAT = '#{m:*"state":"waiting-user"*,#{@pi_session_state}}';
+
+function paneWaitReason(
+  pane: Pane,
+  blocked: boolean | undefined,
+  encodedState: string | undefined,
+): BusyPi | undefined {
+  if (blocked) return { id: pane.id, state: "blocked" };
+  if (pane.startup === "accepted") return { id: pane.id, state: "startup" };
+  const phase = parseSessionState(encodedState, pane.id);
+  if (phase === "waiting-user" && blocked === false) return;
+  return {
+    id: pane.id,
+    state: phase === "running" || phase === "waiting-approval" ? phase : "unpublished",
+  };
+}
+
+const UNPUBLISHED_PANE_FORMAT =
+  "#{pane_dead}\t#{?@pi-tmux-session,1,0}\t#{pane_pid}\t#{!=:#{@pi-mux-pending-restart-blocker},}\t#{@pi-mux-launch}";
+
+function guardedWaitReadiness(output: string, rowPrefix: string): RestartReadiness {
+  const busy: BusyPi[] = [];
+  const panes: Pane[] = [];
+  const managed = new Map<string, { id: string; rows: string[][] }>();
+  for (const row of output.trimEnd().split(`\n${rowPrefix}\t`).slice(1)) {
+    const [inventory, managedId, attributes, waitingUserMatch, state] = row.split(rowPrefix);
+    const [pane] = parseLivePaneRows(inventory!, "list");
+    const fields = attributes!.split("\t");
+    if (managedId) {
+      const session = inventory!.split("\t")[1]!;
+      if (!SESSION_ID_PATTERN.test(managedId))
+        throw new Error(`Invalid conversation ID in tmux session ${session}`);
+      const entry = managed.get(session) ?? { id: managedId, rows: [] };
+      entry.rows.push(fields);
+      managed.set(session, entry);
+    }
+    if (!pane) continue;
+    panes.push(pane);
+    const reason = paneWaitReason(pane, fields[3] === "1", state);
+    if (reason) busy.push(reason);
+    else if (waitingUserMatch !== "1") busy.push({ id: pane.id, state: "unpublished" });
+  }
+  const missing = [...managed].filter(
+    ([session, { id }]) => !panes.some((pane) => pane.session === session && pane.id === id),
+  );
+  for (const [, { id, rows }] of missing) busy.push({ id, state: unpublishedWaitState(id, rows) });
+  return { busy, total: panes.length + missing.length };
+}
+
+function waitingUserStopChain(panes: string[], action: string, wait: string): string {
   let branch = action;
   for (const pane of panes) {
     branch = tmuxArguments([
@@ -45,7 +114,7 @@ function waitingUserStopChain(panes: string[], action: string, waitMarker: strin
       "-t",
       pane,
       "-F",
-      `#{&&:#{==:#{pane_id},${pane}},#{m:*"state":"waiting-user"*,#{@pi_session_state}}}`,
+      `#{&&:#{==:#{pane_id},${pane}},${WAITING_USER_FORMAT}}`,
       branch,
       wait,
     ]);
@@ -53,35 +122,102 @@ function waitingUserStopChain(panes: string[], action: string, waitMarker: strin
   return branch;
 }
 
-async function restartIsWaiting(config: TmuxConfig): Promise<boolean> {
+async function unpublishedManagedState(
+  config: TmuxConfig,
+  session: ManagedSession,
+): Promise<BusyPi["state"]> {
+  const listed = await tmux(
+    config,
+    ["list-panes", "-s", "-t", session.session, "-F", UNPUBLISHED_PANE_FORMAT],
+    true,
+  );
+  if (listed.exitCode !== 0) return "unpublished";
+  return unpublishedWaitState(
+    session.id,
+    listed.stdout
+      .trimEnd()
+      .split("\n")
+      .map((row) => row.split("\t")),
+  );
+}
+
+function unpublishedWaitState(id: string, rows: string[][]): BusyPi["state"] {
+  const live = rows.filter(([dead, published]) => dead === "0" && published === "0");
+  const starting = live.filter(
+    ([, , pid, , launch]) => launch && launchMatchesManagedSession(launch, { id }, pid),
+  );
+  if (starting.length === 1) return starting[0]![3] === "1" ? "blocked" : "startup";
+  return live.length === 1 && live[0]![3] === "1" ? "blocked" : "unpublished";
+}
+
+async function restartReadiness(config: TmuxConfig): Promise<RestartReadiness> {
   const panes = await livePanes(config, "list");
   const managed = await managedSessions(config);
-  for (const session of managed)
-    if (!panes.some((pane) => pane.session === session.session && pane.id === session.id))
-      return false;
+  const missing = managed.filter(
+    (session) => !panes.some((pane) => pane.session === session.session && pane.id === session.id),
+  );
+  const missingPi: BusyPi[] = [];
+  for (const session of missing) {
+    const state = await unpublishedManagedState(config, session).catch(
+      () => "unpublished" as const,
+    );
+    missingPi.push({ id: session.id, state });
+  }
+  const total = panes.length + missing.length;
   const states = await tmuxQueries(
     config,
     panes.flatMap((pane) => [
       ["show-options", "-pqv", "-t", pane.pane, "@pi_session_state"],
       ["show-options", "-pqv", "-t", pane.pane, "@pi-mux-pending-restart-blocker"],
     ]),
-  );
-  return panes.every((pane, index) => {
-    const result = states[index * 2]!;
-    const pending = states[index * 2 + 1]!;
-    if (pending.exitCode !== 0) throw new Error(`Cannot inspect pending restart state: ${pane.id}`);
-    if (pending.stdout.trim()) return false;
-    if (result.exitCode !== 0) throw new Error(`Cannot inspect restart state: ${pane.id}`);
-    const state = parseSessionState(result.stdout.trimEnd(), pane.id);
-    return pane.startup !== "accepted" && state === "waiting-user";
+  ).catch((error) => {
+    if (!missing.length) throw error;
+    return undefined;
   });
+  const busy: BusyPi[] = [];
+  for (const [index, pane] of panes.entries()) {
+    if (!states) {
+      if (pane.startup === "accepted") busy.push({ id: pane.id, state: "startup" });
+      continue;
+    }
+    const result = states[index * 2]!;
+    let pending = states[index * 2 + 1]!;
+    if (busy.length === 0 && missing.length === 0) {
+      if (pending.exitCode !== 0)
+        throw new Error(`Cannot inspect pending restart state: ${pane.id}`);
+      if (!pending.stdout.trim() && result.exitCode !== 0)
+        throw new Error(`Cannot inspect restart state: ${pane.id}`);
+    } else if (pending.exitCode !== 0) {
+      pending = await tmux(
+        config,
+        ["show-options", "-pqv", "-t", pane.pane, "@pi-mux-pending-restart-blocker"],
+        true,
+      ).catch(() => pending);
+    }
+    const blocked = pending.exitCode === 0 ? Boolean(pending.stdout.trim()) : undefined;
+    const reason = paneWaitReason(pane, blocked, result.exitCode === 0 ? result.stdout : undefined);
+    if (reason) busy.push(reason);
+  }
+  return { busy: [...busy, ...missingPi], total };
 }
 
-function windowsRestartIsWaiting(config: TmuxConfig, audit: WindowsLifecycleAudit): boolean {
-  return audit.entries.every((entry) =>
-    entry.pi
-      ? windowsPaneIsWaiting(config, entry)
-      : !entry.unresolved && !entry.launch && !entry.right,
+function reportBusyWindowsPanes(
+  config: Config,
+  audit: WindowsLifecycleAudit,
+  rights: WindowsLaunchRights,
+  status: RestartWaitStatus,
+): boolean {
+  const readiness = windowsRestartReadiness(config, audit);
+  if (!readiness.busy.length) return false;
+  let live;
+  try {
+    live = rights.inspectLiveLaunches();
+  } catch {
+    return status.report(readiness);
+  }
+  const outside = live.filter(({ child }) => !audit.pids.includes(child.pid));
+  return status.report(
+    outside.length ? windowsRestartReadiness(config, audit, outside) : readiness,
   );
 }
 
@@ -96,7 +232,11 @@ const WINDOWS_RESTART_RECHECK = Symbol("Windows restart needs a new readiness ch
 
 type ServerOperation = Extract<Operation, { kind: "stop" | "restart" }>;
 
-async function windowsServerLifecycle(config: Config, operation: ServerOperation): Promise<number> {
+async function windowsServerLifecycle(
+  config: Config,
+  operation: ServerOperation,
+  status: RestartWaitStatus,
+): Promise<number> {
   const management = windowsManagement(config);
   const original = await withLock(config, () => management.currentBasis());
   while (true) {
@@ -111,6 +251,7 @@ async function windowsServerLifecycle(config: Config, operation: ServerOperation
         management,
         original,
         operation.force,
+        status,
       );
       if (!stoppedPanes) return undefined;
       if (operation.kind === "stop") {
@@ -135,6 +276,7 @@ async function tryStopWindowsServer(
   management: WindowsManagement,
   original: WindowsManagementBasis | undefined,
   force: boolean,
+  status: RestartWaitStatus,
 ): Promise<Pane[] | undefined> {
   const previous = readSnapshot(config);
   const rights = management.createLaunchRights(windowsClaimLock(management));
@@ -145,24 +287,24 @@ async function tryStopWindowsServer(
       throw new Error("Dedicated psmux generation changed during restart");
     if (previous?.generation && previous.generation !== original.instance)
       throw new Error("Snapshot belongs to another psmux generation");
-    if (!force && !windowsRestartIsWaiting(config, audit)) return undefined;
+    if (!force && reportBusyWindowsPanes(config, audit, rights, status)) return undefined;
 
     const panes = captureWindowsProcesses(audit.pids);
     const activeLaunches = await rights.fenceForRestart(true);
-    const hasUnmatchedLaunch = activeLaunches.some(({ child, token, basis, completed, keys }) => {
-      if (
-        panes.some(
-          ({ pid, creationTime }) => pid === child.pid && creationTime === child.creationTime,
-        )
-      )
-        return false;
-      if (!completed || basis.instance !== audit.basis.instance) return true;
-      const matchingPanes = audit.entries.filter((entry) => entry.right === token);
-      const pi = matchingPanes[0]?.pi;
-      return matchingPanes.length !== 1 || !pi || !keys.includes(conversationLaunchKey(pi.id));
-    });
-    if (!force && (panes.length !== new Set(audit.pids).size || hasUnmatchedLaunch))
-      return undefined;
+    if (!force) {
+      const outside = activeLaunches.filter(
+        ({ child }) =>
+          !panes.some(
+            ({ pid, creationTime }) => pid === child.pid && creationTime === child.creationTime,
+          ),
+      );
+      if (outside.length && status.report(windowsRestartReadiness(config, audit, outside)))
+        return undefined;
+      if (panes.length !== new Set(audit.pids).size) {
+        status.pause();
+        return undefined;
+      }
+    }
 
     await management.assertLive(audit.basis);
     const excluded = new Set(
@@ -203,13 +345,16 @@ async function tryStopWindowsServer(
         const final = await auditWindowsLifecycle(management);
         if (!launchBasisStillLive(audit.basis, final.basis))
           throw new Error("Dedicated psmux generation changed before restart stop");
-        if (
+        const inventoryChanged =
           windowsStopInventory(final) !== windowsStopInventory(audit) ||
-          JSON.stringify(captureWindowsProcesses(final.pids)) !== JSON.stringify(panes) ||
-          !windowsRestartIsWaiting(config, final)
-        )
+          JSON.stringify(captureWindowsProcesses(final.pids)) !== JSON.stringify(panes);
+        if (reportBusyWindowsPanes(config, final, rights, status)) throw WINDOWS_RESTART_RECHECK;
+        if (inventoryChanged) {
+          status.pause();
           throw WINDOWS_RESTART_RECHECK;
+        }
         saveSnapshot();
+        status.done();
       });
       await waitForWindowsExit([...panes, ...activeLaunches.map(({ child }) => child), ...peers], {
         timeoutMs: STARTUP_TIMEOUT_MS,
@@ -285,7 +430,21 @@ async function restoreAfterMachineServerStop(
 }
 
 export async function serverLifecycle(config: Config, operation: ServerOperation): Promise<number> {
-  if (platform.windows) return await windowsServerLifecycle(config, operation);
+  const status = new RestartWaitStatus(operation.kind);
+  try {
+    return platform.windows
+      ? await windowsServerLifecycle(config, operation, status)
+      : await linuxServerLifecycle(config, operation, status);
+  } finally {
+    status.done();
+  }
+}
+
+async function linuxServerLifecycle(
+  config: Config,
+  operation: ServerOperation,
+  status: RestartWaitStatus,
+): Promise<number> {
   const original = await withLock(config, () => serverLifetime(config));
   const { force } = operation;
   while (true) {
@@ -299,7 +458,7 @@ export async function serverLifecycle(config: Config, operation: ServerOperation
       }
       await verifyServerLifetime(config, original, operation.kind);
       readSnapshot(config);
-      if (!force && !(await restartIsWaiting(config))) return undefined;
+      if (!force && status.report(await restartReadiness(config))) return undefined;
       const panes = await livePanes(config, "list");
       const initializing = await initializingPanes(config, await managedSessions(config), panes);
       uniqueCandidates(panes);
@@ -314,7 +473,26 @@ export async function serverLifecycle(config: Config, operation: ServerOperation
         throw new Error("Cannot confirm restart snapshot");
       await setRestoringSessions(config, saved.sessions);
       await verifyServerLifetime(config, original, operation.kind);
-      if (!force && !(await restartIsWaiting(config))) return undefined;
+      if (!force && status.report(await restartReadiness(config))) return undefined;
+      const rowPrefix = randomUUID();
+      const wait = [
+        ["display-message", "-p", STOP_DEFERRED],
+        [
+          "list-panes",
+          "-a",
+          "-F",
+          `${rowPrefix}\t` +
+            [
+              PANE_FORMAT,
+              SESSION_CONVERSATION_ID_FORMAT,
+              UNPUBLISHED_PANE_FORMAT,
+              WAITING_USER_FORMAT,
+              "#{@pi_session_state}",
+            ].join(rowPrefix),
+        ],
+      ]
+        .map(tmuxArguments)
+        .join(" ; ");
       const stopScript = [
         tmuxArguments([
           "if-shell",
@@ -322,28 +500,34 @@ export async function serverLifecycle(config: Config, operation: ServerOperation
           `#{==:#{@pi-mux-generation},${original.generation}}`,
           force
             ? tmuxArguments(["kill-server"])
-            : tmuxArguments([
-                "if-shell",
-                "-F",
-                "#{==:#{@pi-mux-restart-veto},}",
-                waitingUserStopChain(
-                  panes.map((pane) => pane.pane),
-                  "kill-server",
-                  "PI_MUX_STOP_CHECKED",
-                ),
-                tmuxArguments(["display-message", "-p", "PI_MUX_STOP_CHECKED"]),
-              ]),
+            : [
+                tmuxArguments([
+                  "if-shell",
+                  "-F",
+                  `#{==:${GLOBAL_RESTART_VETO_FORMAT},}`,
+                  waitingUserStopChain(
+                    panes.map((pane) => pane.pane),
+                    "kill-server",
+                    "set-option -g @pi-mux-restart-veto 1",
+                  ),
+                ]),
+                tmuxArguments(["if-shell", "-F", `#{!=:${GLOBAL_RESTART_VETO_FORMAT},}`, wait]),
+              ].join(" ; "),
           tmuxArguments(["display-message", "-p", "PI_MUX_RESTART_SERVER_CHANGED"]),
         ]),
       ].join("\n");
       const stopped = await tmux(config, ["source-file", "-"], false, `${stopScript}\n`);
+      if (stopped.stdout.includes(STOP_DEFERRED)) {
+        status.report(guardedWaitReadiness(stopped.stdout, rowPrefix));
+        return undefined;
+      }
       if (stopped.stdout.includes("PI_MUX_RESTART_SERVER_CHANGED"))
         throw new Error(
           operation.kind === "stop"
             ? "Dedicated server changed before stop"
             : "Dedicated server changed before restart stop",
         );
-      if (stopped.stdout.includes("PI_MUX_STOP_CHECKED")) return undefined;
+      status.done();
       const targets = [...panes, ...initializing].map((pane) => ({ pid: pane.pid }));
       for (const target of targets) {
         if (!platform.processIsAlive(target.pid)) continue;

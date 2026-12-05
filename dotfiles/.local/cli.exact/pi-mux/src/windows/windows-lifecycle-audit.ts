@@ -1,8 +1,15 @@
 import { isAbsolute } from "node:path";
 import type { TmuxConfig } from "../configuration";
-import { matchesLaunch, PANE_FORMAT, parseLivePaneRows } from "../pane-inventory";
+import {
+  launchRecordToken,
+  matchesLaunch,
+  PANE_FORMAT,
+  parseLivePaneRows,
+} from "../pane-inventory";
 import { parseSessionState, parseSource } from "../pane-state";
 import { isRecord, type ManagedSession, SESSION_ID_PATTERN } from "../session-model";
+import type { RestartReadiness } from "../restart-wait-status";
+import { conversationLaunchKey, type SpawnedRight } from "./windows-launch-rights";
 import type { WindowsManagement } from "./windows-management";
 import type { PsmuxPeer } from "./windows-psmux";
 
@@ -119,34 +126,85 @@ export type WindowsLifecycleEntry = WindowsLifecycleAudit["entries"][number];
 
 export type WindowsLifecyclePeer = PsmuxPeer;
 
-export function windowsPaneIsWaiting(
-  config: Pick<TmuxConfig, "socket">,
-  entry: WindowsLifecycleEntry,
-): boolean {
-  return entry.pi?.startup !== "accepted" && windowsPaneHasWaitingUserState(config, entry);
+export function startingConversationId(entry: WindowsLifecycleEntry): string | undefined {
+  if (entry.pi || !entry.launch) return;
+  let record: unknown;
+  try {
+    record = JSON.parse(entry.launch);
+  } catch {
+    return;
+  }
+  if (!isRecord(record) || typeof record.id !== "string" || !SESSION_ID_PATTERN.test(record.id))
+    return;
+  const token = launchRecordToken(entry.launch);
+  return token && matchesLaunch(entry.launch, record.id, entry.panePid, token)
+    ? record.id
+    : undefined;
 }
 
-export function windowsPaneHasWaitingUserState(
+export function windowsPublishedState(
   config: Pick<TmuxConfig, "socket">,
   entry: WindowsLifecycleEntry,
-): boolean {
+) {
   const { pi, peer, paneId, launch, state, owner, blocker } = entry;
-  if (!pi || blocker || !owner) return false;
-  if (parseSessionState(state, pi.id) !== "waiting-user") return false;
+  if (!pi || blocker || !owner) return null;
+  const phase = parseSessionState(state, pi.id);
+  if (!phase) return null;
   try {
     const raw: unknown = JSON.parse(owner);
-    if (!isRecord(raw) || raw.id !== pi.id) return false;
+    if (!isRecord(raw) || raw.id !== pi.id) return null;
     const source = parseSource(raw);
     const metadata = JSON.parse(Buffer.from(pi.metadata, "base64").toString("utf8"));
-    return (
-      source.socket === config.socket &&
+    return source.socket === config.socket &&
       String(source.serverPid) === peer.identity.split(":")[0] &&
       source.pane === paneId &&
       source.pid === pi.pid &&
       source.token === metadata.token &&
       (!launch || matchesLaunch(launch, pi.id, pi.panePid, source.token))
-    );
+      ? phase
+      : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function windowsRestartReadiness(
+  config: Pick<TmuxConfig, "socket">,
+  audit: WindowsLifecycleAudit,
+  launchesOutsidePanes: readonly SpawnedRight[] = [],
+): RestartReadiness {
+  const startingEntries = new Set<WindowsLifecycleEntry>();
+  let unassigned = 0;
+  for (const { token, basis, completed, keys } of launchesOutsidePanes) {
+    const matches = audit.entries.filter((entry) => entry.right === token);
+    const entry =
+      matches.length === 1 && basis.instance === audit.basis.instance ? matches[0] : undefined;
+    if (!entry) {
+      unassigned++;
+      continue;
+    }
+    if (!completed || !entry.pi || !keys.includes(conversationLaunchKey(entry.pi.id))) {
+      startingEntries.add(entry);
+    }
+  }
+
+  const readiness: RestartReadiness = { busy: [], total: 0 };
+  for (const entry of audit.entries) {
+    const { pi, observedId, blocker } = entry;
+    if (!pi && !entry.unresolved && !entry.launch && !entry.right) continue;
+    readiness.total++;
+    const starting = startingConversationId(entry);
+    const state = blocker
+      ? "blocked"
+      : startingEntries.has(entry) ||
+          pi?.startup === "accepted" ||
+          (starting && (!observedId || starting === observedId))
+        ? "startup"
+        : (windowsPublishedState(config, entry) ?? "unpublished");
+    if (state !== "waiting-user")
+      readiness.busy.push({ id: pi?.id ?? (observedId || starting || ""), state });
+  }
+  readiness.total += unassigned;
+  for (let i = 0; i < unassigned; i++) readiness.busy.push({ id: "", state: "startup" });
+  return readiness;
 }

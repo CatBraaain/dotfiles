@@ -1,4 +1,4 @@
-import { afterEach, describe, it } from "bun:test";
+import { afterEach, describe, it, spyOn } from "bun:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -6,22 +6,32 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseOperation } from "../cli-arguments";
 import { firstInputDirectory } from "../pane-inventory";
-import { platformFor } from "../platform";
+import { platform, platformFor } from "../platform";
+import * as locks from "../locks";
+import * as mux from "../mux";
+import { RestartWaitStatus } from "../restart-wait-status";
+import { serverLifecycle } from "../server-lifecycle";
+import * as lifecycle from "./windows-lifecycle";
+import * as auditModule from "./windows-lifecycle-audit";
 import { reloadProcessEnvironment } from "../reload-environment";
 import {
   planWindowsReload,
   replaceVerifiedWindowsReloadPane,
-  startingConversationId,
   verifyWindowsReloadGroup,
   windowsReloadDispatchEnvironment,
   windowsReloadIsWaiting,
   windowsReloadSnapshotCandidates,
 } from "./windows-reload";
 import { configureWindowsPiEnvironment, WINDOWS_RIGHT_ENV } from "./windows-launch";
-import { conversationLaunchKey, ticketLaunchKey } from "./windows-launch-rights";
+import {
+  conversationLaunchKey,
+  ticketLaunchKey,
+  WindowsLaunchRights,
+} from "./windows-launch-rights";
 import {
   auditWindowsLifecycle,
-  windowsPaneIsWaiting,
+  startingConversationId,
+  windowsRestartReadiness,
   type WindowsLifecycleAudit,
 } from "./windows-lifecycle-audit";
 import { WindowsManagement, type WindowsManagementScope } from "./windows-management";
@@ -239,6 +249,7 @@ function fixture() {
   );
   return {
     add,
+    management,
     audit: async (): Promise<WindowsLifecycleAudit> =>
       await auditWindowsLifecycle(management, "reload"),
     config: {
@@ -313,13 +324,124 @@ const temporary: PaneSpec = {
   state: "waiting-user",
 };
 
+it("counts only pi targets and classifies unpublished Windows panes in inventory order", async () => {
+  const test = fixture();
+  test.add("alpha", 11, [
+    { role: "dispatcher" },
+    { launch: { id: "starting", pid: 57 } },
+    { launch: { id: "blocked", pid: 57 }, blocker: "1" },
+    { launch: { id: "wrong-pid", pid: 12 } },
+    { right: randomUUID() },
+    managed,
+  ]);
+  assert.deepEqual(windowsRestartReadiness(test.config, await test.audit()), {
+    total: 5,
+    busy: [
+      { id: "starting", state: "startup" },
+      { id: "blocked", state: "blocked" },
+      { id: "", state: "unpublished" },
+      { id: "", state: "unpublished" },
+    ],
+  });
+});
+
+it("reports panes and live starts together without fencing or finalizing on a recheck", async () => {
+  const test = fixture();
+  const id = "AbC";
+  const token = randomUUID();
+  test.add("alpha", 11, [
+    { ...managed, state: "running" },
+    { right: token, launch: { id, pid: 58 }, panePid: 58 },
+  ]);
+  const busy = await test.audit();
+  test.add("alpha", 11, [managed]);
+  const ready = await test.audit();
+  const launch = {
+    token,
+    state: "spawned" as const,
+    basis: busy.basis,
+    completed: false,
+    claim: randomUUID(),
+    child: { pid: 70, creationTime: "123" },
+    keys: [conversationLaunchKey(id)],
+    requireRestored: true,
+  };
+  const observations = [busy, ready, busy, ready, ready, busy];
+  const originalWindows = platform.windows;
+  platform.windows = true;
+  const management = spyOn(mux, "windowsManagement").mockReturnValue(test.management);
+  const lock = spyOn(locks, "withLock").mockImplementation(
+    async (_config, action) => await action(),
+  );
+  const audit = spyOn(auditModule, "auditWindowsLifecycle").mockImplementation(async () => {
+    const next = observations.shift();
+    if (!next) throw new Error("End of observations");
+    return next;
+  });
+  const read = spyOn(WindowsLaunchRights.prototype, "inspectLiveLaunches").mockReturnValue([
+    launch,
+    {
+      ...launch,
+      token: randomUUID(),
+      child: { pid: 71, creationTime: "124" },
+      keys: [conversationLaunchKey("MiXeD")],
+    },
+    { ...launch, token: randomUUID(), child: { pid: 57, creationTime: "125" } },
+  ]);
+  const fence = spyOn(WindowsLaunchRights.prototype, "fenceForRestart").mockResolvedValue([]);
+  const capture = spyOn(lifecycle, "captureWindowsProcesses")
+    .mockReturnValueOnce([])
+    .mockReturnValueOnce([{ pid: 57, creationTime: "125" }])
+    .mockReturnValueOnce([]);
+  const stop = spyOn(lifecycle, "stopWindowsPeers").mockImplementation(
+    async (_scope, _audit, _inspect, beforeShutdown) => {
+      await beforeShutdown!();
+      assert.fail("Inventory changed before shutdown");
+    },
+  );
+  const lines = spyOn(console, "error").mockImplementation(() => {});
+  const report = spyOn(RestartWaitStatus.prototype, "report");
+  const done = spyOn(RestartWaitStatus.prototype, "done");
+  try {
+    await assert.rejects(
+      serverLifecycle({ ...test.config, piCommand: () => [] }, { kind: "stop", force: false }),
+      /End of observations/,
+    );
+    const expected = {
+      total: 3,
+      busy: [
+        { id: managed.managedId, state: "running" },
+        { id, state: "startup" },
+        { id: "", state: "startup" },
+      ],
+    };
+    assert.deepEqual(report.mock.calls, [[expected], [expected], [expected]]);
+    if (!process.stderr.isTTY)
+      assert.deepEqual(lines.mock.calls, [
+        [
+          `pi-mux: stop: waiting for waiting-user: 3/3 busy: ${managed.managedId} (running), AbC (startup), ? (startup)`,
+        ],
+      ]);
+    assert.equal(read.mock.calls.length, 3);
+    assert.equal(fence.mock.calls.length, 2);
+    assert.equal(done.mock.calls.length, 1);
+  } finally {
+    for (const spy of [management, lock, audit, read, fence, capture, stop, lines, report, done])
+      spy.mockRestore();
+    platform.windows = originalWindows;
+  }
+});
+
 describe("Windows reload readiness", () => {
   it("does not treat an accepted startup as waiting even with a published waiting-user phase", async () => {
     const test = fixture();
     test.add("alpha", 11, [
       { ...managed, metadata: { id: managed.managedId!, startup: "accepted" } },
     ]);
-    assert.equal(windowsPaneIsWaiting(test.config, entryOf(await test.audit(), "alpha")), false);
+    assert.deepEqual(windowsRestartReadiness(test.config, await test.audit()), {
+      busy: [{ id: managed.managedId, state: "startup" }],
+      total: 1,
+    });
   });
 
   it("waits for a pending reload proof only when the launch carried an initial request", async () => {
@@ -337,7 +459,7 @@ describe("Windows reload readiness", () => {
       assert.deepEqual(planWindowsReload(audit, progress(), id).candidates, [entry]);
       assert.deepEqual(planWindowsReload(audit, progress(), id).rejected, []);
       assert.equal(windowsReloadIsWaiting(test.config, entry), waiting);
-      assert.equal(windowsPaneIsWaiting(test.config, entry), true);
+      assert.deepEqual(windowsRestartReadiness(test.config, audit), { busy: [], total: 1 });
     }
   });
 
@@ -359,7 +481,7 @@ describe("Windows reload readiness", () => {
       const plan = planWindowsReload(audit, progress());
       assert.equal(entry.pi?.reloadReadiness, undefined);
       assert.equal(windowsReloadIsWaiting(test.config, entry), false);
-      assert.equal(windowsPaneIsWaiting(test.config, entry), true);
+      assert.deepEqual(windowsRestartReadiness(test.config, audit), { busy: [], total: 2 });
       assert.deepEqual(plan.candidates, [entryOf(audit, "beta")]);
       assert.deepEqual(plan.rejected, [
         { id, reason: "Missing or invalid proof that pi drained its startup input" },
@@ -663,7 +785,10 @@ it("reaches the final replacement callback with exact drained proof despite lega
   ]);
   const entry = entryOf(await test.audit(), "alpha");
   const pane = entry.pi!;
-  assert.equal(windowsPaneIsWaiting(test.config, entry), false);
+  assert.deepEqual(windowsRestartReadiness(test.config, await test.audit()), {
+    busy: [{ id: pane.id, state: "startup" }],
+    total: 1,
+  });
   const calls: string[] = [];
   const identities = [{ pid: 57, creationTime: "5700" }];
   const replaced = await replaceVerifiedWindowsReloadPane(

@@ -35,7 +35,7 @@ function fixture() {
   let lock = Promise.resolve();
   const args = {
     path,
-    async withClaimLock<T>(action: () => Promise<T>): Promise<T> {
+    async withClaimLock<T>(this: void, action: () => Promise<T>): Promise<T> {
       const previous = lock;
       const { promise, resolve } = Promise.withResolvers<void>();
       lock = promise;
@@ -55,7 +55,12 @@ function fixture() {
       return observations.child;
     },
   };
-  return { path, observations, create: () => new WindowsLaunchRights(args) };
+  return {
+    path,
+    observations,
+    withClaimLock: args.withClaimLock,
+    create: () => new WindowsLaunchRights(args),
+  };
 }
 
 function spawn() {
@@ -69,6 +74,28 @@ async function reserve(ledger: WindowsLaunchRights, keys = [conversation], expec
 }
 
 describe("Windows launch rights", () => {
+  it("reads the published live starts while a writer holds the claim lock", async () => {
+    const { create, observations, path, withClaimLock } = fixture();
+    const ledger = create();
+    const token = await reserve(ledger);
+    await ledger.claimAndStart(token, randomUUID(), () => {
+      assert.deepEqual(ledger.inspectLiveLaunches(), []);
+      return spawn();
+    });
+    await reserve(ledger, [ticket]);
+    const before = readFileSync(path);
+    await withClaimLock(async () => {
+      writeFileSync(`${path}.${randomUUID()}.tmp`, '{"version":');
+      assert.deepEqual(
+        ledger.inspectLiveLaunches().map((right) => right.token),
+        [token],
+      );
+    });
+    observations.child = { state: "unknown" };
+    assert.deepEqual(ledger.inspectLiveLaunches(), []);
+    assert.deepEqual(readFileSync(path), before);
+  });
+
   it("matches the initial-request helper and its assigned session before starting", async () => {
     const { create, path } = fixture();
     const ledger = create();

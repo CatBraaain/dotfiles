@@ -3788,6 +3788,31 @@ async function finishRestart(child: Bun.Subprocess<"ignore", "pipe", "pipe">) {
   assert.equal(status, 0, stderr);
 }
 
+function lifecycleStderr(child: ReturnType<typeof startLifecycleCommand>) {
+  let output = "";
+  const drained = child.stderr.pipeThrough(new TextDecoderStream()).pipeTo(
+    new WritableStream<string>({
+      write(chunk) {
+        output += chunk;
+      },
+    }),
+  );
+  return {
+    async waitFor(line: string) {
+      const hasLine = () => ("\n" + output).includes(`\n${line}\n`);
+      await waitUntil(() => hasLine() || child.exitCode !== null);
+      assert.ok(hasLine(), `Missing stderr line: ${line}\n${output}`);
+    },
+    async finish(exitCode = 0) {
+      await drained;
+      assert.equal(await child.exited, exitCode, output);
+      const lines = output.split("\n");
+      assert.equal(lines.pop(), "", "stderr must end at a line boundary");
+      return lines;
+    },
+  };
+}
+
 function addManagedSession(fixture: SessionFixture, name: string, state: string): string {
   const id = randomUUID();
   const file = conversationFile(fixture.agentDir, fixture.cwd, id);
@@ -5267,7 +5292,115 @@ describe("state argument parsing", () => {
   });
 });
 
+function changePanesAtStopGuard(fixture: SessionFixture, before: string, after: string): void {
+  const marker = JSON.stringify(join(fixture.directory, "guard-injected"));
+  fixture.beforeCliTmux(`if [ "$5" = source-file ] && [ ! -e ${marker} ]; then
+    set -e
+    touch ${marker}
+    mux() { ${JSON.stringify(realTmux)} -S ${JSON.stringify(fixture.socket)} "$@"; }
+    ${before}
+    ${JSON.stringify(realTmux)} "$@"
+    ${after}
+    exit 0
+  fi`);
+}
+
 describe("stop", () => {
+  it.skipIf(process.platform !== "linux")(
+    "reports a newly published blocked pi in the stop guard inventory",
+    async () => {
+      const fixture = new SessionFixture();
+      try {
+        addManagedSession(fixture, "ready", "waiting-user");
+        const id = addUnmanagedSession(fixture, "joining", "waiting-user");
+        const metadata = fixture.tmux([
+          "show-options",
+          "-pqv",
+          "-t",
+          "joining",
+          "@pi-tmux-session",
+        ]);
+        fixture.tmux(["set-option", "-pu", "-t", "joining", "@pi-tmux-session"]);
+        fixture.plainSession("shell");
+        fixture.tmux(["set-environment", "-g", "PI_TMUX_SESSION_ID", "global-only"]);
+        changePanesAtStopGuard(
+          fixture,
+          `mux set-option -p -t joining @pi-tmux-session '${metadata}'
+           mux set-option -p -t joining @pi-mux-pending-restart-blocker 1
+           mux set-option -g @pi-mux-restart-veto 1`,
+          "mux set-option -pu -t joining @pi-mux-pending-restart-blocker",
+        );
+        const result = fixture.run(["stop"]);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(
+          result.stderr,
+          `pi-mux: stop: waiting for waiting-user: 1/2 busy: ${id} (blocked)\n`,
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "excludes a departed pi from the stop guard inventory",
+    async () => {
+      const fixture = new SessionFixture();
+      try {
+        const id = addManagedSession(fixture, "remaining", "waiting-user");
+        addManagedSession(fixture, "leaving", "waiting-user");
+        const state = (phase: string) =>
+          JSON.stringify({ version: 1, sessionId: id, state: phase });
+        changePanesAtStopGuard(
+          fixture,
+          `mux kill-session -t leaving
+           mux set-option -p -t remaining @pi_session_state '${state("waiting-approval")}'
+           mux set-option -g @pi-mux-restart-veto 1`,
+          `mux set-option -p -t remaining @pi_session_state '${state("waiting-user")}'`,
+        );
+        const result = fixture.run(["stop"]);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(
+          result.stderr,
+          `pi-mux: stop: waiting for waiting-user: 1/1 busy: ${id} (waiting-approval)\n`,
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "keeps the pi alive after a stop guard mismatch with an empty session veto",
+    async () => {
+      const fixture = new SessionFixture();
+      let child: ReturnType<typeof startLifecycleCommand> | undefined;
+      try {
+        const id = addManagedSession(fixture, "target", "waiting-user");
+        const pid = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_pid}"]);
+        fixture.tmux(["set-option", "-t", "target", "@pi-mux-restart-veto", ""]);
+        function publish(state: string) {
+          const value = JSON.stringify({ version: 1, sessionId: id, state });
+          return `mux set-option -p -t target @pi_session_state '${value}'`;
+        }
+        changePanesAtStopGuard(fixture, publish("waiting-approval"), publish("running"));
+        child = startLifecycleCommand(fixture, ["stop"]);
+        const stderr = lifecycleStderr(child);
+        await stderr.waitFor(
+          `pi-mux: stop: waiting for waiting-user: 1/1 busy: ${id} (waiting-approval)`,
+        );
+        assert.ok(existsSync(`/proc/${pid}`));
+        restartState(fixture, "target", id, "waiting-user");
+        await stderr.finish();
+      } finally {
+        child?.kill();
+        if (child) await child.exited;
+        await fixture.cleanup();
+      }
+    },
+    20_000,
+  );
+
   it("accepts only the optional force argument", () => {
     assert.deepEqual(parseOperation(["stop"]), { kind: "stop", force: false });
     assert.deepEqual(parseOperation(["stop", "--force"]), { kind: "stop", force: true });
@@ -5285,11 +5418,13 @@ describe("stop", () => {
         const id = addManagedSession(fixture, "target", "running");
         const pid = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_pid}"]);
         child = startLifecycleCommand(fixture, ["stop"]);
-        await Bun.sleep(250);
+        const stderr = lifecycleStderr(child);
+        const running = `pi-mux: stop: waiting for waiting-user: 1/1 busy: ${id} (running)`;
+        await stderr.waitFor(running);
         assert.equal(child.exitCode, null);
         assert.equal(existsSync(`/proc/${pid}`), true);
         restartState(fixture, "target", id, "waiting-user");
-        await finishRestart(child);
+        assert.deepEqual(await stderr.finish(), [running]);
         assert.equal(existsSync(`/proc/${pid}`), false);
         const server = spawnSync(realTmux!, [
           "-N",
@@ -5544,7 +5679,14 @@ describe("restart", () => {
     }, 20000);
   }
 
-  for (const state of ["running", "waiting-approval", "unknown", "unpublished", "startup"]) {
+  for (const state of [
+    "running",
+    "waiting-approval",
+    "unknown",
+    "unpublished",
+    "startup",
+    "blocked",
+  ]) {
     it(`waits for every pi when one is ${state} without blocking state notifications`, async () => {
       const fixture = new SessionFixture();
       let child: ReturnType<typeof startRestart> | undefined;
@@ -5554,6 +5696,8 @@ describe("restart", () => {
         const id = addManagedSession(fixture, "blocked", state);
         const pid = Number(fixture.tmux(["display-message", "-p", "-t", "blocked", "#{pane_pid}"]));
         const pane = fixture.tmux(["display-message", "-p", "-t", "blocked", "#{pane_id}"]);
+        if (state === "blocked")
+          fixture.tmux(["set-option", "-p", "-t", pane, "@pi-mux-pending-restart-blocker", "1"]);
         if (state === "unpublished")
           fixture.tmux(["set-option", "-pu", "-t", pane, "@pi_session_state"]);
         if (state === "startup") {
@@ -5569,21 +5713,12 @@ describe("restart", () => {
           ]);
         }
         child = startRestart(fixture);
-        await Bun.sleep(250);
+        const stderr = lifecycleStderr(child);
+        const prefix = `pi-mux: restart: waiting for waiting-user: 1/2 busy: ${id}`;
+        const initial = `${prefix} (${state === "unknown" ? "unpublished" : state})`;
+        await stderr.waitFor(initial);
         assert.equal(child.exitCode, null);
         assert.equal(existsSync(`/proc/${pid}`), true);
-        if (state === "startup") {
-          const encoded = fixture.tmux(["show-options", "-pqv", "-t", pane, "@pi-tmux-session"]);
-          const metadata = JSON.parse(Buffer.from(encoded, "base64").toString());
-          fixture.tmux([
-            "set-option",
-            "-p",
-            "-t",
-            pane,
-            "@pi-tmux-session",
-            Buffer.from(JSON.stringify({ ...metadata, startup: "ready" })).toString("base64"),
-          ]);
-        }
         const serverPid = Number(fixture.tmux(["display-message", "-p", "#{pid}"]));
         const origin = {
           socket: fixture.socket,
@@ -5618,12 +5753,34 @@ describe("restart", () => {
           }
           assert.equal(notified.status, 0, notified.stderr);
           if (phase === "running") {
-            await Bun.sleep(150);
+            await stderr.waitFor(`${prefix} (running)`);
             assert.equal(child.exitCode, null);
             assert.equal(existsSync(`/proc/${pid}`), true);
           }
         }
-        await finishRestart(child);
+        if (state === "startup") {
+          const encoded = fixture.tmux(["show-options", "-pqv", "-t", pane, "@pi-tmux-session"]);
+          const metadata = JSON.parse(Buffer.from(encoded, "base64").toString());
+          fixture.tmux([
+            "set-option",
+            "-p",
+            "-t",
+            pane,
+            "@pi-tmux-session",
+            Buffer.from(JSON.stringify({ ...metadata, startup: "ready" })).toString("base64"),
+          ]);
+        }
+        const lines = await stderr.finish();
+        if (state === "waiting-approval") {
+          assert.equal(lines[0], initial);
+          assert.ok(lines.includes(`${prefix} (running)`));
+          for (let index = 1; index < lines.length; index++) {
+            assert.ok([`${prefix} (blocked)`, `${prefix} (running)`].includes(lines[index]!));
+            assert.notEqual(lines[index], lines[index - 1]);
+          }
+        } else {
+          assert.deepEqual(lines, [initial]);
+        }
       } finally {
         child?.kill();
         if (child) await child.exited;
@@ -5631,6 +5788,112 @@ describe("restart", () => {
       }
     }, 20000);
   }
+
+  it.each(["batch", "phase", "blocker"])(
+    "keeps both known wait targets on a %s query failure",
+    async (failure) => {
+      const fixture = new SessionFixture();
+      let child: ReturnType<typeof startLifecycleCommand> | undefined;
+      try {
+        prepareManagedPi(fixture);
+        const published = addManagedSession(fixture, "published", "running");
+        const missing = addManagedSession(fixture, "missing", "waiting-user");
+        if (failure !== "blocker") {
+          const encoded = fixture.tmux([
+            "show-options",
+            "-pqv",
+            "-t",
+            "published",
+            "@pi-tmux-session",
+          ]);
+          const metadata = JSON.parse(Buffer.from(encoded, "base64").toString());
+          fixture.tmux([
+            "set-option",
+            "-p",
+            "-t",
+            "published",
+            "@pi-tmux-session",
+            Buffer.from(JSON.stringify({ ...metadata, startup: "accepted" })).toString("base64"),
+          ]);
+        }
+        fixture.tmux(["set-option", "-pu", "-t", "missing", "@pi-tmux-session"]);
+        const phase = JSON.stringify({ version: 1, sessionId: published, state: "running" });
+        const phaseFrame = failure === "phase" ? "'%error 1 2 0'" : `'${phase}' '%end 1 2 0'`;
+        const blockerEnd = failure === "blocker" ? "%error" : "%end";
+        const response =
+          failure === "batch"
+            ? "exit 1"
+            : `printf '%s\\n' '%begin 1 1 0' '%end 1 1 0' '%begin 1 2 0' ${phaseFrame} '%begin 1 3 0' '%end 1 3 0' '%begin 1 4 0' '${blockerEnd} 1 4 0'; exit 0`;
+        const allowRetry = join(fixture.directory, "allow-blocker-recheck");
+        fixture.beforeCliTmux(
+          `case "$5:$*" in
+            -C:*@pi-mux-pending-restart-blocker*) ${response} ;;
+            show-options:*@pi-mux-pending-restart-blocker*) [ -f ${JSON.stringify(allowRetry)} ] || exit 1 ;;
+          esac`,
+        );
+        child = startLifecycleCommand(fixture, ["stop"]);
+        const stderr = lifecycleStderr(child);
+        const prefix = `pi-mux: stop: waiting for waiting-user: 2/2 busy: ${published}`;
+        await stderr.waitFor(
+          `${prefix} (${failure === "blocker" ? "running" : "startup"}), ${missing} (unpublished)`,
+        );
+        if (failure === "blocker") {
+          fixture.tmux([
+            "set-option",
+            "-p",
+            "-t",
+            "published",
+            "@pi-mux-pending-restart-blocker",
+            "1",
+          ]);
+          writeFileSync(allowRetry, "");
+          await stderr.waitFor(`${prefix} (blocked), ${missing} (unpublished)`);
+        }
+      } finally {
+        child?.kill();
+        if (child) await child.exited;
+        await fixture.cleanup();
+      }
+    },
+    20_000,
+  );
+
+  it("keeps waiting for an unpublished managed pi if its display-only state query fails", async () => {
+    const fixture = new SessionFixture();
+    let child: ReturnType<typeof startLifecycleCommand> | undefined;
+    try {
+      prepareManagedPi(fixture);
+      addManagedSession(fixture, "ready", "waiting-user");
+      const id = addManagedSession(fixture, "starting", "waiting-user");
+      const pid = Number(fixture.tmux(["display-message", "-p", "-t", "starting", "#{pane_pid}"]));
+      const metadata = fixture.tmux(["show-options", "-pqv", "-t", "starting", "@pi-tmux-session"]);
+      fixture.tmux(["set-option", "-pu", "-t", "starting", "@pi-tmux-session"]);
+      fixture.tmux([
+        "set-option",
+        "-p",
+        "-t",
+        "starting",
+        "@pi-mux-launch",
+        JSON.stringify({ id, pid, token: fixture.launchTokenOf("starting") }),
+      ]);
+      fixture.beforeCliTmux(`case "$5:$*" in
+        -C:*@pi-mux-pending-restart-blocker*) exit 1 ;;
+      esac`);
+      child = startLifecycleCommand(fixture, ["stop"]);
+      const stderr = lifecycleStderr(child);
+      const prefix = `pi-mux: stop: waiting for waiting-user: 1/2 busy: ${id}`;
+      await stderr.waitFor(`${prefix} (startup)`);
+      fixture.tmux(["set-option", "-p", "-t", "starting", "@pi-mux-pending-restart-blocker", "1"]);
+      await stderr.waitFor(`${prefix} (blocked)`);
+      fixture.tmux(["set-option", "-p", "-t", "starting", "@pi-tmux-session", metadata]);
+      assert.match((await stderr.finish(1)).at(-1)!, /invalid tmux control response/);
+      assert.ok(existsSync(`/proc/${pid}`));
+    } finally {
+      child?.kill();
+      if (child) await child.exited;
+      await fixture.cleanup();
+    }
+  }, 20_000);
 
   it("retains retry candidates after post-stop restoration fails", async () => {
     const fixture = new SessionFixture();
@@ -5780,31 +6043,36 @@ describe("restart safety", () => {
         ]
           .map((arg) => JSON.stringify(arg))
           .join(" ");
-        const wrapper = join(fixture.directory, "bin/tmux");
-        const before = readFileSync(wrapper, "utf8");
         const injected = join(fixture.directory, "injected-status");
         const pendingMarker = join(fixture.directory, "injected-pending");
-        writeFileSync(
-          wrapper,
-          before.replace(
-            "exec ",
-            `if [ "$5" = source-file ] && [ ! -e ${JSON.stringify(injected)} ] && [ ! -e ${JSON.stringify(pendingMarker)} ]; then\n  touch ${JSON.stringify(pendingMarker)}\n  ${notification} > ${JSON.stringify(injected + ".stdout")} 2> ${JSON.stringify(injected + ".stderr")} </dev/null\n  printf '%s' "$?" > ${JSON.stringify(injected)}\n  rm -f ${JSON.stringify(pendingMarker)}\nfi\nexec `,
-          ),
-        );
+        const transient = !force && notificationState === "waiting-approval";
+        const ready = JSON.stringify({ version: 1, sessionId: id, state: "waiting-user" });
+        const resetAfterGuard = transient
+          ? `
+          ${JSON.stringify(realTmux)} "$@" || exit $?
+          exec ${JSON.stringify(realTmux)} -S "$2" set-option -p -t ${pane} @pi_session_state '${ready}'
+        `
+          : "";
+        fixture.beforeCliTmux(`if [ "$5" = source-file ] && [ ! -e ${JSON.stringify(injected)} ] && [ ! -e ${JSON.stringify(pendingMarker)} ]; then
+          touch ${JSON.stringify(pendingMarker)}
+          ${notification} > ${JSON.stringify(injected + ".stdout")} 2> ${JSON.stringify(injected + ".stderr")} </dev/null
+          printf '%s' "$?" > ${JSON.stringify(injected)}
+          rm -f ${JSON.stringify(pendingMarker)}
+          ${resetAfterGuard}
+        fi`);
         child = startRestart(fixture, force ? ["--force"] : []);
+        const stderr = lifecycleStderr(child);
         await waitUntil(() => existsSync(injected));
         assert.equal(
           readFileSync(injected, "utf8"),
           notificationState === "waiting-approval" ? "0" : "75",
           readFileSync(injected + ".stderr", "utf8"),
         );
-        if (!force) {
+        if (!force && !transient) {
           await Bun.sleep(150);
           assert.equal(child.exitCode, null);
           assert.equal(existsSync(`/proc/${pid}`), true);
-          for (const state of notificationState === "waiting-approval"
-            ? ["waiting-approval", "running", "waiting-user"]
-            : ["running", "waiting-user"]) {
+          for (const state of ["running", "waiting-user"]) {
             let notification = fixture.run([
               "state",
               id,
@@ -5834,7 +6102,11 @@ describe("restart safety", () => {
             }
           }
         }
-        await finishRestart(child);
+        const lines = await stderr.finish();
+        if (transient)
+          assert.deepEqual(lines, [
+            `pi-mux: restart: waiting for waiting-user: 1/1 busy: ${id} (waiting-approval)`,
+          ]);
         assert.equal(existsSync(`/proc/${pid}`), false);
         assert.deepEqual(restoreDocument(fixture).workspaces, [
           { cwd: fixture.cwd, sessions: [id] },

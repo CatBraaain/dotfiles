@@ -21,7 +21,6 @@ import { type ReleaseLock, tryAcquireLock, windowsClaimLock, withLock } from "..
 import {
   findFirstInput,
   launchHasInitialRequest,
-  launchRecordToken,
   matchesLaunch,
   RELOAD_COMPLETION_OPTION,
 } from "../pane-inventory";
@@ -44,10 +43,8 @@ import { readSnapshot, uniqueCandidates, writeSnapshot } from "../restore-state"
 import { findSaved } from "../saved-sessions";
 import {
   errorMessage,
-  isRecord,
   type Pane,
   POLL_INTERVAL_MS,
-  SESSION_ID_PATTERN,
   STARTUP_TIMEOUT_MS,
   UUID,
 } from "../session-model";
@@ -62,7 +59,8 @@ import {
   type WindowsLifecycleAudit,
   type WindowsLifecycleEntry,
   type WindowsLifecyclePeer,
-  windowsPaneHasWaitingUserState,
+  startingConversationId,
+  windowsPublishedState,
 } from "./windows-lifecycle-audit";
 import {
   conversationLaunchKey,
@@ -286,22 +284,6 @@ function windowsReloadFileIdentity(
     peer: identity,
     right,
   };
-}
-
-export function startingConversationId(entry: WindowsLifecycleEntry): string | undefined {
-  if (entry.pi || !entry.launch) return;
-  let record: unknown;
-  try {
-    record = JSON.parse(entry.launch);
-  } catch {
-    return;
-  }
-  if (!isRecord(record) || typeof record.id !== "string" || !SESSION_ID_PATTERN.test(record.id))
-    return;
-  const token = launchRecordToken(entry.launch);
-  return token && matchesLaunch(entry.launch, record.id, entry.panePid, token)
-    ? record.id
-    : undefined;
 }
 
 export function planWindowsReload(
@@ -631,7 +613,11 @@ export function windowsReloadIsWaiting(config: TmuxConfig, entry: WindowsLifecyc
   const ready = launchHasInitialRequest(entry.launch, pane)
     ? pane.reloadReadiness === "drained"
     : pane.startup === "ready";
-  return ready && windowsPaneHasWaitingUserState(config, entry) && !findFirstInput(config, pane.id);
+  return (
+    ready &&
+    windowsPublishedState(config, entry) === "waiting-user" &&
+    !findFirstInput(config, pane.id)
+  );
 }
 
 function selectWindowsReloadTarget(

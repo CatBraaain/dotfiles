@@ -537,7 +537,7 @@ function parseReloadCompletion(
 
 export function launchMatchesManagedSession(
   encoded: string,
-  managed: ManagedSession | undefined,
+  managed: Pick<ManagedSession, "id"> | undefined,
   pid: string | undefined,
 ): boolean {
   if (!managed || !pid) return false;
