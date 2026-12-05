@@ -51,11 +51,10 @@ export type SegmentMapping = {
 const externalDataNamePattern = /^external\.(?:(?:linux|macos|windows|machine)-)?data\.yaml$/;
 
 export function mapSegment(name: string, isDirectory: boolean): SegmentMapping {
-  // .data. marks build-time data files (path map, external config, machine
-  // layer), excluded like the .build prefix (spec §差分検知).
   const isExcluded =
     excludedEntryPrefixes.some((prefix) => name.startsWith(prefix)) ||
     name.includes(".data.") ||
+    name.endsWith(".data") ||
     externalDataNamePattern.test(name) ||
     (!isDirectory && (isApplyScriptName(name) || isBuildHookName(name)));
   if (isExcluded)
