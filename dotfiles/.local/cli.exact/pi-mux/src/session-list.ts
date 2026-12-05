@@ -53,15 +53,19 @@ export type EmptySession = ReloadStatus & {
 
 export type ListedWorkspace = { cwd: string; sessions: ListedSession[]; empty: EmptySession[] };
 
+type WorkspaceRegistration = "read" | "register";
+
 export async function listWorkspaces(
   config: TmuxConfig,
   summaries: HistorySummaryCache,
   reload: "include-reload" | "omit-reload" = "omit-reload",
+  registration: WorkspaceRegistration = "register",
 ): Promise<ListedWorkspace[]> {
-  if (reload === "omit-reload") return await listWorkspacesOnce(config, summaries, reload);
+  if (reload === "omit-reload")
+    return await listWorkspacesOnce(config, summaries, reload, registration);
   for (let attempt = 0; attempt < MAX_ACTIVE_LIST_ATTEMPTS; attempt++) {
     const revision = readReloadWaitingRevision(config);
-    const workspaces = await listWorkspacesOnce(config, summaries, reload);
+    const workspaces = await listWorkspacesOnce(config, summaries, reload, registration);
     if (revision === readReloadWaitingRevision(config)) return workspaces;
   }
   throw new Error(
@@ -73,11 +77,13 @@ async function listWorkspacesOnce(
   config: TmuxConfig,
   summaries: HistorySummaryCache,
   reload: "include-reload" | "omit-reload",
+  registration: WorkspaceRegistration,
 ): Promise<ListedWorkspace[]> {
   const purpose = reload === "include-reload" ? "active-json-list" : "list";
   const panes = await livePanes(config, purpose);
   const current = readSnapshot(config);
-  if (panes.some(({ cwd }) => !current?.cwds.includes(cwd))) {
+  const hasUnregisteredCwd = panes.some(({ cwd }) => !current?.cwds.includes(cwd));
+  if (registration === "register" && hasUnregisteredCwd) {
     prepareDirectory(config.stateDirectory);
     return await withLock(config, async () =>
       collectWorkspaceList(config, await livePanes(config, purpose), summaries, reload, "register"),
@@ -91,7 +97,7 @@ async function collectWorkspaceList(
   panes: Pane[],
   summaries: HistorySummaryCache,
   reload: "include-reload" | "omit-reload",
-  registration: "read" | "register" = "read",
+  registration: WorkspaceRegistration = "read",
 ): Promise<ListedWorkspace[]> {
   const reloadWaiting = reload === "include-reload" ? await readReloadWaiting(config) : undefined;
   const replacing = await liveReplacingTargets(config, reloadWaiting?.reloading ?? []);
@@ -168,13 +174,11 @@ async function collectWorkspaceList(
       } satisfies EmptySession,
     };
   });
-  if (registration === "register")
-    registerWorkspaces(
-      config,
-      panes.map(({ cwd }) => cwd),
-    );
+  const paneCwds = panes.map(({ cwd }) => cwd);
+  if (registration === "register") registerWorkspaces(config, paneCwds);
+  const listedCwds = new Set([...(readSnapshot(config)?.cwds ?? []), ...paneCwds]);
   const workspaces = new Map<string, ListedWorkspace>(
-    (readSnapshot(config)?.cwds ?? []).map((cwd) => [cwd, { cwd, sessions: [], empty: [] }]),
+    Array.from(listedCwds, (cwd) => [cwd, { cwd, sessions: [], empty: [] }]),
   );
   for (const { cwd, session } of sessions) workspaces.get(cwd)?.sessions.push(session);
   for (const { cwd, session } of empty) workspaces.get(cwd)?.empty.push(session);

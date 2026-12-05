@@ -3058,6 +3058,39 @@ describe("listing arguments", () => {
   });
 });
 
+describe("gc arguments", () => {
+  it("accepts gc without options", () => {
+    assert.deepEqual(parseOperation(["gc"]), { kind: "gc", excludes: [], json: false });
+  });
+
+  it("accepts repeated exclude options and json in any order", () => {
+    assert.deepEqual(
+      parseOperation(["gc", "--json", "--exclude", "one.id", "--exclude", "two-id"]),
+      { kind: "gc", excludes: ["one.id", "two-id"], json: true },
+    );
+  });
+
+  it("rejects malformed exclude IDs, repeated json, and extra arguments", () => {
+    for (const args of [
+      ["gc", "--exclude"],
+      ["gc", "--exclude", "--json"],
+      ["gc", "--exclude", "Invalid ID"],
+      ["gc", "--exclude", ".leading"],
+      ["gc", "--exclude", "trailing-"],
+      ["gc", "--json", "--json"],
+      ["gc", "--all"],
+      ["gc", "extra"],
+    ])
+      assert.throws(() => parseOperation(args), /usage: pi-mux/, args.join(" "));
+  });
+
+  it("shows gc in top-level help", () => {
+    const help = spawnSync(process.execPath, ["run", source, "--help"], { encoding: "utf8" });
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /pi-mux gc \[--exclude <session-id>\]\.\.\. \[--json\]/);
+  });
+});
+
 type RestoreDocument = {
   version: 1;
   generation: string;

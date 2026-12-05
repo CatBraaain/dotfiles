@@ -6,6 +6,7 @@ import {
   resolveAgentDirectory,
   tmuxConfiguration,
 } from "./configuration";
+import { archiveStaleSessions } from "./gc";
 import { HistorySummaryCache } from "./history-summary";
 import { claimWslInitialRequest } from "./initial-request-wsl";
 import { inspectSession, launchDispatchedTicket, openExactSession } from "./launch-session";
@@ -78,6 +79,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   pi-mux list --active [--json]
   pi-mux list --all [--cwd <absolute-cwd>] [--json]
   pi-mux list --displayed [--client-pid <pid>] [--json]
+  pi-mux gc [--exclude <session-id>]... [--json]
   pi-mux switch <session-id> [--client-pid <pid>]
   pi-mux workspace register <cwd>
   pi-mux workspace unregister <cwd>
@@ -291,6 +293,17 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         summaries.flush();
         console.log(operation.json ? JSON.stringify(unified) : renderUnifiedTable(unified));
       }
+      return 0;
+    }
+    if (operation.kind === "gc") {
+      const config = tmuxConfiguration();
+      prepareDirectory(config.stateDirectory);
+      const result = await withLock(config, () => archiveStaleSessions(config, operation.excludes));
+      console.log(
+        operation.json
+          ? JSON.stringify(result)
+          : `archived ${result.moved.length} sessions to archive/`,
+      );
       return 0;
     }
     if (operation.kind === "switch") {

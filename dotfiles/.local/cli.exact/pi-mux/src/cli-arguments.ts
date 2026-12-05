@@ -16,6 +16,8 @@ type ListOperation =
   | { kind: "list"; scope: "saved"; cwd: string | undefined; json: boolean }
   | { kind: "list"; scope: "displayed"; clientPid: number | undefined; json: boolean };
 
+type GcOperation = { kind: "gc"; excludes: string[]; json: boolean };
+
 export type Operation =
   | { kind: "help" }
   | {
@@ -46,6 +48,7 @@ export type Operation =
   | { kind: "send"; id: string; waitSeconds: number | undefined; text: string }
   | { kind: "close"; id: string; ifTemporary: boolean; force: boolean }
   | ListOperation
+  | GcOperation
   | { kind: "switch"; id: string; clientPid: number | undefined }
   | { kind: "workspace"; action: "register" | "unregister"; cwd: string }
   | { kind: "snapshot"; generation?: string }
@@ -314,6 +317,10 @@ export function parseOperation(argv: string[]): Operation {
     const listing = parseListOperation(argv.slice(1));
     if (listing) return listing;
   }
+  if (argv[0] === "gc") {
+    const archiving = parseGcOperation(argv.slice(1));
+    if (archiving) return archiving;
+  }
   if (argv[0] === "switch") {
     const id = argv[1];
     const pid = argv[2] === "--client-pid" ? argv[3] : undefined;
@@ -340,7 +347,7 @@ export function parseOperation(argv: string[]): Operation {
   if ((argv.length === 1 || argv.length === 2) && argv[0] === "snapshot")
     return { kind: "snapshot", generation: argv[1] };
   throw new Error(
-    "usage: pi-mux [new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [initial-request] | open [--temporary] [--detached] <session-id> | open --detached --expect-file <absolute-jsonl-path> <session-id> | inspect <session-id> | metadata <session-id> | state <session-id> <state> --source <JSON> --title <JSON> | state <session-id> --clear --source <JSON> | state <session-id> --send-delay <JSON> --source <JSON> | send [--wait <seconds>] <session-id> <text...> | close [--if-temporary | --force] <session-id> | list [--json] | list --active [--json] | list --all [--cwd <absolute-cwd>] [--json] | list --displayed [--client-pid <pid>] [--json] | switch <session-id> [--client-pid <pid>] | workspace register|unregister <cwd> | snapshot [server-generation] | restore | stop [--force] | reload [<session-id>] | restart [--force]]",
+    "usage: pi-mux [new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [initial-request] | open [--temporary] [--detached] <session-id> | open --detached --expect-file <absolute-jsonl-path> <session-id> | inspect <session-id> | metadata <session-id> | state <session-id> <state> --source <JSON> --title <JSON> | state <session-id> --clear --source <JSON> | state <session-id> --send-delay <JSON> --source <JSON> | send [--wait <seconds>] <session-id> <text...> | close [--if-temporary | --force] <session-id> | list [--json] | list --active [--json] | list --all [--cwd <absolute-cwd>] [--json] | list --displayed [--client-pid <pid>] [--json] | gc [--exclude <session-id>]... [--json] | switch <session-id> [--client-pid <pid>] | workspace register|unregister <cwd> | snapshot [server-generation] | restore | stop [--force] | reload [<session-id>] | restart [--force]]",
   );
 }
 
@@ -376,6 +383,24 @@ function parseListOperation(args: string[]): ListOperation | undefined {
   if (clientPid !== undefined) return;
   if (scope === "saved") return { kind: "list", scope, cwd, json };
   if (scope !== "displayed" && cwd === undefined) return { kind: "list", scope, json };
+}
+
+function parseGcOperation(args: string[]): GcOperation | undefined {
+  const excludes: string[] = [];
+  let json = false;
+  for (let index = 0; index < args.length; index++) {
+    const flag = args[index];
+    if (flag === "--json" && !json) {
+      json = true;
+    } else if (flag === "--exclude") {
+      const id = args[++index];
+      if (!id || !SESSION_ID_PATTERN.test(id)) return;
+      excludes.push(id);
+    } else {
+      return;
+    }
+  }
+  return { kind: "gc", excludes, json };
 }
 
 function parseStateOperation(argv: string[]): Operation {

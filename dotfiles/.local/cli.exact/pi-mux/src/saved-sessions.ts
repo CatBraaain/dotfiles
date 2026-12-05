@@ -40,7 +40,7 @@ export type HistoryEntry = {
 
 export type LiveArchiveLookup = (session: Pick<Session, "id" | "file">) => HistoryEntry | undefined;
 
-type HistorySelection = { scope: "history"; cwd: string | undefined } | { scope: "list" };
+type HistorySelection = { scope: "history"; cwd: string | undefined } | { scope: "list" | "gc" };
 
 type SavedSessionConfig = Pick<TmuxConfig, "agentDir"> & {
   env: NodeJS.ProcessEnv;
@@ -56,7 +56,11 @@ export async function historySessions(
   config: TmuxConfig,
   summaries: HistorySummaryCache,
   selection: HistorySelection,
-): Promise<{ entries: HistoryEntry[]; resolveLiveArchive?: LiveArchiveLookup }> {
+): Promise<{
+  entries: HistoryEntry[];
+  defaultGroups?: string[];
+  resolveLiveArchive?: LiveArchiveLookup;
+}> {
   const registered = readSnapshot(config)?.cwds ?? [];
   const cwdFilter = selection.scope === "history" ? selection.cwd : undefined;
   const cwds = cwdFilter === undefined ? registered : registered.filter((cwd) => cwd === cwdFilter);
@@ -66,6 +70,7 @@ export async function historySessions(
     ...new Set(cwds.map((cwd) => join(config.agentDir, "sessions", sessionGroupName(cwd)))),
   ];
   const { customRoot, layers } = await savedSessionLayers(config, groups);
+  if (selection.scope === "gc" && customRoot !== undefined) return { entries: [] };
   const enumeratedLayers =
     selection.scope === "history" ? layers : layers.filter(({ archived }) => !archived);
   const listed = await Promise.all(
@@ -99,6 +104,7 @@ export async function historySessions(
       a.file.localeCompare(b.file),
   );
 
+  if (selection.scope === "gc") return { entries, defaultGroups: groups };
   const archive = layers.find(({ archived }) => archived);
   return selection.scope === "list" && archive
     ? { entries, resolveLiveArchive: liveArchiveLookup(archive.directories, summaries) }

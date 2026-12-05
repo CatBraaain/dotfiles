@@ -1,122 +1,75 @@
-import { mkdirSync, readdirSync, renameSync, statSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
-import {
-  getAgentDir,
-  type ExtensionAPI,
-  type SessionStartEvent,
-} from "@earendil-works/pi-coding-agent";
-
-/**
- * Keeps only the most recent sessions per project so that `pi -r` (which parses
- * every listed JSONL in full to build search text) stays fast to load.
- */
-export const KEEP_COUNT = 50;
-
-export interface MoveTarget {
-  from: string;
-  to: string;
-}
-
-export interface SessionGcDeps {
-  /** Root of pi session storage (~/.pi/agent/sessions). Injectable for tests. */
-  sessionsDir: () => string;
-  /** Sessions kept per project. Defaults to KEEP_COUNT. Injectable for tests. */
-  keepCount?: number;
-}
-
-export interface SessionGcEvent {
-  reason: SessionStartEvent["reason"];
-}
-
-export interface ArchiveResult {
-  archived: number;
-  failureMessages: string[];
-}
-
-export function collectArchiveTargets(
-  sessionsDir: string,
-  keepCount: number = KEEP_COUNT,
-): MoveTarget[] {
-  const targets: MoveTarget[] = [];
-  let projectDirNames: string[];
-  try {
-    projectDirNames = readdirSync(sessionsDir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name);
-  } catch {
-    return targets;
-  }
-  for (const name of projectDirNames) {
-    targets.push(...archiveTargetsInProject(join(sessionsDir, name), keepCount));
-  }
-  return targets;
-}
-
-function archiveTargetsInProject(projectDir: string, keepCount: number): MoveTarget[] {
-  let files: string[];
-  try {
-    files = readdirSync(projectDir)
-      .filter((name) => name.endsWith(".jsonl"))
-      .map((name) => join(projectDir, name));
-  } catch {
-    return [];
-  }
-  const needsArchiving = files.length > keepCount;
-  if (!needsArchiving) return [];
-
-  const byModifiedDesc = (a: string, b: string): number =>
-    statSync(b).mtimeMs - statSync(a).mtimeMs;
-  const archiveDir = join(projectDir, "archive");
-  return [...files]
-    .sort(byModifiedDesc)
-    .slice(keepCount)
-    .map((from) => ({ from, to: join(archiveDir, basename(from)) }));
-}
-
-export function executeArchives(targets: MoveTarget[]): ArchiveResult {
-  let archived = 0;
-  const failureMessages: string[] = [];
-  for (const target of targets) {
-    try {
-      mkdirSync(dirname(target.to), { recursive: true });
-      renameSync(target.from, target.to);
-      archived++;
-    } catch (error) {
-      if (isAlreadyRemoved(error)) continue;
-      failureMessages.push(error instanceof Error ? error.message : String(error));
-    }
-  }
-  return { archived, failureMessages };
-}
-
-function isAlreadyRemoved(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException).code === "ENOENT";
-}
-
-export function runSessionGc(event: SessionGcEvent, deps: SessionGcDeps): ArchiveResult {
-  if (event.reason !== "startup") return { archived: 0, failureMessages: [] };
-  return executeArchives(collectArchiveTargets(deps.sessionsDir(), deps.keepCount));
-}
-
-const defaultDeps: SessionGcDeps = {
-  sessionsDir: () => join(getAgentDir(), "sessions"),
-};
+import { statSync } from "node:fs";
+import { win32 } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export default function sessionGcExtension(
   pi: ExtensionAPI,
-  deps: SessionGcDeps = defaultDeps,
+  resolveExecutable = resolvePiMuxExecutable,
 ): void {
+  let activeContext: ExtensionContext | undefined;
+  pi.on("session_shutdown", () => {
+    activeContext = undefined;
+  });
   pi.on("session_start", (event, ctx) => {
+    activeContext = ctx;
     if (event.reason !== "startup" || !ctx.hasUI) return;
-    // Run after startup so the heavy file scan never blocks session loading.
-    setTimeout(() => {
-      const { failureMessages } = runSessionGc(event, deps);
-      if (failureMessages.length === 0) return;
-      const failedCount = failureMessages.length;
-      ctx.ui.notify(
-        `session-gc: could not archive ${failedCount} old session${failedCount > 1 ? "s" : ""}: ${failureMessages.join("; ")}`,
-        "warning",
-      );
+    const sessionId = ctx.sessionManager.getSessionId();
+    setTimeout(async () => {
+      try {
+        const errors = await runPiMuxGc(pi, sessionId, resolveExecutable());
+        if (errors.length > 0 && activeContext === ctx) {
+          const sessionNoun = errors.length === 1 ? "session" : "sessions";
+          ctx.ui.notify(
+            `session-gc: could not archive ${errors.length} old ${sessionNoun}: ${errors.join("; ")}`,
+            "warning",
+          );
+        }
+      } catch {
+        return;
+      }
     });
   });
+}
+
+async function runPiMuxGc(
+  pi: ExtensionAPI,
+  sessionId: string,
+  executable: string | undefined,
+): Promise<string[]> {
+  if (!executable) return [];
+  const result = await pi.exec(executable, ["gc", "--exclude", sessionId, "--json"]);
+  if (result.code !== 0) return [];
+  return parseArchiveErrors(result.stdout);
+}
+
+function resolvePiMuxExecutable(): string | undefined {
+  return process.platform === "win32" ? findWindowsPiMux() : "pi-mux";
+}
+
+export function findWindowsPiMux(
+  path = process.env.PATH ?? "",
+  isFile = (candidate: string) => statSync(candidate, { throwIfNoEntry: false })?.isFile() ?? false,
+): string | undefined {
+  for (const entry of path.split(";")) {
+    const directory = entry.replace(/^"(.*)"$/, "$1");
+    if (!win32.isAbsolute(directory) || win32.parse(directory).root.length === 1) continue;
+    const candidate = win32.join(directory, "pi-mux.exe");
+    try {
+      if (isFile(candidate)) return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+function parseArchiveErrors(stdout: string): string[] {
+  const output = JSON.parse(stdout);
+  if (!Array.isArray(output?.failed)) return [];
+  const errors: string[] = [];
+  for (const failure of output.failed) {
+    if (typeof failure?.error !== "string") return [];
+    errors.push(failure.error);
+  }
+  return errors;
 }

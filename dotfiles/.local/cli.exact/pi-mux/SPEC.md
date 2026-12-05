@@ -82,6 +82,7 @@ frontmatter に許可するキーは `cron` と `cwd` のみ。定期タスク�
 | `pi-mux list --active [--json]` | 稼働中のpiを列挙する。JSONには空workspaceの登録も含める |
 | `pi-mux list --all [--cwd <absolute-cwd>] [--json]` | 保存済み会話を列挙する |
 | `pi-mux list --displayed [--client-pid <pid>] [--json]` | 表示中のpi会話をクライアントごとに列挙する |
+| `pi-mux gc [--exclude <session-id>]... [--json]` | 登録済みworkspaceの通常側の保存会話のうち、稼働中でない古いものをarchive側へ退避する |
 | `pi-mux switch <session-id> [--client-pid <pid>]` | 接続クライアントが表示するtmuxセッションを、会話IDのpi実体のtmuxセッションへ切り替える |
 | `pi-mux workspace register <cwd>` | piを起動せずworkspaceを登録する |
 | `pi-mux workspace unregister <cwd>` | 対象workspaceの稼働piを終了し、登録と復元対象を除く。保存会話ファイルは保持する |
@@ -620,6 +621,30 @@ JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?
 | PIDが複数クライアントと一致、またはtmuxからの取得に失敗 | 理由をstderrへ表示し、非0で終了 |
 
 状態は変更しない。server・piの起動や接続、workspace登録、保存会話の探索は行わない。
+
+### gc
+
+`gc [--exclude <session-id>]... [--json]` は、登録済みworkspaceの通常側の保存会話のうち古いものをarchive側へ退避し、保存先を読む一覧の対象を小さく保つ。`--exclude` は何回でも指定でき、指定した会話IDを退避対象から除く。会話IDは `open` と同じ形式で、完全一致で扱う。指定した会話IDが保存会話に無くてもエラーにしない。
+
+退避は、[保存会話の探索範囲](#保存会話の探索範囲)のうち既定の保存先のときだけ行う。保存先が環境変数・settings のときは何も移動せず、移動0件で終了する。
+
+退避対象は、[保存済み一覧](#保存済み一覧)と同じ抽出条件・同じ並び（`mtime` 降順、`null` は後方、同値は `file` 昇順）で列挙した通常側の保存会話のうち、次の3つすべてに当てはまる会話とする。cwdグループは会話ファイルの親ディレクトリで判別する。
+
+1. 同じcwdグループの並びで先頭から50件より後ろにある
+2. [稼働一覧](#稼働一覧)の `sessions` と `empty` のどちらにも会話IDが現れない
+3. `--exclude` で指定された会話IDに一致しない
+
+退避先は、対象の会話ファイルと同じcwdグループの `archive/` 直下に同じファイル名で置いたパスとする。`archive/` がなければ作る。退避先に同じファイル名のファイルがある会話は移動失敗として扱う。移動は同じファイルシステム内の `rename` で、ファイルの内容は変えない。
+
+1件の移動に失敗したときは理由をstderrへ出し、残りの対象を続ける。退避対象の選定後に移動元が消えた場合（`ENOENT`）は、成功にも失敗にも数えず、stderrにも出さない。終了コードは0とする。
+
+`gc` は `new`・`open`・`restore` と同じ排他の中で、稼働一覧の取得・保存会話の列挙・移動を行う。排他の待機上限は他の操作と同じで、上限までに取れない場合は理由をstderrへ出して非0で終了し、何も移動しない。稼働一覧は `list --active --json` と同じ掲載条件で取得し、取得できないときは何も移動せず、理由をstderrへ出して非0で終了する。
+
+`--json` では `{"moved":[{"from":"/path/to/session.jsonl","to":"/path/to/archive/session.jsonl"}],"failed":[{"file":"/path/to/other.jsonl","error":"…"}]}` 形式のJSONと末尾改行をstdoutへ出す。`moved` には移動が成功した会話だけを、`failed` には失敗した会話だけを、それぞれ退避対象の並びの順で含める。`file` は移動元のパス、`error` はstderrに出した理由と同じ文字列とする。失敗が0件なら `failed` は空配列とする。
+
+`--json` を付けないときは、移動が成功した件数を `archived N sessions to archive/` とstdoutへ出す。N は移動が成功した会話の件数で、0件のときも出す。
+
+workspace登録、復元記録、piの起動、serverの起動・接続、archive側の既存ファイルの変更は行わない。タイトル・`btime`・`mtime` の解決には[再取得とキャッシュ](#再取得とキャッシュ)と同じキャッシュを使う。保存会話の列挙に失敗した場合は部分結果を出力せず、理由をstderrへ出して非0で終了する。
 
 ### switch
 
