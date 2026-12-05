@@ -21,6 +21,7 @@ import { spinnerFrame } from "../titlebar/extension.ts";
 import { spinnerTimers } from "../shared/spinner-timers.ts";
 import { stampSuffix, stampTime } from "./stamp-time.ts";
 import { installMessageStamps, recordMessageStart } from "./message-stamps.ts";
+import { startMarkdownImages } from "./markdown-images.ts";
 import {
   resultText,
   truncateErrorOutput,
@@ -156,9 +157,11 @@ export default function (pi: ExtensionAPI) {
   };
   registerable.registerToolRenderer?.((toolName, next) => renderersOf(toolName, next));
   pi.registerEntryRenderer?.(LEGACY_STAMP_ENTRY_TYPE, () => EMPTY_ROW);
+  let images: ReturnType<typeof startMarkdownImages> | undefined;
   pi.registerMarkdownTransformer?.((markdown, context) => {
     if (context.messageType !== "assistant") return markdown;
-    return colorizeStrongText(convertAnsiEscapeLiterals(markdown));
+    const body = context.isStreaming ? markdown : (images?.transform(markdown) ?? markdown);
+    return colorizeStrongText(convertAnsiEscapeLiterals(body));
   });
   let dispose: (() => void) | undefined;
   pi.on?.("session_start", (_event, ctx) => {
@@ -172,8 +175,12 @@ export default function (pi: ExtensionAPI) {
         (row, width) => formatCollapsedToolRow(row, theme, width),
         theme,
       );
-      const disposeStamps = installMessageStamps(theme);
+      if (typeof pi.registerMarkdownTransformer === "function")
+        images = startMarkdownImages(pi, ctx);
+      const disposeStamps = installMessageStamps(theme, images);
       dispose = () => {
+        images?.dispose();
+        images = undefined;
         disposeToolRows();
         disposeStamps();
         ctx.ui.setHiddenThinkingLabel();

@@ -8,7 +8,7 @@ import { stampSuffix, stampTime } from "./stamp-time.ts";
 
 type AssistantPart = {
   timestamp?: string;
-  lastMessage?: { timestamp?: number };
+  lastMessage?: { timestamp?: number; content?: readonly { type: string; text?: string }[] };
   hasToolCalls?: boolean;
 };
 type UserPart = { timestamp?: string; assignedStamp?: string };
@@ -18,16 +18,28 @@ let active = false;
 let displayTheme: Theme | undefined;
 const pendingUserStampsMs: number[] = [];
 
-export function installMessageStamps(theme: Theme): () => void {
+export function installMessageStamps(
+  theme: Theme,
+  images?: {
+    withContent(
+      parts: NonNullable<AssistantPart["lastMessage"]>["content"],
+      render: () => string[],
+    ): string[];
+    render(lines: string[], width: number): string[];
+  },
+): () => void {
   displayTheme = theme;
   pendingUserStampsMs.length = 0;
   const assistantRender = AssistantMessageComponent.prototype.render;
   const userRender = UserMessageComponent.prototype.render;
 
   function renderAssistant(this: AssistantMessageComponent, width: number): string[] {
-    const lines = assistantRender.call(this, width);
-    if (!active || lines.length === 0) return lines;
     const part = this as unknown as AssistantPart;
+    const render = () => assistantRender.call(this, width);
+    const lines = images
+      ? images.render(images.withContent(part.lastMessage?.content, render), width)
+      : render();
+    if (!active || lines.length === 0) return lines;
     if (part.hasToolCalls) return lines;
     const time = stampTime(part.timestamp ?? part.lastMessage?.timestamp);
     if (!displayTheme || time === "") return lines;
