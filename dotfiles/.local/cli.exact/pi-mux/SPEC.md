@@ -287,7 +287,7 @@ Linux では所有判定に使う環境変数を対象セッションから読�
 
 ### state
 
-会話IDは `open` と同じ完全一致形式で指定する。`<state>` は `running`・`waiting-approval`・`waiting-user` のいずれかとする。`--source` と `--title` はそれぞれ1個のJSON引数で、順序は入れ替えられる。`--title` は文字列または `null` を受け付け、引用符・改行・tmux formatに見える文字列も文字通りの値として公開する。`--clear` にはstateとtitleを指定しない。引数の不足・過剰・重複、不正JSON、不正な型は、変更せずエラーにする。
+会話IDは `open` と同じ完全一致形式で指定する。`<state>` は `running`・`compacting`・`waiting-approval`・`waiting-user` のいずれかとする。`--source` と `--title` はそれぞれ1個のJSON引数で、順序は入れ替えられる。`--title` は文字列または `null` を受け付け、引用符・改行・tmux formatに見える文字列も文字通りの値として公開する。`--clear` にはstateとtitleを指定しない。引数の不足・過剰・重複、不正JSON、不正な型は、変更せずエラーにする。
 
 `state <会話ID> --send-delay <JSON> --source <JSON>` は一覧表示用の送信待ちを同じ通知元のpaneに公開する。`--send-delay` は猶予の終了時刻（epoch msの正の安全な整数）または解除を示す `null` とする。実行フェーズ・タイトル・確定終了・昇格・復元記録は変えない。`reload` と `restart` は従来どおり公開された実行フェーズで判定する。
 
@@ -309,7 +309,7 @@ sourceの全項目、会話ID、現在のpaneのpi実体を、稼働中の専用
 
 | 通知・状態 | 結果 |
 | --- | --- |
-| 一時再開中に `waiting-user`・`waiting-approval`、またはその状態のタイトル変更 | stateとtitleを公開し、一時状態を維持する |
+| 一時再開中に `compacting`・`waiting-user`・`waiting-approval`、またはその状態のタイトル変更 | stateとtitleを公開し、一時状態を維持する |
 | 一時再開中に `running` | stateとtitleを公開し、既存piを再起動せず通常状態へ昇格させ、その操作で復元記録を更新する |
 | 通常状態に任意の有効なstate | stateとtitleを公開し、通常状態を維持する |
 | 昇格通知を再送 | 重複起動せず、通常状態と復元記録を修復する。同値の公開済みstateだけを理由に記録更新を省略しない |
@@ -321,7 +321,7 @@ state の処理は、排他ロックを要しない「pane 公開」と、必要
 
 #### pane 公開（排他の外）
 
-実行フェーズの通知と `--clear` では、source検証と、ガード付きの pane 属性書込み（`@pi_session_state` と `@pi-mux-state-source` の公開、`@pi-mux-pending-restart-blocker` の除去）を行う。`waiting-user`・`waiting-approval`・`--clear` はここまでで完了する。`--send-delay` は同じsource検証を使い、送信待ちの表示用属性だけを更新または解除する。
+実行フェーズの通知と `--clear` では、source検証と、ガード付きの pane 属性書込み（`@pi_session_state` と `@pi-mux-state-source` の公開、`@pi-mux-pending-restart-blocker` の除去）を行う。`compacting`・`waiting-user`・`waiting-approval`・`--clear` はここまでで完了する。`--send-delay` は同じsource検証を使い、送信待ちの表示用属性だけを更新または解除する。
 
 #### 昇格・修復（排他の中）
 
@@ -356,7 +356,7 @@ pane-local user option `@pi_session_state` に、次のJSON文字列を公開す
 | `title` | 通知で指定した文字列または `null` |
 | `lastRun` | `waiting-user` の通知で、会話ファイルから取得した最後の確定終了。取得できなければ省略 |
 
-`waiting-user` を公開する際は、通知元に対応する会話ファイルから、`customType` が `pi-mux-last-run` の `custom` エントリを探す。ヘッダーと `data.sessionId` が対象 ID に一致し、`data.atMs` が正の安全な整数（epoch ms）、`data.aborted` が真偽値の記録のうち、最後に追記されたものの `atMs` と `aborted` を公開する。中断が最後ならその値を使い、非中断の終了へさかのぼらない。公開を長時間止めないよう、末尾16 MiB以内のエントリを対象にする。読み取り中の変更や失敗があれば1回だけ読み直す。対象の記録がない、またはファイルを読めない場合も、stateとtitleは公開する。`running`・`waiting-approval` では読み取らない。
+`waiting-user` を公開する際は、通知元に対応する会話ファイルから、`customType` が `pi-mux-last-run` の `custom` エントリを探す。ヘッダーと `data.sessionId` が対象 ID に一致し、`data.atMs` が正の安全な整数（epoch ms）、`data.aborted` が真偽値の記録のうち、最後に追記されたものの `atMs` と `aborted` を公開する。中断が最後ならその値を使い、非中断の終了へさかのぼらない。公開を長時間止めないよう、末尾16 MiB以内のエントリを対象にする。読み取り中の変更や失敗があれば1回だけ読み直す。対象の記録がない、またはファイルを読めない場合も、stateとtitleは公開する。`waiting-user` 以外では読み取らない。
 
 ロック部分の競合時は、pane-local user option `@pi_session_state_pending` に、次のJSON文字列を公開する。公開は source検証済みのpaneへガード付きで行い、tmux format展開は行わない。
 
@@ -374,7 +374,7 @@ pane-local user option `@pi_session_state` に、次のJSON文字列を公開す
 | `sessionId` | 通知で指定した会話ID |
 | `attemptAt` | 競合した昇格・修復の試行時刻を表す正の整数（epoch ms） |
 
-ロック部分が成功したときと `--clear` 成功時に、`@pi_session_state_pending` を除去する。`waiting-user`・`waiting-approval` は `@pi_session_state_pending` を変えない。通常openによる昇格やpaneの置換でも、`@pi_session_state_pending` を変えない。公開値はworkspace登録と復元候補とは別に扱う。pane終了でpane-localの値も消滅する。
+ロック部分が成功したときと `--clear` 成功時に、`@pi_session_state_pending` を除去する。`compacting`・`waiting-user`・`waiting-approval` は `@pi_session_state_pending` を変えない。通常openによる昇格やpaneの置換でも、`@pi_session_state_pending` を変えない。公開値はworkspace登録と復元候補とは別に扱う。pane終了でpane-localの値も消滅する。
 
 ### send
 
@@ -587,7 +587,7 @@ JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?
 | --- | --- | --- |
 | `id` | `string` | 会話ID |
 | `file` | `string` | 会話ファイルの絶対パス。未作成の保存予定先も含む |
-| `state` | `string \| null` | `running`・`waiting-approval`・`waiting-user`・`waiting-send` のいずれか。確認できない場合は `null` |
+| `state` | `string \| null` | `running`・`compacting`・`waiting-approval`・`waiting-user`・`waiting-send` のいずれか。確認できない場合は `null` |
 | `title` | `string \| null` | セッションのタイトル。公開値を優先し、公開値がなければ会話ファイルから解決したタイトル（保存済みセッション名、なければ最初の user メッセージ）を使う。いずれも確認できない場合は `null` |
 | `publishPending` | `{"attemptAt": number} \| null` | pane に未完了の昇格・修復の試行が記録されているとき、その試行時刻を含むオブジェクト。それ以外は `null` |
 
@@ -598,7 +598,7 @@ JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?
 | 条件 | `state` | `title` |
 | --- | --- | --- |
 | optionが未公開、不正JSON、`version` が1でない、または `sessionId` が一覧の会話IDと一致しない | `null` | 会話ファイルから解決したタイトル |
-| `version` と `sessionId` が有効 | `running`・`waiting-approval`・`waiting-user` のいずれかなら採用し、それ以外は `null` | 文字列ならそのまま採用し、`null`・欠落・その他の型は会話ファイルから解決したタイトル |
+| `version` と `sessionId` が有効 | `running`・`compacting`・`waiting-approval`・`waiting-user` のいずれかなら採用し、それ以外は `null` | 文字列ならそのまま採用し、`null`・欠落・その他の型は会話ファイルから解決したタイトル |
 
 共通のversion・会話ID検証後はstateとtitleを独立して検証する。titleを持たない旧形式やtitleの型が不正な値でも、有効なstateは保持する。stateが不正でも有効なtitleは保持する。いずれの値が `null` でも、pi自体は一覧に残す。
 
@@ -802,7 +802,7 @@ CLIは対象の状態を繰り返し確認し、置き換えの条件を満た�
 | 対象の状態 | 挙動 |
 | --- | --- |
 | 初期化が完了し、未処理の初期入力がなく、実行フェーズの公開が有効な `waiting-user` | 置き換えの候補にする |
-| `running`・`waiting-approval`、または実行フェーズが未公開・不正 | `waiting-user` になるまで待つ |
+| `running`・`compacting`・`waiting-approval`、または実行フェーズが未公開・不正 | `waiting-user` になるまで待つ |
 | 稼働piの `running` 通知が排他で遅延している | 遅延した通知が処理されるまで待つ |
 | 起動途中、または置き換え専用の通知が初期入力の処理中を示す | 初期化と初期入力の処理が完了するまで待つ |
 | 稼働中だが置き換え専用の通知が未対応・欠落・不正 | 置き換えず、理由を報告して対象から外す |
@@ -875,11 +875,11 @@ Windows で Pi とは別の pane プロセスや検証済みの起動ラッパ�
 | 現在の状態 | 通常の `restart` | `restart --force` |
 | --- | --- | --- |
 | `waiting-user` | 停止可能として扱う | 状態を待たず停止へ進む |
-| `running` または `waiting-approval` | `waiting-user` になるまで待つ | 状態を待たず停止へ進む |
+| `running`・`compacting`・`waiting-approval` | `waiting-user` になるまで待つ | 状態を待たず停止へ進む |
 | 実行フェーズが未公開・不正・不一致、または管理piが起動途中 | 停止可能と見なさず、有効な `waiting-user` を確認できるまで待つ | 状態を待たず停止へ進む |
 | 配下にpiがない | 状態を待たず停止へ進む | 状態を待たず停止へ進む |
 
-待機中はpiの処理・状態通知・他のCLI操作を継続できる。待機時間だけを理由に強制停止へ切り替えない。`--force` がなければ、停止開始の直前に対象pi集合と各状態を再確認し、新しいpiや `running`・`waiting-approval` のpi、有効な `waiting-user` を確認できないpiがあれば待機へ戻る。`--force` を指定せず、[Windows での挙動差](#windows-での挙動差) に該当しない場合は、この再確認に加え、停止の実行を、他のtmuxクライアントによるpane属性の書込みを挟まないtmuxのコマンド列の中で行う。そのコマンド列の中でも、各paneの公開実行フェーズが `waiting-user` であることを公開値の形式一致で確認する。待機中の中断ではpiを停止しない。
+待機中はpiの処理・状態通知・他のCLI操作を継続できる。待機時間だけを理由に強制停止へ切り替えない。`--force` がなければ、停止開始の直前に対象pi集合と各状態を再確認し、新しいpiや有効な `waiting-user` を確認できないpiがあれば待機へ戻る。`--force` を指定せず、[Windows での挙動差](#windows-での挙動差) に該当しない場合は、この再確認に加え、停止の実行を、他のtmuxクライアントによるpane属性の書込みを挟まないtmuxのコマンド列の中で行う。そのコマンド列の中でも、各paneの公開実行フェーズが `waiting-user` であることを公開値の形式一致で確認する。待機中の中断ではpiを停止しない。
 
 待機中は、待機の原因となったpiとその状態を、stderrに `pi-mux: <操作>: waiting for waiting-user: <待機中の数>/<配下のpiの数> busy: <会話ID> (<状態>), ...` の1行で表示する。<操作>は `restart` または `stop` とし、会話IDを確認できないpiでは `<会話ID>` を `?` とする。<状態>は、次の表の上から順に最初に一致した行を適用する。
 

@@ -1,6 +1,13 @@
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { ExecResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExecResult,
+  ExtensionAPI,
+  ExtensionContext,
+  SessionBeforeCompactEvent,
+  SessionCompactEvent,
+  SessionCompactFailedEvent,
+} from "@earendil-works/pi-coding-agent";
 import { subagentSessionDir } from "../agents/session-path.ts";
 import { SEND_DELAY_STATUS_EVENT } from "../send-delay/status.ts";
 import { resolveTmuxPaths, resolvedTmuxPaths } from "./shared.ts";
@@ -56,7 +63,9 @@ interface PublicationGeneration {
   controller: AbortController;
   initializationStarted: boolean;
   binding?: ManagedPaneBinding;
-  state?: SessionState;
+  isAgentRunActive: boolean;
+  isManualCompactionActive: boolean;
+  isWaitingForApproval: boolean;
   runRevision: number;
   settlementsBeforeBinding?: SettledRun[];
   lastPublished?: StateSnapshot;
@@ -72,8 +81,10 @@ interface PublicationGeneration {
 
 export function registerSessionState(pi: ExtensionAPI): void {
   let generation: PublicationGeneration | undefined;
-  let isAgentRunActive = false;
-  let isWaitingForApproval = false;
+  function currentGeneration(ctx: ExtensionContext): PublicationGeneration | undefined {
+    if (!generation || generation.controller.signal.aborted) return undefined;
+    return generation.sessionId === ctx.sessionManager.getSessionId() ? generation : undefined;
+  }
 
   function enqueuePublication(task: () => Promise<void>): void {
     publicationProcess.queue = publicationProcess.queue.then(task).catch(() => {});
@@ -105,41 +116,36 @@ export function registerSessionState(pi: ExtensionAPI): void {
     publishSendDelay(gen, null);
   }
 
-  function scheduleStatePublication(
-    state: SessionState,
-    title: string | null = generation?.title ?? null,
-  ): void {
-    const gen = generation;
-    if (!gen || !gen.initializationStarted) return;
-    gen.state = state;
-    gen.title = title;
-    if (gen.pending === 0 && sameSnapshot(gen.lastPublished, stateSnapshot(gen, state))) return;
+  function scheduleStatePublication(gen: PublicationGeneration): void {
+    if (
+      !gen.initializationStarted ||
+      gen.pending > 0 ||
+      sameSnapshot(gen.lastPublished, stateSnapshot(gen))
+    )
+      return;
     const sessionId = gen.sessionId;
-    if (gen.pending > 0) return;
     gen.pending++;
     enqueuePublication(async () => {
       try {
+        let needsRetry = false;
         while (!gen.controller.signal.aborted && gen.binding) {
           if (!(await waitForPriorExecution(gen))) return;
-          const { state } = gen;
-          if (!state) return;
-          const snapshot = stateSnapshot(gen, state);
-          if (sameSnapshot(gen.lastPublished, snapshot)) return;
-          gen.lastPublished = undefined;
+          const snapshot = stateSnapshot(gen);
+          if (!needsRetry && sameSnapshot(gen.lastPublished, snapshot)) return;
           const outcome = await publishState(
             gen.run,
             gen.binding,
             sessionId,
-            state,
+            snapshot.state,
             snapshot.title,
           );
           if (gen.controller.signal.aborted) return;
-          const recovery = await recoveryRetry(gen, outcome.status !== "published");
+          needsRetry = outcome.status !== "published";
+          const recovery = await recoveryRetry(gen, needsRetry);
           if (recovery === "aborted") return;
           if (recovery === "retry") continue;
           gen.lastPublished = snapshot;
-          if (gen.sendDelayDeadline != null && snapshot.state !== "waiting-user")
-            clearSendDelay(gen);
+          if (gen.sendDelayDeadline != null && clearsSendDelay(snapshot.state)) clearSendDelay(gen);
         }
       } finally {
         gen.pending--;
@@ -151,6 +157,7 @@ export function registerSessionState(pi: ExtensionAPI): void {
     const gen = generation;
     if (
       !gen ||
+      gen.controller.signal.aborted ||
       typeof event !== "object" ||
       event === null ||
       !("sessionId" in event) ||
@@ -162,12 +169,7 @@ export function registerSessionState(pi: ExtensionAPI): void {
     if (deadlineMs === null) {
       const outcome = "outcome" in event ? event.outcome : undefined;
       const publishedState = gen.lastPublished?.state;
-      if (
-        outcome !== "send" ||
-        publishedState === "running" ||
-        publishedState === "waiting-approval"
-      )
-        clearSendDelay(gen);
+      if (outcome !== "send" || clearsSendDelay(publishedState)) clearSendDelay(gen);
       return;
     }
     if (
@@ -185,8 +187,6 @@ export function registerSessionState(pi: ExtensionAPI): void {
     publicationProcess.controller?.abort();
     if (generation?.sendDelayDeadline != null) publishSendDelay(generation, null);
     generation = undefined;
-    isAgentRunActive = false;
-    isWaitingForApproval = false;
     if (isSubagentSession(ctx)) return;
     const sessionId = ctx.sessionManager.getSessionId();
     const controller = new AbortController();
@@ -196,6 +196,9 @@ export function registerSessionState(pi: ExtensionAPI): void {
     generation = {
       controller,
       initializationStarted: false,
+      isAgentRunActive: false,
+      isManualCompactionActive: false,
+      isWaitingForApproval: false,
       pending: 0,
       recoveryRetryIntervalMs: INITIAL_RECOVERY_RETRY_INTERVAL_MS,
       sessionId,
@@ -209,8 +212,8 @@ export function registerSessionState(pi: ExtensionAPI): void {
     if (process.env.TMUX) await resolveTmuxPaths(pi);
   });
 
-  pi.on("resources_discover", () => {
-    const gen = generation;
+  pi.on("resources_discover", (_event, ctx) => {
+    const gen = currentGeneration(ctx);
     if (!gen || gen.initializationStarted) return;
     gen.initializationStarted = true;
     const socketPath = resolvedTmuxPaths(pi)?.socketPath;
@@ -240,51 +243,63 @@ export function registerSessionState(pi: ExtensionAPI): void {
         return;
       }
     });
-    scheduleStatePublication("waiting-user");
+    scheduleStatePublication(gen);
   });
 
-  pi.on("session_info_changed", (event) => {
-    const gen = generation;
+  pi.on("session_info_changed", (event, ctx) => {
+    const gen = currentGeneration(ctx);
     if (!gen) return;
-    const title = event.name ?? null;
-    if (!gen.initializationStarted) {
-      gen.title = title;
-      return;
-    }
-    scheduleStatePublication(gen.state ?? "waiting-user", title);
+    gen.title = event.name ?? null;
+    scheduleStatePublication(gen);
   });
 
-  pi.on("agent_start", () => {
-    isAgentRunActive = true;
-    if (!isWaitingForApproval) scheduleStatePublication("running");
+  pi.on("agent_start", (_event, ctx) => {
+    const gen = currentGeneration(ctx);
+    if (!gen) return;
+    gen.isAgentRunActive = true;
+    scheduleStatePublication(gen);
   });
-  pi.on("ui_prompt_start", () => {
-    isWaitingForApproval = true;
-    scheduleStatePublication("waiting-approval");
+
+  function onCompaction(
+    event: SessionBeforeCompactEvent | SessionCompactEvent | SessionCompactFailedEvent,
+    ctx: ExtensionContext,
+  ): void {
+    if (event.reason !== "manual") return;
+    const gen = currentGeneration(ctx);
+    if (!gen) return;
+    const active = event.type === "session_before_compact";
+    if (gen.isManualCompactionActive === active) return;
+    gen.isManualCompactionActive = active;
+    scheduleStatePublication(gen);
+  }
+  pi.on("session_before_compact", onCompaction);
+  pi.on("session_compact", onCompaction);
+  pi.on("session_compact_failed", onCompaction);
+
+  pi.on("ui_prompt_start", (_event, ctx) => {
+    const gen = currentGeneration(ctx);
+    if (!gen) return;
+    gen.isWaitingForApproval = true;
+    scheduleStatePublication(gen);
   });
-  pi.on("ui_prompt_end", () => {
-    isWaitingForApproval = false;
-    scheduleStatePublication(isAgentRunActive ? "running" : "waiting-user");
+  pi.on("ui_prompt_end", (_event, ctx) => {
+    const gen = currentGeneration(ctx);
+    if (!gen) return;
+    gen.isWaitingForApproval = false;
+    scheduleStatePublication(gen);
   });
   pi.on("agent_settled", (event, ctx) => {
+    const gen = currentGeneration(ctx);
+    if (!gen) return;
     const settlement = { atMs: Date.now(), aborted: event.aborted };
-    const gen = generation;
-    if (
-      !gen ||
-      gen.controller.signal.aborted ||
-      gen.sessionId !== ctx.sessionManager.getSessionId()
-    )
-      return;
-    isAgentRunActive = false;
+    gen.isAgentRunActive = false;
     if (gen.binding) recordSettlement(pi, gen, settlement);
     else gen.settlementsBeforeBinding?.push(settlement);
-    if (!isWaitingForApproval) scheduleStatePublication("waiting-user");
+    scheduleStatePublication(gen);
   });
   pi.on("session_shutdown", async () => {
     const gen = generation;
     generation = undefined;
-    isAgentRunActive = false;
-    isWaitingForApproval = false;
     if (!gen) return;
     gen.controller.abort();
     if (gen.sendDelayDeadline != null) publishSendDelay(gen, null);
@@ -297,7 +312,18 @@ export function registerSessionState(pi: ExtensionAPI): void {
   });
 }
 
-function stateSnapshot(gen: PublicationGeneration, state: SessionState): StateSnapshot {
+function clearsSendDelay(state: SessionState | undefined): boolean {
+  return state === "running" || state === "waiting-approval";
+}
+
+function currentPhase(gen: PublicationGeneration): SessionState {
+  if (gen.isWaitingForApproval) return "waiting-approval";
+  if (gen.isManualCompactionActive) return "compacting";
+  return gen.isAgentRunActive ? "running" : "waiting-user";
+}
+
+function stateSnapshot(gen: PublicationGeneration): StateSnapshot {
+  const state = currentPhase(gen);
   return {
     state,
     title: gen.title,

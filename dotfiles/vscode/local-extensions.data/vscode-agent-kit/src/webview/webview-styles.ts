@@ -52,7 +52,7 @@ export const webviewStyles = `
     .session-row.selected .session-button::before, .session-row.selected .session-button:hover::before { background: var(--vscode-list-inactiveSelectionBackground); }
     .session-row.selected:focus-within .session-button::before { background: var(--vscode-list-activeSelectionBackground, var(--vscode-list-inactiveSelectionBackground)); }
     .session-status { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; width: 12px; height: 12px; color: var(--vscode-descriptionForeground); }
-    .session-status[data-state="running"] { color: var(--vscode-testing-iconPassed, var(--vscode-descriptionForeground)); }
+    .session-status:is([data-state="running"], [data-state="compacting"]) { color: var(--vscode-testing-iconPassed, var(--vscode-descriptionForeground)); }
     .session-status[data-state="waiting-approval"], .session-status[data-state="waiting-user"][data-unread="true"], .session-status[data-fading="true"], .session-status[data-reloading="true"][data-state="waiting-user"] > svg { color: var(--vscode-editorWarning-foreground, var(--vscode-descriptionForeground)); }
     .session-status:is([data-state="running"], [data-state="waiting-send"]) > svg, .session-status[data-reloading="true"] .session-reload-mark > svg, .group-new-session[aria-busy="true"] svg, .deactivate[aria-busy="true"] svg, .activate[aria-busy="true"] svg { animation: session-spin 1s linear infinite; }
     .session-status[data-fading="true"] > svg { animation: session-unread-fade 200ms ease-out forwards; }
@@ -62,6 +62,8 @@ export const webviewStyles = `
     .session-status[data-reloaded="true"] .session-reload-mark { color: var(--vscode-testing-iconPassed, var(--vscode-descriptionForeground)); }
     .session-reload-mark > svg { display: block; width: 100%; height: 100%; }
     @keyframes session-unread-fade { from { opacity: 1; } to { opacity: 0; } }
+    @keyframes compact-arrow { from { transform: translate(0, 0); } to { transform: translate(2.4px, 2.4px); } }
+    @media (prefers-reduced-motion: no-preference) { .session-status[data-state="compacting"] > svg > g > path { animation: compact-arrow 800ms ease-in-out infinite alternate; } }
     @keyframes session-spin { to { transform: rotate(360deg); } }
     @media (prefers-reduced-motion: reduce) { .session-status:is([data-state="running"], [data-state="waiting-send"]) > svg, .session-status[data-reloading="true"] .session-reload-mark > svg, .group-new-session[aria-busy="true"] svg, .deactivate[aria-busy="true"] svg, .activate[aria-busy="true"] svg { animation: none; } .session-status[data-fading="true"] > svg { display: none; } }
     .session-name { display: block; flex: 1; overflow: hidden; min-width: 0; font-size: 13px; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }

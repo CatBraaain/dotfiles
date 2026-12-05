@@ -682,6 +682,65 @@ describe("session-state send-delay hold", () => {
     }
   });
 
+  it("retains send-delay through compaction publication and automatic send", async () => {
+    const h = await createExtensionHarness();
+    try {
+      await startWithWaitingUser(h);
+      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: h.sessionId, deadlineMs });
+      await waitFor("send-delay start", () => h.server.sendDelays.length === 1);
+      await h.emit("session_before_compact", { reason: "manual" });
+      await waitFor(
+        "compacting",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s1", "compacting"),
+      );
+      h.events.emit(SEND_DELAY_STATUS_EVENT, {
+        sessionId: h.sessionId,
+        deadlineMs: null,
+        outcome: "send",
+      });
+      await h.emit("agent_start");
+      await finishEventLoopTurn();
+      assert.deepEqual(h.server.sendDelays, [deadlineMs + SEND_DELAY_HOLD_MS]);
+      await h.emit("session_compact", { reason: "manual" });
+      await waitFor("running clears send-delay", () => h.server.sendDelays.length === 2);
+      assert.deepEqual(h.server.sendDelays, [deadlineMs + SEND_DELAY_HOLD_MS, null]);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("uses the last published running phase while compaction publication is in flight", async () => {
+    const h = await createExtensionHarness();
+    const pending = Promise.withResolvers<ExecResult>();
+    try {
+      await startWithWaitingUser(h);
+      await h.emit("agent_start");
+      await waitFor(
+        "running",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s1", "running"),
+      );
+      h.server.responses.state = (_file, args) =>
+        args[2] === "compacting" ? pending.promise : undefined;
+      await h.emit("session_before_compact", { reason: "manual" });
+      await waitFor("compaction publication started", () => h.server.hasPending());
+      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: h.sessionId, deadlineMs });
+      await waitFor("send-delay start", () => h.server.sendDelays.length === 1);
+      h.events.emit(SEND_DELAY_STATUS_EVENT, {
+        sessionId: h.sessionId,
+        deadlineMs: null,
+        outcome: "send",
+      });
+      await waitFor(
+        "automatic send clears before compaction publication succeeds",
+        () => h.server.sendDelays.length === 2,
+      );
+      assert.deepEqual(h.server.sendDelays, [deadlineMs + SEND_DELAY_HOLD_MS, null]);
+    } finally {
+      pending.resolve(completedResult(""));
+      await h.close();
+    }
+  });
+
   it("drops a queued extended deadline from the previous generation", async () => {
     const h = await createExtensionHarness();
     const release = Promise.withResolvers<void>();
@@ -748,9 +807,6 @@ describe("session-state send-delay hold", () => {
 });
 
 const progressEvents = [
-  "session_before_compact",
-  "session_compact",
-  "session_compact_failed",
   "context",
   "context_with_system",
   "before_provider_request",
@@ -940,6 +996,152 @@ describe("session-state title publication", () => {
     } finally {
       pending.resolve(completedResult(""));
       oldSet.resolve(completedResult(""));
+      await h.close();
+    }
+  });
+});
+
+describe("session-state manual compaction", () => {
+  it.each([
+    ["session_compact", {}],
+    ["session_compact_failed", { aborted: false }],
+    ["session_compact_failed", { aborted: true }],
+  ] as const)("ends compaction on %s %j without recording a run", async (event, fields) => {
+    const h = await createExtensionHarness({ deferDiscovery: true });
+    try {
+      await h.emit("session_start");
+      await h.emit("session_before_compact", { reason: "manual" });
+      await h.emit("session_info_changed", { name: "Saved" });
+      assert.deepEqual(h.server.commands, []);
+      await h.emit("resources_discover");
+      await waitFor(
+        "initial compacting",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s1", "compacting", "Saved"),
+      );
+      assert.deepEqual(
+        stateArguments(h.server.commands).map((args) => args[2]),
+        ["compacting"],
+      );
+      await h.emit(event, { reason: "manual", ...fields });
+      await waitFor(
+        "compaction ended",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s1", "waiting-user", "Saved"),
+      );
+      assert.deepEqual(h.entries, []);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("keeps approval above compaction and records a settlement while compaction is active", async () => {
+    const h = await createExtensionHarness();
+    try {
+      await h.emit("session_start");
+      await h.emit("agent_start");
+      await h.emit("ui_prompt_start");
+      await waitFor(
+        "approval",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s1", "waiting-approval"),
+      );
+      const count = stateArguments(h.server.commands).length;
+      await h.emit("session_before_compact", { reason: "manual" });
+      await finishEventLoopTurn();
+      assert.equal(stateArguments(h.server.commands).length, count);
+      await h.emit("ui_prompt_end");
+      await waitFor(
+        "approval reveals compaction",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s1", "compacting"),
+      );
+      const atMs = Date.now();
+      await emitSettledAt(h, atMs, true);
+      await finishEventLoopTurn();
+      assert.deepEqual(h.entries, [lastRunEntry("s1", { atMs, aborted: true })]);
+      assert.equal(stateArguments(h.server.commands).length, count + 1);
+      await h.emit("session_compact_failed", { reason: "manual", aborted: true });
+      await waitFor(
+        "idle",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s1", "waiting-user"),
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("ignores automatic compaction events and unmatched manual endings", async () => {
+    const h = await createExtensionHarness();
+    try {
+      await h.emit("session_start");
+      await h.emit("agent_start");
+      await waitFor(
+        "running",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s1", "running"),
+      );
+      for (const manualActive of [false, true]) {
+        if (manualActive) {
+          await h.emit("session_before_compact", { reason: "manual" });
+          await waitFor(
+            "compacting",
+            () => h.server.paneOptionOf("%0") === stateOptionValue("s1", "compacting"),
+          );
+        }
+        const count = h.server.commands.length;
+        for (const reason of ["threshold", "overflow"]) {
+          for (const event of [
+            "session_before_compact",
+            "session_compact",
+            "session_compact_failed",
+          ]) {
+            await h.emit(event, { reason });
+            await finishEventLoopTurn();
+          }
+        }
+        if (!manualActive) {
+          await h.emit("session_compact_failed", { reason: "manual", aborted: false });
+          await finishEventLoopTurn();
+        }
+        assert.equal(h.server.commands.length, count);
+      }
+      await h.emit("session_compact", { reason: "manual" });
+      await waitFor(
+        "run restored",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s1", "running"),
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("resets compaction on replacement and ignores a late ending from the old session", async () => {
+    const h = await createExtensionHarness();
+    try {
+      await h.emit("session_start");
+      await h.emit("session_before_compact", { reason: "manual" });
+      await waitFor(
+        "old compaction",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s1", "compacting"),
+      );
+      h.sessionId = "s2";
+      await h.emit("session_start");
+      await waitFor(
+        "replacement idle",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s2", "waiting-user"),
+      );
+      await h.emit("session_before_compact", { reason: "manual" });
+      await waitFor(
+        "new compaction",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s2", "compacting"),
+      );
+      h.sessionId = "s1";
+      await h.emit("session_compact", { reason: "manual" });
+      await finishEventLoopTurn();
+      assert.equal(h.server.paneOptionOf("%0"), stateOptionValue("s2", "compacting"));
+      h.sessionId = "s2";
+      await h.emit("session_compact", { reason: "manual" });
+      await waitFor(
+        "new compaction ended",
+        () => h.server.paneOptionOf("%0") === stateOptionValue("s2", "waiting-user"),
+      );
+    } finally {
       await h.close();
     }
   });

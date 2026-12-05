@@ -3,7 +3,7 @@ import { statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { ExecResult } from "@earendil-works/pi-coding-agent";
 
-export type SessionState = "running" | "waiting-approval" | "waiting-user";
+export type SessionState = "running" | "compacting" | "waiting-approval" | "waiting-user";
 
 export const PANE_OPTION_NAME = "@pi_session_state";
 export const OPTION_VALUE_VERSION = 1;

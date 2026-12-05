@@ -2330,7 +2330,13 @@ describe("SessionWebviewProvider", () => {
     const webview = createView();
     provider.resolveWebviewView(webview.view as never);
     await webview.receive({ type: "ready" });
-    const phases = ["running", "waiting-approval", "waiting-send", "waiting-user"] as const;
+    const phases = [
+      "running",
+      "compacting",
+      "waiting-approval",
+      "waiting-send",
+      "waiting-user",
+    ] as const;
     for (const next of [
       ...phases,
       "waiting-send",

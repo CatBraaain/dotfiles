@@ -10,7 +10,7 @@ Webview の色は VS Code のテーマ変数だけを使い、固定色の palet
 | --- | --- |
 | 背景・本文 | `sideBar-background`・`foreground` |
 | 補助文字（日時・行の操作・Inactive の表示名） | `descriptionForeground` |
-| 状態アイコン | `running` の spinner とリロード完了のチェックマークは `testing-iconPassed`、ベル・一時停止マーク・公開遅延ドットは `editorWarning-foreground`（いずれも代替 `descriptionForeground`）。`waiting-send` と `reloading` の spinner は補助文字色（`descriptionForeground`）。リロードマークは本文色 |
+| 状態アイコン | `running` の spinner、手動圧縮マーク、リロード完了のチェックマークは `testing-iconPassed`、ベル・一時停止マーク・公開遅延ドットは `editorWarning-foreground`（いずれも代替 `descriptionForeground`）。`waiting-send` と `reloading` の spinner は補助文字色（`descriptionForeground`）。リロードマークは本文色 |
 | Ticket Dispatch の開始アイコン | 停止中の再生アイコンは `debugIcon-startForeground`（代替 `descriptionForeground`）。稼働中の一時停止と確認中の spinner は本文色、確認できない再生アイコンは補助文字色 |
 | hover 面 | `list-hoverBackground` |
 | 選択面・選択文字（表示中セッションの行） | `list-inactiveSelectionBackground` / `Foreground`（行へのキーボードフォーカス中は `list-activeSelectionBackground` / `Foreground`） |
@@ -82,6 +82,7 @@ New workspace フッターの主操作はワークスペースの登録。情報
 | リロード待ちのマーク | 静止した円弧と矢印で示す。線端と線結合は既存の線画アイコンと同じ丸型とし、円弧と矢印の形状は実装に委ねる |
 | リロード中の spinner | 右上のマークに spinner と同じ円弧を使う。色は状態アイコントークンに従い、中央のアイコンとは独立して回転する |
 | リロード完了のチェックマーク | 線幅・線端・線結合は spinner と同じ。色は状態アイコントークンに従う |
+| 手動圧縮マーク | `running` の spinner と同じ12px の枠に、四隅から中央へ向く4本の矢印を配置する |
 | spinner・ベル・一時停止マーク | 既存の行内操作と同じ12px SVG、`viewBox="0 0 24 24"`、塗りなし・`currentColor` の線幅2・丸い線端と線結合。spinner は開いた円弧（`M21 12a9 9 0 1 1-6.219-8.56`）。ベルは本体（`M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9`）と下端（`M10 21a2 2 0 0 0 4 0`）の輪郭線。一時停止マークは2本の縦線（`M9 4v16`・`M15 4v16`）。色は状態アイコントークンに従う |
 | 表示名 | 13px・20px 行・省略表示 |
 | 日時 | 等幅（`editor-font-family` 代替 `ui-monospace`）、10px・tabular-nums、右端から36pxの位置に右寄せし、文字間隔を広げても全文を収める自然幅とする。行内では右側に `36px + 5ch + 8px` を予約する |
@@ -98,6 +99,8 @@ New workspace フッターの主操作はワークスペースの登録。情報
 ワークスペース見出しは [beui.dev の shared-layout-bg](https://beui.dev/r/shared-layout-bg/raw) の共通背景を参照し、chevron と名前で1つの hover 面を共有する。背景の切替は即時とし、アニメーションは加えない。hover・focus で文字位置・余白・寸法を変えない。
 
 ワークスペースのメニューは [beui.dev の context-menu](https://beui.dev/r/context-menu/raw) の起動元・viewport 内への位置調整を参照する。開閉と位置調整は即時とし、アニメーションは加えない。
+
+手動圧縮マークの4本の矢印は常に見える状態で中央を向いたまま、一緒に中央へ寄り、各隅へ戻る。回転や点滅はせず、折り返しで休止することなく往復を繰り返す。`prefers-reduced-motion: reduce` では4本とも静止表示する。
 
 spinner は中心を軸に1秒・linear・無限反復で1回転する。回転は `transform` のみで行い、行やスロットの寸法を変えない。`prefers-reduced-motion` での表示は、セッション行では SPEC「実行フェーズの表示」に従い、New session と行の操作では `reduce` のとき静止表示する。
 

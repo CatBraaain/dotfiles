@@ -12,7 +12,7 @@
 | --- | --- |
 | トップレベルの `input` | 現在値を維持する |
 | トップレベルの `session_start` | 公開世代を開始する |
-| トップレベルの `resources_discover` | 管理下を照合し、`waiting-user` を公開する |
+| トップレベルの `resources_discover` | 管理下を照合し、その時点の実行フェーズを公開する |
 | 実行フェーズ・保存名の変化 | 下記イベント表に従う |
 | `session_shutdown` | 新規公開を止め、optionの除去を試みる |
 | 専用tmux管理外のトップレベル | 公開しない |
@@ -46,7 +46,7 @@ state操作の `--source` には、socket・server PID・pane ID・pi PIDとと�
 
 タイトルの正本はpiの保存済みセッション名とし、名前がない場合は `null` を通知する。sourceとtitleはそれぞれJSON化し、単一のliteral引数として渡す。
 
-同じ世代では、直前に成功した通知からstate・titleが変わらず、新しい確定終了も未完了の通知もなければCLIを呼ばない。失敗した通知は成功済みと見なさず、同値の次の要求でも再送できる。titleだけが変わった場合は、現在のstateと会話IDを維持して通知する。その後のstate変更でも現在のtitleを保持する。世代開始時は、同じ会話ID・state・titleでも初期値を通知する。公開のためにpane optionを読み取らず、外部上書きだけでは再通知しない。
+同じ世代では、直前に成功した通知からstate・titleが変わらず、新しい確定終了も未完了の通知もなければCLIを呼ばない。失敗した通知は成功済みと見なさず、同値の次の要求でも再送できる。titleだけが変わった場合は、現在のstateと会話IDを維持して通知する。その後のstate変更でも現在のtitleを保持する。各世代の初回公開では、前の世代と同じ会話ID・state・titleでも現在値を通知する。公開のためにpane optionを読み取らず、外部上書きだけでは再通知しない。
 
 ### 最新状態への合流
 
@@ -62,20 +62,26 @@ run区間は `agent_start` から `agent_settled` までとし、中断による
 
 承認UI待ちは `ui_prompt_start` から `ui_prompt_end` までの外側の待ち区間とする。対象はSDKの `select`・`confirm`・`input`・`editor`・`custom` によるUI待ちである。
 
+SDK の圧縮イベントの `reason` が `manual` なら手動圧縮として扱う。これには `/compact` と拡張の `ctx.compact()` による圧縮が含まれる。自動圧縮（`threshold`・`overflow`）のイベントでは実行フェーズを変えない。
+
+区間が重なる場合は承認待ち（`waiting-approval`）、手動圧縮中（`compacting`）、run区間内（`running`）の順に優先し、どの区間にも該当しなければ `waiting-user` を公開する。
+
 | イベント | 処理 |
 | --- | --- |
-| `session_start` | 起動・resume・reload時に旧世代を失効させ、run区間外・承認待ちなしで公開世代を開始する。現在の保存名を取得し、titleの初期値にする |
-| `resources_discover` | 管理paneを初期照合し、`waiting-user` と現在のtitleを公開する |
+| `session_start` | 起動・resume・reload時に旧世代を失効させ、run区間外・手動圧縮なし・承認待ちなしで公開世代を開始する。現在の保存名を取得し、titleの初期値にする |
+| `resources_discover` | 管理paneの初期照合に成功したら、その時点の区間の優先順で決まる実行フェーズと現在のtitleを公開する |
 | `session_info_changed` | 保存後の `event.name` を現在のtitleとし、stateと会話IDを維持して公開する。`undefined` は `null` として公開する |
-| `agent_start` | run区間に入り、承認待ちでなければ `running` を公開する |
+| `agent_start` | run区間に入り、優先順に従って公開する |
+| 手動の `session_before_compact` | 手動圧縮区間に入り、優先順に従って公開する |
+| 手動の `session_compact`（成功）または `session_compact_failed`（失敗・キャンセル） | 対応する手動圧縮区間を終了し、優先順に従って公開する。対応する開始がなければ現在値を維持する |
 | `ui_prompt_start` | 承認待ちに入り、`waiting-approval` を公開する |
-| `ui_prompt_end` | 承認待ちを解除し、run区間内なら `running`、区間外なら `waiting-user` を公開する |
-| `agent_settled` | run区間を終了し、確定終了を記録する。承認待ちでなければ `waiting-user` を公開する。承認待ちなら表示を維持し、UI 終了時の通知で確定終了を公開する |
+| `ui_prompt_end` | 承認待ちを解除し、その時点の優先順に従って公開する |
+| `agent_settled` | run区間を終了し、確定終了を記録する。その時点の優先順に従って公開し、確定終了は `waiting-user` の通知で公開する |
 | `session_shutdown` | 新規公開と再送を止め、未実行分を失効させ、可能ならoptionを除去する |
 
 保存名の変更は標準の `session_info_changed` で受け取る。初回リクエストのagentループ終了より遅れて保存された場合も、セッションのアクティブ化や次のstate変更を待たずに公開する。初期照合前の保存名変更はtitleの現在値に反映し、公開CLIは `resources_discover` 以降に実行する。
 
-その他の進展イベントでは公開しない。承認待ち中は、進展・繰り返しの `agent_start`・確定停止によって表示を `running` へ戻さない。UI終了後は、その時点のrun区間に対応するstateへ戻す。
+その他の進展イベントでは公開しない。
 
 ### 送信待ちの表示通知
 

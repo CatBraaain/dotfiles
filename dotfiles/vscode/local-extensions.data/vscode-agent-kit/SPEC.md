@@ -11,7 +11,7 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 - 一時 Pi（temporary）: pi-mux により一時再開され、通常の保持・復元対象になっていない稼働 Pi。`pi-mux list --active --json` のセッション要素に `temporary: true` があることで識別する。
 - Active セッション: 「データソース」で定める通常 Pi の集合。既定の表示対象になる。
 - Inactive セッション: 「データソース」の Inactive 一覧に含まれるセッション。`All` 表示で現れる。Pi の既定の保存先にある物理的な `archive/` とは別の区分である。
-- 実行フェーズ: agent ターン実行中（`running`）・承認待ち（`waiting-approval`）・user のターン待ち（`waiting-user`）の区別。取得元と表示は「実行フェーズの表示」節に従う。
+- 実行フェーズ: agent ターン実行中（`running`）・手動圧縮中（`compacting`）・承認待ち（`waiting-approval`）・user のターン待ち（`waiting-user`）の区別。取得元と表示は「実行フェーズの表示」節に従う。
 - 登録済みワークスペース: `pi-mux list --active --json` が返す workspace の `cwd`。セッションが0件でもグループとして表示する。
 - 追加済みワークスペース: Session List に追加された cwd。「workspace 登録と永続情報」に従って保持する。
 - pi-mux: Pi を専用 tmux 内で起動・再接続する CLI。専用 tmux の管理と設定適用、セッション ID の採番と固定、保存済みセッションの再開を担う。拡張は pi-mux を通じて Pi を起動・再開し、pi-mux の稼働一覧（`pi-mux list --active --json`）で稼働中のセッションを確認する。仕様は dotfiles リポジトリの `pi-mux` SPEC に従う。
@@ -39,7 +39,7 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 | E2E-11 | ワークスペース登録を解除する | ワークスペース登録解除どおりの対象 cwd の Pi 終了・登録と復元候補の除去・一覧更新 | Unregister menu／Workspace unregistered | 保存 E2E |
 | E2E-12 | New Workspace のキャンセルと無効なパスを安全に扱える | New Workspace アクションどおりの安全処理 | なし | 保存 E2E |
 | E2E-13 | 通常の保存領域にある会話を表示中、Pi を Deactivate し、Activate と再選択で再開できる（同じ cwd に別の稼働中 Pi がある） | 「Activate と Deactivate」の規則どおりの直接実行、対象だけの終了、タブの閉鎖と選択解除、原本保持、復帰と再開表示、Activate 後の Terminal へのフォーカス移動 | Deactivate 後（Inactive 行）／Activate 後（Active・再開表示） | 保存 E2E |
-| E2E-14 | Pi が生存する Active セッションで実行フェーズの変化を表示できる | [実行フェーズの表示](#実行フェーズの表示)どおりのアイコン・ヒント・スロットと reduced-motion 表示 | running / waiting-approval / waiting-user | 保存 E2E |
+| E2E-14 | Pi が生存する Active セッションで実行フェーズの変化を表示できる | [実行フェーズの表示](#実行フェーズの表示)どおりのアイコン・ヒント・スロットと reduced-motion 表示 | running / compacting / waiting-approval / waiting-user | 保存 E2E |
 | E2E-15 | 一覧の取得状態に応じて、取得中・既存一覧・成功空・取得エラーを区別できる | [一覧の取得状態](#一覧の取得状態)どおりの案内・一覧保持・エラー表示 | 初回loading／自動更新中の一覧保持／成功空／取得error | 保存 E2E（実Webviewへの入力制御） |
 | E2E-16 | 稼働 Pi の list.title と非表示中の workspace 追加を自動反映する | [データソース](#データソース)・[実行フェーズの表示](#実行フェーズの表示)どおりの一覧反映 | なし | 保存 E2E（隔離環境の公開 CLI） |
 | E2E-17 | 本体リポジトリの worktree を作成・削除すると `workspaceFolders` に反映する | [workspaceFolders 同期](#workspacefolders-同期)どおりの管理フォルダの追加・削除 | Worktree added／Worktree removed | 保存 E2E（隔離環境の公開 CLI と git） |
@@ -236,7 +236,7 @@ Webview 全体を document の標準スクロールで移動する。スクロ�
 
 | 条件 | 表示 |
 | --- | --- |
-| Active で、pi-mux の稼働一覧にそのセッションがあり、`state` が `running` / `waiting-approval` / `waiting-user` / `waiting-send` | 次の対応表に従って表示する |
+| Active で、pi-mux の稼働一覧にそのセッションがあり、`state` が `running` / `compacting` / `waiting-approval` / `waiting-user` / `waiting-send` | 次の対応表に従って表示する |
 | pi-mux の正常応答で稼働一覧にそのセッションが無い | フェーズ情報なしとして扱う |
 | pi-mux の正常応答でそのセッションの `state` が `null` または有効な値でない | フェーズ情報なしとして扱う |
 | pi-mux への問い合わせが失敗する | 送信待ちを含め、最後の正常な一覧応答に基づく表示を保ち、取得エラーを表示する |
@@ -248,13 +248,14 @@ Webview 全体を document の標準スクロールで移動する。スクロ�
 | --- | --- | --- |
 | Inactive | なし | なし |
 | Active・`running` | 回転する spinner | `Running` |
+| Active・`compacting` | 四隅から中央を向き、内外に往復する4本の矢印（手動圧縮マーク） | `Compacting` |
 | Active・`waiting-approval` | 一時停止マーク | `Waiting for approval` |
 | Active・`waiting-send` | 回転する spinner | `Waiting to send`。未読なら `Unread` も追加 |
 | Active・`waiting-user`・未読 | 輪郭線のベル | `Waiting for user`・`Unread` |
 | Active・`waiting-user`・既読 | なし | `Waiting for user` |
 | Active・フェーズ情報なし | なし | なし |
 
-アイコンがない行も左端のスロットを保持し、表示名の開始位置を揃える。`prefers-reduced-motion: reduce` では spinner を静止表示する。アイコンの寸法・色・線と回転の詳細は `DESIGN.md` に従う。右端の Activate / Deactivate 操作は左端のアイコンと独立して表示する。
+アイコンがない行も左端のスロットを保持し、表示名の開始位置を揃える。`prefers-reduced-motion: reduce` では spinner と手動圧縮マークを静止表示する。アイコンの寸法・色・線と動きの詳細は `DESIGN.md` に従う。右端の Activate / Deactivate 操作は左端のアイコンと独立して表示する。
 
 実行フェーズの表示とは独立に、各セッション行へ公開遅延標識を付ける。判定には list 応答の `publishPending` を使い、基準時刻はその list 応答に基づいて一覧を更新する時刻とする。
 

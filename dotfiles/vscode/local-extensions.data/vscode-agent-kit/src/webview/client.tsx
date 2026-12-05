@@ -334,6 +334,7 @@ function sessionStatusIcons(session: SessionPhaseDisplay | undefined): ElementDe
   if (session.state === "running" || session.state === "waiting-send") {
     return [spinnerIcon()];
   }
+  if (session.state === "compacting") return [compactingIcon()];
   if (session.state === "waiting-approval") {
     return [
       strokeIcon([
@@ -358,6 +359,7 @@ function unreadBellIcon(): ElementDescriptor {
 /** Human-readable phase line for the session row tooltip. */
 function phaseLabel(state: SessionPhase | undefined): string | undefined {
   if (state === "running") return "Running";
+  if (state === "compacting") return "Compacting";
   if (state === "waiting-approval") return "Waiting for approval";
   if (state === "waiting-send") return "Waiting to send";
   if (state === "waiting-user") return "Waiting for user";
@@ -491,6 +493,16 @@ function chevronIcon(direction: "down" | "right"): ElementDescriptor {
 
 function spinnerIcon(): ElementDescriptor {
   return strokeIcon([{ tag: "path", attrs: { d: "M21 12a9 9 0 1 1-6.219-8.56" } }]);
+}
+
+function compactingIcon(): ElementDescriptor {
+  return strokeIcon(
+    [0, 90, 180, 270].map((angle) => ({
+      tag: "g",
+      attrs: { transform: `rotate(${angle} 12 12)` },
+      children: [{ tag: "path", attrs: { d: "m2 2 5 5 M7 3v4H3" } }],
+    })),
+  );
 }
 
 function plusIcon(): ElementDescriptor {

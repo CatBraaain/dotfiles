@@ -1283,6 +1283,7 @@ function phasesFromWorkspaces(workspaces: readonly PiMuxWorkspace[]): Map<string
     if (
       !temporary &&
       (state === "running" ||
+        state === "compacting" ||
         state === "waiting-approval" ||
         state === "waiting-user" ||
         state === "waiting-send")

@@ -37,7 +37,12 @@ export type WebviewRequest =
   | { type: "activateSession"; sessionId: string; requestId?: string };
 
 /** Live execution phase of a session, mirrored from the session state store. */
-export type SessionPhase = "running" | "waiting-approval" | "waiting-user" | "waiting-send";
+export type SessionPhase =
+  | "running"
+  | "compacting"
+  | "waiting-approval"
+  | "waiting-user"
+  | "waiting-send";
 
 export interface WebviewSession {
   sessionId: string;

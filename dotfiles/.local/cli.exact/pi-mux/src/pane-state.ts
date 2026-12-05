@@ -13,7 +13,8 @@ export type StateNotification =
   | { clear: true }
   | { clear: false; state: SessionState; title: string | null };
 
-export type SessionState = "running" | "waiting-approval" | "waiting-user";
+const sessionStates = ["running", "compacting", "waiting-approval", "waiting-user"] as const;
+export type SessionState = (typeof sessionStates)[number];
 
 export const SEND_DELAY_OPTION = "@pi-mux-send-delay";
 export const WAITING_SEND_STATE = "waiting-send";
@@ -81,7 +82,7 @@ export function parseSessionState(encoded: string | undefined, id: string): Sess
 }
 
 export function isSessionState(state: unknown): state is SessionState {
-  return state === "running" || state === "waiting-approval" || state === "waiting-user";
+  return sessionStates.some((value) => value === state);
 }
 
 export function parsePublishPending(

@@ -432,6 +432,12 @@ describe("sessionListView", () => {
       paths: ["M21 12a9 9 0 1 1-6.219-8.56"],
     },
     {
+      state: "compacting",
+      hasUnread: false,
+      label: "Compacting",
+      paths: Array(4).fill("m2 2 5 5 M7 3v4H3"),
+    },
+    {
       state: "waiting-approval",
       hasUnread: false,
       label: "Waiting for approval",
@@ -492,21 +498,23 @@ describe("sessionListView", () => {
     );
   });
 
-  it.each([undefined, "running", "waiting-approval", "waiting-user", "waiting-send"] as const)(
-    "keeps inactive status slots empty with phase %s",
-    (state) => {
-      const elements = elementsIn(
-        viewFor("all", [
-          { ...groups[0], sessions: [{ ...atlasInactive, state, hasUnread: true }] },
-        ]),
-      );
-      expect(byClass(elements, "session-status")[0].children).toEqual([]);
-      expect(byClass(elements, "session-button")[0].attrs?.title).toBe(
-        `${atlasInactive.displayName}\n${atlasInactive.sessionId}`,
-      );
-      expect(byClass(elements, "activate")).toHaveLength(1);
-    },
-  );
+  it.each([
+    undefined,
+    "running",
+    "compacting",
+    "waiting-approval",
+    "waiting-user",
+    "waiting-send",
+  ] as const)("keeps inactive status slots empty with phase %s", (state) => {
+    const elements = elementsIn(
+      viewFor("all", [{ ...groups[0], sessions: [{ ...atlasInactive, state, hasUnread: true }] }]),
+    );
+    expect(byClass(elements, "session-status")[0].children).toEqual([]);
+    expect(byClass(elements, "session-button")[0].attrs?.title).toBe(
+      `${atlasInactive.displayName}\n${atlasInactive.sessionId}`,
+    );
+    expect(byClass(elements, "activate")).toHaveLength(1);
+  });
 
   it("marks a delayed publication with a dot in the slot and a tooltip line", () => {
     const elements = elementsIn(

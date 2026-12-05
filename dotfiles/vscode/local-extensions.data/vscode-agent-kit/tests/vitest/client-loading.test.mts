@@ -294,6 +294,34 @@ describe("session list loading in the mounted client", () => {
     expect(await badge.locator("path").getAttribute("d")).toBe("m5 12 4 4L19 6");
   });
 
+  it("moves the four compacting arrows back and forth without fading", async () => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await receiveCurrentSession({ state: "compacting" });
+    const arrows = page.locator(`[data-row-session="${sessionId}"] .session-status > svg path`);
+    await expect.poll(() => arrows.count()).toBe(4);
+    const positions = await arrows.evaluateAll((paths) =>
+      paths.map((path) => {
+        const animation = path.getAnimations()[0];
+        animation.pause();
+        const duration = Number(animation.effect!.getTiming().duration);
+        return [0, 1, 2].map((step) => {
+          animation.currentTime = duration * step;
+          const style = getComputedStyle(path);
+          return { offset: new DOMMatrix(style.transform).e, opacity: style.opacity };
+        });
+      }),
+    );
+    for (const [outer, inner, nextOuter] of positions) {
+      expect(inner.offset).toBeGreaterThan(outer.offset);
+      expect(nextOuter).toEqual(outer);
+      expect([outer.opacity, inner.opacity, nextOuter.opacity]).toEqual(["1", "1", "1"]);
+    }
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    expect(
+      await arrows.evaluateAll((paths) => paths.every((path) => !path.getAnimations().length)),
+    ).toBe(true);
+  });
+
   it("rotates the waiting-send spinner like the running spinner, in the description color", async () => {
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.addStyleTag({

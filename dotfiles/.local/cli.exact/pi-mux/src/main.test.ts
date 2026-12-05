@@ -1039,15 +1039,24 @@ exec ${JSON.stringify(realTmux)} "$@"
     }
   });
 
-  it("does not promote on waiting, title changes, or clear, then promotes running and records it", async () => {
+  it("lists non-running states without promoting a temporary session, then promotes on running", async () => {
     const fixture = new CloseFixture("none");
     try {
       fixture.start();
       fixture.tmux(["set-environment", "-t", "target", "PI_TMUX_TEMPORARY", fixture.id]);
       fixture.tmux(["set-option", "-g", `@pi-mux-restoring-${fixture.otherId}`, "1"]);
-      for (const state of ["waiting-user", "waiting-approval"]) {
+      const before = readFileSync(fixture.restore, "utf8");
+      for (const state of ["compacting", "waiting-user", "waiting-approval"]) {
         const result = notify(fixture, [state, "--title", JSON.stringify("Browsing")]);
         assert.equal(result.status, 0, result.stderr);
+        const listing = runActiveList(fixture);
+        assert.equal(listing.status, 0, listing.stderr);
+        const [session] = JSON.parse(listing.stdout)[0].sessions;
+        assert.equal(session.id, fixture.id);
+        assert.equal(session.state, state);
+        assert.equal(session.title, "Browsing");
+        assert.equal(session.temporary, true);
+        assert.equal(readFileSync(fixture.restore, "utf8"), before);
       }
       assert.equal(notify(fixture, ["--clear"]).status, 0);
       assert.equal(
@@ -5733,7 +5742,7 @@ describe("state argument parsing", () => {
 
   it("accepts every documented state value and keeps literal titles", () => {
     const title = 'line1\n#{session_name} "quoted"';
-    for (const state of ["running", "waiting-approval", "waiting-user"]) {
+    for (const state of ["running", "compacting", "waiting-approval", "waiting-user"]) {
       const operation = parseOperation([
         "state",
         "abc123",
@@ -6281,6 +6290,7 @@ describe("restart", () => {
 
   for (const state of [
     "running",
+    "compacting",
     "waiting-approval",
     "unknown",
     "unpublished",
@@ -8804,7 +8814,7 @@ esac`);
     }, 20_000);
   }
 
-  for (const state of ["waiting-approval", "running", "unknown", "unpublished"]) {
+  for (const state of ["waiting-approval", "running", "compacting", "unknown", "unpublished"]) {
     it(`waits for a ${state} pi and replaces it when it becomes ready`, async () => {
       const fixture = new SessionFixture();
       let child: ReturnType<typeof startReload> | undefined;

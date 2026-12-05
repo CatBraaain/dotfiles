@@ -1689,6 +1689,21 @@ test(
       host.setSessionPhase(key, phase.state, settlement);
     }
 
+    await test.step("Show four inward-facing arrows during manual compaction", async () => {
+      host.setSessionPhase("A", "compacting");
+      const frame = await host.sessionFrame();
+      const row = frame.locator(`[data-row-session="${host.sessions.A.id}"]`);
+      const arrows = row
+        .locator('.session-status[data-state="compacting"] > svg path')
+        .describe("Compacting arrows");
+      await expect(row.locator(".session-button")).toHaveAttribute("title", /Compacting/);
+      await expect(arrows).toHaveCount(4);
+      await expect(arrows.first()).toHaveCSS("animation-direction", "alternate");
+      await host.page.emulateMedia({ reducedMotion: "reduce" });
+      await expect(arrows.first()).toHaveCSS("animation-name", "none");
+      await host.page.emulateMedia({ reducedMotion: "no-preference" });
+    });
+
     for (const phase of phases.slice(0, 3)) {
       await test.step(`Show ${phase.state} for live A (SPEC execution phase display)`, async () => {
         showPhase("A", phase, phase.state === "waiting-user");
