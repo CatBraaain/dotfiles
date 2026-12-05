@@ -4,7 +4,7 @@ import { loadConfig } from "./config";
 
 describe("loadConfig", () => {
   it("reads the settings from a YAML file", async () => {
-    const config = await loadConfig("./fixtures/config.yaml");
+    const config = await loadConfig("./config/settings.yaml");
     assert.deepEqual(config, { port: 8080, logLevel: "info" });
   });
 });
