@@ -9,10 +9,11 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
 import { linuxOpenWhisprAppDir } from "./app-path.data";
@@ -1577,16 +1578,53 @@ async function verifyUninitializedProfiles(): Promise<void> {
       assert.match(outcome.detail ?? "", /managed key/);
       assert.deepEqual(snapshotTree(fixture.root), before);
     }
-    for (const invalidApp of ["missing", "malformed", "wrong-name"] as const) {
-      // rejects a ${invalidApp} app before skipping
+    for (const recognized of [false, true]) {
+      const fixture = createFixture();
+      rmSync(fixture.appDir, { recursive: true });
+      if (recognized) {
+        mkdirSync(fixture.profileDir);
+        writeFileSync(join(fixture.profileDir, "Preferences"), "{}");
+      }
+      const before = snapshotTree(fixture.root);
+      const expectedHash = managedKeysSha256(loadManagedKeys(fixture.keysDir));
+      const release = await acquireHookLock(fixture.profileDir, 300);
+      try {
+        const outcome = await manageConfig({ platform: "linux", env: fixture.env });
+        assert.deepEqual(
+          [outcome.status, outcome.code, outcome.keysSha256],
+          ["skipped", "OK", expectedHash],
+        );
+        assert.match(outcome.detail ?? "", /not installed/);
+      } finally {
+        await release();
+      }
+      const outcome = await manageConfig({ platform: "win32", env: fixture.env });
+      assert.deepEqual(
+        [outcome.status, outcome.code, outcome.keysSha256],
+        ["error", "INVALID_INPUT", expectedHash],
+      );
+      assert.deepEqual(snapshotTree(fixture.root), before);
+    }
+    if (process.platform === "linux") {
+      const fixture = createFixture();
+      const env = { HOME: fixture.root };
+      const appDir = linuxOpenWhisprAppDir(env);
+      mkdirSync(dirname(appDir), { recursive: true });
+      symlinkSync(fixture.appDir, appDir);
+      for (const dangling of [false, true]) {
+        if (dangling) rmSync(fixture.appDir, { recursive: true });
+        const outcome = await manageConfig({ platform: "linux", env });
+        assert.deepEqual([outcome.status, outcome.code], ["error", "INVALID_INPUT"]);
+        assert.match(outcome.detail ?? "", /not a managed OpenWhispr installation/);
+      }
+    }
+    for (const invalidApp of ["malformed", "wrong-name"] as const) {
       const fixture = createFixture();
       const asarPath = join(fixture.appDir, "resources", "app.asar");
-      if (invalidApp === "missing") rmSync(fixture.appDir, { recursive: true });
-      else
-        writeFileSync(
-          asarPath,
-          invalidApp === "malformed" ? Buffer.from([1, 2, 3]) : buildAsarFixture("other-app"),
-        );
+      writeFileSync(
+        asarPath,
+        invalidApp === "malformed" ? Buffer.from([1, 2, 3]) : buildAsarFixture("other-app"),
+      );
       const before = snapshotTree(fixture.root);
       const outcome = await manageConfig(fixture);
       assert.equal(outcome.status, "error");

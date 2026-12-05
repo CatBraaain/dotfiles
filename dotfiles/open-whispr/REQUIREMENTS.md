@@ -33,8 +33,9 @@ apply の実行で、`managed-keys.data.yaml` に宣言した localStorage キ�
 - Groq の文字起こしAPIに送る最終 `prompt` は896文字以下に収める必要がある。上限は辞書単体ではなく、区切りやアプリが付加する補助情報を含む全体に適用され、超過すると HTTP 400（`invalid_prompt`）で拒否される。クリーンアップ用の `customPrompt.cleanup` とは別の制限である。管理辞書は一般語・重複する表現を減らして余裕を確保するが、アプリの補助情報や保持する同一語の既存表記・重複行によって最終 `prompt` が上限を超える可能性は残る
 - 宣言の YAML パースは `yaml` パッケージの直 import で行い、依存は Bun の auto-install で解決する。宣言はテスト内の YAML 文字列で表現する
 - `Preferences` または `Local Storage` が存在するディレクトリを認識済みの userData とする
-- 未認識の userData では、宣言とインストール済みアプリの識別を検証した後、`status=skipped code=OK` と宣言の SHA-256 を返し、終了コード0 で終わる。英語の detail で OpenWhispr の起動・終了後に再実行するよう案内する。CLI はこの案内を色指定なしの stdout に表示し、stderr は空にする。エラー時の detail は stderr に表示する。hook lock の取得、harness の起動、shadow runtime の生成、登録・storage・SQLite・既存ファイルへの書き込みは行わない
-- 宣言の欠損・不正、アプリの未インストール・識別失敗は、userData の認識状態によらず `INVALID_INPUT` エラーとする。認識済みuserData での hook lock と入力検証の優先順位は維持する
+- アプリがインストール済みで userData が未認識の場合は、宣言とアプリの識別を検証した後、`status=skipped code=OK` と宣言の SHA-256 を返し、終了コード0 で終わる。英語の detail で OpenWhispr の起動・終了後に再実行するよう案内する。CLI はこの案内を色指定なしの stdout に表示し、stderr は空にする。エラー時の detail は stderr に表示する。hook lock の取得、harness の起動、shadow runtime の生成、登録・storage・SQLite・既存ファイルへの書き込みは行わない
+- Linux で管理先の `app` 自体が存在せず、宣言が有効な場合は、userData の認識状態によらず設定を反映せずに `status=skipped code=OK` と終了コード 0 を返す。
+- 宣言の欠損・不正、既存アプリの識別失敗（破損・管理対象外を含む）、Windows での未インストールは、userData の認識状態によらず `INVALID_INPUT` エラーとする。認識済みuserData での hook lock と入力検証の優先順位は維持する
 - OpenWhispr の起動中は、CLI bridge（CLI 向けのローカル HTTP サーバ）への接続で判定する。起動中の反映は、対象の userData で起動中の OpenWhispr が CLI bridge を提供し、その接続情報（ポートとトークン）をホームディレクトリ配下の `.openwhispr/cli-bridge.json` に書き出すことを前提とする。ファイルが存在し、`http://127.0.0.1:<ポート>/v1/health` へのトークン付きの GET リクエストが 200 を返せば起動中とする。ファイルがない、接続できない、タイムアウト、401、不正な JSON の場合は起動中としない。接続情報ファイルは読むだけとし、削除・変更しない
 - 起動中は、`dictionary` と `snippets` のうち宣言されているものを CLI bridge 経由で宣言に完全一致させる。現在の一覧を取得し、不足する宣言の追加と宣言にない有効項目の削除をアプリへ依頼したあと、再び一覧を取得して宣言との一致を確かめる。通信エラー・4xx/5xx・不一致は `APPLY_FAILED` エラーで終わり、detail に原因を示す。反映はアプリ内のトランザクションで行うため、失敗時にこちらから差し戻さない。storage キー・SQLite のファイル・recovery record は操作しない
 - 起動中の結果は、差分があれば `status=applied`、なければ `status=unchanged`、いずれも `code=OK` とする。CLI は detail を stdout に、宣言した storage キーが起動中のため未確認・未反映であることと OpenWhispr を終了して apply を再実行する案内を `Warning:` 付きで stderr に表示し、終了コード 0 を返す

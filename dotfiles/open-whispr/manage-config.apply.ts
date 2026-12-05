@@ -7,6 +7,7 @@ import {
   existsSync,
   fstatSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -379,6 +380,15 @@ function parseAsarPackageNameRanges(
   } catch (error) {
     if (error instanceof HookError) throw error;
     throw fail();
+  }
+}
+
+function isAppDirMissing(appDir: string): boolean {
+  try {
+    lstatSync(appDir);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
   }
 }
 
@@ -1344,6 +1354,13 @@ export async function manageConfig(options: {
       ? loadManagedConfig(paths.managedKeysDir)
       : parseManagedConfig(embeddedYaml, MANAGED_KEYS_FILE);
     keysSha256 = managedKeysSha256(targets, dictionary, snippets);
+    if (paths.platform === "linux" && isAppDirMissing(paths.appDir))
+      return {
+        status: "skipped",
+        code: "OK",
+        keysSha256,
+        detail: `OpenWhispr is not installed at ${paths.appDir}; settings were not applied`,
+      };
     const recognizedProfile = isRecognizedProfile(paths.profileDir);
     if (recognizedProfile)
       releaseHookLock = await acquireHookLock(paths.profileDir, paths.timeouts.lockWaitMs);
