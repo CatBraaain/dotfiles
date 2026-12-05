@@ -264,11 +264,7 @@ async function installAgentKit(target: Target, run = runCommand) {
   ) {
     throw new Error("apply hook must run from inside the home root");
   }
-  const project = join(
-    distRoot,
-    vscodeRelativeDir,
-    "local-extensions.data.projects/vscode-agent-kit",
-  );
+  const project = join(distRoot, vscodeRelativeDir, "local-extensions.data/vscode-agent-kit");
   await syncAgentKit(target, { homeRoot, project }, { run });
 }
 

@@ -1,7 +1,7 @@
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-const partsDirName = "AGENTS.md.data.parts";
+const partsDirName = "AGENTS.md.data";
 const outputName = "AGENTS.md";
 
 async function readPart(name: string): Promise<string> {
