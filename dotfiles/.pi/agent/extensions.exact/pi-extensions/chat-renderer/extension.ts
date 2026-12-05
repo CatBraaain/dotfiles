@@ -157,14 +157,14 @@ export default function (pi: ExtensionAPI) {
   };
   registerable.registerToolRenderer?.((toolName, next) => renderersOf(toolName, next));
   pi.registerEntryRenderer?.(LEGACY_STAMP_ENTRY_TYPE, () => EMPTY_ROW);
-  let images: ReturnType<typeof startMarkdownImages> | undefined;
+  let images: Awaited<ReturnType<typeof startMarkdownImages>> | undefined;
   pi.registerMarkdownTransformer?.((markdown, context) => {
     if (context.messageType !== "assistant") return markdown;
     const body = context.isStreaming ? markdown : (images?.transform(markdown) ?? markdown);
     return colorizeStrongText(convertAnsiEscapeLiterals(body));
   });
   let dispose: (() => void) | undefined;
-  pi.on?.("session_start", (_event, ctx) => {
+  pi.on?.("session_start", async (_event, ctx) => {
     dispose?.();
     dispose = undefined;
     executionEndedAtMsByCallId.clear();
@@ -176,7 +176,7 @@ export default function (pi: ExtensionAPI) {
         theme,
       );
       if (typeof pi.registerMarkdownTransformer === "function")
-        images = startMarkdownImages(pi, ctx);
+        images = await startMarkdownImages(pi, ctx);
       const disposeStamps = installMessageStamps(theme, images);
       dispose = () => {
         images?.dispose();

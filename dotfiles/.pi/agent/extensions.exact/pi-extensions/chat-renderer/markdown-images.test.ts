@@ -225,22 +225,23 @@ describe("assistant Markdown images", () => {
 
   it("respects image overrides and does not send a passthrough to Windows or unrelated muxes", () => {
     const env = {
-      XDG_RUNTIME_DIR: "/run/user/123",
       WSL_DISTRO_NAME: "Ubuntu",
       TERM_PROGRAM: "tmux",
       VSCODE_IPC_HOOK_CLI: "/fixture",
-      TMUX: "/run/user/123/pi-tmux/server.sock,42,0",
+      TMUX: "/custom/socket,42,0",
     };
-    assert.equal(imageProtocol({}, env, "linux", true), "tmux-kitty");
-    assert.equal(imageProtocol({ showImages: false }, env, "linux", true), undefined);
-    assert.equal(imageProtocol({ images: false }, env, "linux", true), undefined);
+    const socket = "/custom/socket";
+    assert.equal(imageProtocol({}, socket, env, "linux", true), "tmux-kitty");
+    assert.equal(imageProtocol({}, undefined, env, "linux", true), undefined);
+    assert.equal(imageProtocol({}, "/other.sock", env, "linux", true), undefined);
+    assert.equal(imageProtocol({ showImages: false }, socket, env, "linux", true), undefined);
+    assert.equal(imageProtocol({ images: false }, socket, env, "linux", true), undefined);
     assert.equal(
-      imageProtocol({}, { ...env, PI_IMAGE_PROTOCOL: "none" }, "linux", true),
+      imageProtocol({}, socket, { ...env, PI_IMAGE_PROTOCOL: "none" }, "linux", true),
       undefined,
     );
-    assert.equal(imageProtocol({}, { ...env, TMUX: "/other.sock,1,0" }, "linux", true), undefined);
-    assert.equal(imageProtocol({}, env, "win32", true), undefined);
-    assert.equal(imageProtocol({}, env, "linux", false), undefined);
+    assert.equal(imageProtocol({}, socket, env, "win32", true), undefined);
+    assert.equal(imageProtocol({}, socket, env, "linux", false), undefined);
   });
 
   it("limits active transfers, aborts them on dispose and does not start queued requests afterwards", async () => {

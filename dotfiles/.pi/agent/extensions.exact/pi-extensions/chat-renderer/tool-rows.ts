@@ -1,6 +1,7 @@
 import { ToolExecutionComponent, type Theme, type ThemeBg } from "@earendil-works/pi-coding-agent";
 import {
   Container,
+  Spacer,
   stripTerminalSequences,
   truncateToWidth,
   visibleWidth,
@@ -8,6 +9,7 @@ import {
   type TUI,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
+import { installMessageRowFolding } from "./message-rows.ts";
 
 export type ToolRowState = {
   toolName: string;
@@ -40,13 +42,14 @@ export function isPermissionDenied(toolName: string, details: unknown): boolean 
 
 export function installToolRowFolding(
   compose: (row: ToolRowState, width: number) => string,
-  theme: Pick<Theme, "bg" | "getBgAnsi">,
+  theme: Pick<Theme, "bg" | "fg" | "getBgAnsi">,
 ): () => void {
   const prototype = ToolExecutionComponent.prototype;
   const originalRender = prototype.render;
   const originalUpdateResult = prototype.updateResult;
   const originalHandleMouse = prototype.handleMouse;
   const originalContainerRender = Container.prototype.render;
+  const originalSpacerRender = Spacer.prototype.render;
   const headerRows = new WeakMap<ToolExecutionComponent, number>();
   const positions = new WeakMap<Component, { parent: Container; index: number }>();
   let active = true;
@@ -55,8 +58,12 @@ export function installToolRowFolding(
     if (active) {
       const containsTools = this.children.some((child) => child instanceof ToolExecutionComponent);
       this.children.forEach((child, index) => {
-        if (containsTools) positions.set(child, { parent: this, index });
-        else positions.delete(child);
+        if (
+          containsTools ||
+          (child instanceof Spacer && messageRows.hidesLeadingSpacer(this.children[index + 1]))
+        ) {
+          positions.set(child, { parent: this, index });
+        } else positions.delete(child);
       });
     }
     const lines = originalContainerRender.call(this, width);
@@ -92,25 +99,17 @@ export function installToolRowFolding(
     return true;
   }
 
-  function needsSeparator(row: ToolExecutionComponent, width: number, direction: -1 | 1): boolean {
-    const position = positions.get(row);
-    if (!position) return false;
-    const { parent, index } = position;
-    const siblings = parent.children;
-    if (siblings[index] !== row) return false;
-    for (
-      let cursor = index + direction;
-      cursor >= 0 && cursor < siblings.length;
-      cursor += direction
-    ) {
-      const sibling = siblings[cursor]!;
-      if (sibling instanceof ToolExecutionComponent) return false;
-      const lines = sibling.render(width);
-      if (lines.length === 0) continue;
-      const boundary = direction === -1 ? lines.at(-1)! : lines[0]!;
-      return !isUncoloredBlank(boundary);
+  function renderSpacer(this: Spacer, width: number): string[] {
+    const position = positions.get(this);
+    if (active && position) {
+      const siblings = position.parent.children;
+      if (
+        siblings[position.index] === this &&
+        messageRows.hidesLeadingSpacer(siblings[position.index + 1])
+      )
+        return [];
     }
-    return false;
+    return originalSpacerRender.call(this, width);
   }
 
   function render(this: ToolExecutionComponent, width: number): string[] {
@@ -142,15 +141,11 @@ export function installToolRowFolding(
     const line = `${" ".repeat(padding)}${content}`;
     const rightPadding = " ".repeat(Math.max(0, width - visibleWidth(line)));
     const component = row as unknown as ToolExecutionComponent;
-    const leading = needsSeparator(component, width, -1);
-    const trailing = needsSeparator(component, width, 1);
-    headerRows.set(component, leading ? 1 : 0);
+    headerRows.set(component, 0);
     return [
-      ...(leading ? [""] : []),
       theme
         .bg(background, line + rightPadding)
         .replaceAll("\x1b[0m", `\x1b[0m${theme.getBgAnsi(background)}`),
-      ...(trailing ? [""] : []),
     ];
   }
 
@@ -192,11 +187,15 @@ export function installToolRowFolding(
   }
 
   Container.prototype.render = renderContainer;
+  const messageRows = installMessageRowFolding(theme);
+  Spacer.prototype.render = renderSpacer;
   prototype.render = render;
   prototype.updateResult = updateResult;
   prototype.handleMouse = handleMouse;
   return function dispose() {
     active = false;
+    messageRows.dispose();
+    if (Spacer.prototype.render === renderSpacer) Spacer.prototype.render = originalSpacerRender;
     if (Container.prototype.render === renderContainer)
       Container.prototype.render = originalContainerRender;
     if (prototype.render === render) prototype.render = originalRender;

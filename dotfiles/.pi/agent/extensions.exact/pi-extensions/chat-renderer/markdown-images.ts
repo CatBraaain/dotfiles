@@ -18,7 +18,6 @@ import {
   type ImageDimensions,
   type Tokens,
 } from "@earendil-works/pi-tui";
-import { dedicatedSocketPath } from "../pi-mux-bridge/session-state-tmux.ts";
 import { localImagePath, readLocalImage } from "./local-image.ts";
 import { fetchRemoteImage, remoteImageOrigins } from "./remote-image.ts";
 
@@ -114,9 +113,18 @@ function literal(text: string): string {
   return text.replace(/\p{Cc}/gu, " ").replace(/([!-/:-@[-`{-~])/g, "\\$1");
 }
 
+function isVscodeWsl(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): boolean {
+  return (
+    platform === "linux" &&
+    !!env.WSL_DISTRO_NAME &&
+    !!(env.TERM_PROGRAM === "vscode" || env.VSCODE_INJECTION || env.VSCODE_IPC_HOOK_CLI)
+  );
+}
+
 type Protocol = "kitty" | "iterm2" | "tmux-kitty";
 export function imageProtocol(
   settings: ReturnType<ExtensionAPI["getSettings"]>["terminal"],
+  socket: string | undefined,
   env = process.env,
   platform = process.platform,
   tty = process.stdout.isTTY,
@@ -130,14 +138,12 @@ export function imageProtocol(
     return;
   if (env.TMUX) {
     if (
-      platform !== "linux" ||
-      !env.WSL_DISTRO_NAME ||
+      !isVscodeWsl(env, platform) ||
       settings?.images === "iterm2" ||
-      env.PI_IMAGE_PROTOCOL?.toLowerCase() === "iterm2" ||
-      !(env.TERM_PROGRAM === "vscode" || env.VSCODE_INJECTION || env.VSCODE_IPC_HOOK_CLI)
+      env.PI_IMAGE_PROTOCOL?.toLowerCase() === "iterm2"
     )
       return;
-    if (env.TMUX.split(",")[0] !== dedicatedSocketPath(env, platform)) return;
+    if (!socket || env.TMUX.split(",")[0] !== socket) return;
     return "tmux-kitty";
   }
   return getCapabilities().images ?? undefined;
@@ -345,8 +351,11 @@ export function assistantImageSource(transform: (markdown: string) => string) {
   };
 }
 
-async function tmuxAllowsImages(pi: ExtensionAPI, signal: AbortSignal): Promise<boolean> {
-  const socket = dedicatedSocketPath(process.env, process.platform);
+async function tmuxAllowsImages(
+  pi: ExtensionAPI,
+  socket: string | undefined,
+  signal: AbortSignal,
+): Promise<boolean> {
   const pane = process.env.TMUX_PANE;
   if (!socket || !pane || !/^%\d+$/.test(pane) || signal.aborted) return false;
   const result = await pi.exec(
@@ -360,9 +369,15 @@ async function tmuxAllowsImages(pi: ExtensionAPI, signal: AbortSignal): Promise<
   return result.code === 0 && /^(on|all)$/.test(result.stdout.trim());
 }
 
-export function startMarkdownImages(pi: ExtensionAPI, ctx: ExtensionContext) {
+export async function startMarkdownImages(pi: ExtensionAPI, ctx: ExtensionContext) {
+  let socket: string | undefined;
+  if (process.env.TMUX && isVscodeWsl(process.env, process.platform)) {
+    const { resolveTmuxPaths } = await import("../pi-mux-bridge/shared.ts");
+    const resolution = await resolveTmuxPaths(pi);
+    if ("paths" in resolution) socket = resolution.paths.socketPath;
+  }
   let redraw = () => {};
-  const protocol = () => imageProtocol(pi.getSettings().terminal);
+  const protocol = () => imageProtocol(pi.getSettings().terminal, socket);
   const cwd = ctx.sessionManager.getHeader()?.cwd ?? ctx.cwd;
   const root = process.env.PI_MARKDOWN_IMAGE_DIR;
   const origins = remoteImageOrigins(process.env.PI_MARKDOWN_IMAGE_ORIGINS);
@@ -373,7 +388,7 @@ export function startMarkdownImages(pi: ExtensionAPI, ctx: ExtensionContext) {
       dest.path === undefined ? origins.has(dest.url.origin) : !!localImagePath(root, dest.path),
     async load(dest, signal) {
       const mode = protocol();
-      if (!mode || (mode === "tmux-kitty" && !(await tmuxAllowsImages(pi, signal)))) return;
+      if (!mode || (mode === "tmux-kitty" && !(await tmuxAllowsImages(pi, socket, signal)))) return;
       return dest.path === undefined
         ? fetchRemoteImage(dest.url.href, origins, signal)
         : readLocalImage(root, dest.path, signal);

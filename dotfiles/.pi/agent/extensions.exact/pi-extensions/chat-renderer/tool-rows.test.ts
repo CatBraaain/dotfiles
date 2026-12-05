@@ -23,7 +23,6 @@ import {
   TuiAltScreen,
   TuiMainScreen,
   visibleWidth,
-  type Terminal,
   type TUI,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
@@ -32,6 +31,7 @@ import toolRendererExtension, {
   renderersOf,
   type ToolRenderers,
 } from "./extension.ts";
+import { MemoryTerminal, terminalClick } from "./test-terminal.ts";
 import { installToolRowFolding } from "./tool-rows.ts";
 
 const { CustomEntryComponent } = await import(
@@ -363,7 +363,7 @@ function createAssistant(
 }
 
 describe("collapsed tool entry boundaries", () => {
-  it("separates assistant bodies from a contiguous tool run on both sides", () => {
+  it("preserves assistant spacing without padding the tool run", () => {
     const chat = new Container();
     chat.addChild(createAssistant());
     chat.addChild(createRow("read"));
@@ -374,18 +374,17 @@ describe("collapsed tool entry boundaries", () => {
         .render(width)
         .map(stripTerminalSequences)
         .map((line) => line.trimEnd());
-      assert.equal(lines.length, 7);
+      assert.equal(lines.length, 6);
       assert.equal(lines[1], " Assistant body");
-      assert.equal(lines[2], "");
-      assert.ok(lines[3]!.startsWith(" read "));
-      assert.ok(lines[4]!.startsWith(" $ "));
-      assert.equal(lines[5], "");
-      assert.equal(lines[6], " Assistant body");
+      assert.ok(lines[2]!.startsWith(" read "));
+      assert.ok(lines[3]!.startsWith(" $ "));
+      assert.equal(lines[4], "");
+      assert.equal(lines[5], " Assistant body");
     }
   });
 
   for (const kind of ["user", "custom", "plain"]) {
-    it(`keeps exactly one boundary row around a ${kind} entry`, () => {
+    it(`adds no tool padding around a ${kind} entry`, () => {
       const entry =
         kind === "user"
           ? new UserMessageComponent("Entry body")
@@ -406,19 +405,13 @@ describe("collapsed tool entry boundaries", () => {
       chat.addChild(second);
       for (const width of [24, 80, 120]) {
         const entryLines = entry.render(width);
-        if (kind !== "plain") {
-          assert.equal(stripTerminalSequences(entryLines.at(-1)!).trim(), "");
-          assert.ok(entryLines.at(-1)!.includes("\x1b[48;"));
-        }
-        if (kind === "custom") assert.equal(entryLines[0], "");
         assert.deepEqual(chat.render(width), [
-          first.render(width)[0]!,
-          ...(kind === "custom" ? [] : [""]),
+          ...first.render(width),
           ...entryLines,
-          "",
-          second.render(width).at(-1)!,
+          ...second.render(width),
         ]);
-        assert.equal(second.render(width)[0], "");
+        assert.equal(first.render(width).length, 1);
+        assert.equal(second.render(width).length, 1);
       }
     });
   }
@@ -529,13 +522,13 @@ describe("collapsed tool entry boundaries", () => {
     );
   });
 
-  it("updates boundary padding when adjacent entries change visibility or the row moves", () => {
+  it("keeps one tool line when adjacent entries change visibility or the row moves", () => {
     const entry = createAssistant();
     const row = createRow("read");
     const chat = new Container();
     chat.addChild(entry);
     chat.addChild(row);
-    assert.equal(chat.render(80).at(-2), "");
+    assert.deepEqual(chat.render(80), [...entry.render(80), ...row.render(80)]);
     entry.updateContent({
       ...(
         entry as unknown as {
@@ -564,7 +557,7 @@ describe("collapsed tool entry boundaries", () => {
         plainTheme,
       );
       assert.notEqual(Container.prototype.render, original);
-      assert.equal(chat.render(80).at(-2), "");
+      assert.deepEqual(chat.render(80), [...children[0]!.render(80), ...children[1]!.render(80)]);
       assert.deepEqual(chat.children, children);
       dispose();
       assert.equal(Container.prototype.render, original);
@@ -1036,7 +1029,7 @@ describe("summary failure boundaries", () => {
           .render(80)
           .map(stripTerminalSequences)
           .map((line) => line.trimEnd()),
-        [" mystery_tool — [render error]", "", "editor remains visible"],
+        [" mystery_tool — [render error]", "editor remains visible"],
       );
     });
   }
@@ -1094,47 +1087,13 @@ describe("summary failure boundaries", () => {
   });
 });
 
-class MemoryTerminal implements Terminal {
-  columns = 100;
-  rows = 30;
-  kittyProtocolActive = true;
-  input?: (data: string) => void;
-  resize?: () => void;
-  writes: string[] = [];
-  start(input: (data: string) => void, resize: () => void) {
-    this.input = input;
-    this.resize = resize;
-  }
-  stop() {
-    this.input = undefined;
-  }
-  async drainInput() {}
-  write(text: string) {
-    this.writes.push(text);
-  }
-  moveBy() {}
-  hideCursor() {}
-  showCursor() {}
-  clearLine() {}
-  clearFromCursor() {}
-  clearScreen() {}
-  setTitle() {}
-  setProgress() {}
-  setProgramStatus() {}
-}
-
 async function renderFrame(tui: TUI): Promise<void> {
   tui.requestRender(true);
   await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
-function terminalClick(terminal: MemoryTerminal, row: number): void {
-  terminal.input!(`\x1b[<0;1;${row + 1}M`);
-  terminal.input!(`\x1b[<0;1;${row + 1}m`);
-}
-
 describe("headless fullscreen layout", () => {
-  it("keeps boundary blanks outside clickable headers through expansion and resize", async () => {
+  it("keeps adjacent messages outside clickable headers through expansion and resize", async () => {
     const terminal = new MemoryTerminal();
     const tui = new TuiAltScreen(terminal, false, "/tmp/work/dotfiles", { copyOnSelect: false });
     const first = createRow("read", tui);
@@ -1160,9 +1119,8 @@ describe("headless fullscreen layout", () => {
         const afterY = lines.findIndex((line) => line.startsWith("Entry after tools"));
         assert.ok(firstY > 0);
         assert.equal(secondY, firstY + 1);
-        assert.equal(afterY, secondY + 2);
-        assert.equal(lines[firstY - 1]!.trim(), "");
-        assert.equal(lines[secondY + 1]!.trim(), "");
+        assert.equal(afterY, secondY + 1);
+        assert.equal(lines[firstY - 1]!.trim(), "Assistant body");
         terminalClick(terminal, firstY - 1);
         terminalClick(terminal, secondY + 1);
         await renderFrame(tui);
