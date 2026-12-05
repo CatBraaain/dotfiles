@@ -62,8 +62,66 @@ function writeSession(rigRig: TestRig, projectDir: string, name: string, mtime: 
   return file;
 }
 
+function blockArchiveDir(testRig: TestRig, projectDir: string): void {
+  writeFileSync(join(testRig.sessionsDir, projectDir, "archive"), "");
+}
+
 function startupEvent(reason: SessionStartEvent["reason"] = "startup"): SessionStartEvent {
   return { type: "session_start", reason };
+}
+
+interface SessionStartContext {
+  hasUI: boolean;
+  ui: { notify: (message: string, type: string) => void };
+}
+
+type SessionStartHandler = (event: SessionStartEvent, ctx: SessionStartContext) => void;
+
+function captureSessionStartHandler(deps: SessionGcDeps): SessionStartHandler {
+  const handlers: SessionStartHandler[] = [];
+  sessionGcExtension(
+    {
+      on(name: string, handler: SessionStartHandler) {
+        if (name === "session_start") handlers.push(handler);
+      },
+    } as unknown as ExtensionAPI,
+    deps,
+  );
+  const handler = handlers[0];
+  assert.ok(handler);
+  return handler;
+}
+
+function fireScheduledScan(handler: SessionStartHandler, ctx: SessionStartContext): void {
+  const scheduleScan = spyOn(globalThis, "setTimeout").mockReturnValue(
+    {} as ReturnType<typeof setTimeout>,
+  );
+  try {
+    handler(startupEvent(), ctx);
+    const scheduled = scheduleScan.mock.calls[0]?.[0] as undefined | (() => void);
+    assert.ok(scheduled);
+    scheduled();
+  } finally {
+    scheduleScan.mockRestore();
+  }
+}
+
+interface Notification {
+  message: string;
+  type: string;
+}
+
+function captureNotifications(): { ctx: SessionStartContext; notifications: Notification[] } {
+  const notifications: Notification[] = [];
+  const ctx: SessionStartContext = {
+    hasUI: true,
+    ui: {
+      notify(message, type) {
+        notifications.push({ message, type });
+      },
+    },
+  };
+  return { ctx, notifications };
 }
 
 describe("session-gc lifecycle", () => {
@@ -72,26 +130,87 @@ describe("session-gc lifecycle", () => {
     { hasUI: true, expectedSchedules: 1 },
   ]) {
     it(`schedules ${expectedSchedules} scans on startup with hasUI=${hasUI}`, () => {
-      type SessionStart = (event: SessionStartEvent, ctx: { hasUI: boolean }) => void;
-      const handlers: SessionStart[] = [];
-      sessionGcExtension({
-        on(name: string, handler: SessionStart) {
-          if (name === "session_start") handlers.push(handler);
-        },
-      } as unknown as ExtensionAPI);
-      const handler = handlers[0];
-      assert.ok(handler);
+      const handler = captureSessionStartHandler(rig().deps);
       const scheduleScan = spyOn(globalThis, "setTimeout").mockReturnValue(
         {} as ReturnType<typeof setTimeout>,
       );
       try {
-        handler(startupEvent(), { hasUI });
+        handler(startupEvent(), { hasUI, ui: { notify: () => {} } });
         assert.equal(scheduleScan.mock.calls.length, expectedSchedules);
       } finally {
         scheduleScan.mockRestore();
       }
     });
   }
+});
+
+describe("session-gc notification", () => {
+  it("notifies a warning with the failure when a move fails", () => {
+    const testRig = rig(0);
+    writeSession(testRig, "--home-u-proj--", "old.jsonl", NOW);
+    blockArchiveDir(testRig, "--home-u-proj--");
+    const { ctx, notifications } = captureNotifications();
+
+    fireScheduledScan(captureSessionStartHandler(testRig.deps), ctx);
+
+    assert.equal(notifications.length, 1);
+    const notification = notifications[0];
+    assert.ok(notification);
+    assert.equal(notification.type, "warning");
+    assert.match(notification.message, /^session-gc: could not archive 1 old session: /);
+    const blockedArchiveDir = join(testRig.sessionsDir, "--home-u-proj--", "archive");
+    assert.ok(notification.message.includes(blockedArchiveDir));
+  });
+
+  it("counts only the failures when other moves succeed", () => {
+    const testRig = rig(0);
+    writeSession(testRig, "--home-u-a--", "blocked.jsonl", NOW);
+    writeSession(testRig, "--home-u-b--", "movable.jsonl", NOW);
+    blockArchiveDir(testRig, "--home-u-a--");
+    const { ctx, notifications } = captureNotifications();
+
+    fireScheduledScan(captureSessionStartHandler(testRig.deps), ctx);
+
+    assert.equal(notifications.length, 1);
+    const notification = notifications[0];
+    assert.ok(notification);
+    assert.equal(notification.type, "warning");
+    assert.match(notification.message, /^session-gc: could not archive 1 old session: /);
+    const archivedMovableFile = join(
+      testRig.sessionsDir,
+      "--home-u-b--",
+      "archive",
+      "movable.jsonl",
+    );
+    assert.ok(existsSync(archivedMovableFile));
+  });
+
+  it("joins the failures of several sessions with a plural count", () => {
+    const testRig = rig(0);
+    for (const projectDir of ["--home-u-a--", "--home-u-b--"]) {
+      writeSession(testRig, projectDir, "old.jsonl", NOW);
+      blockArchiveDir(testRig, projectDir);
+    }
+    const { ctx, notifications } = captureNotifications();
+
+    fireScheduledScan(captureSessionStartHandler(testRig.deps), ctx);
+
+    const notification = notifications[0];
+    assert.ok(notification);
+    assert.match(notification.message, /^session-gc: could not archive 2 old sessions: .+; .+$/);
+  });
+
+  it("does not notify when every move succeeds", () => {
+    const testRig = rig(0);
+    writeSession(testRig, "--home-u-proj--", "old.jsonl", NOW);
+    const { ctx, notifications } = captureNotifications();
+
+    fireScheduledScan(captureSessionStartHandler(testRig.deps), ctx);
+
+    assert.equal(notifications.length, 0);
+    const movedFile = join(testRig.sessionsDir, "--home-u-proj--", "archive", "old.jsonl");
+    assert.ok(existsSync(movedFile));
+  });
 });
 
 describe("collectArchiveTargets", () => {
@@ -168,9 +287,10 @@ describe("executeArchives", () => {
     writeFileSync(file, '{"type":"session"}');
 
     const targets = collectArchiveTargets(testRig.sessionsDir, 0);
-    const archivedCount = executeArchives(targets);
+    const result = executeArchives(targets);
 
-    assert.equal(archivedCount, 1);
+    assert.equal(result.archived, 1);
+    assert.deepEqual(result.failureMessages, []);
     const movedFile = join(testRig.sessionsDir, "--home-u-proj--", "archive", "old.jsonl");
     assert.ok(existsSync(movedFile));
     const movedContent = readFileSync(movedFile, "utf8");
@@ -178,7 +298,7 @@ describe("executeArchives", () => {
     assert.ok(!existsSync(file));
   });
 
-  it("移動元が無くても続行し、成功数だけ返す", () => {
+  it("移動元が無ければ失敗に数えず、残りを続行する", () => {
     const testRig = rig(0);
     const removedFile = writeSession(testRig, "--home-u-proj--", "gone.jsonl", NOW);
     const keptFile = writeSession(testRig, "--home-u-proj--", "kept.jsonl", NOW - 1_000);
@@ -186,11 +306,40 @@ describe("executeArchives", () => {
 
     const targets = collectArchiveTargets(testRig.sessionsDir, 0);
     rmSync(removedFile);
-    const archivedCount = executeArchives(targets);
+    const result = executeArchives(targets);
 
-    assert.equal(archivedCount, 1);
+    assert.equal(result.archived, 1);
+    assert.deepEqual(result.failureMessages, []);
     const archivedKeptFile = join(testRig.sessionsDir, "--home-u-proj--", "archive", "kept.jsonl");
     assert.ok(existsSync(archivedKeptFile));
+  });
+
+  it("退避に失敗した対象のエラーメッセージを返し、残りを続行する", () => {
+    const testRig = rig(0);
+    writeSession(testRig, "--home-u-a--", "blocked.jsonl", NOW);
+    writeSession(testRig, "--home-u-b--", "movable.jsonl", NOW);
+    blockArchiveDir(testRig, "--home-u-a--");
+
+    const targets = collectArchiveTargets(testRig.sessionsDir, 0);
+    const result = executeArchives(targets);
+
+    assert.equal(result.archived, 1);
+    assert.equal(result.failureMessages.length, 1);
+    const failureMessage = result.failureMessages[0];
+    assert.ok(failureMessage);
+    const blockedArchiveDir = join(testRig.sessionsDir, "--home-u-a--", "archive");
+    assert.ok(failureMessage.includes(blockedArchiveDir));
+    const blockedFile = join(testRig.sessionsDir, "--home-u-a--", "blocked.jsonl");
+    assert.ok(existsSync(blockedFile));
+    const movableFile = join(testRig.sessionsDir, "--home-u-b--", "movable.jsonl");
+    assert.ok(!existsSync(movableFile));
+    const archivedMovableFile = join(
+      testRig.sessionsDir,
+      "--home-u-b--",
+      "archive",
+      "movable.jsonl",
+    );
+    assert.ok(existsSync(archivedMovableFile));
   });
 });
 
@@ -201,8 +350,8 @@ describe("runSessionGc execution conditions", () => {
     const reasons = ["reload", "new", "resume", "fork"] as const;
 
     for (const reason of reasons) {
-      const archivedCount = runSessionGc({ reason }, testRig.deps);
-      assert.equal(archivedCount, 0, reason);
+      const result = runSessionGc({ reason }, testRig.deps);
+      assert.equal(result.archived, 0, reason);
       assert.ok(existsSync(file), reason);
     }
     const projectEntries = readdirSync(join(testRig.sessionsDir, "--home-u-proj--"));
@@ -214,9 +363,9 @@ describe("runSessionGc execution conditions", () => {
     writeSession(testRig, "--home-u-proj--", "old.jsonl", NOW - 1_000);
     writeSession(testRig, "--home-u-proj--", "new.jsonl", NOW);
 
-    const archivedCount = runSessionGc(startupEvent(), testRig.deps);
+    const result = runSessionGc(startupEvent(), testRig.deps);
 
-    assert.equal(archivedCount, 1);
+    assert.equal(result.archived, 1);
     const agentEntries = readdirSync(testRig.agentDir);
     assert.deepEqual(agentEntries, ["sessions"]);
   });
@@ -227,13 +376,13 @@ describe("runSessionGc execution conditions", () => {
       writeSession(testRig, "--home-u-proj--", `s${index}.jsonl`, NOW + index * 1_000);
     }
 
-    const firstArchivedCount = runSessionGc(startupEvent(), testRig.deps);
-    assert.equal(firstArchivedCount, 1);
+    const firstResult = runSessionGc(startupEvent(), testRig.deps);
+    assert.equal(firstResult.archived, 1);
     writeSession(testRig, "--home-u-proj--", "new.jsonl", NOW + (KEEP_COUNT + 1) * 1_000);
 
-    const secondArchivedCount = runSessionGc(startupEvent(), testRig.deps);
+    const secondResult = runSessionGc(startupEvent(), testRig.deps);
 
-    assert.equal(secondArchivedCount, 1);
+    assert.equal(secondResult.archived, 1);
     const projectDir = join(testRig.sessionsDir, "--home-u-proj--");
     const remaining = readdirSync(projectDir).filter((name) => name.endsWith(".jsonl"));
     assert.equal(remaining.length, KEEP_COUNT);
@@ -250,9 +399,9 @@ describe("runSessionGc execution conditions", () => {
     writeSession(testRig, "--home-u-proj--", "old.jsonl", NOW - 1_000);
     writeSession(testRig, "--home-u-proj--", "new.jsonl", NOW);
 
-    const archivedCount = runSessionGc(startupEvent(), testRig.deps);
+    const result = runSessionGc(startupEvent(), testRig.deps);
 
-    assert.equal(archivedCount, 1);
+    assert.equal(result.archived, 1);
     const storedTimestamp = readFileSync(timestampFile, "utf8");
     assert.equal(storedTimestamp, legacyTimestamp);
   });
@@ -265,9 +414,9 @@ describe("runSessionGc の退避", () => {
       writeSession(testRig, "--home-u-proj--", `s${index}.jsonl`, NOW - (3 - index) * 1_000);
     }
 
-    const archivedCount = runSessionGc(startupEvent(), testRig.deps);
+    const result = runSessionGc(startupEvent(), testRig.deps);
 
-    assert.equal(archivedCount, 1);
+    assert.equal(result.archived, 1);
     const remaining = readdirSync(join(testRig.sessionsDir, "--home-u-proj--"))
       .filter((name) => name.endsWith(".jsonl"))
       .sort();
@@ -280,9 +429,9 @@ describe("runSessionGc の退避", () => {
     const testRig = rig(2);
     rmSync(testRig.sessionsDir, { recursive: true, force: true });
 
-    const archivedCount = runSessionGc(startupEvent(), testRig.deps);
+    const result = runSessionGc(startupEvent(), testRig.deps);
 
-    assert.equal(archivedCount, 0);
+    assert.equal(result.archived, 0);
     const agentEntries = readdirSync(testRig.agentDir);
     assert.deepEqual(agentEntries, []);
   });

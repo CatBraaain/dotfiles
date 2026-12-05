@@ -28,6 +28,11 @@ export interface SessionGcEvent {
   reason: SessionStartEvent["reason"];
 }
 
+export interface ArchiveResult {
+  archived: number;
+  failureMessages: string[];
+}
+
 export function collectArchiveTargets(
   sessionsDir: string,
   keepCount: number = KEEP_COUNT,
@@ -68,22 +73,28 @@ function archiveTargetsInProject(projectDir: string, keepCount: number): MoveTar
     .map((from) => ({ from, to: join(archiveDir, basename(from)) }));
 }
 
-export function executeArchives(targets: MoveTarget[]): number {
+export function executeArchives(targets: MoveTarget[]): ArchiveResult {
   let archived = 0;
+  const failureMessages: string[] = [];
   for (const target of targets) {
     try {
       mkdirSync(dirname(target.to), { recursive: true });
       renameSync(target.from, target.to);
       archived++;
-    } catch {
-      // The file may have been removed by another process; keep archiving the rest.
+    } catch (error) {
+      if (isAlreadyRemoved(error)) continue;
+      failureMessages.push(error instanceof Error ? error.message : String(error));
     }
   }
-  return archived;
+  return { archived, failureMessages };
 }
 
-export function runSessionGc(event: SessionGcEvent, deps: SessionGcDeps): number {
-  if (event.reason !== "startup") return 0;
+function isAlreadyRemoved(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+export function runSessionGc(event: SessionGcEvent, deps: SessionGcDeps): ArchiveResult {
+  if (event.reason !== "startup") return { archived: 0, failureMessages: [] };
   return executeArchives(collectArchiveTargets(deps.sessionsDir(), deps.keepCount));
 }
 
@@ -91,15 +102,21 @@ const defaultDeps: SessionGcDeps = {
   sessionsDir: () => join(getAgentDir(), "sessions"),
 };
 
-export default function sessionGcExtension(pi: ExtensionAPI): void {
+export default function sessionGcExtension(
+  pi: ExtensionAPI,
+  deps: SessionGcDeps = defaultDeps,
+): void {
   pi.on("session_start", (event, ctx) => {
     if (event.reason !== "startup" || !ctx.hasUI) return;
     // Run after startup so the heavy file scan never blocks session loading.
     setTimeout(() => {
-      const archived = runSessionGc(event, defaultDeps);
-      if (archived > 0 && ctx.hasUI) {
-        ctx.ui.notify(`session-gc: archived ${archived} old sessions to archive/`, "info");
-      }
+      const { failureMessages } = runSessionGc(event, deps);
+      if (failureMessages.length === 0) return;
+      const failedCount = failureMessages.length;
+      ctx.ui.notify(
+        `session-gc: could not archive ${failedCount} old session${failedCount > 1 ? "s" : ""}: ${failureMessages.join("; ")}`,
+        "warning",
+      );
     });
   });
 }
