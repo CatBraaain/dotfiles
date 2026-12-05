@@ -7,7 +7,7 @@ import type { SessionPhase } from "../src/webview/protocol";
 import { sessionViewGroups } from "../src/webview/session-view-data";
 
 /** Demo state a story starts from (SPEC.md「静的プレビュー」表 1 行目). */
-export type DemoState = "sample" | "empty" | "delayed";
+export type DemoState = "sample" | "empty" | "delayed" | "team";
 
 /** Per-session demo metadata: activation state, live phase, and publish delay. */
 interface DemoEntry {
@@ -220,6 +220,13 @@ export function createDemoBridge(): {
   /** Reset to a demo state. */
   function reset(demoState: DemoState): void {
     store = cloneStore(sampleSessions);
+    if (demoState === "team") {
+      for (const session of store) {
+        if (session.cwd === PROJECT_CWD) session.groupId = DISPLAYED_SESSION_ID;
+        if (session.cwd === PI_TOOLS_CWD) session.groupId = "3a8b6d2c-7f5e-4a9b-8d1c-0e3f4a5b6c72";
+        session.cwd = PROJECT_CWD;
+      }
+    }
     displayedSessionId = DISPLAYED_SESSION_ID;
     metadata = new Map(
       [...SAMPLE_METADATA].map(([sessionId, entry]) => [
@@ -234,7 +241,10 @@ export function createDemoBridge(): {
         metadata.set(sessionId, { ...entryOf(sessionId), delayed: true });
       }
     }
-    registeredCwds = [PROJECT_CWD, PI_TOOLS_CWD, PROJECT_WORKTREE_CWD, REGISTERED_ONLY_CWD];
+    registeredCwds =
+      demoState === "team"
+        ? [PROJECT_CWD]
+        : [PROJECT_CWD, PI_TOOLS_CWD, PROJECT_WORKTREE_CWD, REGISTERED_ONLY_CWD];
     postSessions();
   }
 

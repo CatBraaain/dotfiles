@@ -59,7 +59,9 @@ export function groupSessions(
   for (const accumulator of byCwd.values()) {
     accumulator.sessions.sort(
       (a, b) =>
-        compareCreatedAt(a.createdAtMs, b.createdAtMs) || compareString(a.sessionId, b.sessionId),
+        compareString(a.groupId ?? "", b.groupId ?? "") ||
+        compareCreatedAt(a.createdAtMs, b.createdAtMs) ||
+        compareString(a.sessionId, b.sessionId),
     );
     groups.push({
       cwd: accumulator.cwd,

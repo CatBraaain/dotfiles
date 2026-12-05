@@ -17,13 +17,15 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { SESSION_ID_PATTERN } from "./session-model";
 import { platform } from "./platform";
 
 const SUMMARY_READ_CHUNK_BYTES = 256 * 1024;
 const SUMMARY_CACHE_VERSION = 6;
 const SESSION_HEADER_MAX_BYTES = 64 * 1024;
 const SESSION_HEADER_PREFIX_BYTES = 1024;
-const SESSION_ID_PATTERN = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/i;
+const MEMBERSHIP_BOUNDARY_BYTES = 128;
+const GROUP_ENTRY_BYTES = Buffer.from('"agents.group"');
 const FIRST_MESSAGE_MAX_CODE_POINTS = 80;
 const JSON_UNICODE_ESCAPE_BYTES = Buffer.from("\\u");
 const ASCII_UNICODE_ESCAPE_PREFIX = Buffer.from("\\u00");
@@ -49,17 +51,31 @@ export type SavedSessionSummary = { title: string | null; mtime: number | null }
 export type LastRun = { atMs: number; aborted: boolean };
 
 type SavedSessionHeader = { id: string; cwd: string; btime: number };
+type FileRead = {
+  history?: { acceptHeader?: (header: SavedSessionHeader) => boolean };
+  membership?: "from-header" | { id: string };
+};
 type StoredSummary = SavedSessionSummary & {
   btime: number | null;
   header: SavedSessionHeader | null;
   fingerprint?: string;
 };
-type SavedSessionHistory = StoredSummary & { size: number };
+type SavedSessionHistory = StoredSummary & { size: number; groupId?: string };
+type Membership = {
+  sessionId: string;
+  groupId: string | null;
+  stamp: string;
+  identity: string;
+  size: number;
+  resumeOffset: number | null;
+  boundary: string;
+};
+type CacheEntry = Partial<CachedSummary> & { membership?: Membership };
 type CachedSummary = StoredSummary & { fingerprint: string; header: SavedSessionHeader };
 type SummaryGroup = {
   path: string;
   entries: Record<string, unknown>;
-  updates: Map<string, CachedSummary>;
+  updates: Map<string, CacheEntry>;
   discoveredFiles?: ReadonlySet<string>;
 };
 type SummaryScan = { mtime: number | null; mayHaveUserMessage: boolean };
@@ -82,19 +98,35 @@ export class HistorySummaryCache {
     return { title: summary?.title ?? null, mtime: summary?.mtime ?? null };
   }
 
+  resolveGroupId(file: string, id: string): string | undefined {
+    return this.resolveFile(file, { membership: { id } })?.groupId;
+  }
+
   resolveHistory(
     file: string,
     acceptHeader?: (header: SavedSessionHeader) => boolean,
+    includeGroup = false,
   ): SavedSessionHistory | undefined {
-    return this.resolveFile(file, acceptHeader, true);
+    return this.resolveFile(file, {
+      history: { acceptHeader },
+      membership: includeGroup ? "from-header" : undefined,
+    });
   }
 
   resolveDirectHistory(
     file: string,
-    acceptHeader: (header: SavedSessionHeader) => boolean,
+    id: string,
     verifyParent: () => boolean,
+    includeGroup: boolean,
   ): SavedSessionHistory | undefined {
-    return this.resolveFile(file, acceptHeader, true, verifyParent);
+    return this.resolveFile(
+      file,
+      {
+        history: { acceptHeader: (header) => header.id === id },
+        membership: includeGroup ? { id } : undefined,
+      },
+      verifyParent,
+    );
   }
 
   recordDiscoveredFiles(sourceDirectory: string, files: string[]): void {
@@ -136,7 +168,7 @@ export class HistorySummaryCache {
     const group = {
       path,
       entries: loadSummaryGroup(path, sourceDirectory) ?? {},
-      updates: new Map<string, CachedSummary>(),
+      updates: new Map<string, CacheEntry>(),
     };
     this.groups.set(sourceDirectory, group);
     return group;
@@ -144,23 +176,23 @@ export class HistorySummaryCache {
 
   private resolveFile(
     file: string,
-    acceptHeader: ((header: SavedSessionHeader) => boolean) | undefined,
-    allowsRetry: boolean,
+    request: FileRead,
     verifyParent?: () => boolean,
+    allowsRetry = true,
   ): SavedSessionHistory | undefined {
     let fd: number | undefined;
     try {
-      const originalName = verifyParent ? lstatSync(file, { bigint: true }) : undefined;
+      const direct = !request.history || verifyParent !== undefined;
+      const originalName = direct ? lstatSync(file, { bigint: true }) : undefined;
       if (originalName && !originalName.isFile()) return undefined;
-      const noFollow = verifyParent ? constants.O_NOFOLLOW : 0;
+      const noFollow = direct ? constants.O_NOFOLLOW : 0;
       fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | noFollow);
       const before = fstatSync(fd, { bigint: true });
       if (!before.isFile()) return undefined;
-      if (verifyParent) {
+      if (originalName) {
         const currentName = directHistoryName(file, verifyParent);
         if (
-          !originalName ||
-          before.ino === 0n ||
+          (verifyParent && before.ino === 0n) ||
           !sameIdentity(before, originalName) ||
           !currentName ||
           !sameIdentity(before, currentName)
@@ -169,24 +201,52 @@ export class HistorySummaryCache {
       }
       const fingerprint = fileFingerprint(before);
       const group = this.loadGroup(dirname(file));
-      const cached = group ? getCachedSummary(group, file, fingerprint) : undefined;
-      const header = cached ? cached.header : readSavedSessionHeader(fd);
-      if (acceptHeader && (!header || !acceptHeader(header))) return undefined;
-      const resolved = cached ?? readSavedSessionSummary(fd, Number(before.size), header);
+      const update = group?.updates.get(file);
+      const entry = mergeCacheUpdate(group?.entries[file], update);
+      const cached = isValidCachedSummary(entry, fingerprint) ? entry : undefined;
+      const header = request.history ? (cached?.header ?? readSavedSessionHeader(fd)) : null;
+      const accept = request.history?.acceptHeader;
+      const includeHistory =
+        request.history !== undefined && (!accept || (header && accept(header)));
+      const id =
+        request.membership === "from-header"
+          ? includeHistory && header?.id
+          : request.membership?.id;
+      if (!includeHistory && !id) return undefined;
+      const size = Number(before.size);
+      const summary = includeHistory
+        ? (cached ?? readSavedSessionSummary(fd, size, header))
+        : undefined;
+      const previous = id && isJsonObject(entry) ? cachedMembership(entry.membership) : undefined;
+      const membership = id ? readMembership(fd, before, id, previous) : undefined;
+      const resolved = {
+        title: summary?.title ?? null,
+        btime: summary?.btime ?? null,
+        mtime: summary?.mtime ?? null,
+        header: summary?.header ?? null,
+        size,
+      };
       let stable = sameFingerprint(before, fstatSync(fd, { bigint: true }));
       if (stable) {
-        const currentName = verifyParent
+        const currentName = direct
           ? directHistoryName(file, verifyParent)
           : statSync(file, { bigint: true });
         stable = currentName !== undefined && sameFingerprint(before, currentName);
       }
       if (!stable) {
-        if (allowsRetry) return this.resolveFile(file, acceptHeader, false, verifyParent);
-        return verifyParent ? undefined : { ...resolved, size: Number(before.size) };
+        if (allowsRetry) return this.resolveFile(file, request, verifyParent, false);
+        return direct ? undefined : resolved;
       }
-      if (!cached && group && isValidCachedSummary(resolved, fingerprint))
-        group.updates.set(file, resolved);
-      return { ...resolved, size: Number(before.size) };
+      const titleUpdate =
+        !cached && isValidCachedSummary(summary, fingerprint) ? summary : undefined;
+      if (group && (titleUpdate || (membership && membership !== previous))) {
+        group.updates.set(file, {
+          ...update,
+          ...titleUpdate,
+          ...(membership && membership !== previous ? { membership } : {}),
+        });
+      }
+      return membership?.groupId ? { ...resolved, groupId: membership.groupId } : resolved;
     } catch {
       return undefined;
     } finally {
@@ -195,9 +255,9 @@ export class HistorySummaryCache {
   }
 }
 
-function directHistoryName(file: string, verifyParent: () => boolean): BigIntStats | undefined {
+function directHistoryName(file: string, verifyParent?: () => boolean): BigIntStats | undefined {
   const named = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  return named?.isFile() && verifyParent() ? named : undefined;
+  return named?.isFile() && (!verifyParent || verifyParent()) ? named : undefined;
 }
 
 function sameIdentity(a: BigIntStats, b: BigIntStats): boolean {
@@ -251,16 +311,112 @@ function loadSummaryGroup(
   }
 }
 
-function getCachedSummary(
-  group: SummaryGroup,
-  file: string,
-  fingerprint: string,
-): StoredSummary | undefined {
-  const entry =
-    group.updates.get(file) ??
-    (Object.hasOwn(group.entries, file) ? group.entries[file] : undefined);
-  if (!isValidCachedSummary(entry, fingerprint)) return undefined;
-  return { title: entry.title, btime: entry.btime, mtime: entry.mtime, header: entry.header };
+function cachedMembership(value: unknown): Membership | undefined {
+  if (!isJsonObject(value)) return;
+  const { sessionId, groupId, stamp, identity, size, resumeOffset, boundary } = value;
+  if (
+    typeof sessionId !== "string" ||
+    !SESSION_ID_PATTERN.test(sessionId) ||
+    !(groupId === null || (typeof groupId === "string" && SESSION_ID_PATTERN.test(groupId))) ||
+    typeof stamp !== "string" ||
+    typeof identity !== "string" ||
+    typeof size !== "number" ||
+    !Number.isSafeInteger(size) ||
+    size < 0 ||
+    !(
+      (resumeOffset === null && groupId !== null) ||
+      (typeof resumeOffset === "number" &&
+        Number.isSafeInteger(resumeOffset) &&
+        resumeOffset >= 0 &&
+        resumeOffset <= size)
+    ) ||
+    typeof boundary !== "string" ||
+    !/^[a-f0-9]{64}$/.test(boundary)
+  )
+    return;
+  return { sessionId, groupId, stamp, identity, size, resumeOffset, boundary };
+}
+
+function membershipBoundary(fd: number, offset: number): string {
+  const bytes = Buffer.allocUnsafe(Math.min(offset, MEMBERSHIP_BOUNDARY_BYTES));
+  readSummaryBytes(fd, bytes, offset - bytes.length);
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function readMembership(
+  fd: number,
+  stat: BigIntStats,
+  sessionId: string,
+  previous?: Membership,
+): Membership | undefined {
+  const size = Number(stat.size);
+  if (!Number.isSafeInteger(size)) return;
+  const identity = [stat.dev, stat.ino, stat.birthtimeNs].join(":");
+  const stamp = fileFingerprint(stat);
+  const sameFile =
+    stat.ino !== 0n && previous?.sessionId === sessionId && previous.identity === identity;
+  if (sameFile && previous.stamp === stamp && size === previous.size) return previous;
+  try {
+    const appended =
+      sameFile &&
+      size > previous.size &&
+      membershipBoundary(fd, previous.size) === previous.boundary;
+    const checkpoint = appended ? previous : undefined;
+    const match =
+      checkpoint?.resumeOffset === null
+        ? { groupId: checkpoint.groupId, resumeOffset: null }
+        : scanMembership(fd, size, sessionId, checkpoint?.resumeOffset ?? 0);
+    return { sessionId, ...match, stamp, identity, size, boundary: membershipBoundary(fd, size) };
+  } catch {
+    return undefined;
+  }
+}
+
+function scanMembership(fd: number, size: number, sessionId: string, from: number) {
+  let offset = from;
+  for (const line of forwardLines(fd, size, from)) {
+    const lineStart = offset;
+    const next = lineStart + line.length + 1;
+    if (next <= size) offset = next;
+    if (!line.includes(GROUP_ENTRY_BYTES) && !line.includes(JSON_UNICODE_ESCAPE_BYTES)) continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(line.toString("utf8"));
+    } catch {
+      continue;
+    }
+    if (
+      isJsonObject(entry) &&
+      entry.type === "custom" &&
+      entry.customType === "agents.group" &&
+      isJsonObject(entry.data) &&
+      entry.data.sessionId === sessionId &&
+      typeof entry.data.groupId === "string" &&
+      SESSION_ID_PATTERN.test(entry.data.groupId)
+    ) {
+      return { groupId: entry.data.groupId, resumeOffset: next <= size ? null : lineStart };
+    }
+  }
+  return { groupId: null, resumeOffset: offset };
+}
+
+function mergeCacheUpdate(entry: unknown, update: CacheEntry | undefined): unknown {
+  if (!update) return entry;
+  return isJsonObject(entry) ? { ...entry, ...update } : update;
+}
+
+function cleanCacheEntry(entry: unknown): CacheEntry {
+  const membership = isJsonObject(entry) ? cachedMembership(entry.membership) : undefined;
+  if (!isValidCachedSummary(entry)) return membership ? { membership } : {};
+  const { fingerprint, title, btime, mtime, header } = entry;
+  return {
+    fingerprint,
+    title,
+    btime,
+    mtime,
+    header: { id: header.id, cwd: header.cwd, btime: header.btime },
+    ...(membership ? { membership } : {}),
+  };
 }
 
 function isValidCachedSummary(entry: unknown, fingerprint?: string): entry is CachedSummary {
@@ -294,20 +450,18 @@ function entriesToSave(
   sourceDirectory: string,
   group: SummaryGroup,
   latest: Record<string, unknown> | undefined,
-): Record<string, CachedSummary> {
-  const merged = { ...latest, ...Object.fromEntries(group.updates) };
-  const entries = new Map<string, CachedSummary>();
-  for (const [file, entry] of Object.entries(merged)) {
-    if (dirname(file) !== sourceDirectory || !isValidCachedSummary(entry)) continue;
-    if (isMissingOriginal(sourceDirectory, group.discoveredFiles, file)) continue;
-    const { fingerprint, title, btime, mtime, header } = entry;
-    entries.set(file, {
-      fingerprint,
-      title,
-      btime,
-      mtime,
-      header: { id: header.id, cwd: header.cwd, btime: header.btime },
-    });
+): Record<string, CacheEntry> {
+  const merged = { ...latest };
+  for (const [file, update] of group.updates) merged[file] = mergeCacheUpdate(merged[file], update);
+  const entries = new Map<string, CacheEntry>();
+  for (const [file, value] of Object.entries(merged)) {
+    if (
+      dirname(file) !== sourceDirectory ||
+      isMissingOriginal(sourceDirectory, group.discoveredFiles, file)
+    )
+      continue;
+    const entry = cleanCacheEntry(value);
+    if (entry.fingerprint || entry.membership) entries.set(file, entry);
   }
   return Object.fromEntries(entries);
 }

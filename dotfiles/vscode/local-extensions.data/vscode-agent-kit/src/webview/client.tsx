@@ -24,7 +24,12 @@ import {
 import { createRoot } from "react-dom/client";
 import { isEpochMs } from "../guards";
 import { initDocumentScrollbar } from "./document-scrollbar";
-import type { ExtensionMessage, SessionPhase, TicketDispatchViewState } from "./protocol";
+import type {
+  ExtensionMessage,
+  SessionPhase,
+  TicketDispatchViewState,
+  WebviewSession,
+} from "./protocol";
 import { TicketDispatchControl } from "./ticket-dispatch-control";
 
 /** Per-workspace display mode: active sessions only, or all sessions. */
@@ -33,21 +38,7 @@ export type ViewMode = "active" | "all";
 type SessionLoadStatus = "loading" | "loaded" | "error";
 
 /** Display-only session data (the extension sends WebviewState-shaped values). */
-export interface ClientSession {
-  sessionId: string;
-  displayName: string;
-  updatedAtMs: number | null;
-  isInactive: boolean;
-  isLive?: boolean;
-  /** Live execution phase; undefined when the phase is unknown. */
-  state?: SessionPhase;
-  hasUnread?: boolean;
-  /** True while a state publication is known to be incomplete for the session. */
-  publishDelayed?: boolean;
-  reloadPending?: boolean;
-  reloading?: boolean;
-  reloadedAt?: number;
-}
+export type ClientSession = WebviewSession;
 
 export interface ClientSessionGroup {
   cwd: string;
@@ -140,6 +131,26 @@ export function sessionListView(
   };
 }
 
+function teamRows<T>(
+  sessions: ClientSession[],
+  renderTeam: (groupId: string, members: T[]) => T,
+  renderSession: (session: ClientSession) => T,
+): T[] {
+  const rows: T[] = [];
+  for (let index = 0; index < sessions.length;) {
+    const session = sessions[index++];
+    if (session.groupId === undefined) {
+      rows.push(renderSession(session));
+      continue;
+    }
+    const members = [renderSession(session)];
+    while (sessions[index]?.groupId === session.groupId)
+      members.push(renderSession(sessions[index++]));
+    rows.push(renderTeam(session.groupId, members));
+  }
+  return rows;
+}
+
 function groupDescriptor(
   group: ClientSessionGroup,
   mode: ViewMode,
@@ -196,13 +207,21 @@ function groupDescriptor(
           },
         ],
       },
-      ...sessions.map((session) =>
-        sessionDescriptor(
-          session,
-          displayedSessionId,
-          pendingDeactivationIds.has(session.sessionId),
-          pendingActivationIds.has(session.sessionId),
-        ),
+      ...teamRows(
+        sessions,
+        (groupId, children): ElementDescriptor => ({
+          tag: "div",
+          key: `team:${groupId}`,
+          attrs: { class: "session-team", role: "group", "aria-label": `Team ${groupId}` },
+          children,
+        }),
+        (session) =>
+          sessionDescriptor(
+            session,
+            displayedSessionId,
+            pendingDeactivationIds.has(session.sessionId),
+            pendingActivationIds.has(session.sessionId),
+          ),
       ),
     ],
   };
@@ -1096,7 +1115,9 @@ function hasSameListLayout(
           group.cwd === nextGroup.cwd &&
           group.sessions.length === nextGroup.sessions.length &&
           group.sessions.every(
-            (session, rowIndex) => session.sessionId === nextGroup.sessions[rowIndex].sessionId,
+            (session, rowIndex) =>
+              session.sessionId === nextGroup.sessions[rowIndex].sessionId &&
+              session.groupId === nextGroup.sessions[rowIndex].groupId,
           )
         );
       }))
@@ -1428,17 +1449,30 @@ function SessionsApp({
               <StaticDescriptor key={index} descriptor={child} actions={actions} />
             ),
           ),
-          ...group.sessions.map((session) => (
-            <SessionRow
-              key={session.sessionId}
-              {...session}
-              isDisplayed={session.sessionId === snapshot.state.displayedSessionId}
-              isDeactivating={pendingDeactivationIds.has(session.sessionId)}
-              isActivating={pendingActivationIds.has(session.sessionId)}
-              seenReloads={seenReloads}
-              actions={actions}
-            />
-          )),
+          ...teamRows<ReactElement>(
+            group.sessions,
+            (groupId, members) => (
+              <div
+                className="session-team"
+                role="group"
+                aria-label={`Team ${groupId}`}
+                key={`team:${groupId}`}
+              >
+                {members}
+              </div>
+            ),
+            (session) => (
+              <SessionRow
+                key={session.sessionId}
+                {...session}
+                isDisplayed={session.sessionId === snapshot.state.displayedSessionId}
+                isDeactivating={pendingDeactivationIds.has(session.sessionId)}
+                isActivating={pendingActivationIds.has(session.sessionId)}
+                seenReloads={seenReloads}
+                actions={actions}
+              />
+            ),
+          ),
         );
       })}
       {contextMenu !== null && isMenuTargetVisible && (

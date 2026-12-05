@@ -87,6 +87,10 @@ export const AllMode: SessionsStory = storyFromDemoState("Sample — workspace A
   allModeCwd: "~/projects/vscode-agent-kit",
 });
 
+export const TeamSessions: SessionsStory = storyFromDemoState("Same-group sessions", "team", {
+  allModeCwd: "~/projects/vscode-agent-kit",
+});
+
 export const EmptySessions: SessionsStory = storyFromDemoState(
   "Sample — no active sessions",
   "empty",

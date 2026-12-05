@@ -3,6 +3,7 @@ import { flattenPiMuxSessions, type PiMuxHistoryEntry, type PiMuxWorkspace } fro
 
 /** One Pi session as listed by the extension. */
 export interface SessionSummary {
+  groupId?: string;
   sessionId: string;
   filePath: string;
   cwd: string;
@@ -44,6 +45,7 @@ export function projectSessionSnapshot(
     }
     summaries.set(entry.id, {
       sessionId: entry.id,
+      groupId: entry.groupId,
       filePath: entry.file,
       cwd: entry.cwd,
       displayName: entry.title ?? "Untitled",
@@ -58,6 +60,7 @@ export function projectSessionSnapshot(
     const saved = summaries.get(session.id);
     summaries.set(session.id, {
       sessionId: session.id,
+      groupId: session.groupId,
       cwd: session.cwd,
       filePath: session.file,
       displayName: session.title || (saved?.displayName ?? matchingArchive?.title ?? "Untitled"),

@@ -288,13 +288,21 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         operation.scope === "active" && operation.json ? "include-reload" : "omit-reload",
       );
       if (operation.scope === "active") {
+        if (operation.json) {
+          for (const { sessions } of active)
+            for (const row of sessions) {
+              const groupId = summaries.resolveGroupId(row.file, row.id);
+              if (groupId !== undefined) row.groupId = groupId;
+            }
+        }
         summaries.flush();
         console.log(operation.json ? JSON.stringify(active) : renderActiveTable(active));
       } else {
-        const { entries, resolveLiveArchive } = await historySessions(config, summaries, {
+        const { entries, resolveLiveFile } = await historySessions(config, summaries, {
           scope: "list",
+          includeGroup: operation.json,
         });
-        const unified = mergeSessionLists(active, entries, resolveLiveArchive);
+        const unified = mergeSessionLists(active, entries, resolveLiveFile);
         summaries.flush();
         console.log(operation.json ? JSON.stringify(unified) : renderUnifiedTable(unified));
       }

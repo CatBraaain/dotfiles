@@ -91,6 +91,77 @@ describe("session list loading in the mounted client", () => {
     );
   }
 
+  it("groups visible team rows with a left guide and no title, preserving row actions", async () => {
+    await page.addStyleTag({ content: ":root { --vscode-descriptionForeground: gray; }" });
+    const [active, saved] = state.groups[0].sessions;
+    const sessions = [
+      { ...active, sessionId: "solo", displayName: "Independent" },
+      { ...active, groupId: "team-a" },
+      { ...saved, groupId: "team-a" },
+      { ...saved, sessionId: "saved", displayName: "Saved notes", groupId: "team-b" },
+    ];
+    await receive({
+      type: "sessions",
+      state: { ...state, groups: [{ ...state.groups[0], sessions }] },
+    });
+    const labels = page.locator(".session-name");
+    const teams = page.getByRole("group");
+    const firstTeam = page.getByRole("group", { name: "Team team-a" });
+    await expect.poll(() => labels.allTextContents()).toEqual(["Independent", "Atlas current"]);
+    expect(await teams.count()).toBe(1);
+    expect(await firstTeam.innerText()).not.toContain("team-a");
+    expect(
+      await page
+        .locator('[data-row-session="solo"]')
+        .evaluate((el) => el.closest('[role="group"]') !== null),
+    ).toBe(false);
+    await page.getByRole("button", { name: "Show all sessions" }).click();
+    await expect.poll(() => teams.count()).toBe(2);
+    expect(await labels.allTextContents()).toEqual([
+      "Independent",
+      "Atlas current",
+      "Atlas inactive",
+      "Saved notes",
+    ]);
+    expect(
+      await firstTeam.locator(":scope > .session-row .session-name").allTextContents(),
+    ).toEqual(["Atlas current", "Atlas inactive"]);
+    expect(
+      await page
+        .getByRole("group", { name: "Team team-b" })
+        .locator(".session-name")
+        .allTextContents(),
+    ).toEqual(["Saved notes"]);
+    expect(await teams.getByRole("heading").count()).toBe(0);
+    expect(
+      await teams.evaluateAll((elements) =>
+        elements.map((el) => getComputedStyle(el, "::before").borderLeftWidth),
+      ),
+    ).toEqual(["2px", "2px"]);
+    for (const column of [".session-status", ".session-name"]) {
+      const positions = await page
+        .locator(column)
+        .evaluateAll((elements) => elements.map((el) => el.getBoundingClientRect().left));
+      expect(new Set(positions).size).toBe(1);
+    }
+    expect(
+      await teams.last().evaluate((el) => parseFloat(getComputedStyle(el).marginTop)),
+    ).toBeGreaterThan(0);
+    expect(await page.locator(".selected .session-name").textContent()).toBe("Atlas current");
+    await page.locator('[data-session="saved"]').click();
+    expect(
+      await page.evaluate(() => (Reflect.get(window, "__requests") as unknown[]).at(-1)),
+    ).toEqual({ type: "openSession", sessionId: "saved" });
+    await page.locator('[data-session="saved"]').press("Shift+F10");
+    expect(await page.getByRole("menuitem").allTextContents()).toEqual([
+      "Activate",
+      "Copy Session ID",
+    ]);
+    await page.keyboard.press("Escape");
+    await page.locator(".group-toggle").click();
+    expect(await labels.count()).toBe(0);
+  });
+
   it("keeps the dispatch settings disabled until their matching refresh arrives", async () => {
     const ready = {
       state: "ready" as const,

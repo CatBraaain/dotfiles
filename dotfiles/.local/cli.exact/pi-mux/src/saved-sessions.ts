@@ -36,11 +36,17 @@ export type HistoryEntry = {
   btime: number | null;
   mtime: number | null;
   size: number;
+  groupId?: string;
 };
 
-export type LiveArchiveLookup = (session: Pick<Session, "id" | "file">) => HistoryEntry | undefined;
+export type LiveFileLookup = (
+  session: Pick<Session, "id" | "file">,
+) => { history?: HistoryEntry; groupId?: string } | undefined;
 
-type HistorySelection = { scope: "history"; cwd: string | undefined } | { scope: "list" | "gc" };
+type HistorySelection =
+  | { scope: "history"; cwd: string | undefined }
+  | { scope: "list"; includeGroup: boolean }
+  | { scope: "gc" };
 
 type SavedSessionConfig = Pick<TmuxConfig, "agentDir"> & {
   env: NodeJS.ProcessEnv;
@@ -59,8 +65,9 @@ export async function historySessions(
 ): Promise<{
   entries: HistoryEntry[];
   defaultGroups?: string[];
-  resolveLiveArchive?: LiveArchiveLookup;
+  resolveLiveFile?: LiveFileLookup;
 }> {
+  const includeGroup = selection.scope === "list" && selection.includeGroup;
   const registered = readSnapshot(config)?.cwds ?? [];
   const cwdFilter = selection.scope === "history" ? selection.cwd : undefined;
   const cwds = cwdFilter === undefined ? registered : registered.filter((cwd) => cwd === cwdFilter);
@@ -87,11 +94,15 @@ export async function historySessions(
   for (const { file, archived } of listed.flatMap(({ files, archived }) =>
     files.map((file) => ({ file, archived })),
   )) {
-    const summary = summaries.resolveHistory(file, (header) => {
-      if (customRoot && !targetCwds.has(header.cwd)) return false;
-      const shadowedByNormalCopy = archived && normalIds.has(header.id);
-      return !shadowedByNormalCopy;
-    });
+    const summary = summaries.resolveHistory(
+      file,
+      (header) => {
+        if (customRoot && !targetCwds.has(header.cwd)) return false;
+        const shadowedByNormalCopy = archived && normalIds.has(header.id);
+        return !shadowedByNormalCopy;
+      },
+      includeGroup,
+    );
     const entry = historyEntry(file, summary);
     if (!entry) continue;
     if (!archived) normalIds.add(entry.id);
@@ -106,8 +117,11 @@ export async function historySessions(
 
   if (selection.scope === "gc") return { entries, defaultGroups: groups };
   const archive = layers.find(({ archived }) => archived);
-  return selection.scope === "list" && archive
-    ? { entries, resolveLiveArchive: liveArchiveLookup(archive.directories, summaries) }
+  return selection.scope === "list"
+    ? {
+        entries,
+        resolveLiveFile: liveFileLookup(archive?.directories ?? [], summaries, includeGroup),
+      }
     : { entries };
 }
 
@@ -124,35 +138,40 @@ function historyEntry(
     btime: summary.btime,
     mtime: summary.mtime,
     size: summary.size,
+    ...(summary.groupId ? { groupId: summary.groupId } : {}),
   };
 }
 
-function liveArchiveLookup(
+function liveFileLookup(
   directories: string[],
   summaries: HistorySummaryCache,
-): LiveArchiveLookup {
+  includeGroup: boolean,
+): LiveFileLookup {
   const archiveDirectories = new Set(directories);
   const normalDirectories = new Set(directories.map(dirname));
   return ({ id, file }) => {
     const parent = dirname(file);
-    if (normalDirectories.has(parent) || !file.endsWith(".jsonl")) return undefined;
+    function membershipOnly() {
+      return includeGroup ? { groupId: summaries.resolveGroupId(file, id) } : undefined;
+    }
+    if (directories.length === 0 || normalDirectories.has(parent) || !file.endsWith(".jsonl"))
+      return membershipOnly();
     try {
       const parentStat = statSync(parent, { bigint: true });
       if (!parentStat.isDirectory() || parentStat.ino === 0n) return undefined;
       const registered = archiveDirectories.has(parent)
         ? parent
         : directories.find((directory) => matchesDirectory(directory, parentStat));
-      if (registered === undefined) return undefined;
-      return historyEntry(
+      if (registered === undefined) return membershipOnly();
+      const summary = summaries.resolveDirectHistory(
         file,
-        summaries.resolveDirectHistory(
-          file,
-          (header) => header.id === id,
-          () =>
-            matchesDirectory(parent, parentStat) &&
-            (registered === parent || matchesDirectory(registered, parentStat)),
-        ),
+        id,
+        () =>
+          matchesDirectory(parent, parentStat) &&
+          (registered === parent || matchesDirectory(registered, parentStat)),
+        includeGroup,
       );
+      return { history: historyEntry(file, summary), groupId: summary?.groupId };
     } catch {
       return undefined;
     }

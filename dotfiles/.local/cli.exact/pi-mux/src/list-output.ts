@@ -1,5 +1,5 @@
 import { WAITING_SEND_STATE } from "./pane-state";
-import type { HistoryEntry, LiveArchiveLookup } from "./saved-sessions";
+import type { HistoryEntry, LiveFileLookup } from "./saved-sessions";
 import type { ListedSession, ListedWorkspace } from "./session-list";
 
 type UnifiedSession = ListedSession & {
@@ -16,7 +16,7 @@ type UnifiedWorkspace = { cwd: string; sessions: UnifiedSession[] };
 export function mergeSessionLists(
   active: ListedWorkspace[],
   history: HistoryEntry[],
-  resolveLiveArchive?: LiveArchiveLookup,
+  resolveLiveFile?: LiveFileLookup,
 ): UnifiedWorkspace[] {
   const workspaces = new Map<string, UnifiedWorkspace>(
     active.map(({ cwd }) => [cwd, { cwd, sessions: [] }]),
@@ -38,7 +38,9 @@ export function mergeSessionLists(
       seenActive.add(entry.id);
       const { title, publishPending, lastRun } = hasLiveFile ? entry : {};
       const normal = savedById.get(entry.id);
-      const saved = normal ?? (hasLiveFile ? resolveLiveArchive?.(entry) : undefined);
+      const live = !normal && hasLiveFile ? resolveLiveFile?.(entry) : undefined;
+      const saved = normal ?? live?.history;
+      const groupId = saved?.groupId ?? live?.groupId;
       workspace.sessions.push({
         id: entry.id,
         file: saved?.file ?? entry.file,
@@ -48,6 +50,7 @@ export function mergeSessionLists(
         title: title ?? saved?.title ?? null,
         publishPending: publishPending ?? null,
         ...(lastRun ? { lastRun } : {}),
+        ...(groupId ? { groupId } : {}),
         btime: saved?.btime ?? null,
         mtime: saved?.mtime ?? null,
         size: saved?.size ?? null,

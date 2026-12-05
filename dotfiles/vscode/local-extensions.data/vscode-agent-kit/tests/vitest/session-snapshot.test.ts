@@ -47,6 +47,26 @@ describe("listSessionSnapshot", () => {
     expect(snapshot.inactiveIds.size).toBe(0);
   });
 
+  it("uses history groups only for history-only rows, including when live membership is absent", async () => {
+    const history = ["saved", "running", "solo", "temp"].map((id) => ({
+      ...historyEntry(id, ROOT),
+      groupId: "saved-team",
+    }));
+    const { sessions } = await listSessionSnapshot(history, [
+      workspace(ROOT, [
+        { ...live("running", "/saved/running.jsonl"), groupId: "live-team" },
+        live("solo", "/saved/solo.jsonl"),
+        { ...live("temp", "/saved/temp.jsonl"), temporary: true },
+      ]),
+    ]);
+    expect(Object.fromEntries(sessions.map((s) => [s.sessionId, s.groupId]))).toEqual({
+      saved: "saved-team",
+      running: "live-team",
+      solo: undefined,
+      temp: undefined,
+    });
+  });
+
   it("retains an unsaved live row without history metadata", async () => {
     const history: PiMuxHistoryEntry[] = [];
     const snapshot = await listSessionSnapshot(history, [

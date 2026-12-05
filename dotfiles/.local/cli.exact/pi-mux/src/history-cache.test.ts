@@ -28,6 +28,10 @@ const cacheDirectoryName = "history-titles";
 const cacheFileMode = 0o600;
 const cacheDirectoryMode = 0o700;
 
+function groupEntry(sessionId: string, groupId: unknown) {
+  return { type: "custom", customType: "agents.group", data: { sessionId, groupId } };
+}
+
 type Header = {
   type: "session";
   version: number;
@@ -272,7 +276,7 @@ const trace = ${JSON.stringify(trace)};
 const originalRead = fs.readSync;
 spyOn(fs, "readSync").mockImplementation((...args) => {
   const file = fs.readlinkSync("/proc/self/fd/" + args[0]);
-  if (file.endsWith(".jsonl")) fs.appendFileSync(trace, JSON.stringify({ file, length: args[3] }) + "\\n");
+  if (file.endsWith(".jsonl")) fs.appendFileSync(trace, JSON.stringify({ file, length: args[3], offset: args[4] }) + "\\n");
   return Reflect.apply(originalRead, fs, args);
 });
 const readCache = fs.readFileSync;
@@ -296,7 +300,7 @@ spyOn(promises, "readdir").mockImplementation((...args) => {
     this.preloads.push("--preload", preload);
   }
 
-  reads(): { file: string; length: number }[] {
+  reads(): { file: string; length: number; offset: number }[] {
     const trace = join(this.directory, "reads.jsonl");
     const lines = readFileSync(trace, "utf8").trim();
     writeFileSync(trace, "");
@@ -1518,7 +1522,7 @@ describe("standard session lookup", () => {
         assert.ok(launch.includes(`"--session" ${JSON.stringify(file)}`));
         const reads = fixture.reads();
         assert.ok(reads.length > 0);
-        for (const read of reads) assert.deepEqual(read, { file, length: 1024 });
+        for (const read of reads) assert.deepEqual(read, { file, length: 1024, offset: 0 });
       } finally {
         fixture.cleanup();
       }
@@ -1799,7 +1803,7 @@ spyOn(fs, "openSync").mockImplementation((...args) => {
       assert.equal(mineListed.status, 0, mineListed.stderr);
       assert.deepEqual(
         fixture.reads().filter((read) => read.file === other),
-        [{ file: other, length: 1024 }],
+        [{ file: other, length: 1024, offset: 0 }],
       );
       assert.deepEqual(JSON.parse(mineListed.stdout), [
         fixture.expected(mine, mineId, fixture.cwd, null),
@@ -2100,7 +2104,12 @@ describe("default list archive scope", () => {
       const active = fixture.writeSession(
         fixture.cwd,
         id,
-        [fixture.header(id), fixture.userMessage(), fixture.sessionInfo("Active archive")],
+        [
+          fixture.header(id),
+          fixture.userMessage(),
+          fixture.sessionInfo("Active archive"),
+          groupEntry(id, "archive-group"),
+        ],
         { file: join(archive, "active.jsonl") },
       );
       const inactiveId = randomUUID();
@@ -2142,6 +2151,7 @@ describe("default list archive scope", () => {
               saved: true,
               state: null,
               publishPending: null,
+              groupId: "archive-group",
               history: { cwd, title: metadata.title, source: "live-archive" },
             },
           ],
@@ -2330,9 +2340,14 @@ function mismatch(stat) {
           headerId,
           kind === "invalid-header" ? "relative" : fixture.cwd,
         );
-        fixture.writeSession(fixture.cwd, headerId, [header, fixture.userMessage()], {
-          file: original,
-        });
+        fixture.writeSession(
+          fixture.cwd,
+          headerId,
+          [header, fixture.userMessage(), groupEntry(headerId, "active-only")],
+          {
+            file: original,
+          },
+        );
         if (kind === "symlinked") {
           mkdirSync(archive, { recursive: true });
           symlinkSync(original, file);
@@ -2355,6 +2370,9 @@ function mismatch(stat) {
                 file,
                 active: true,
                 saved: kind !== "relocated",
+                ...(kind === "out-of-scope" || kind === "invalid-header"
+                  ? { groupId: "active-only" }
+                  : {}),
                 state: null,
                 title: kind === "symlinked" ? "Published title" : null,
                 publishPending: null,
@@ -2396,11 +2414,10 @@ describe("shared active list and history cache", () => {
         assert.ok(cacheFile);
         const cacheBefore = statSync(cacheFile, { bigint: true });
         assert.ok(fixture.reads().length > 0);
-        const result = fixture.run(isHistoryFirst ? activeArgs : historyArgs);
+        const result = fixture.run(isHistoryFirst ? ["list", "--active"] : historyArgs);
         assert.equal(result.status, 0, result.stderr);
-        const output = JSON.parse(result.stdout);
-        const title = isHistoryFirst ? output[0].sessions[0].title : output[0].title;
-        assert.equal(title, "Shared title");
+        if (isHistoryFirst) assert.match(result.stdout, /Shared title/);
+        else assert.equal(JSON.parse(result.stdout)[0].title, "Shared title");
         assert.deepEqual(fixture.reads(), []);
         assert.equal(statSync(cacheFile, { bigint: true }).mtimeNs, cacheBefore.mtimeNs);
       } finally {
@@ -2473,13 +2490,15 @@ describe("shared active list and history cache", () => {
     }
   });
 
-  it("lists active panes with published titles without scanning history or creating a cache", () => {
+  it("reads only the active file for membership and reuses its checkpoint after appends", () => {
     const fixture = new HistoryCacheFixture();
     try {
       const id = randomUUID();
       const file = fixture.writeSession(fixture.cwd, id, [
         fixture.header(id),
-        fixture.userMessage(),
+        groupEntry("another-session", "foreign"),
+        groupEntry(id, "-bad"),
+        fixture.userMessage(undefined, "x".repeat(1024 * 1024)),
         fixture.sessionInfo("Saved title"),
       ]);
       const otherId = randomUUID();
@@ -2510,8 +2529,53 @@ describe("shared active list and history cache", () => {
         },
         { cwd: fixture.otherCwd, sessions: [], empty: [] },
       ]);
+      assert.deepEqual([...new Set(fixture.reads().map((read) => read.file))], [file]);
+      function listedGroup(): unknown {
+        const listed = fixture.run(["list", "--active", "--json"]);
+        assert.equal(listed.status, 0, listed.stderr);
+        return JSON.parse(listed.stdout)[0].sessions[0].groupId;
+      }
+      assert.equal(listedGroup(), undefined);
       assert.deepEqual(fixture.reads(), []);
-      assert.deepEqual(fixture.cacheFiles(), []);
+      const originalSize = statSync(file).size;
+      const membership = JSON.stringify(groupEntry(id, "A.b_2-c"));
+      appendFileSync(file, membership.slice(0, -2));
+      assert.equal(listedGroup(), undefined);
+      appendFileSync(file, membership.slice(-2));
+      assert.equal(listedGroup(), "A.b_2-c");
+      appendFileSync(file, "\n" + JSON.stringify(groupEntry(id, "later")) + "\n");
+      assert.equal(listedGroup(), "A.b_2-c");
+      const discoveryReads = fixture.reads();
+      assert.ok(discoveryReads.some((read) => read.offset === originalSize));
+      assert.ok(
+        discoveryReads.every((read) => read.file === file && read.offset >= originalSize - 1024),
+      );
+
+      const padding = "y".repeat(1024 * 1024);
+      appendFileSync(file, JSON.stringify(fixture.userMessage(undefined, padding)) + "\n");
+      assert.equal(listedGroup(), "A.b_2-c");
+      assert.ok(fixture.reads().reduce((sum, read) => sum + read.length, 0) <= 2048);
+
+      fixture.writeSession(fixture.cwd, id, [fixture.header(id), groupEntry(id, "after-truncate")]);
+      assert.equal(listedGroup(), "after-truncate");
+      const replacement = fixture.writeSession(
+        fixture.cwd,
+        id,
+        [
+          fixture.header(id),
+          groupEntry(id, "after-replace"),
+          fixture.userMessage(undefined, padding),
+        ],
+        { file: file + ".new" },
+      );
+      renameSync(replacement, file);
+      assert.equal(listedGroup(), "after-replace");
+      fixture.writeSession(fixture.cwd, id, [
+        fixture.header(id),
+        groupEntry(id, "after-rewrite"),
+        fixture.userMessage(undefined, padding + padding),
+      ]);
+      assert.equal(listedGroup(), "after-rewrite");
 
       const history = fixture.run(["list", "--all", "--json"]);
       assert.equal(history.status, 1);

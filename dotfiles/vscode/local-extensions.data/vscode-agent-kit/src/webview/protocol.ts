@@ -1,3 +1,5 @@
+import { isSessionId } from "../guards";
+
 export interface TicketDispatchSettings {
   max: number;
   include: string[];
@@ -45,6 +47,7 @@ export type SessionPhase =
   | "waiting-send";
 
 export interface WebviewSession {
+  groupId?: string;
   sessionId: string;
   displayName: string;
   updatedAtMs: number | null;
@@ -172,15 +175,9 @@ export function parseWebviewRequest(value: unknown): WebviewRequest | undefined 
 }
 
 // Pi session id shape per pi's assertValidSessionId (UUID by default, custom ids allowed)
-const SESSION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
-
 /** Path arguments must arrive trimmed and non-empty; the webview trims input values. */
 function isNonEmptyPath(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
-}
-
-function isSessionId(value: unknown): value is string {
-  return typeof value === "string" && SESSION_ID_PATTERN.test(value);
 }
 
 export function isProjectName(value: unknown): value is string {

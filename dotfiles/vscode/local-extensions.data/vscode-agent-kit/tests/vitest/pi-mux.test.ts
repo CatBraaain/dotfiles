@@ -487,6 +487,51 @@ describe("PiMux", () => {
     history: wireHistory,
   };
 
+  it.each(["a", "Team.42_x-y"])(
+    "reads session-level groupId %s from both lists",
+    async (groupId) => {
+      const active = [{ cwd: historyCwd, sessions: [{ ...liveSession, groupId }], empty: [] }];
+      const history = { ...wireHistory, groupId: "nested-only" };
+      const combined = [
+        {
+          cwd: historyCwd,
+          sessions: [
+            { ...wireSession, groupId, history },
+            { ...wireSession, id: "solo", history },
+          ],
+        },
+      ];
+      const mux = new PiMux(
+        vi
+          .fn()
+          .mockResolvedValueOnce(JSON.stringify(active))
+          .mockResolvedValueOnce(JSON.stringify(combined)),
+      );
+      expect((await mux.list())[0].sessions[0].groupId).toBe(groupId);
+      expect((await mux.history()).map((entry) => entry.groupId)).toEqual([groupId, undefined]);
+    },
+  );
+
+  it.each([null, false, 1, "", "a b", "a/b", ".a", "a-", "a\n"])(
+    "rejects invalid groupId %j in either list",
+    async (groupId) => {
+      const mux = new PiMux(
+        vi
+          .fn()
+          .mockResolvedValueOnce(
+            JSON.stringify([
+              { cwd: historyCwd, sessions: [{ ...liveSession, groupId }], empty: [] },
+            ]),
+          )
+          .mockResolvedValueOnce(
+            JSON.stringify([{ cwd: historyCwd, sessions: [{ ...wireSession, groupId }] }]),
+          ),
+      );
+      await expect(mux.list()).rejects.toThrow("Invalid pi-mux list response");
+      await expect(mux.history()).rejects.toThrow("Invalid pi-mux list --json response");
+    },
+  );
+
   it("extracts only history provenance and file metadata from the combined list", async () => {
     const liveCwd = resolve("live-project");
     const archive: PiMuxHistoryEntry = {

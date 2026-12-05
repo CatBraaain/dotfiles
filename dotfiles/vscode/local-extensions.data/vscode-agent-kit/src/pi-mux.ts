@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { isAbsolute } from "node:path";
-import { errorMessage, isEpochMs, isRecord } from "./guards";
+import { errorMessage, isEpochMs, isRecord, isSessionId } from "./guards";
 
 const QUERY_TIMEOUT_MS = 10_000;
 const SAVED_HISTORY_TIMEOUT_MS = 180_000;
@@ -27,6 +27,7 @@ export interface PiRuntime extends PiSession {
 
 export interface PiMuxSession {
   id: string;
+  groupId?: string;
   file: string;
   state: string | null;
   title: string | null;
@@ -71,6 +72,7 @@ export interface PiMuxCurrentSession {
 }
 
 export interface PiMuxHistoryEntry {
+  groupId?: string;
   source: "normal" | "live-archive";
   id: string;
   cwd: string;
@@ -297,6 +299,7 @@ function isPiMuxSession(session: unknown): session is PiMuxSessionPayload {
     isAbsolute(session.file) &&
     (session.state === null || typeof session.state === "string") &&
     (session.title === null || typeof session.title === "string") &&
+    (!Object.hasOwn(session, "groupId") || isSessionId(session.groupId)) &&
     (!Object.hasOwn(session, "publishPending") || isPiMuxPublishPending(session.publishPending)) &&
     (!Object.hasOwn(session, "temporary") || session.temporary === true)
   );
@@ -365,8 +368,13 @@ function parseHistoryEntries(workspaces: unknown): PiMuxHistoryEntry[] {
       throw new Error(invalidResponse);
     for (const session of workspace.sessions) {
       if (!isRecord(session)) throw new Error(invalidResponse);
-      const { id, file, btime, mtime, size, history } = session;
-      if (typeof id !== "string" || id.length === 0 || !isAbsoluteHistoryPath(file))
+      const { id, file, btime, mtime, size, history, groupId } = session;
+      if (
+        typeof id !== "string" ||
+        id.length === 0 ||
+        !isAbsoluteHistoryPath(file) ||
+        (groupId !== undefined && !isSessionId(groupId))
+      )
         throw new Error(invalidResponse);
       if (!Object.hasOwn(session, "history")) {
         if (session.active !== true) throw new Error(invalidResponse);
@@ -389,6 +397,7 @@ function parseHistoryEntries(workspaces: unknown): PiMuxHistoryEntry[] {
         btime,
         mtime,
         size,
+        ...(groupId === undefined ? {} : { groupId }),
         cwd: history.cwd,
         title: history.title,
         source: history.source,

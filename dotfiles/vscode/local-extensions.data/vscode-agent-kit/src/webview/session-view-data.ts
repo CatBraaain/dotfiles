@@ -35,6 +35,7 @@ export function sessionViewGroups(
         const reloadedAt = view.reloadedAtById?.get(session.sessionId);
         return {
           sessionId: session.sessionId,
+          groupId: session.groupId,
           displayName: session.displayName,
           updatedAtMs: session.updatedAtMs,
           isInactive: view.inactiveIds.has(session.sessionId),

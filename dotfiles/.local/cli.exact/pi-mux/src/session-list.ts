@@ -40,6 +40,7 @@ export type ListedSession = ReloadStatus & {
   title: string | null;
   publishPending: PublishPending | null;
   lastRun?: LastRun;
+  groupId?: string;
   reloadedAt?: number;
   temporary?: true;
 };

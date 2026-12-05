@@ -42,6 +42,8 @@ export const webviewStyles = `
     .session-context-menu { max-height: calc(100vh - 8px); overflow-y: auto; }
     .session-context-menu button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
     .session-row { position: relative; min-width: 0; height: 32px; margin-left: -8px; border-radius: var(--session-radius); }
+    .session-team { position: relative; margin-top: 12px; }
+    .session-team::before { content: ""; position: absolute; inset-block: 0; left: -11px; border-left: 2px solid var(--vscode-tree-indentGuidesStroke, var(--vscode-descriptionForeground)); pointer-events: none; }
     .group-header + .session-row { margin-top: 4px; }
     .session-button { position: relative; isolation: isolate; display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; height: 32px; padding: 0 calc(36px + 5ch + 8px) 0 4px; border-radius: var(--session-radius); color: var(--vscode-foreground); background: transparent; text-align: left; }
     .session-button::before { content: ""; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none; z-index: -1; }

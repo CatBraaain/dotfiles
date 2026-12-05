@@ -473,6 +473,11 @@ function notify(fixture: CloseFixture, args: string[], origin: StateSource = sta
   );
 }
 
+function appendGroup(file: string, sessionId: string, groupId: string): void {
+  const entry = { type: "custom", customType: "agents.group", data: { sessionId, groupId } };
+  appendFileSync(file, JSON.stringify(entry) + "\n");
+}
+
 function lastRunLine(sessionId: string, run: { atMs: number; aborted: boolean | string }): string {
   return (
     JSON.stringify({
@@ -1604,6 +1609,9 @@ describe("list scopes", () => {
       const closedFile = conversationFile(fixture.agentDir, liveCwd, closedId, {
         title: "Closed title",
       });
+      appendGroup(closedFile, closedId, "closed-team");
+      appendGroup(historyFile, sharedId, "saved-team");
+      appendGroup(paneFile, sharedId, "live-team");
 
       const listed = fixture.run(["list", "--json"]);
       assert.equal(listed.status, 0, listed.stderr);
@@ -1631,6 +1639,7 @@ describe("list scopes", () => {
               file: historyFile,
               active: true,
               saved: true,
+              groupId: "saved-team",
               state: "waiting-user",
               title: "Live title",
               publishPending: null,
@@ -1659,6 +1668,7 @@ describe("list scopes", () => {
               file: closedFile,
               active: false,
               saved: true,
+              groupId: "closed-team",
               state: null,
               title: "Closed title",
               publishPending: null,
@@ -1683,6 +1693,7 @@ describe("list scopes", () => {
               file: paneFile,
               state: "waiting-user",
               title: "Live title",
+              groupId: "live-team",
               publishPending: null,
               lastRun,
             },
@@ -1697,6 +1708,12 @@ describe("list scopes", () => {
           empty: [{ id: unsavedId, file: unsavedFile, temporary: true }],
         },
       ]);
+
+      const saved = fixture.run(["list", "--all", "--json"]);
+      assert.equal(saved.status, 0, saved.stderr);
+      const historyRows = JSON.parse(saved.stdout) as Record<string, unknown>[];
+      assert.ok(historyRows.some((row) => row.id === closedId));
+      assert.ok(historyRows.every((row) => !Object.hasOwn(row, "groupId")));
 
       const table = fixture.run(["list"]);
       assert.equal(table.status, 0, table.stderr);
@@ -7208,6 +7225,7 @@ describe("reload", () => {
       prepareManagedPi(fixture, { metadata, state });
       const id = randomUUID();
       const file = conversationFile(fixture.agentDir, fixture.cwd, id, { title: "Saved title" });
+      appendGroup(file, id, "reload-group");
       fixture.piSession("target", { id, file, reloadReadiness: "drained" });
       fixture.tmux(["set-option", "-g", "@pi-mux-generation", "before-restart"]);
       restartState(fixture, "target", id, "waiting-user");
@@ -7230,6 +7248,7 @@ describe("reload", () => {
         title: "Saved title",
         publishPending: null,
         reloadStatus: "reloading",
+        groupId: "reload-group",
       };
       child = startReloadWithGatedConfirmation(fixture, [id]);
       await waitUntil(() => confirmation.blocked());
@@ -7249,6 +7268,7 @@ describe("reload", () => {
         .flatMap(({ sessions }: { sessions: Record<string, unknown>[] }) => sessions)
         .find((row: Record<string, unknown>) => row.id === id);
       assert.equal(unifiedRow.active, false);
+      assert.equal(unifiedRow.groupId, "reload-group");
       assert.equal("reloadStatus" in unifiedRow, false);
 
       writeFileSync(metadata, "");
@@ -7280,6 +7300,7 @@ describe("reload", () => {
               title: "Saved title",
               publishPending: { attemptAt: 1234 },
               reloadedAt,
+              groupId: "reload-group",
             },
           ],
           empty: [],

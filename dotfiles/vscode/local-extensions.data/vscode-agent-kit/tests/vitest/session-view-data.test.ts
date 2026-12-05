@@ -45,6 +45,36 @@ describe("sessionViewGroups", () => {
     ]);
   });
 
+  it("places standalone rows before teams in each workspace and retains each team's row order", () => {
+    const [alpha, beta] = registered;
+    const groups = sessionViewGroups(
+      [
+        { ...session("late-team", alpha, 1000), groupId: "B" },
+        { ...session("peer-b", alpha, 3), groupId: "A" },
+        { ...session("undated", alpha, null), groupId: "A" },
+        { ...session("other-workspace", beta, 1), groupId: "A" },
+        session("solo", alpha, null),
+        { ...session("newest", alpha, 4), groupId: "A" },
+        { ...session("peer-a", alpha, 3), groupId: "A" },
+      ],
+      view(),
+    );
+    expect(groups.map((g) => [g.cwd, g.sessions.map((s) => [s.sessionId, s.groupId])])).toEqual([
+      [
+        alpha,
+        [
+          ["solo", undefined],
+          ["newest", "A"],
+          ["peer-a", "A"],
+          ["peer-b", "A"],
+          ["undated", "A"],
+          ["late-team", "B"],
+        ],
+      ],
+      [beta, [["other-workspace", "A"]]],
+    ]);
+  });
+
   it("carries update times independently from start-time sorting, including unknown dates", () => {
     const groups = sessionViewGroups(
       [
