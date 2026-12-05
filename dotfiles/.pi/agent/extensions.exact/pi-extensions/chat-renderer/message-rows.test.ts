@@ -185,8 +185,8 @@ describe("compact transcript messages", () => {
         for (const [index, label] of labels.entries()) {
           const folded = screen();
           const before = folded.indexOf("Before");
-          assert.equal(folded.indexOf("After"), before + 5);
-          const row = before + index + 1;
+          assert.equal(folded.indexOf("After"), before + 7);
+          const row = before + [2, 4, 5, 6][index]!;
           assert.ok(folded[row]!.startsWith(label));
           terminalClick(terminal, row);
           await waitForFrame((lines) => lines.some((line) => line.includes(details[index]!)));
@@ -197,7 +197,7 @@ describe("compact transcript messages", () => {
           const header = expanded.findIndex((line) => line.includes(label));
           assert.ok(header >= 0);
           terminalClick(terminal, header);
-          await waitForFrame((lines) => lines.indexOf("After") === before + 5);
+          await waitForFrame((lines) => lines.indexOf("After") === before + 7);
           assert.deepEqual(screen(), folded);
           assert.equal(editor.focused, true);
         }

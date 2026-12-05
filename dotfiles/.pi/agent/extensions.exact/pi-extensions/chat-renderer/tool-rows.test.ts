@@ -363,7 +363,7 @@ function createAssistant(
 }
 
 describe("collapsed tool entry boundaries", () => {
-  it("preserves assistant spacing without padding the tool run", () => {
+  it("separates the tool run from assistant bodies with uncolored blank lines", () => {
     const chat = new Container();
     chat.addChild(createAssistant());
     chat.addChild(createRow("read"));
@@ -374,17 +374,23 @@ describe("collapsed tool entry boundaries", () => {
         .render(width)
         .map(stripTerminalSequences)
         .map((line) => line.trimEnd());
-      assert.equal(lines.length, 6);
+      assert.equal(lines.length, 7);
       assert.equal(lines[1], " Assistant body");
-      assert.ok(lines[2]!.startsWith(" read "));
-      assert.ok(lines[3]!.startsWith(" $ "));
-      assert.equal(lines[4], "");
-      assert.equal(lines[5], " Assistant body");
+      assert.equal(lines[2], "");
+      assert.ok(lines[3]!.startsWith(" read "));
+      assert.ok(lines[4]!.startsWith(" $ "));
+      assert.equal(lines[5], "");
+      assert.equal(lines[6], " Assistant body");
+      const rendered = chat.render(width);
+      assert.equal(rendered[2], "");
+      const trailing = rendered[5]!;
+      assert.equal(stripTerminalSequences(trailing).trim(), "");
+      assert.ok(!trailing.includes("\x1b[48;"));
     }
   });
 
-  for (const kind of ["user", "custom", "plain"]) {
-    it(`adds no tool padding around a ${kind} entry`, () => {
+  for (const kind of ["user", "custom", "plain"] as const) {
+    it(`separates a folded tool row from a ${kind} entry with uncolored blank lines`, () => {
       const entry =
         kind === "user"
           ? new UserMessageComponent("Entry body")
@@ -410,8 +416,11 @@ describe("collapsed tool entry boundaries", () => {
           ...entryLines,
           ...second.render(width),
         ]);
-        assert.equal(first.render(width).length, 1);
-        assert.equal(second.render(width).length, 1);
+        const trailingSeparator = kind === "custom" ? [] : [""];
+        assert.deepEqual(first.render(width).slice(1), trailingSeparator);
+        assert.equal(second.render(width).length, 2);
+        assert.equal(second.render(width)[0], "");
+        assert.ok(stripTerminalSequences(second.render(width)[1]!).startsWith(" $ "));
       }
     });
   }
@@ -502,8 +511,10 @@ describe("collapsed tool entry boundaries", () => {
     chat.addChild(second);
     chat.addChild(new Spacer(1));
     chat.addChild(new Text("after", 0, 0));
+    const rendered = chat.render(80);
+    assert.equal(rendered.length, 6);
     assert.deepEqual(
-      chat.render(80).map((line) => line.trimEnd()),
+      rendered.map((line) => line.trimEnd()),
       [
         "before",
         "",
@@ -1029,7 +1040,7 @@ describe("summary failure boundaries", () => {
           .render(80)
           .map(stripTerminalSequences)
           .map((line) => line.trimEnd()),
-        [" mystery_tool — [render error]", "editor remains visible"],
+        [" mystery_tool — [render error]", ...(expanded ? [] : [""]), "editor remains visible"],
       );
     });
   }
@@ -1119,8 +1130,9 @@ describe("headless fullscreen layout", () => {
         const afterY = lines.findIndex((line) => line.startsWith("Entry after tools"));
         assert.ok(firstY > 0);
         assert.equal(secondY, firstY + 1);
-        assert.equal(afterY, secondY + 1);
-        assert.equal(lines[firstY - 1]!.trim(), "Assistant body");
+        assert.equal(afterY, secondY + 2);
+        assert.equal(lines[firstY - 1]!.trim(), "");
+        assert.equal(lines[firstY - 2]!.trim(), "Assistant body");
         terminalClick(terminal, firstY - 1);
         terminalClick(terminal, secondY + 1);
         await renderFrame(tui);

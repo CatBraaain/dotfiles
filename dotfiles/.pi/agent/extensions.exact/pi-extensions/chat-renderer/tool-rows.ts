@@ -115,12 +115,38 @@ export function installToolRowFolding(
   function render(this: ToolExecutionComponent, width: number): string[] {
     if (!active) return originalRender.call(this, width);
     const row = this as unknown as ToolRowState;
-    if (!row.expanded) return renderSummary(row, width);
+    if (!row.expanded) {
+      const leading = needsSeparator(this, width, -1);
+      const trailing = needsSeparator(this, width, 1);
+      headerRows.set(this, leading ? 1 : 0);
+      return [...(leading ? [""] : []), ...renderSummary(row, width), ...(trailing ? [""] : [])];
+    }
     const lines = originalRender.call(this, width);
     const headerRow = lines.findIndex((line) => stripTerminalSequences(line).trim() !== "");
     headerRows.set(this, headerRow < 0 ? 0 : headerRow);
     if (headerRow < 0) return renderSummary(row, width);
     return lines.at(-1) === "" ? lines : [...lines, ""];
+  }
+
+  function needsSeparator(row: ToolExecutionComponent, width: number, direction: -1 | 1): boolean {
+    const position = positions.get(row);
+    if (!position) return false;
+    const { parent, index } = position;
+    const siblings = parent.children;
+    if (siblings[index] !== row) return false;
+    for (
+      let cursor = index + direction;
+      cursor >= 0 && cursor < siblings.length;
+      cursor += direction
+    ) {
+      const sibling = siblings[cursor]!;
+      if (sibling instanceof ToolExecutionComponent) return false;
+      const lines = sibling.render(width);
+      if (lines.length === 0) continue;
+      const boundary = direction === -1 ? lines.at(-1)! : lines[0]!;
+      return !isUncoloredBlank(boundary);
+    }
+    return false;
   }
 
   function renderSummary(row: ToolRowState, width: number): string[] {
@@ -140,8 +166,6 @@ export function installToolRowFolding(
           : "toolSuccessBg";
     const line = `${" ".repeat(padding)}${content}`;
     const rightPadding = " ".repeat(Math.max(0, width - visibleWidth(line)));
-    const component = row as unknown as ToolExecutionComponent;
-    headerRows.set(component, 0);
     return [
       theme
         .bg(background, line + rightPadding)
