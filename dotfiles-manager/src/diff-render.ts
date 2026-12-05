@@ -41,13 +41,13 @@ export async function renderDiffs(result: DiffResult, options: DiffOptions): Pro
       paths: [rename.oldPath, rename.newPath],
       body: pairBody(contentByPath.get(rename.oldPath)!, contentByPath.get(rename.newPath)!),
     })),
-    ...leafSections(
+    ...addedSections(
       addedContents.filter((content) => !matchedNewPaths.has(content.input.homePath)),
-      "Added",
     ),
-    ...leafSections(
-      removedContents.filter((content) => !matchedOldPaths.has(content.input.homePath)),
-      "Deleted",
+    ...deletedSections(
+      removedContents
+        .filter((content) => !matchedOldPaths.has(content.input.homePath))
+        .map((content) => content.input.homePath),
     ),
   ];
   if (sections.length > 0) process.stdout.write(renderSections(sections, options.indent ?? ""));
@@ -347,9 +347,12 @@ async function typeMismatchSections(
 ): Promise<Section[]> {
   const sections = await Promise.all(
     entries.map(async (entry) => {
-      const oldLeaves = await collectLeaves(displayInput(entry, options, "home"), loader);
+      const oldInputs = await collectInputs(displayInput(entry, options, "home"));
       const newLeaves = await collectLeaves(displayInput(entry, options, "dist"), loader);
-      return [...leafSections(oldLeaves, "Deleted"), ...leafSections(newLeaves, "Added")];
+      return [
+        ...deletedSections(oldInputs.map((input) => input.homePath)),
+        ...addedSections(newLeaves),
+      ];
     }),
   );
   return sections.flat();
@@ -360,15 +363,16 @@ async function collectLeaves(input: DisplayInput, loader: LeafLoader): Promise<L
   return Promise.all(inputs.map((leaf) => loader.load(leaf)));
 }
 
-function leafSections(contents: LeafContent[], label: "Added" | "Deleted"): Section[] {
+function addedSections(contents: LeafContent[]): Section[] {
   return contents.map((content) => ({
-    label,
+    label: "Added",
     paths: [content.input.homePath],
-    body: pairBody(
-      content.input.side === "home" ? content : null,
-      content.input.side === "dist" ? content : null,
-    ),
+    body: pairBody(null, content),
   }));
+}
+
+function deletedSections(paths: string[]): Section[] {
+  return paths.map((path) => ({ label: "Deleted", paths: [path], body: [] }));
 }
 
 function pairBody(oldContent: LeafContent | null, newContent: LeafContent | null): string[] {

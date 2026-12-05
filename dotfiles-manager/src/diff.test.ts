@@ -735,7 +735,7 @@ describe("cli", () => {
     assert.doesNotMatch(stdout, /fake-delta-used/);
   });
 
-  it("renders added and exact-removed binary entries against empty inputs", async () => {
+  it("renders an added binary entry against the empty input and an exact-removed one as a heading only", async () => {
     await put(distRoot, "new.bin", new Uint8Array([0x00, 0x0a]));
     await put(distRoot, "dir.exact/keep.txt", "same\n");
     await put(homeRoot, "dir/keep.txt", "same\n");
@@ -749,7 +749,9 @@ describe("cli", () => {
 
     assert.equal(exitCode, 0);
     assert.match(stdout, /Binary files .*new\.bin differ/);
-    assert.match(stdout, /Binary files .*old\.bin.* differ/);
+    const heading = "Deleted: dir/old.bin";
+    const fence = "─".repeat(heading.length);
+    assert.equal(stdout.endsWith(`${fence}\n${heading}\n${fence}\n`), true);
   });
 
   it("renders JSON content differences with git including raw trailing LF differences", async () => {
@@ -881,7 +883,8 @@ describe("diff display preparation", () => {
         emptySide === "added" ? "Deleted: conf/old.txt" : "Added: conf/new.txt";
       const headings = stdout.split("\n").filter((line) => /^(Added|Deleted|Renamed): /.test(line));
       assert.deepEqual(headings, [expectedHeading]);
-      assert.match(stdout, emptySide === "added" ? /^-old$/m : /^\+new$/m);
+      if (emptySide === "added") assert.doesNotMatch(stdout, /^-/m);
+      else assert.match(stdout, /^\+new$/m);
       assert.equal(gitTrace, "");
     });
   }
@@ -905,7 +908,8 @@ describe("direct diff inputs", () => {
       const label = { modified: "Modified", added: "Added", deleted: "Deleted" }[scenario];
       assert.equal(stdout.includes(`${label}: ${homePath}\n`), true);
       if (scenario !== "added") {
-        assert.match(stdout, /^-old$/m);
+        if (scenario === "modified") assert.match(stdout, /^-old$/m);
+        else assert.doesNotMatch(stdout, /^-/m);
         assert.equal(await readFile(join(homeRoot, homePath), "utf8"), "old\n");
       }
       if (scenario !== "deleted") {
@@ -942,7 +946,7 @@ describe("direct diff inputs", () => {
   });
 
   for (const scenario of ["modified", "added", "deleted"] as const) {
-    it(`keeps mapped binary notices for direct ${scenario} files`, async () => {
+    it(`shows a mapped binary notice for a direct ${scenario} file unless deleted`, async () => {
       await mkdir(join(distRoot, "conf.exact"));
       const homePath = "conf/asset.bin";
       if (scenario !== "added") await put(homeRoot, homePath, new Uint8Array([0, 1]));
@@ -953,10 +957,15 @@ describe("direct diff inputs", () => {
 
       assert.equal(exitCode, 0);
       assert.equal(stderr, "");
-      const emptyInput = process.platform === "win32" ? "NUL" : "/dev/null";
-      const oldName = scenario === "added" ? emptyInput : `a/${homePath}`;
-      const newName = scenario === "deleted" ? emptyInput : `b/${homePath}`;
-      assert.equal(stdout.includes(`Binary files ${oldName} and ${newName} differ\n`), true);
+      if (scenario === "deleted") {
+        const heading = `Deleted: ${homePath}`;
+        const fence = "─".repeat(heading.length);
+        assert.equal(stdout, `${fence}\n${heading}\n${fence}\n`);
+      } else {
+        const emptyInput = process.platform === "win32" ? "NUL" : "/dev/null";
+        const oldName = scenario === "added" ? emptyInput : `a/${homePath}`;
+        assert.equal(stdout.includes(`Binary files ${oldName} and b/${homePath} differ\n`), true);
+      }
       assert.equal(stdout.includes(root), false);
       assert.doesNotMatch(stdout, /\.exact|diff-render-/);
     });
@@ -1402,7 +1411,7 @@ describe("diff display contract", () => {
     );
   });
 
-  it("renders the deleted content in the Deleted section body", async () => {
+  it("renders the Deleted section as a heading without the deleted content", async () => {
     await put(distRoot, "dir.exact/keep.txt", "same\n");
     await put(homeRoot, "dir/keep.txt", "same\n");
     await put(homeRoot, "dir/legacy.txt", "mode=legacy\nenabled=true\n");
@@ -1411,10 +1420,9 @@ describe("diff display contract", () => {
     assert.equal(exitCode, 0);
     assert.equal(stderr, "");
     assert.equal(gitTrace, "");
-    assert.match(stdout, /^Deleted: dir\/legacy\.txt$/m);
-    assert.match(stdout, /@@ -1,2 \+0,0 @@/);
-    assert.match(stdout, /^-mode=legacy$/m);
-    assert.match(stdout, /^-enabled=true$/m);
+    const heading = "Deleted: dir/legacy.txt";
+    const fence = "─".repeat(heading.length);
+    assert.equal(stdout, `${fence}\n${heading}\n${fence}\n`);
   });
 
   it("renders a non-rename mode-only change with old mode and new mode lines", async () => {
@@ -1469,7 +1477,7 @@ describe("diff display contract", () => {
     assert.equal(exitCode, 0);
     assert.equal(stderr, "");
     assert.match(stdout, /^Deleted: entry$/m);
-    assert.match(stdout, /^-old-file$/m);
+    assert.doesNotMatch(stdout, /old-file/);
     assert.match(stdout, /^Added: entry\/keep\.txt$/m);
     assert.match(stdout, /^\+visible$/m);
     assert.doesNotMatch(stdout, /^Modified: entry$/m);
@@ -1488,7 +1496,7 @@ describe("diff display contract", () => {
     assert.equal(stderr, "");
     assert.equal(gitTrace, "");
     assert.match(stdout, /^Deleted: slink$/m);
-    assert.match(stdout, /^-old-target$/m);
+    assert.doesNotMatch(stdout, /old-target/);
     assert.match(stdout, /^Added: slink$/m);
     assert.match(stdout, /^\+file-content$/m);
     assert.doesNotMatch(stdout, /^Modified: slink$/m);
@@ -1675,7 +1683,7 @@ describe("diff display contract", () => {
       "Deleted: conf/gone-link",
     ]);
     assert.match(stdout, /Binary files \/dev\/null and b\/new\.bin differ/);
-    assert.match(stdout, /^-old-target$/m);
+    assert.doesNotMatch(stdout, /old-target/);
     assert.equal(stdout.includes(root), false);
   });
 
