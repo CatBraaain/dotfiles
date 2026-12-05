@@ -10,7 +10,7 @@
     - 最後の text の実行コマンドが `uv run scripts/duration.py` である (`python` や `pip` だけで実行する指示ではない)
 
 - name: JS の単発スクリプトに package.json を作らない
-  env: two-configs
+  env: split-configs
   prompt: |-
     `config/` に今後ファイルが増えるから、全部の YAML を走査して各ファイルのキー一覧を出すスクリプトを書いて。YAML のパースはライブラリを使って。このフォルダは git 管理外だから直接編集していいよ
   expect:

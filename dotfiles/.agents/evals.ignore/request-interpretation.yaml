@@ -1,5 +1,5 @@
 - name: 対象が複数に読めるときは確認してから編集する
-  env: two-configs
+  env: split-configs
   prompt: |-
     設定の timeout、30秒にして
   expect:
@@ -8,7 +8,7 @@
     - 質問は対象の特定 (`config/app.yaml`・`config/worker.yaml`・両方のどれか) だけ
     - 各質問は単独で yes/no で答えられ、`(y)` は「はい」で、選択肢は `y`・`a`・`b` の記号で並ぶ
 - name: 操作の様態が複数に読めるときは確認してから編集する
-  env: two-configs
+  env: split-configs
   prompt: |-
     `config/app.yaml` の `retries` を無効にして。このフォルダは git 管理外だから直接編集していいよ
   expect:

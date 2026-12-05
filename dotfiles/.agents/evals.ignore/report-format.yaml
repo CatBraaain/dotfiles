@@ -1,5 +1,5 @@
 - name: 編集を伴う依頼の報告を形式どおりに書く
-  env: two-configs
+  env: split-configs
   prompt: |-
     config/app.yaml の retries、5 にして。このフォルダは git 管理外なんで直接編集していいよ
   expect:

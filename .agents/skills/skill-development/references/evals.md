@@ -6,7 +6,7 @@
 
 - シナリオは、評価対象のそばの `evals.ignore/` に YAML ファイルで置く。評価対象は `evals.ignore/` のある場所で決まる。スキルのディレクトリ内ならそのスキル、`AGENTS.md` と同じディレクトリならその `AGENTS.md` である。
 - ファイルは、まとめて試したい単位 (`AGENTS.md` の節など) ごとに分ける。ファイル名はその単位が分かる英語の kebab-case にする。
-- fixture は `evals.ignore/envs/<name>/` にディレクトリ単位で置き、複数のシナリオファイルから共有する。`<name>/setup.sh` は cwd に展開せず、展開後に cwd で実行する。git repository の状態など、実行時に作るものはここで作る。
+- fixture は、この skill の `references/envs/<name>/` にディレクトリ単位で置き、評価対象をまたいで共有する。`<name>/setup.sh` は cwd に展開せず、展開後に cwd で実行する。git repository の状態など、実行時に作るものはここで作る。
 
 ## ファイルの構成
 
@@ -25,7 +25,7 @@
 | field | 内容 |
 | --- | --- |
 | `name` | 何を確かめるかが分かる日本語の文。ファイル内で一意。実行結果のディレクトリ名に使う |
-| `env` | 実行前に cwd へ展開する fixture のディレクトリ。シナリオファイルからの相対 path。`envs/` 以下は名前だけでも書ける。省略時は何も展開しない |
+| `env` | 実行前に cwd へ展開する fixture。`references/envs/<name>/` の `<name>` を書く。省略時は何も展開しない |
 | `prompt` | user の発話。block scalar で書く |
 | `expect` | 合格条件の list。1項目が1つの検証可能な文で、toolCall の有無・並び、実行前のコピーとの `diff -ru`、最後の `role: assistant` の `text` で判定できる形にする |
 
