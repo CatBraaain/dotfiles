@@ -6,7 +6,23 @@
 
 - シナリオは、評価対象のそばの `evals.ignore/` に YAML ファイルで置く。評価対象は `evals.ignore/` のある場所で決まる。スキルのディレクトリ内ならそのスキル、`AGENTS.md` と同じディレクトリならその `AGENTS.md` を評価する。ツール説明なら、そのツールを登録する拡張のディレクトリに置く。
 - ファイルは、まとめて試したい単位 (`AGENTS.md` の節など) ごとに分ける。ファイル名はその単位が分かる英語の kebab-case にする。
-- fixture は、この skill の `references/envs/<name>/` にディレクトリ単位で置き、評価対象をまたいで共有する。`<name>/setup.sh` は cwd に展開せず、展開後に cwd で実行する。git repository の状態など、実行時に作るものはここで作る。
+- fixture は、この skill の `references/envs/<name>/` にディレクトリ単位で置き、評価対象をまたいで共有する。`<name>/setup.ts` は cwd に展開せず、展開後に cwd で実行する。git repository の状態など、実行時に作るものはここで作る。
+
+## 作成と検証
+
+評価対象の worktree ルートから Bun で [scenario.ts](scenario.ts) を使う。以下の `scenario` はこのスクリプトの絶対パス、`file` は対象のそばの `evals.ignore/` に置く YAML のパス、`name` は新しいシナリオ名。各 Bash 呼び出しで使用する変数を設定する。
+
+使える引数は `bun "$scenario" --help` で確認できる。新規ファイルには `init` でひな形を作る。既存ファイルは上書きしない。
+
+```bash
+bun "$scenario" init "$file" "$name"
+```
+
+`prompt` と `expect` を記入する。既存ファイルにシナリオを追加したときも、編集後に `validate` でファイル全体の書式を確認する。この段階では `pi` を起動しない。
+
+```bash
+bun "$scenario" validate "$file"
+```
 
 ## ファイルの構成
 
@@ -24,12 +40,36 @@
 
 | field | 内容 |
 | --- | --- |
-| `name` | 何を確かめるかが分かる日本語の文。ファイル内で一意。実行結果のディレクトリ名に使う |
+| `name` | 何を確かめるかが分かる日本語の文。ファイル内で一意。実行時に完全一致で選ぶ |
 | `env` | 実行前に cwd へ展開する fixture。`references/envs/<name>/` の `<name>` を書く。省略時は何も展開しない |
 | `prompt` | user の発話。block scalar で書く |
-| `expect` | 合格条件の list。1項目が1つの検証可能な文で、toolCall の有無・並び、実行前のコピーとの `diff -ru`、最後の `role: assistant` の `text` で判定できる形にする |
+| `expect` | 合格条件の list。1項目が1つの検証可能な文で、toolCall の有無・並び、実行前のコピーとの `git diff --no-index`、最後の `role: assistant` の `text` で判定できる形にする |
+| `runtime` | スキル・`AGENTS.md` をランナーで評価するときの実行条件。省略時は対象単独で3回 |
 
-評価対象のファイルは fixture に含めない。評価する版の `AGENTS.md` は実行時に cwd へ置き、スキルは `--skill <skill-dir>` で渡す。
+評価対象のファイルは fixture に含めない。`AGENTS.md` は試行の cwd に置く。分割した `AGENTS.md.data.parts/` の場合は、直下の Markdown をファイル名順に合成して使う。スキルは評価用データ (`evals.ignore/`) を除いてコピーし、`--skill` で渡す。fixture とスキルには通常のファイルとディレクトリを使う。
+
+### 実行条件
+
+たとえば、対象以外に1つのスキルを渡し、対象を抜いた場合とも比較するには、シナリオに次を加える。
+
+```yaml
+runtime:
+  additional_skills: [coding]
+  baseline: true
+```
+
+| `runtime` の field | 省略時 | 指定した場合 |
+| --- | --- | --- |
+| `agent_dir` | `isolated`（試行ごとの一時 agent dir） | `current` は通常の agent dir を使う |
+| `additional_skills` | `[]` | 追加するスキル名を列挙。プロジェクト専用（`.agents/skills/`）、導入済み共有スキル（`~/.agents/skills/`）の順に最初の一致を使う |
+| `skill_discovery` | `false` | `true` は通常のスキル自動発見を有効にする |
+| `extensions` | `false` | `true` はその agent dir と cwd で利用できる拡張を読み込む |
+| `baseline` | `false` | `true` は評価対象だけを除いた条件でも同じ回数試す |
+| `runs` | `3` | 条件ごとの正の試行回数 |
+| `model` | 親セッションの provider/model | 試す `provider/model` |
+| `thinking` | 親セッションの thinking | `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` のいずれか |
+
+親のモデル・thinking が取得できない環境では YAML で指定する。`ticket_create` など普段使っている拡張のツールが必要なら、`extensions: true` と `agent_dir: current` を指定する。自動発見で既存の同名スキルが優先される場合は、`skill_discovery: false` のまま、残すスキルだけを `additional_skills` に並べる。
 
 ## 実行するシナリオの選び方
 

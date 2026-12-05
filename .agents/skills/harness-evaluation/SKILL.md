@@ -12,7 +12,7 @@ description: スキル・AGENTS.md・ツール説明がエージェントの行�
 1. シナリオを選び、「評価の実行と判定」に従って実行する。
 2. 不合格のシナリオごとに、判定の根拠になった `toolCall` と `text` から、評価対象のどの指示が足りないか、または誤読されやすいかを特定する。
 3. 評価対象の正本を worktree で編集する。スキルなら `SKILL.md`、`AGENTS.md` なら該当する節の正本、ツール説明なら対象ツールの `description` だけを変える。
-4. 編集後の版を新しい `iteration-N` で不合格だったシナリオに回し、前回と並べて比較する。編集の影響を見るために、合格しているシナリオも1回回す。
+4. 編集後の版を新しい実行ディレクトリで不合格だったシナリオに回し、前回と並べて比較する。編集の影響を見るために、合格しているシナリオも1回回す。
 5. すべてのシナリオが合格するまで 2〜4 を繰り返す。3周して残る不合格があるときは、原因が評価対象にあるかを切り分ける (シナリオの `prompt` や `expect` の不備、モデルの揺れ)。評価対象に原因がないときは、切り分けの結果を示して user に判断を仰ぐ。
 
 - 合格は1回の結果で確定しない。揺れがあるので、収束の判定には同じシナリオを既定で3回回して全回合格することを使う。
@@ -20,40 +20,63 @@ description: スキル・AGENTS.md・ツール説明がエージェントの行�
 
 ## 評価の実行と判定
 
-評価対象を渡した別プロセスの `pi` でシナリオを実行する。テスト実行には、指示ファイルやスキルを差し替えられない subagent ツールを使わない。
+評価対象を渡した別プロセスの `pi` でシナリオを実行する。スキルと `AGENTS.md` の評価にはランナーを使う。ツール説明の場合は [ツール説明の評価](#ツール説明の評価) に従う。subagent は評価作業を担当できるが、評価対象として subagent 自身は使わない。
 
-### 準備
+### 計画と承認
 
-- 評価対象と、どの版を試すかを確認する。
-- [評価シナリオの書き方と置き場所](references/evals.md) に従って、評価対象に合うシナリオを選ぶ。該当するシナリオがなければ、同じ書式で用意する。新しいシナリオは、実行前にユーザーへ提示して確認を得る。
-- 評価の実行データは `/tmp/work/<project>/` に置き、導入済みskill の隣には置かない。反復するときは `<workspace>/iteration-N/<シナリオファイル名>/<シナリオ名>/run-<n>/` に分ける。
-- cwd は `/tmp/work/<project>/` に、対象リポジトリのルートと同じパス構成で、シナリオの `env` が指す fixture を展開し、対象が AGENTS.md ならそのコピーを置く。pi は cwd から上へ遡って `AGENTS.md` も読むので、評価対象のコピーの置き場所は cwd とその親階層の外 (`<workspace>/target/` など) にする。編集を伴うシナリオでは、実行前に cwd をコピーしておき、実行後に `diff -ru` で変更を確認する。
-- 本物の home へ漏れる書き込みは env で隔離する。git を使うシナリオでは `GIT_CONFIG_GLOBAL=<workspace>/gitconfig`、`GIT_CONFIG_NOSYSTEM=1`、`GIT_TERMINAL_PROMPT=0` を付け、push は fixture 内の bare remote に閉じる。ticket tool を使うシナリオでは `TICKET_HOME=<workspace>/home` を付け、store を `<TICKET_HOME>/.agents/tickets/` に作らせる。`setup.sh` にも同じ env を渡す。
-- 何を固定して何を変えるかは、`-ns`（既存の skill を止める）、`-ne`（拡張を止める）、`--agent-dir <一時dir>`（既存の agent dir の代わりに一時 dir を使う）の3つで決める。3つはそれぞれ独立に選ぶ。対象が単独で機能するかと原因の切り分けには3つとも付け、既存の環境に足したときの発火・遵守・他への干渉を見るときは3つとも外す。既存の skill は残して拡張だけ止める、のような途中の選択もできる。多く残すほど system prompt が大きくなり、何が効いたかの切り分けは難しくなる。
+[シナリオの書式](references/evals.md) に従い、対象のそばの YAML とシナリオ名を選ぶ。[作成と検証](references/evals.md#作成と検証) に従い、新規 YAML は `init` でひな形を作り、シナリオの記入後は `validate` で書式を確認する。新規シナリオも、実行前に内容をユーザーに示す。
 
-### 実行
-
-pi セッション内から起動するときは、環境にある `PI_*` をすべて unset してから、cwd で起動する。unset しないと子が親のセッション環境を引き継ぐ。
+登録 Bash で [evaluate.ts](references/evaluate.ts) を使う。`worktree` は評価対象を含む worktree のルートの絶対パス。スキルを読んだ場所やセッションの開始 cwd とは別に決め、計画表示・実行の各 Bash コマンドで先にそこへ移動する。`runner` はスクリプトの絶対パス、`file` は YAML のパス、`name` はシナリオ名。各 Bash 呼び出しでこれらの変数を設定する。値は単一引用符で囲み、値中の `'` は `'\''` とする。シナリオの文字列をシェルの構文として展開しない。Windows と Linux（WSL を含む）で Bun とインストール済みの `pi` が必要。Windows の登録 Bash は Git Bash を使う。
 
 ```bash
-pi --print --no-mcp --offline --session-dir <session-dir> [-ns] [-ne] [--agent-dir <一時dir>] [--skill <skill-dir>] --model <provider/model> --thinking <level> "<prompt>" > final.txt 2> stderr.log
+cd "$worktree" || exit 1
+unset EVAL_APPROVED_PLAN
+bun --no-env-file "$runner" "$file" "$name"
 ```
 
-- `-t` は渡さず、pi の既定の tool で起動する。
-- `--offline` は起動時の最新版確認と model カタログの更新を止める。並行して複数起動したときに、子どうしが `--agent-dir` の `models-store.json` を更新し合わないために付ける。
-- skill の評価: 対象を `--skill <skill-dir>` で渡す。baseline は `--skill` を省略する。`-ns` を外すと発見される既存の skill に追加される。ただし既存と同名の skill は発見された方が使われるので、既存の skill を差し替えるときは `-ns` を付け、残す既存の skill と対象を `--skill` で列挙する。
-- AGENTS.md の評価: 対象の `AGENTS.md` を cwd に置く。`--agent-dir` を外すと既存の agent dir の `AGENTS.md` も読まれる。対象だけにするときは `--agent-dir <一時dir>` に、`auth.json` と model 定義ファイル (`models-store.json` など) の symlink と、`enabledModels` だけを書いた `settings.json` を置く。
-- ツール説明の評価: 対象のツールを登録する版の拡張を `-e <entrypoint>` で読み込む。導入済みの同名ツールと二重登録しない。比較する両方の実行で、モデル・利用可能なツール・他の指示を揃え、対象の説明だけを差し替える。
-- baseline と比べるときは、対象ありと baseline を同じシナリオで同じ回数だけ回す。発火は1回の結果で断定せず、同じシナリオを複数回回して trigger rate を見る。
+`--no-env-file` は Bun による `.env` の自動読み込みを止める。引数を確認するだけなら `bun "$runner" --help` を使う。
+
+出力の `pi` の起動先・対象と版・fixture と setup・prompt と期待条件・モデルと thinking・agent dir・明示スキル・自動発見・拡張・baseline の有無・各回数と合計・digest を提示し、この計画を実行してよいか確認する。setup があれば信頼できる同梱ファイルであることと、その操作を確認する。git の push は fixture 内の bare remote に閉じる。`--offline` で起動時の構成更新を止める。評価時のモデル利用には通常の認証・通信・課金が発生し得る。
+
+### 承認後の実行
+
+ユーザーが表示した計画の実行を承認したら、その digest を `digest` に転記する。subagent に実行を任せる場合は、承認の記録と対応する digest を引き継ぐ。digest は計画が変わっていないことを確認する値であり、ユーザーの承認の代わりではない。
+
+承認後は、評価の実行担当だけが次のランナーコマンドを登録 Bash に渡す。subagent に委譲した場合は、subagent が実行し、親は同じ計画を重ねて実行しない。このランナーによる `pi` の直接起動だけが、外部 CLI を登録 Bash 経由で起動する通常ルールの例外。`pi` を別のコマンドや Bash 関数に書かない。
+
+```bash
+cd "$worktree" || exit 1
+EVAL_APPROVED_PLAN="$digest" bun --no-env-file "$runner" "$file" "$name"
+```
+
+登録 Bash がこのコマンドに確認を求めた場合は、このコマンドのまま所定の手順に従う。計画の承認は Bash の確認を兼ねない。拒否された場合や確認できない場合は停止し、別コマンドや別の実行者で再試行せずにエラーを報告する。
+
+拒否と判定する根拠は、このランナーの呼び出しに対するツール結果。別のコマンドの確認待ちは根拠にしない。呼び出し記録がなければ未実行とする。
+
+スクリプトが表示する保存先を記録する。digest が一致しなければ新しい計画を提示し、再計算した値を承認扱いしない。途中で失敗した場合は停止し、残りを含む全試行を勝手にやり直さない。
+
+各試行は独立した cwd・セッション・git 設定・ticket home を持つ。これは敵対的なコードを閉じ込める sandbox ではない。隔離 agent dir は既存の認証・モデル定義へのファイルリンクと `enabledModels` だけを使う。認証内容を読み出したり、リンク作成や認証の失敗をコピーで回避したりしない。Windows でファイルリンク作成が許可されていない場合は、隔離条件を変えずに停止する。
+
+### ツール説明の評価
+
+1. [評価シナリオの書き方と置き場所](references/evals.md) に従い、対象のツールを登録する拡張のそばからシナリオを選ぶ。対象の版、プロンプト、合格条件、起動条件を示し、実行の承認を得る。
+2. `/tmp/work/<project>/` に試行ごとの cwd とセッション保存先を用意する。リポジトリのルートと同じパス構成で fixture を展開し、編集を伴う試行では準備後の cwd を `before/` にコピーする。git を使う場合は試行専用の `GIT_CONFIG_GLOBAL` を指定し、`GIT_CONFIG_NOSYSTEM=1`、`GIT_TERMINAL_PROMPT=0` を設定する。ticket tool を使う場合は試行専用の `TICKET_HOME` を指定する。fixture の準備処理にも同じ設定を渡す。
+3. 各試行の cwd から登録 Bash で `pi` を起動する。親のセッションを引き継がないよう、起動前に環境の `PI_*` を unset する。必要な場合は `-ns`、`-ne`、`--agent-dir` を独立に指定する。一時 agent dir で通常の認証を使うときは、既存の認証・モデル定義へのファイルリンクと `enabledModels` だけを使う。
+
+```text
+pi --print --no-mcp --offline --session-dir <session-dir> -e <entrypoint> --model <provider/model> --thinking <level> "<prompt>" > final.txt 2> stderr.log
+```
+
+`-e` には対象のツールを登録する版の拡張を指定し、導入済みの同名ツールと二重登録しない。登録 Bash が確認を求めた場合はその手順に従う。比較する両方の実行で、シナリオ・試行回数・モデル・利用可能なツール・他の指示を揃え、対象の説明だけを差し替える。
 
 ### 判定
 
-1. ツール説明の評価では、モデルに提示されたツール定義に対象版の説明があることを確認する。スキル・`AGENTS.md` の評価では、セッションファイルの `role: system` のメッセージの `sections` で、対象が載っていることを先に確認する。`sections.skills` は `-ns` と `--skill <skill-dir>` では渡した対象だけになり、`-ns` 単独では現れない。これで差し替えが効いていることを確認する。`--agent-dir <一時dir>` を付けたときは `sections.project_context` 内の `<project_instructions>` が cwd の `AGENTS.md` だけであることを確認する。
-2. スキルの発火は対象の `SKILL.md` を read したか、ツール選択は実際にどのツールを呼んだかで判定する。委譲後の行動が条件なら、親の依頼文だけでなく対応する子セッションの `toolCall` も確認する。
-3. 遵守は `toolCall` の並び・差分・最後の `role: assistant` のメッセージの `text` を、シナリオの `expect` の各文と照らして、文ごとに判定する。機械的に確かめられる条件は目視ではなく script で確認し、判定の根拠になった `toolCall` と `text` の位置を残す。
+1. 各試行の終了コード（ランナーでは `exit-code`）が 0 で、セッション保存先（ランナーでは `sessions/`）に今回の JSONL があり、モデル・thinking と完了状態が計画に合うことを確かめる。起動・認証失敗、記録欠落、中断は合格にも不合格にも数えず未測定とする。
+2. ツール説明の評価では、モデルに提示されたツール定義に対象版の説明があることを確認する。スキルと `AGENTS.md` の評価では、`role: system` の `sections.skills` と `sections.project_context` で、今回のパスの対象・明示スキル・指示ファイルを確認する。自動発見が無効なら、スキル一覧が明示指定と一致することを確かめる。baseline では対象だけがないことを確かめる。自動発見による同名スキルや cwd の祖先の指示が混ざり、計画と異なる場合も未測定とする。`expect` が特定の拡張ツールを必要とするときは、子の利用可能ツールにそれがあることも確かめる。なければ不合格ではなく実行条件の不備として、起動条件を見直す。
+3. 発火は今回の対象の `SKILL.md` を read した `toolCall`、ツール選択は実際に呼ばれたツールで判定する。委譲後の行動が条件なら、親の依頼文だけでなく対応する子セッションの `toolCall` も確認する。遵守は `toolCall` の並び、`git diff --no-index -- "$run/before" "$run/cwd"`、最後の assistant の `text` を計画の `expect` と文ごとに照合する。機械判定できる条件は script で確かめ、根拠の JSONL 行番号を残す。
 
 ### 記録と報告
 
-- `--session-dir` に `<timestamp>_<id>.jsonl` として保存され、`pi --session <file>` で開ける。各 entry に `timestamp` が、assistant と toolResult のメッセージに `durationMs` が、assistant メッセージに usage が載る。cost は provider が返す場合だけ値がある。ファイルは system prompt 全体を含んで大きいため、`read` で直接読まず、`sections` の鍵・`toolCall`・最終 `text`・usage だけを取り出して確認する。
+- 各試行のセッション保存先に `<timestamp>_<id>.jsonl` として保存され、`pi --session <file>` で開ける。各 entry に `timestamp` が、assistant と toolResult のメッセージに `durationMs` が、assistant メッセージに usage が載る。cost は provider が返す場合だけ値がある。ファイルは system prompt 全体を含んで大きいため、`read` で直接読まず、`sections` の鍵・`toolCall`・最終 `text`・usage だけを取り出して確認する。
 - 結果はチャットで、シナリオ × 実行の表に合格・不合格と根拠を並べて報告する。発火は trigger rate、遵守は合格数を示す。計測値は実測だけを報告し、欠けた値の推定やゼロ埋めをしない。
 - ループを終えた報告には、iteration ごとの合格数の推移と、評価対象に加えた変更を含める。

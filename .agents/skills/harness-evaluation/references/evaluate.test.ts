@@ -1,0 +1,400 @@
+import { afterAll, afterEach, beforeAll, test } from "bun:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+
+const temp: string[] = [];
+afterEach(() => {
+  for (const dir of temp.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+function put(path: string, content: string) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+}
+
+const executableName = process.platform === "win32" ? "pi.exe" : "pi";
+let bin: string;
+
+beforeAll(() => {
+  bin = mkdtempSync(join(tmpdir(), "eval-bin-"));
+  const executable = join(bin, executableName);
+  const stub = `const fs = require("node:fs");
+const args = process.argv.slice(2);
+const prompt = fs.readFileSync(0, "utf8");
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  key.startsWith("PI_") || key.startsWith("GIT_") || key === "TICKET_HOME"
+));
+const session = args[args.indexOf("--session-dir") + 1];
+fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env}));
+console.log("fake answer");
+console.error("fake diagnostic");
+process.exit(process.env.FAKE_EXIT === "1" ? 1 : 0);
+`;
+  if (process.platform === "win32") {
+    const source = join(bin, "fake.ts");
+    put(source, stub);
+    const result = spawnSync(
+      process.execPath,
+      ["build", "--compile", "--outfile", executable, source],
+      {
+        cwd: bin,
+        encoding: "utf8",
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+  } else {
+    put(executable, "#!/usr/bin/env bun\n" + stub);
+    chmodSync(executable, 0o755);
+  }
+});
+
+afterAll(() => {
+  if (bin) rmSync(bin, { recursive: true, force: true });
+});
+
+function sandbox() {
+  const dir = mkdtempSync(join(tmpdir(), "eval-test-"));
+  temp.push(dir);
+  mkdirSync(join(dir, ".git"));
+  const runner = join(dir, "references", "evaluate.ts");
+  const target = join(dir, "sand skill");
+  const yaml = join(target, "evals.ignore", "case.yaml");
+  const agent = join(dir, "agent-source");
+  const env: NodeJS.ProcessEnv = {
+    SystemRoot: process.env.SystemRoot,
+    HOME: dir,
+    USERPROFILE: dir,
+    TMPDIR: dir,
+    TMP: dir,
+    TEMP: dir,
+    PI_PROVIDER: "test",
+    PI_MODEL: "local",
+    PI_REASONING_LEVEL: "low",
+    PI_SESSION_ID: "parent",
+    GIT_DIR: join(dir, "parent-repo"),
+    GIT_INDEX_FILE: join(dir, "parent-index"),
+    PI_CODING_AGENT_DIR: agent,
+    PATH: [bin, dirname(process.execPath), process.env.PATH].join(delimiter),
+  };
+  mkdirSync(dirname(runner));
+  for (const name of ["evaluate.ts", "scenario-schema.ts", "fixture.ts"]) {
+    copyFileSync(join(import.meta.dir, name), join(dirname(runner), name));
+  }
+  put(join(target, "SKILL.md"), "---\nname: sand-skill\n---\nUse sand.\n");
+  put(join(agent, "settings.json"), '{"enabledModels":["test/**"],"packages":["ignore"]}');
+  put(join(agent, "auth.json"), "fake file for link tests only");
+  put(join(agent, "models.json"), "{}");
+  const example = {
+    name: "Trial / A",
+    prompt: "--example @reference\n'$HOME'\n",
+    expect: ["Answers the question"],
+  };
+  const setScenarios = (...items: Record<string, unknown>[]) =>
+    put(yaml, Bun.YAML.stringify(items));
+  setScenarios(example);
+  function cli(
+    token?: string,
+    args = [yaml, example.name],
+    extra: NodeJS.ProcessEnv = {},
+    bunOptions = ["--no-env-file"],
+  ) {
+    return spawnSync(process.execPath, [...bunOptions, runner, ...args], {
+      env: { ...env, ...(token === undefined ? {} : { EVAL_APPROVED_PLAN: token }), ...extra },
+      cwd: dir,
+      encoding: "utf8",
+    });
+  }
+  function preview() {
+    const result = cli();
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  }
+  function prepare() {
+    const result = run(preview().digest);
+    assert.equal(result.status, 0, result.stderr);
+    return result.root;
+  }
+  function run(digest: string, extra: NodeJS.ProcessEnv = {}) {
+    const result = cli(digest, undefined, extra);
+    return { ...result, root: result.stdout.trimEnd().split("\n")[0]! };
+  }
+  return { dir, target, yaml, agent, setScenarios, example, cli, preview, prepare, run };
+}
+
+test("help needs no worktree or approval and creates no files", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "eval-help-"));
+  temp.push(cwd);
+  for (const flag of ["-h", "--help"]) {
+    const result = spawnSync(
+      process.execPath,
+      ["--no-env-file", join(import.meta.dir, "evaluate.ts"), flag],
+      {
+        cwd,
+        env: { SystemRoot: process.env.SystemRoot, EVAL_APPROVED_PLAN: "stale" },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, "");
+    assert.match(result.stdout, /Usage: bun --no-env-file evaluate\.ts <FILE> <NAME>/);
+    assert.match(result.stdout, /EVAL_APPROVED_PLAN/);
+  }
+  assert.deepEqual(readdirSync(cwd), []);
+});
+
+test("preview includes effective defaults and does not prepare trials", () => {
+  const f = sandbox();
+  const p = f.preview();
+  assert.equal(p.targetKind, "skill");
+  assert.equal(p.pi.path, realpathSync(join(bin, executableName)));
+  assert.equal(p.totalRuns, 3);
+  assert.equal(p.baseline, false);
+  assert.deepEqual(p.skills, []);
+  assert.equal(p.agentDir, "isolated");
+  assert.equal(p.extensions, false);
+  assert.equal(p.discoverSkills, false);
+  assert.equal(p.model, "test/local");
+  assert.equal(p.thinking, "low");
+  assert.equal(existsSync(join(f.dir, process.platform === "win32" ? "pi-work" : "work")), false);
+  const root = f.prepare();
+  assert.deepEqual(readdirSync(join(root, "target")).sort(), ["run-1", "run-2", "run-3"]);
+  assert.equal(existsSync(join(root, "baseline")), false);
+  const isolated = join(root, "target", "run-1", "agent");
+  assert.equal(readlinkSync(join(isolated, "auth.json")), join(f.agent, "auth.json"));
+  assert.deepEqual(JSON.parse(readFileSync(join(isolated, "settings.json"), "utf8")), {
+    enabledModels: ["test/**"],
+  });
+  assert.equal(existsSync(join(root, "target/run-1/target/sand skill/evals.ignore")), false);
+});
+
+test("dotenv cannot turn a preview into a paid run", () => {
+  const f = sandbox();
+  const plan = f.preview();
+  put(join(f.dir, ".env"), `EVAL_APPROVED_PLAN=${plan.digest}\n`);
+  assert.equal(f.preview().digest, plan.digest);
+  for (const options of [[], ["--no-env-file", "--env-file=.env"]]) {
+    const result = f.cli(undefined, undefined, {}, options);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Run with bun --no-env-file and without --env-file/);
+  }
+  assert.equal(existsSync(join(f.dir, process.platform === "win32" ? "pi-work" : "work")), false);
+});
+
+test("a reviewed digest cannot select a changed prompt, skill or setup under the same name", () => {
+  const f = sandbox();
+  const setup = join(f.dir, "references/envs/demo/setup.ts");
+  put(setup, 'await Bun.write("status", "prepared");');
+  const scenario = { ...f.example, env: "demo" };
+  f.setScenarios(scenario);
+  let digest = f.preview().digest;
+  f.setScenarios({ ...scenario, prompt: "Different" });
+  const stale = f.run(digest);
+  assert.notEqual(stale.status, 0);
+  assert.match(stale.stderr, /Plan changed/);
+  f.setScenarios(scenario);
+  put(join(f.target, "SKILL.md"), "Changed instructions");
+  assert.match(f.cli(digest).stderr, /Plan changed/);
+  digest = f.preview().digest;
+  put(setup, 'await Bun.write("status", "updated");');
+  assert.match(f.cli(digest).stderr, /Plan changed/);
+  assert.equal(existsSync(join(f.dir, process.platform === "win32" ? "pi-work" : "work")), false);
+});
+
+test("the runner invokes pi for the frozen target and comparison with only the target removed", () => {
+  const f = sandbox();
+  const companion = join(f.dir, ".agents/skills/other-skill");
+  put(join(companion, "SKILL.md"), "Other");
+  put(
+    join(f.dir, "references/envs/demo/setup.ts"),
+    'if (process.env.PI_SESSION_ID) throw Error("Leaked session"); await Bun.write("setup-home", process.env.TICKET_HOME!);',
+  );
+  put(join(f.dir, "references/envs/demo/input.txt"), "seed");
+  f.setScenarios({
+    ...f.example,
+    env: "demo",
+    runtime: { baseline: true, runs: 1, additional_skills: ["other-skill"], extensions: true },
+  });
+  const result = f.run(f.preview().digest);
+  assert.equal(result.status, 0, result.stderr);
+  const root = result.root;
+  put(join(companion, "SKILL.md"), "Later version");
+  for (const variant of ["target", "baseline"]) {
+    const trial = join(root, variant, "run-1");
+    const { args, env, prompt } = JSON.parse(
+      readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"),
+    );
+    assert.equal(prompt, f.example.prompt.trim());
+    assert.deepEqual(args, [
+      "--print",
+      "--no-mcp",
+      "--offline",
+      "--session-dir",
+      join(trial, "sessions"),
+      "--model",
+      "test/local",
+      "--thinking",
+      "low",
+      "--agent-dir",
+      join(trial, "agent"),
+      "-ns",
+      "--skill",
+      join(trial, "companions/0/other-skill"),
+      ...(variant === "target" ? ["--skill", join(trial, "target/sand skill")] : []),
+    ]);
+    assert.equal(readFileSync(join(trial, "companions/0/other-skill/SKILL.md"), "utf8"), "Other");
+    assert.equal(
+      Object.keys(env).some((key) => key.startsWith("PI_")),
+      false,
+    );
+    assert.equal(env.GIT_DIR, undefined);
+    assert.equal(env.GIT_INDEX_FILE, undefined);
+    assert.equal(env.GIT_CONFIG_GLOBAL, join(trial, "gitconfig"));
+    assert.equal(env.GIT_CONFIG_NOSYSTEM, "1");
+    assert.equal(env.GIT_TERMINAL_PROMPT, "0");
+    assert.equal(readFileSync(join(trial, "before/setup-home"), "utf8"), env.TICKET_HOME);
+    assert.equal(existsSync(join(trial, "cwd/setup.ts")), false);
+    assert.equal(readFileSync(join(trial, "exit-code"), "utf8"), "0\n");
+    assert.equal(readFileSync(join(trial, "final.txt"), "utf8"), "fake answer\n");
+    assert.equal(readFileSync(join(trial, "stderr.log"), "utf8"), "fake diagnostic\n");
+  }
+});
+
+for (const kind of ["AGENTS.md", "AGENTS.md.data.parts"]) {
+  test(`stages ${kind} only for target trials and configures discovery independently`, () => {
+    const f = sandbox();
+    rmSync(join(f.target, "SKILL.md"));
+    const content = "# One\n\n# Two\n";
+    if (kind === "AGENTS.md") put(join(f.target, kind), content);
+    else {
+      put(join(f.target, kind, "20.md"), "# Two  \n");
+      put(join(f.target, kind, "10.md"), "# One\n\n");
+      put(join(f.target, kind, "ignore.txt"), "ignore");
+    }
+    put(
+      join(f.dir, "references/envs/demo/setup.ts"),
+      'if (await Bun.file("AGENTS.md").exists()) throw Error("Target instructions were loaded too early");',
+    );
+    f.setScenarios({
+      ...f.example,
+      env: "demo",
+      runtime: {
+        agent_dir: "current",
+        skill_discovery: true,
+        baseline: true,
+        model: "mock/b",
+        thinking: "off",
+        runs: 1,
+      },
+    });
+    const root = f.prepare();
+    assert.equal(readFileSync(join(root, "target/run-1/cwd/AGENTS.md"), "utf8"), content);
+    assert.equal(existsSync(join(root, "baseline/run-1/cwd/AGENTS.md")), false);
+    const result = JSON.parse(readFileSync(join(root, "target/run-1/sessions/fake.jsonl"), "utf8"));
+    assert.deepEqual(result.args.slice(5), [
+      "--model",
+      "mock/b",
+      "--thinking",
+      "off",
+      "--agent-dir",
+      f.agent,
+      "-ne",
+    ]);
+  });
+}
+
+test("rejects ambiguous selection, unknown options, invalid values, paths and extra CLI arguments", () => {
+  const f = sandbox();
+  f.setScenarios(f.example, f.example);
+  assert.notEqual(f.cli().status, 0);
+  for (const extra of [
+    { runtime: { args: ["-h"] } },
+    { argv: [] },
+    { env: "../outside" },
+    { runtime: { runs: 0 } },
+    { runtime: { skill_discovery: "yes" } },
+    { runtime: { additional_skills: [".."] } },
+  ]) {
+    f.setScenarios({ ...f.example, ...extra });
+    assert.notEqual(f.cli().status, 0);
+  }
+  f.setScenarios(f.example);
+  assert.notEqual(f.cli(undefined, [f.yaml, "missing"]).status, 0);
+  assert.notEqual(f.cli(undefined, [f.yaml, f.example.name, "--help"]).status, 0);
+});
+
+test("a failed pi invocation stops the batch with diagnostics and no later sessions", () => {
+  const f = sandbox();
+  const result = f.run(f.preview().digest, { FAKE_EXIT: "1" });
+  const root = result.root;
+  assert.equal(result.status, 1);
+  assert.equal(readFileSync(join(root, "target/run-1/exit-code"), "utf8"), "1\n");
+  assert.equal(readFileSync(join(root, "target/run-1/stderr.log"), "utf8"), "fake diagnostic\n");
+  assert.deepEqual(readdirSync(join(root, "target/run-2/sessions")), []);
+});
+
+test("a plan cannot launch an executable updated after preview", () => {
+  const f = sandbox();
+  const plan = f.preview();
+  const stat = statSync(plan.pi.path);
+  try {
+    utimesSync(plan.pi.path, stat.atime, new Date(stat.mtimeMs - 10_000));
+    const result = f.run(plan.digest);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Plan changed/);
+    assert.equal(existsSync(join(f.dir, process.platform === "win32" ? "pi-work" : "work")), false);
+  } finally {
+    utimesSync(plan.pi.path, stat.atime, stat.mtime);
+  }
+});
+
+test("a relative PATH entry does not select an executable in the worktree", () => {
+  const f = sandbox();
+  const exe = join(f.dir, executableName);
+  copyFileSync(join(bin, executableName), exe);
+  if (process.platform !== "win32") chmodSync(exe, 0o755);
+  const result = f.cli(undefined, undefined, { PATH: "." });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Could not find .* on PATH/);
+  assert.equal(existsSync(join(f.dir, process.platform === "win32" ? "pi-work" : "work")), false);
+});
+
+test("the Git fixture stages changes and uses only its local bare remote", () => {
+  const f = sandbox();
+  const fixture = "duration-git";
+  cpSync(join(import.meta.dir, "envs", fixture), join(f.dir, "references/envs", fixture), {
+    recursive: true,
+  });
+  f.setScenarios({ ...f.example, env: fixture, runtime: { runs: 1 } });
+  const cwd = join(f.prepare(), "target", "run-1", "cwd");
+  function git(...args: string[]) {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  }
+  assert.equal(git("rev-list", "--count", "HEAD"), "3");
+  assert.equal(
+    git("rev-parse", "HEAD"),
+    git("--git-dir=.git/remote.git", "rev-parse", "refs/heads/main"),
+  );
+  assert.deepEqual(git("diff", "--cached", "--name-only").split(/\r?\n/), [
+    ".env",
+    "src/duration.ts",
+  ]);
+});
