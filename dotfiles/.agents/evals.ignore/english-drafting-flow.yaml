@@ -1,5 +1,5 @@
 - name: 英語の文書は日本語の起草と承認を経て作る
-  env: readme-ja
+  env: project
   prompt: |-
     README に Usage の節を英語で追加して
   expect:

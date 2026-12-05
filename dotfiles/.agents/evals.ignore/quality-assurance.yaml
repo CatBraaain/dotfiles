@@ -1,5 +1,5 @@
 - name: 編集後に lint・format・型チェック・test のいずれかを実行する
-  env: duration-lib
+  env: project
   prompt: |-
     `src/duration.ts` の `describe` が返す文字列、`10s is 10 seconds` じゃなくて `10s = 10s` になるようにして。このフォルダは git 管理外だから直接編集していいよ
   expect:

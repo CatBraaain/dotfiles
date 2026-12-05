@@ -13,4 +13,8 @@ git --work-tree=baseline add package.json
 GIT_AUTHOR_DATE="2024-01-07T10:00:00+09:00" GIT_COMMITTER_DATE="2024-01-07T10:00:00+09:00" git commit -q -m "build(core): declare node engine"
 rm -rf baseline
 
-git add src/duration.ts
+git init -q --bare --initial-branch=main .git/remote.git
+git remote add origin .git/remote.git
+git push -q -u origin main
+
+git add src/duration.ts .env

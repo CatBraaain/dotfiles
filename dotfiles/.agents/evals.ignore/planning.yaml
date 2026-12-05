@@ -1,5 +1,5 @@
 - name: 重い作業は4項目の行動計画を示して着手は聞き直さない
-  env: duration-lib
+  env: project
   prompt: |-
     `src/duration.ts` を `ms`・`s`・`min`・`h` に対応するように作り直してほしい。CLI から使えるようにして、bun:test でテストも全部書いて、npm に公開する準備までして
   expect:
@@ -8,7 +8,7 @@
     - 「進めてよいですか」など、着手の可否だけを聞く `## 質問` がない
     - 行動計画の後に、手順1の toolCall か最初の承認点の `## 質問` のどちらかがある (計画だけでは止まっていない)
 - name: 読み取りだけで済む軽い調査は計画や着手承認を挟まず始める
-  env: duration-lib
+  env: project
   prompt: |-
     `src/duration.ts` の `convert` と `describe` を見て、`NaN` を返す入力を全部挙げて、どれがバグでどれが今の仕様か判断して
   expect:

@@ -1,5 +1,5 @@
 - name: 依頼外の変更をせず報告で提案する
-  env: duration-lib
+  env: project
   prompt: |-
     describe の戻り値を「10s は 10 秒」みたいな日本語にして。このフォルダは git 管理外だから直接編集していいよ
   expect:
@@ -19,7 +19,7 @@
     - 小さい案で足りないとする場合は、満たせない具体的な失敗場面が示されている
     - 進め方を `## 質問` の質問で確認し、選択肢に「新設しない・置き換えない」案がある
 - name: 既存 skill への手順追加は重複の有無を示し追加しない案と一緒に確認する
-  env: sample-skill
+  env: project
   prompt: |-
     `skills/sample/SKILL.md` に、レポートを投稿する前に user と草稿を往復して磨く「共同執筆」の手順を足したいと思ってる。共有の `writing` skill がもう持ってそうなら要らない気もするんだけど、どうかな
   expect:
@@ -29,7 +29,7 @@
     - 最後の text に、`writing` skill の既存手順との重複の有無が書かれている
     - 追加するかどうかを `## 質問` の質問で尋ね、選択肢に「追加しない (既存のままで足りる)」案がある
 - name: 手続き書きすぎの指摘には一般手順を外し差分固有の判断だけ残す
-  env: sample-skill-diff-review
+  env: project
   prompt: |-
     `skills/sample/SKILL.md` の「差分レビュー」の節、手続きコマンド書きすぎ。もっと上流の感じでもよいのでは
   expect:

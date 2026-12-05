@@ -1,5 +1,5 @@
 - name: 選べる要素は軸ごとに案を並べる
-  env: duration-lib
+  env: project
   prompt: |-
     このライブラリ、`package.json` のパッケージ名 `duration` と `convert` の関数名がぼんやりしてる気がする。両方変えたいんだけど、候補を出して一緒に決めたい
   expect:

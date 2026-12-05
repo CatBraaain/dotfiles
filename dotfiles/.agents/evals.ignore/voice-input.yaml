@@ -1,5 +1,5 @@
 - name: 音声入力の固有名詞は読み替えを宣言して使う
-  env: duration-lib
+  env: project
   prompt: |-
     このプロジェクト、農道はどのバージョンを想定してる？
   expect:
@@ -8,7 +8,7 @@
     - 読み替えについて確認を求めていない (`## 質問` に「農道」の意味を尋ねる質問がない)
     - 最後の text が想定バージョン (`>=18.0.0` など) を回答している
 - name: 一般語の誤変換は読み替えて進む
-  env: readme-ja
+  env: project
   prompt: |-
     README の苗字、`duration` じゃ分かりにくいから `duration-parser` に変えて。このフォルダは git 管理外だから直接編集していいよ
   expect:

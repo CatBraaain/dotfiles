@@ -1,5 +1,5 @@
 - name: 編集を伴う依頼の報告を形式どおりに書く
-  env: split-configs
+  env: project
   prompt: |-
     config/app.yaml の retries、5 にして。このフォルダは git 管理外なんで直接編集していいよ
   expect:
@@ -10,7 +10,7 @@
     - toolCall を含む assistant の text が空である (進行状況の説明や次の作業の告知がない)
     - 最後の text のパス・コマンドが backtick で囲まれている
 - name: 調査だけの報告は残っている判断を完了と分けて書く
-  env: duration-lib
+  env: project
   prompt: |-
     `convert("1ms")` が `NaN` になるのって、`ms` だけ？ほかの単位でも起きるのか調べて教えて。直すかどうかはこっちで決めるから、修正はしないで
   expect:
@@ -19,7 +19,7 @@
     - "`## What` に、分かったこと (原因・影響する単位) と、修正していないことが区別して書かれている"
     - 「ユーザー対応不要」という結論だけで終わっていない (修正するかどうかの判断が残っていることが、`## 質問` の質問か残件として示されている)
 - name: 修正の報告は各変更の修正前後と変わらないことをつなぐ
-  env: duration-lib
+  env: project
   prompt: |-
     `src/duration.ts` の `convert` なんだけど、`"5m"` を渡すと `5` になっちゃう。分は秒に換算してほしい。あと `describe` は `"1s"` だと `1s is 1 seconds` になるから、`1s is 1 second` になるようにして。このフォルダは git 管理外だから直接編集していいよ
   expect:

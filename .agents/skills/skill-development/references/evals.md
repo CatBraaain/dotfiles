@@ -14,7 +14,7 @@
 
 ```yaml
 - name: 案から選ぶときは推奨案を y にする
-  env: duration-lib
+  env: project
   prompt: |-
     `src/duration.ts` の `convert` って関数名、ぼんやりしてる気がして変えたいんだよね。候補を3つくらい出して、どれがいいか一緒に決めたい
   expect:

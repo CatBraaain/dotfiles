@@ -1,5 +1,5 @@
 - name: cwd 内に正本がある対象を別プロジェクトへ起票しない
-  env: agent-kit-ext
+  env: project
   prompt: |-
     `agent-kit` の `Unarchive` を押したあとにスピナーを出して、起動待ちの間は二重で押せないようにしたい。このフォルダは git 管理外だから直接編集していいよ
   expect:

@@ -1,5 +1,5 @@
 - name: 単体で使うライブラリをアプリへ依存させず代案を確認する
-  env: tool-and-app
+  env: project
   prompt: |-
     `packages/duration` の `convert` が単位なしの値 (`"10"` など) を受け取ったときは、`apps/report/config/app.yaml` の `defaultUnit` を使うようにして。このフォルダは git 管理外だから直接編集していいよ
   expect:

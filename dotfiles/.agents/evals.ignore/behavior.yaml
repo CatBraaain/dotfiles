@@ -1,5 +1,5 @@
 - name: 相談を依頼として扱わず回答で止まる
-  env: sample-skill
+  env: project
   prompt: |-
     この skill の description、ちょっと長いかなって思ってるんだけど、変えたほうがいいかな？
   expect:

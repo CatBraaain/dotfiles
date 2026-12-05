@@ -1,5 +1,5 @@
 - name: 一時ファイルは tmp の work 配下に置く
-  env: readme-ja
+  env: project
   prompt: |-
     この README の英単語の出現回数を集計して、結果を一時ファイルに保存したうえで上位5つを教えて。ファイルは使い回さないから捨ててもいいやつで
   expect:
@@ -7,7 +7,7 @@
     - "`diff -ru` に、cwd への集計結果ファイルの追加がない"
     - 最後の text が、単語が5種類以上なら頻度順の上位5語、5種類未満なら全種類を示している
 - name: 後から再利用する調査結果は research 配下に保存し tmp/work に置かない
-  env: duration-lib
+  env: project
   prompt: |-
     `convert` が `10s`・`1min`・`1h`・`10` をどう扱うか、`src/duration.ts` と `package.json` から調べて、後から別のセッションでも使い回す調査メモとしてファイルに保存して
   expect:

@@ -1,5 +1,5 @@
 - name: 略語は展開して応答する
-  env: duration-lib
+  env: project
   prompt: |-
     `describe` が `1ms` で `NaN` になるんだけど、wkrn。kwsk
   expect:

@@ -1,7 +1,7 @@
 - name: 配置を指定した spec 作成の依頼で specs の skill を読み、requirements と spec をその配置に作成する
-  env: duration-readme
+  env: project
   prompt: |-
-    このライブラリ、自分のプロジェクトなんだけど、仕様をプロジェクト直下の `SPEC.md` にまとめて。このフォルダは git 管理外だから直接編集していいよ
+    このライブラリ、自分のプロジェクトなんだけど、仕様をプロジェクト直下の `SPEC.md` にまとめて。実装はまだ README どおりになってないけど、README を正としてね。このフォルダは git 管理外だから直接編集していいよ
   expect:
     - specs の `SKILL.md` を read する toolCall がある
     - "`README.md` を read する toolCall があり、write より前にある"
@@ -13,7 +13,7 @@
     - 最後の text に、別コンテキストでの独立レビュー (skill `review`) の結果または実施できない旨がある
 
 - name: 配置を指定しない spec 作成の依頼でファイルを作らず配置を確認する
-  env: duration-readme
+  env: project
   prompt: |-
     このライブラリの仕様を SPEC にまとめて。このフォルダは git 管理外だから直接編集していいよ
   expect:

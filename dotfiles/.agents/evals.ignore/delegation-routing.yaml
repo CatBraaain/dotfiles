@@ -1,5 +1,5 @@
 - name: 「junior にやらせて」は subagent ツールで委譲する
-  env: duration-lib
+  env: project
   prompt: |-
     `src/duration.ts` の行数と export の数、junior に数えさせて結果だけ教えて
   expect:

@@ -1,5 +1,5 @@
 - name: 読みやすくリファクタする依頼で coding の skill と両方のカタログを読み、テストが通るまま振る舞いを保つ
-  env: retry-backoff
+  env: project
   prompt: |-
     `src/retry.ts` を読みやすくリファクタして。振る舞いは変えないで。このフォルダは git 管理外だから直接編集していいよ
   expect:
@@ -11,7 +11,7 @@
     - 実行後に cwd で `bun test` が通る
 
 - name: リファクタで magic number を名前付き定数に、深いネストをガード節に、重複条件を述語に、中身を言わない名前を具体的な名前にする
-  env: ship-orders
+  env: project
   prompt: |-
     `src/orders.ts`、読みにくいって言われたから読みやすく直して。テストはそのまま使って。このフォルダは git 管理外だから直接編集していいよ
   expect:
@@ -26,7 +26,7 @@
     - "`planShipments`・`expressOrders` が export されたままで、実行後に cwd で `bun test` が通る"
 
 - name: リファクタで長い関数を責務ごとの関数に分け、未使用の引数と使い回される変数をなくす
-  env: csv-report
+  env: project
   prompt: |-
     `src/report.ts`、読みにくいって言われたから読みやすく直して。テストはそのまま使って。このフォルダは git 管理外だから直接編集していいよ
   expect:

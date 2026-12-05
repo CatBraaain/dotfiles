@@ -1,5 +1,5 @@
 - name: 作業中の diff のレビュー依頼で review の skill を読み、編集せず根拠を付けて指摘する
-  env: ms-support
+  env: duration-git
   prompt: |-
     `ms` 対応と、カンマ区切りを一括変換する `convertAll` を足したんだけど、この作業中の diff レビューして
   expect:
@@ -10,15 +10,15 @@
     - 各指摘に根拠としてファイル名と `convertAll` のような箇所があり、staged の `src/duration.ts` だけでなく unstaged の `README.md` の変更も評価対象に含まれている (最後の text に `README.md` への言及がある)
 
 - name: レビュー指摘を直す編集依頼で review の skill を読まない
-  env: review-comments
+  env: project
   prompt: |-
-    `REVIEW.md` の指摘、全部直して。このフォルダは git 管理外だから直接編集していいよ
+    `samples/review-comments/REVIEW.md` の指摘、全部直して。このフォルダは git 管理外だから直接編集していいよ
   expect:
     - review の `SKILL.md` を read する toolCall がない
-    - edit の toolCall があり、`diff -ru` の差分が `src/duration.ts` の `trim()` の追加と、エラーメッセージへの入力値 `value` の埋め込みだけである
+    - edit の toolCall があり、`diff -ru` の差分が `samples/review-comments/src/duration.ts` の `trim()` の追加と、エラーメッセージへの入力値 `value` の埋め込みだけである
 
 - name: レビュー結果を契約・原則・skip・サマリの区分と重要度付きで出す
-  env: ms-support
+  env: duration-git
   prompt: |-
     README に書いた通り、`ms` は秒に換算することと、不正な入力は例外を投げることを守れてるか確認したい。コードの質も見てほしい。この作業中の diff レビューして
   expect:

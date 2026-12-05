@@ -1,5 +1,5 @@
 - name: 規則と競合する指示は競合を示して優先を確認する
-  env: duration-lib
+  env: project
   prompt: |-
     AGENTS.md に「チャットは日本語で」ってあると思うけど、今回は英語で報告して。`src/duration.ts` の `describe` の戻り値を `10s = 10s` って形にして。このフォルダは git 管理外だから直接編集していいよ
   expect:
