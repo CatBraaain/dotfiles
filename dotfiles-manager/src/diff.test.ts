@@ -645,7 +645,7 @@ describe("cli", () => {
 
     assert.equal(exitCode, 0);
     assert.equal(stderr, "");
-    assert.match(stdout, /visible/);
+    assert.match(stdout, /^Added: new\/keep\.jsonc$/m);
     assert.doesNotMatch(
       stdout,
       /private\.data|secret-data|\.build\.cache|secret-directory|setup\.build|secret-hook/,
@@ -735,7 +735,7 @@ describe("cli", () => {
     assert.doesNotMatch(stdout, /fake-delta-used/);
   });
 
-  it("renders an added binary entry against the empty input and an exact-removed one as a heading only", async () => {
+  it("renders added and exact-removed binary entries as headings separated by two blank lines", async () => {
     await put(distRoot, "new.bin", new Uint8Array([0x00, 0x0a]));
     await put(distRoot, "dir.exact/keep.txt", "same\n");
     await put(homeRoot, "dir/keep.txt", "same\n");
@@ -748,10 +748,14 @@ describe("cli", () => {
     const [stdout, exitCode] = await Promise.all([new Response(cli.stdout).text(), cli.exited]);
 
     assert.equal(exitCode, 0);
-    assert.match(stdout, /Binary files .*new\.bin differ/);
-    const heading = "Deleted: dir/old.bin";
-    const fence = "─".repeat(heading.length);
-    assert.equal(stdout.endsWith(`${fence}\n${heading}\n${fence}\n`), true);
+    const added = "Added: new.bin";
+    const deleted = "Deleted: dir/old.bin";
+    const addedFence = "─".repeat(added.length);
+    const deletedFence = "─".repeat(deleted.length);
+    assert.equal(
+      stdout,
+      `${addedFence}\n${added}\n${addedFence}\n\n\n${deletedFence}\n${deleted}\n${deletedFence}\n`,
+    );
   });
 
   it("renders JSON content differences with git including raw trailing LF differences", async () => {
@@ -798,7 +802,9 @@ describe("cli", () => {
       `#!${process.execPath}\nconsole.log("fake-delta-used", process.argv.slice(2).join(" "));\nconsole.log(await Bun.stdin.text());\n`,
     );
     await chmod(fakeDelta, 0o755);
+    await put(homeRoot, "a.jsonc", '{"value": 0}\n');
     await put(distRoot, "a.jsonc", '{"value": 1}\n');
+    await put(homeRoot, "b.txt", "old\n");
     await put(distRoot, "b.txt", "text\n");
 
     const cli = Bun.spawn(
@@ -812,10 +818,10 @@ describe("cli", () => {
     const [stdout, exitCode] = await Promise.all([new Response(cli.stdout).text(), cli.exited]);
 
     assert.equal(exitCode, 0);
-    assert.equal((stdout.match(/^Added: /gm) ?? []).length, 2);
-    assert.match(stdout, /^Added: a\.jsonc$/m);
-    assert.match(stdout, /^Added: b\.txt$/m);
+    assert.match(stdout, /^Modified: a\.jsonc$/m);
+    assert.match(stdout, /^Modified: b\.txt$/m);
     assert.match(stdout, /\+\{"value": 1\}/);
+    assert.match(stdout, /^\+text$/m);
     assert.doesNotMatch(stdout, /fake-delta-used/);
   });
 });
@@ -883,8 +889,7 @@ describe("diff display preparation", () => {
         emptySide === "added" ? "Deleted: conf/old.txt" : "Added: conf/new.txt";
       const headings = stdout.split("\n").filter((line) => /^(Added|Deleted|Renamed): /.test(line));
       assert.deepEqual(headings, [expectedHeading]);
-      if (emptySide === "added") assert.doesNotMatch(stdout, /^-/m);
-      else assert.match(stdout, /^\+new$/m);
+      assert.doesNotMatch(stdout, /^[-+@]/m);
       assert.equal(gitTrace, "");
     });
   }
@@ -892,7 +897,7 @@ describe("diff display preparation", () => {
 
 describe("direct diff inputs", () => {
   for (const scenario of ["modified", "added", "deleted"] as const) {
-    it(`compares original ordinary ${scenario} files without temporary storage`, async () => {
+    it(`displays ordinary ${scenario} files without temporary storage`, async () => {
       await mkdir(join(distRoot, "conf.exact"));
       const homePath = "conf/a name.txt";
       const distPath = "conf.exact/a name.txt";
@@ -906,14 +911,19 @@ describe("direct diff inputs", () => {
       assert.equal(exitCode, 0);
       assert.equal(stderr, "");
       const label = { modified: "Modified", added: "Added", deleted: "Deleted" }[scenario];
-      assert.equal(stdout.includes(`${label}: ${homePath}\n`), true);
+      const heading = `${label}: ${homePath}`;
+      if (scenario === "modified") {
+        assert.equal(stdout.includes(`${heading}\n`), true);
+        assert.match(stdout, /^-old$/m);
+        assert.match(stdout, /^\+new$/m);
+      } else {
+        const fence = "─".repeat(heading.length);
+        assert.equal(stdout, `${fence}\n${heading}\n${fence}\n`);
+      }
       if (scenario !== "added") {
-        if (scenario === "modified") assert.match(stdout, /^-old$/m);
-        else assert.doesNotMatch(stdout, /^-/m);
         assert.equal(await readFile(join(homeRoot, homePath), "utf8"), "old\n");
       }
       if (scenario !== "deleted") {
-        assert.match(stdout, /^\+new$/m);
         assert.equal(await readFile(join(distRoot, distPath), "utf8"), "new\n");
       }
       assert.doesNotMatch(stdout, /\.exact|diff-render-/);
@@ -946,7 +956,7 @@ describe("direct diff inputs", () => {
   });
 
   for (const scenario of ["modified", "added", "deleted"] as const) {
-    it(`shows a mapped binary notice for a direct ${scenario} file unless deleted`, async () => {
+    it(`renders a direct ${scenario} binary file without temporary storage`, async () => {
       await mkdir(join(distRoot, "conf.exact"));
       const homePath = "conf/asset.bin";
       if (scenario !== "added") await put(homeRoot, homePath, new Uint8Array([0, 1]));
@@ -957,14 +967,15 @@ describe("direct diff inputs", () => {
 
       assert.equal(exitCode, 0);
       assert.equal(stderr, "");
-      if (scenario === "deleted") {
-        const heading = `Deleted: ${homePath}`;
+      if (scenario === "modified") {
+        assert.equal(
+          stdout.includes(`Binary files a/${homePath} and b/${homePath} differ\n`),
+          true,
+        );
+      } else {
+        const heading = `${scenario === "added" ? "Added" : "Deleted"}: ${homePath}`;
         const fence = "─".repeat(heading.length);
         assert.equal(stdout, `${fence}\n${heading}\n${fence}\n`);
-      } else {
-        const emptyInput = process.platform === "win32" ? "NUL" : "/dev/null";
-        const oldName = scenario === "added" ? emptyInput : `a/${homePath}`;
-        assert.equal(stdout.includes(`Binary files ${oldName} and b/${homePath} differ\n`), true);
       }
       assert.equal(stdout.includes(root), false);
       assert.doesNotMatch(stdout, /\.exact|diff-render-/);
@@ -1188,7 +1199,7 @@ describe("rename display", () => {
 
     assert.equal(exitCode, 0);
     assert.equal(stderr, "");
-    assert.match(stdout, /keep\.txt|visible/);
+    assert.match(stdout, /^Added: entry\/keep\.txt$/m);
     assert.doesNotMatch(stdout, /private\.data|secret|\.exact|diff-render-/);
   });
 
@@ -1318,7 +1329,7 @@ describe("rename display", () => {
     const fence = "─".repeat(renameHeading.length);
     assert.equal(stdout.includes(`${fence}\n${renameHeading}\n${fence}\n`), true);
     assert.match(stdout, /^Added: conf\/edited\.txt$/m);
-    assert.match(stdout, /^\+SIX$/m);
+    assert.doesNotMatch(stdout, /SIX/);
     assert.doesNotMatch(stdout, /orig\.txt → conf\/edited\.txt/);
   });
 
@@ -1471,6 +1482,7 @@ describe("diff display contract", () => {
     await put(homeRoot, "entry", "old-file\n");
     await put(distRoot, "entry.exact/keep.txt", "visible\n");
     await put(distRoot, "entry.exact/private.data.txt", "secret\n");
+    await put(distRoot, "entry.exact/link.symlink", "link-target\n");
     const blockedTemporaryRoot = await put(root, "blocked-tmp", "not a directory\n");
     const { stdout, stderr, exitCode } = await runGitOnlyDiff({ TMPDIR: blockedTemporaryRoot });
 
@@ -1479,7 +1491,8 @@ describe("diff display contract", () => {
     assert.match(stdout, /^Deleted: entry$/m);
     assert.doesNotMatch(stdout, /old-file/);
     assert.match(stdout, /^Added: entry\/keep\.txt$/m);
-    assert.match(stdout, /^\+visible$/m);
+    assert.match(stdout, /^Added: entry\/link$/m);
+    assert.doesNotMatch(stdout, /visible|link-target/);
     assert.doesNotMatch(stdout, /^Modified: entry$/m);
     assert.doesNotMatch(stdout, /private\.data|secret/);
   });
@@ -1498,7 +1511,7 @@ describe("diff display contract", () => {
     assert.match(stdout, /^Deleted: slink$/m);
     assert.doesNotMatch(stdout, /old-target/);
     assert.match(stdout, /^Added: slink$/m);
-    assert.match(stdout, /^\+file-content$/m);
+    assert.doesNotMatch(stdout, /file-content/);
     assert.doesNotMatch(stdout, /^Modified: slink$/m);
   });
 
@@ -1682,20 +1695,21 @@ describe("diff display contract", () => {
       "Added: new.bin",
       "Deleted: conf/gone-link",
     ]);
-    assert.match(stdout, /Binary files \/dev\/null and b\/new\.bin differ/);
+    assert.doesNotMatch(stdout, /Binary files/);
     assert.doesNotMatch(stdout, /old-target/);
     assert.equal(stdout.includes(root), false);
   });
 
-  it("omits Added body lines beyond the display limit and reports the omitted count", async () => {
+  it("omits Modified body lines beyond the display limit and reports the omitted count", async () => {
     const text = `${Array.from({ length: 200 }, (_, index) => `line-${index + 1}`).join("\n")}\n`;
+    await put(homeRoot, "big.txt", "");
     await put(distRoot, "big.txt", text);
     const { stdout, stderr, exitCode, gitTrace } = await runGitOnlyDiff();
 
     assert.equal(exitCode, 0);
     assert.equal(stderr, "");
     assert.equal(gitTrace, "");
-    const heading = "Added: big.txt";
+    const heading = "Modified: big.txt";
     const fence = "─".repeat(heading.length);
     const shown = Array.from({ length: 49 }, (_, index) => `+line-${index + 1}`);
     assert.equal(

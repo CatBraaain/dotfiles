@@ -35,16 +35,20 @@ export async function renderDiffs(result: DiffResult, options: DiffOptions): Pro
   const matchedNewPaths = new Set(renames.map((rename) => rename.newPath));
   const sections = [
     ...(await changedSections(result.changed, options, loader)),
-    ...(await typeMismatchSections(result.typeMismatches, options, loader)),
+    ...(await typeMismatchSections(result.typeMismatches, options)),
     ...renames.map((rename) => ({
       label: "Renamed",
       paths: [rename.oldPath, rename.newPath],
       body: pairBody(contentByPath.get(rename.oldPath)!, contentByPath.get(rename.newPath)!),
     })),
-    ...addedSections(
-      addedContents.filter((content) => !matchedNewPaths.has(content.input.homePath)),
+    ...headingSections(
+      "Added",
+      addedContents
+        .filter((content) => !matchedNewPaths.has(content.input.homePath))
+        .map((content) => content.input.homePath),
     ),
-    ...deletedSections(
+    ...headingSections(
+      "Deleted",
       removedContents
         .filter((content) => !matchedOldPaths.has(content.input.homePath))
         .map((content) => content.input.homePath),
@@ -343,44 +347,33 @@ async function changedSections(
 async function typeMismatchSections(
   entries: DiffEntry[],
   options: DiffOptions,
-  loader: LeafLoader,
 ): Promise<Section[]> {
   const sections = await Promise.all(
     entries.map(async (entry) => {
       const oldInputs = await collectInputs(displayInput(entry, options, "home"));
-      const newLeaves = await collectLeaves(displayInput(entry, options, "dist"), loader);
+      const newInputs = await collectInputs(displayInput(entry, options, "dist"));
       return [
-        ...deletedSections(oldInputs.map((input) => input.homePath)),
-        ...addedSections(newLeaves),
+        ...headingSections(
+          "Deleted",
+          oldInputs.map((input) => input.homePath),
+        ),
+        ...headingSections(
+          "Added",
+          newInputs.map((input) => input.homePath),
+        ),
       ];
     }),
   );
   return sections.flat();
 }
 
-async function collectLeaves(input: DisplayInput, loader: LeafLoader): Promise<LeafContent[]> {
-  const inputs = await collectInputs(input);
-  return Promise.all(inputs.map((leaf) => loader.load(leaf)));
+function headingSections(label: "Added" | "Deleted", paths: string[]): Section[] {
+  return paths.map((path) => ({ label, paths: [path], body: [] }));
 }
 
-function addedSections(contents: LeafContent[]): Section[] {
-  return contents.map((content) => ({
-    label: "Added",
-    paths: [content.input.homePath],
-    body: pairBody(null, content),
-  }));
-}
-
-function deletedSections(paths: string[]): Section[] {
-  return paths.map((path) => ({ label: "Deleted", paths: [path], body: [] }));
-}
-
-function pairBody(oldContent: LeafContent | null, newContent: LeafContent | null): string[] {
+function pairBody(oldContent: LeafContent, newContent: LeafContent): string[] {
   const modeBody =
-    oldContent !== null &&
-    newContent !== null &&
-    oldContent.kind === "file" &&
-    newContent.kind === "file"
+    oldContent.kind === "file" && newContent.kind === "file"
       ? modeLines(oldContent, newContent)
       : [];
   if (!pairContentDiffers(oldContent, newContent)) return modeBody;
@@ -398,29 +391,20 @@ function truncateBodyLines(body: string[]): string[] {
   return [...body.slice(0, MAX_BODY_LINES), `… ${omitted} more lines omitted`];
 }
 
-function pairContentDiffers(
-  oldContent: LeafContent | null,
-  newContent: LeafContent | null,
-): boolean {
-  if (oldContent !== null && newContent !== null) {
-    if (oldContent.kind === "file" && newContent.kind === "file") {
-      if (oldContent.strictText !== null && newContent.strictText !== null)
-        return normalizeText(oldContent.strictText) !== normalizeText(newContent.strictText);
-      return bytesDiffer(oldContent.bytes, newContent.bytes);
-    }
-    return leafText(oldContent) !== leafText(newContent);
+function pairContentDiffers(oldContent: LeafContent, newContent: LeafContent): boolean {
+  if (oldContent.kind === "file" && newContent.kind === "file") {
+    if (oldContent.strictText !== null && newContent.strictText !== null)
+      return normalizeText(oldContent.strictText) !== normalizeText(newContent.strictText);
+    return bytesDiffer(oldContent.bytes, newContent.bytes);
   }
-  const content = oldContent ?? newContent;
-  if (content === null) return false;
-  return content.kind === "symlink" ? content.target !== "" : content.bytes.length > 0;
+  return leafText(oldContent) !== leafText(newContent);
 }
 
-function containsNul(content: LeafContent | null): boolean {
-  return content !== null && content.kind === "file" && content.hasNul;
+function containsNul(content: LeafContent): boolean {
+  return content.kind === "file" && content.hasNul;
 }
 
-function leafText(content: LeafContent | null): string {
-  if (content === null) return "";
+function leafText(content: LeafContent): string {
   return content.kind === "symlink" ? content.target : content.displayText;
 }
 
@@ -438,10 +422,9 @@ function fileMode(file: FileLeaf): string {
   return (0o100000 | (file.isExecutable ? 0o755 : 0o644)).toString(8);
 }
 
-function binaryNotice(oldContent: LeafContent | null, newContent: LeafContent | null): string {
-  const nullDevice = process.platform === "win32" ? "NUL" : "/dev/null";
-  const oldName = quoteGitPath(oldContent ? `a/${oldContent.input.homePath}` : nullDevice);
-  const newName = quoteGitPath(newContent ? `b/${newContent.input.homePath}` : nullDevice);
+function binaryNotice(oldContent: LeafContent, newContent: LeafContent): string {
+  const oldName = quoteGitPath(`a/${oldContent.input.homePath}`);
+  const newName = quoteGitPath(`b/${newContent.input.homePath}`);
   return `Binary files ${oldName} and ${newName} differ`;
 }
 
@@ -473,16 +456,16 @@ function quoteGitPath(path: string): string {
 
 // ------------------------------------------------------------- unified diff
 
-function textDiffLines(oldContent: LeafContent | null, newContent: LeafContent | null): string[] {
+function textDiffLines(oldContent: LeafContent, newContent: LeafContent): string[] {
   const oldSplit = splitLines(leafText(oldContent));
   const newSplit = splitLines(leafText(newContent));
   const marks = diffSequences(rawLineKeys(oldContent), rawLineKeys(newContent));
   return unifiedBody(marks, oldSplit, newSplit);
 }
 
-function rawLineKeys(content: LeafContent | null): string[] {
+function rawLineKeys(content: LeafContent): string[] {
   const raw =
-    content?.kind === "file"
+    content.kind === "file"
       ? Buffer.from(
           content.bytes.buffer,
           content.bytes.byteOffset,
