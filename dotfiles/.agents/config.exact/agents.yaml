@@ -49,7 +49,7 @@ modes:
       - model: openai-codex/gpt-<LATEST>-astra
       - model: zai/glm-<LATEST>
     low:
-      - model: openai-codex/gpt-<LATEST>-sol
+      - model: openai-codex/gpt-<LATEST>-terra
       - model: zai/glm-<LATEST>
 
 _systemPrompts:
