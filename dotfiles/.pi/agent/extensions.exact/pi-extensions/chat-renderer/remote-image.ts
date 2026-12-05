@@ -140,32 +140,9 @@ async function readImage(
   return { bytes, mimeType };
 }
 
-export function remoteImageOrigins(setting = ""): ReadonlySet<string> {
-  const origins = new Set<string>();
-  for (const value of setting.split(/\s+/)) {
-    if (!/^https:\/\/[^\\/?#@*]+\/?$/i.test(value)) continue;
-    try {
-      const url = new URL(value);
-      if (
-        url.protocol === "https:" &&
-        !url.username &&
-        !url.password &&
-        url.href === `${url.origin}/`
-      )
-        origins.add(url.origin);
-    } catch {}
-  }
-  return origins;
-}
-
-async function followRedirects(
-  source: string,
-  origins: ReadonlySet<string>,
-  signal: AbortSignal,
-): Promise<RemoteImage | undefined> {
+async function followRedirects(source: string, signal: AbortSignal): Promise<RemoteImage | undefined> {
   let url = new URL(source);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    if (!origins.has(url.origin)) return;
     const response = await requestImage(url, signal);
     try {
       if (!redirectStatuses.has(response.statusCode ?? 0)) return await readImage(response, signal);
@@ -179,10 +156,8 @@ async function followRedirects(
 
 export async function fetchRemoteImage(
   source: string,
-  origins: ReadonlySet<string>,
   callerSignal?: AbortSignal,
 ): Promise<RemoteImage | undefined> {
-  if (!origins.size) return;
   if (
     process.env.HTTPS_PROXY ||
     process.env.https_proxy ||
@@ -199,7 +174,7 @@ export async function fetchRemoteImage(
       onAbort = () => resolve(undefined);
       signal.addEventListener("abort", onAbort, { once: true });
     });
-    return await Promise.race([aborted, followRedirects(source, origins, signal)]);
+    return await Promise.race([aborted, followRedirects(source, signal)]);
   } catch {
     return undefined;
   } finally {

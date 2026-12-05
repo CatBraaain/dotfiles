@@ -7,7 +7,7 @@ import https from "node:https";
 import { Socket } from "node:net";
 import os from "node:os";
 import { afterEach, beforeEach, describe, it, mock, spyOn } from "bun:test";
-import { fetchRemoteImage, remoteImageOrigins } from "./remote-image.ts";
+import { fetchRemoteImage } from "./remote-image.ts";
 
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j5HkAAAAASUVORK5CYII=",
@@ -17,12 +17,9 @@ const resolver: { lookup(hostname: string, options: LookupAllOptions): Promise<L
   dns;
 const publicIp = "93.184.216.34";
 const source = "https://images.example.org/view/pic.png?q=2#fragment";
-const origins = remoteImageOrigins(
-  "https://images.example.org https://cdn.example.org https://[2606:4700:4700::1111]",
-);
 
 function fetchImage(url: string, signal?: AbortSignal) {
-  return fetchRemoteImage(url, new Set([...origins, new URL(url).origin]), signal);
+  return fetchRemoteImage(url, signal);
 }
 
 function response(
@@ -65,30 +62,6 @@ afterEach(() => {
 });
 
 describe("anonymous remote images", () => {
-  it("takes only explicit HTTPS origins, without broadening a malformed entry", () => {
-    assert.deepEqual(
-      [
-        ...remoteImageOrigins(
-          "https://images.example.org  https://cdn.example.org:8443/\nhttp://example.org https://example.org/path https://user@example.org https://*.example.org",
-        ),
-      ],
-      ["https://images.example.org", "https://cdn.example.org:8443"],
-    );
-  });
-
-  it("denies unlisted origins before DNS at the initial URL and on redirect", async () => {
-    const lookup = spyOn(resolver, "lookup").mockResolvedValue([{ address: publicIp, family: 4 }]);
-    const calls = transport(response(302, { location: "https://cdn.example.org/redirect" }));
-    const imageOrigins = remoteImageOrigins("https://images.example.org");
-    for (const url of ["https://cdn.example.org/item", "https://images.example.org:8443/item"]) {
-      assert.equal(await fetchRemoteImage(url, imageOrigins), undefined);
-    }
-    assert.equal(await fetchRemoteImage(source, remoteImageOrigins()), undefined);
-    assert.equal(lookup.mock.calls.length, 0);
-    assert.equal(await fetchRemoteImage(source, imageOrigins), undefined);
-    assert.equal(calls.length, 1);
-    assert.equal(lookup.mock.calls.length, 1);
-  });
   it("uses the checked address for the socket, the original host for TLS and HTTP, and returns typed bytes", async () => {
     const lookup = spyOn(resolver, "lookup").mockResolvedValue([{ address: publicIp, family: 4 }]);
     const calls = transport(response(200, { "content-type": "image/png" }));

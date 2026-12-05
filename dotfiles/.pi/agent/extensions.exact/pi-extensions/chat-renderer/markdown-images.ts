@@ -18,8 +18,8 @@ import {
   type ImageDimensions,
   type Tokens,
 } from "@earendil-works/pi-tui";
-import { localImagePath, readLocalImage } from "./local-image.ts";
-import { fetchRemoteImage, remoteImageOrigins } from "./remote-image.ts";
+import { readLocalImage } from "./local-image.ts";
+import { fetchRemoteImage } from "./remote-image.ts";
 
 const MAX_LOADED_IMAGES = 32;
 const MAX_ATTEMPTS = 256;
@@ -379,19 +379,16 @@ export async function startMarkdownImages(pi: ExtensionAPI, ctx: ExtensionContex
   let redraw = () => {};
   const protocol = () => imageProtocol(pi.getSettings().terminal, socket);
   const cwd = ctx.sessionManager.getHeader()?.cwd ?? ctx.cwd;
-  const root = process.env.PI_MARKDOWN_IMAGE_DIR;
-  const origins = remoteImageOrigins(process.env.PI_MARKDOWN_IMAGE_ORIGINS);
   const images = createMarkdownImages(cwd, {
     protocol,
     width: () => pi.getSettings().terminal?.imageWidthCells ?? 60,
-    allows: (dest) =>
-      dest.path === undefined ? origins.has(dest.url.origin) : !!localImagePath(root, dest.path),
+    allows: () => true,
     async load(dest, signal) {
       const mode = protocol();
       if (!mode || (mode === "tmux-kitty" && !(await tmuxAllowsImages(pi, socket, signal)))) return;
       return dest.path === undefined
-        ? fetchRemoteImage(dest.url.href, origins, signal)
-        : readLocalImage(root, dest.path, signal);
+        ? fetchRemoteImage(dest.url.href, signal)
+        : readLocalImage(dest.path, signal);
     },
     redraw: () => redraw(),
   });
