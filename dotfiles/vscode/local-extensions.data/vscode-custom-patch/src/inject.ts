@@ -16,6 +16,7 @@ const result = ensurePatched({
   scmSelectionSource: BUNDLED_SCM_SELECTION,
   plugins: [],
   sortExplorer: true,
+  editorPreview: true,
 });
 
 if (result in failures) {

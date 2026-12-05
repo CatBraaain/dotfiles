@@ -78,6 +78,15 @@ async function main() {
     platform === "linux" &&
     Boolean(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP || /microsoft/i.test(kernel));
   await applyExtensions(platform, isWsl);
+  if (platform === "linux" || platform === "win32") {
+    const { distRoot, vscodeRelativeDir } = applyPaths();
+    await runCommand([
+      process.execPath,
+      join(distRoot, vscodeRelativeDir, "vscode-custom-patch", "cli.js"),
+      "ensure",
+      "--live-preview-only",
+    ]);
+  }
 }
 
 export async function applyExtensions(
@@ -253,7 +262,7 @@ async function installTodoLsp(target: Target) {
   });
 }
 
-async function installAgentKit(target: Target, run = runCommand) {
+function applyPaths() {
   const { DOTFILES_HOME_ROOT: homeRoot, DOTFILES_DIST_DIR: distRoot } = process.env;
   if (!homeRoot || !distRoot) throw new Error("apply hook paths are not set");
   const vscodeRelativeDir = relative(homeRoot, import.meta.dir);
@@ -264,6 +273,11 @@ async function installAgentKit(target: Target, run = runCommand) {
   ) {
     throw new Error("apply hook must run from inside the home root");
   }
+  return { homeRoot, distRoot, vscodeRelativeDir };
+}
+
+async function installAgentKit(target: Target, run = runCommand) {
+  const { homeRoot, distRoot, vscodeRelativeDir } = applyPaths();
   const project = join(distRoot, vscodeRelativeDir, "local-extensions.data/vscode-agent-kit");
   await syncAgentKit(target, { homeRoot, project }, { run });
 }

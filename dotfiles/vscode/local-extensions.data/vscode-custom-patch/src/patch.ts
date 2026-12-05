@@ -156,6 +156,7 @@ export function ensurePatched(
     mode?: EnsureMode;
     scmSelectionSource?: string;
     sortExplorer?: boolean;
+    editorPreview?: boolean;
   } & ({ pluginsDir: string } | { plugins: PluginEntry[] }),
 ): EnsureResult {
   const { searchDirs, mode = "ensure" } = options;

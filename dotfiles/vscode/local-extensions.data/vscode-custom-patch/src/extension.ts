@@ -35,6 +35,7 @@ function applyPatch(): EnsureResult | undefined {
       plugins: [],
       scmSelectionSource: BUNDLED_SCM_SELECTION,
       sortExplorer: true,
+      editorPreview: true,
     });
   } catch (error) {
     console.warn("Custom patch: could not apply the workbench patch.", error);

@@ -1,4 +1,8 @@
 import { isAbsolute, parse } from "node:path";
+import {
+  livePreviewExtensionRoots,
+  patchInstalledLivePreview,
+} from "./src/installed-live-preview.ts";
 import { ensurePatched, installRoots, workbenchSearchDirs } from "./src/patch.ts";
 
 declare const BUNDLED_SCM_SELECTION: string;
@@ -9,6 +13,21 @@ if (command !== "ensure" && command !== "remove") {
   process.exit(1);
 }
 const pathOption = process.argv[3];
+if (pathOption === undefined || pathOption === "--live-preview-only") {
+  for (const root of livePreviewExtensionRoots()) {
+    try {
+      const result = patchInstalledLivePreview(root, command);
+      if (result === "unrecognized")
+        console.warn(`Live Preview in ${root} is not recognized; leaving it unchanged`);
+      else if (result === "patched" || result === "unpatched")
+        console.log(`Live Preview ${result} in ${root}`);
+    } catch (error) {
+      console.error(`Could not update Live Preview in ${root}: ${error}`);
+      process.exitCode = 1;
+    }
+  }
+  if (pathOption === "--live-preview-only") process.exit(process.exitCode ?? 0);
+}
 const useAppOut = pathOption === "--app-out";
 const appOut = useAppOut ? (process.argv[4] ?? "") : undefined;
 if (appOut !== undefined && !isAbsoluteAppOut(appOut)) {
@@ -21,7 +40,12 @@ const searchDirs =
 const result = ensurePatched({
   searchDirs,
   ...(useAppOut || pathOption === undefined
-    ? { plugins: [], scmSelectionSource: BUNDLED_SCM_SELECTION, sortExplorer: true }
+    ? {
+        plugins: [],
+        scmSelectionSource: BUNDLED_SCM_SELECTION,
+        sortExplorer: true,
+        editorPreview: true,
+      }
     : { pluginsDir: pathOption }),
   mode: command,
 });
