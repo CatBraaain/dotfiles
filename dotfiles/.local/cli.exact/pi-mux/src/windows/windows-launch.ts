@@ -167,6 +167,10 @@ async function claimWindowsPaneLaunch(token: string, inline?: WindowsPiCommand):
       }
       const { command, cwd } = launch;
       const env = { ...process.env };
+      if (!isInitialRequest) {
+        for (const key of Object.keys(env))
+          if (key.toUpperCase() === "PI_AGENT_GROUP_ID") delete env[key];
+      }
       configureWindowsPiEnvironment(env, `${config.socket},${port},${index}`);
       try {
         return Bun.spawn(command, {

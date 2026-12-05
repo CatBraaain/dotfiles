@@ -2,11 +2,13 @@ import { resolve } from "node:path";
 import type {
   AgentToolResult,
   ExtensionAPI,
+  ExtensionContext,
   ExtensionToolContext,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { quote } from "shell-quote";
 import { Type, type Static } from "typebox";
+import { Value } from "typebox/value";
 import { PARENT_PI_ENV_KEYS } from "../pi-mux-bridge/shared.ts";
 import { resultText } from "../shared/tool-text.ts";
 import { buildWindowsCliInvocation } from "../tools/cli.ts";
@@ -18,43 +20,52 @@ const MAIN_AGENT_NAME = "main";
 
 const CREATE_QUESTION = "Allow creating a new main-agent session?";
 const SEND_QUESTION = "Allow sending a message to another session?";
-const ALLOW_OPTIONS = [
-  { label: "Allow once", grant: "once" },
-  { label: "Allow in this turn", grant: "turn" },
-  { label: "Allow in this session", grant: "session" },
-] as const;
+const ALLOW_ONCE = "Allow once";
 const DENY_OPTION_LABEL = "No, deny (reason next)";
-const EXPIRED_TURN_APPROVAL = "Turn approval expired. Request approval again.";
-const parameters = Type.Object({
-  message: Type.String({
-    description:
-      "Text delivered to the target session. Without session-id it becomes the initial prompt of a new session.",
-  }),
-  "session-id": Type.Optional(
-    Type.String({
-      description:
-        "Session ID to send the message to. Omit to create a new independent main-agent session.",
-    }),
-  ),
-  wait: Type.Optional(
-    Type.Number({
-      description:
-        "Seconds to wait until the recipient consumes the message. Only valid with session-id.",
-    }),
-  ),
-  cwd: Type.Optional(
-    Type.String({
-      description:
-        "Working directory of the new session. Only valid without session-id. Relative paths resolve from the current working directory, which is also the default.",
-    }),
-  ),
-  mode: Type.Optional(
-    Type.Literal("max", {
-      description:
-        "Initial mode of the new session. Only valid without session-id, and only when the current session is in max mode.",
-    }),
-  ),
+const GROUP_ENTRY = "agents.group";
+const SESSION_ID = /^[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?$/;
+const membership = Type.Object({
+  sessionId: Type.String(),
+  groupId: Type.String({ pattern: SESSION_ID.source }),
 });
+const parameters = Type.Object(
+  {
+    message: Type.String({
+      description:
+        "Text delivered to the target session. Without session-id it becomes the initial prompt of a new session.",
+    }),
+    "session-id": Type.Optional(
+      Type.String({
+        description: "Session ID to send the message to. Omit to create a new main-agent session.",
+      }),
+    ),
+    "same-group": Type.Optional(
+      Type.Boolean({
+        description:
+          "Create a peer in the current session's group. False or omitted creates an independent session. Only valid without session-id.",
+      }),
+    ),
+    wait: Type.Optional(
+      Type.Number({
+        description:
+          "Seconds to wait until the recipient consumes the message. Only valid with session-id.",
+      }),
+    ),
+    cwd: Type.Optional(
+      Type.String({
+        description:
+          "Working directory of the new session. Only valid without session-id. Relative paths resolve from the current working directory, which is also the default.",
+      }),
+    ),
+    mode: Type.Optional(
+      Type.Literal("max", {
+        description:
+          "Initial mode of the new session. Only valid without session-id, and only when the current session is in max mode.",
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
 
 export type AgentInput = Static<typeof parameters>;
 
@@ -73,6 +84,7 @@ type CreateAction = {
   message: string;
   cwd: string;
   cwdSpecified: boolean;
+  sameGroup?: boolean;
   mode?: "max";
 };
 type SendAction = { kind: "send"; sessionId: string; message: string; wait?: number };
@@ -87,6 +99,8 @@ export function validateInput(input: AgentInput): string | undefined {
   if (sessionId !== undefined) {
     if (sessionId.trim() === "") return "agent session-id must not be empty";
     if (sessionId.includes("\0")) return "agent session-id cannot contain NUL";
+    if (input["same-group"] !== undefined)
+      return "agent same-group is only valid when creating a session";
     if (input.cwd !== undefined) return "agent cwd is only valid when creating a session";
     if (mode !== undefined) return "agent mode is only valid when creating a session";
   } else if (input.wait !== undefined) {
@@ -95,6 +109,7 @@ export function validateInput(input: AgentInput): string | undefined {
   if (input.cwd?.includes("\0")) return "agent cwd cannot contain NUL";
   if (input.wait !== undefined && (!Number.isInteger(input.wait) || input.wait <= 0))
     return "agent wait must be a positive integer number of seconds";
+  if (!Value.Check(parameters, input)) return "Invalid agent parameters";
   return undefined;
 }
 
@@ -107,12 +122,13 @@ function toAction(input: AgentInput, sessionCwd: string): AgentAction {
     message: input.message,
     cwd: resolve(sessionCwd, input.cwd ?? "."),
     cwdSpecified: input.cwd !== undefined,
+    sameGroup: input["same-group"],
     ...(input.mode === undefined ? {} : { mode: input.mode }),
   };
 }
 
 export function buildCreateCommand(
-  input: { message: string; cwd: string; mode?: "max" },
+  input: { message: string; cwd: string; mode?: "max"; groupId?: string },
   platform = process.platform,
 ): string {
   const clearParent = `unset ${PARENT_PI_ENV_KEYS.join(" ")}`;
@@ -121,6 +137,7 @@ export function buildCreateCommand(
     "--detached",
     "--cwd",
     input.cwd,
+    ...(input.groupId === undefined ? [] : ["--group-id", input.groupId]),
     ...(input.mode === "max" ? ["--max"] : []),
     input.message,
   ];
@@ -164,7 +181,8 @@ function actionResult(
     outcome.isError ||
     bash.isError ||
     (envelope?.exit_code !== undefined && envelope.exit_code !== 0) ||
-    (action.kind === "create" && !/^Pi session \S+/m.test(text))
+    (action.kind === "create" &&
+      !SESSION_ID.test(/^Pi session ([^\r\n]+)\r?$/m.exec(text)?.[1] ?? ""))
   ) {
     const error = `agent ${action.kind} failed:\n${text}`;
     return {
@@ -177,7 +195,7 @@ function actionResult(
   const status = action.kind === "create" ? "created" : "delivered";
   const message =
     action.kind === "create"
-      ? `Created an independent main-agent session.\n${text}`
+      ? `${action.sameGroup ? "Created a main-agent session in the same group." : "Created an independent main-agent session."}\n${text}`
       : action.wait === undefined
         ? `Sent the message to session ${action.sessionId} without waiting for consumption.`
         : `Session ${action.sessionId} consumed the message.`;
@@ -188,78 +206,81 @@ function actionResult(
   };
 }
 
+function storedGroupId(ctx: ExtensionContext, sessionId: string): string | undefined {
+  for (const entry of ctx.sessionManager.getEntries()) {
+    if (entry.type !== "custom" || entry.customType !== GROUP_ENTRY) continue;
+    if (Value.Check(membership, entry.data) && entry.data.sessionId === sessionId)
+      return entry.data.groupId;
+  }
+  return undefined;
+}
+
+function groupForPeer(ctx: ExtensionContext) {
+  const sessionId = ctx.sessionManager.getSessionId();
+  if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId))
+    throw new Error("Invalid current session ID");
+  return { sessionId, groupId: storedGroupId(ctx, sessionId) ?? sessionId };
+}
+
+async function requestApproval(
+  context: ExtensionToolContext,
+  action: AgentAction,
+  signal: AbortSignal | undefined,
+) {
+  if (!context.hasUI || !context.ui) throw new Error("agent requires interactive approval");
+  const isCreate = action.kind === "create";
+  const question = isCreate ? CREATE_QUESTION : SEND_QUESTION;
+  const fields: ApprovalField[] = isCreate
+    ? [
+        { label: "message", text: action.message },
+        ...(action.cwdSpecified ? [{ label: "cwd", text: action.cwd }] : []),
+        ...(action.mode === undefined ? [] : [{ label: "mode", text: action.mode }]),
+        ...(action.sameGroup === undefined
+          ? []
+          : [{ label: "same-group", text: String(action.sameGroup) }]),
+      ]
+    : [
+        { label: "message", text: action.message },
+        { label: "session-id", text: action.sessionId },
+        ...(action.wait === undefined ? [] : [{ label: "wait", text: `${action.wait} seconds` }]),
+      ];
+  const details = fields.map((field) => `${field.label}: ${field.text}`).join("\n");
+
+  const options = [ALLOW_ONCE, DENY_OPTION_LABEL];
+  let allowed: boolean;
+  if (context.mode === "tui" && typeof context.ui.custom === "function") {
+    allowed =
+      (await showAgentApproval(context.ui, question, fields, options, signal)) === ALLOW_ONCE;
+  } else if (typeof context.ui.select === "function") {
+    allowed =
+      (await context.ui.select(`${question}\n${details}`, options, { signal })) === ALLOW_ONCE;
+  } else if (typeof context.ui.confirm === "function") {
+    allowed = await context.ui.confirm(question, details, { signal });
+  } else {
+    throw new Error("agent requires interactive approval");
+  }
+  signal?.throwIfAborted();
+  if (allowed) return;
+  const reason = (
+    await context.ui.input?.("Denied. Optional reason for the agent:", undefined, { signal })
+  )?.trim();
+  signal?.throwIfAborted();
+  return deniedResult(reason ? `agent denied by user: ${reason}` : "agent denied by user");
+}
+
 export function registerAgentTool(pi: ExtensionAPI, currentMode: () => string): void {
-  const sessionApprovals = new Set<AgentAction["kind"]>();
-  const turnApprovals = new Set<AgentAction["kind"]>();
-  let turnGeneration = 0;
-
-  function expireTurnApproval(): void {
-    turnApprovals.clear();
-    turnGeneration++;
-  }
-
-  pi.on("input", () => {
-    expireTurnApproval();
-    return { action: "continue" };
-  });
-  pi.on("message_start", (event) => {
-    if (event.message.role === "user") expireTurnApproval();
-  });
-
-  type ApprovalDecision = { grant: "once" | "session" | "turn" } | { denied: string };
-
-  async function requestApproval(
-    context: ExtensionToolContext,
-    action: AgentAction,
-    signal: AbortSignal | undefined,
-  ): Promise<ApprovalDecision> {
-    const generation = turnGeneration;
-    const isCreate = action.kind === "create";
-    const question = isCreate ? CREATE_QUESTION : SEND_QUESTION;
-    const fields: ApprovalField[] = isCreate
-      ? [
-          { label: "message", text: action.message },
-          ...(action.cwdSpecified ? [{ label: "cwd", text: action.cwd }] : []),
-          ...(action.mode === undefined ? [] : [{ label: "mode", text: action.mode }]),
-        ]
-      : [
-          { label: "message", text: action.message },
-          { label: "session-id", text: action.sessionId },
-          ...(action.wait === undefined ? [] : [{ label: "wait", text: `${action.wait} seconds` }]),
-        ];
-    const details = fields.map((field) => `${field.label}: ${field.text}`).join("\n");
-    const useCustomDialog = context.mode === "tui" && typeof context.ui.custom === "function";
-    if (!useCustomDialog && typeof context.ui.select !== "function") {
-      const confirmed = await context.ui.confirm(question, details, { signal });
-      signal?.throwIfAborted();
-      if (confirmed) return { grant: "once" };
-    } else {
-      const scope = isCreate ? "session creation" : "message sending";
-      const title = `${question}\nTurn and session approvals apply to ${scope} only.`;
-      const options = [...ALLOW_OPTIONS.map((option) => option.label), DENY_OPTION_LABEL];
-      const selected = useCustomDialog
-        ? await showAgentApproval(context.ui, title, fields, options, signal)
-        : await context.ui.select(`${title}\n${details}`, options, { signal });
-      signal?.throwIfAborted();
-      const choice = ALLOW_OPTIONS.find((option) => option.label === selected);
-      if (choice) {
-        if (choice.grant === "turn") {
-          if (generation !== turnGeneration) return { denied: EXPIRED_TURN_APPROVAL };
-          turnApprovals.add(action.kind);
-        } else if (choice.grant === "session") {
-          sessionApprovals.add(action.kind);
-        }
-        return { grant: choice.grant };
-      }
+  function recordGroup(ctx: ExtensionContext, sessionId: string, groupId: string): void {
+    if (ctx.sessionManager.getSessionId() === sessionId && !storedGroupId(ctx, sessionId)) {
+      pi.appendEntry(GROUP_ENTRY, { sessionId, groupId });
     }
-    const reason = (
-      await context.ui.input?.("Denied. Optional reason for the agent:", undefined, { signal })
-    )?.trim();
-    signal?.throwIfAborted();
-    return {
-      denied: reason ? `agent denied by user: ${reason}` : "agent denied by user",
-    };
   }
+
+  pi.on("session_start", (event, ctx) => {
+    const groupId = process.env.PI_AGENT_GROUP_ID;
+    if (event.reason !== "startup" || !groupId || !SESSION_ID.test(groupId)) return;
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (sessionId === process.env.PI_TMUX_SESSION_ID) recordGroup(ctx, sessionId, groupId);
+  });
 
   const tool: ToolDefinition<typeof parameters> & { reachesTools(): string[] } = {
     name: "agent",
@@ -271,8 +292,18 @@ export function registerAgentTool(pi: ExtensionAPI, currentMode: () => string): 
       " 新規作成時に返すのはセッション情報のみ。完了を待ったり、新しいセッションと対話したり、結果を回収したりしない。" +
       " `session-id` を指定すると、稼働中のセッションにメッセージを送る。`wait` を指定すると、相手の pi がメッセージを取り込むまで待てる。" +
       " `mode` に `max` を指定すると、呼び出し元が max mode のときだけ、新しいセッションを max mode で起動できる。" +
-      " 対話形式の承認が必要。",
+      " `same-group: true` で呼び出し元と同じグループに作成する。作成・送信のどちらも毎回、対話形式の承認が必要。",
     parameters,
+    prepareArguments(raw) {
+      if (
+        raw !== null &&
+        typeof raw === "object" &&
+        "same-group" in raw &&
+        typeof raw["same-group"] !== "boolean"
+      )
+        throw new Error("agent same-group must be a boolean");
+      return raw as AgentInput;
+    },
     outputSchema,
     reachesTools() {
       return ["bash"];
@@ -289,17 +320,21 @@ export function registerAgentTool(pi: ExtensionAPI, currentMode: () => string): 
       if (action.kind === "create" && action.mode !== undefined && currentMode() !== "max")
         throw new Error('agent mode "max" requires the current session to be in max mode');
 
-      if (!sessionApprovals.has(action.kind) && !turnApprovals.has(action.kind)) {
-        if (!ctx.hasUI || !ctx.ui) throw new Error("agent requires interactive approval");
-        const decision = await requestApproval(ctx, action, signal);
-        if ("denied" in decision) return deniedResult(decision.denied);
-      }
+      const group = action.kind === "create" && action.sameGroup ? groupForPeer(ctx) : undefined;
+      const denial = await requestApproval(ctx, action, signal);
+      if (denial) return denial;
 
       signal?.throwIfAborted();
       const command =
-        action.kind === "create" ? buildCreateCommand(action) : buildSendCommand(action);
+        action.kind === "create"
+          ? buildCreateCommand({ ...action, groupId: group?.groupId })
+          : buildSendCommand(action);
       const bash = await ctx.executeTool("bash", { command }, { signal });
-      return actionResult(action, signal?.aborted ? { ...bash, isError: true } : bash);
+      const result = actionResult(action, signal?.aborted ? { ...bash, isError: true } : bash);
+      if (result.details.status === "created" && group) {
+        recordGroup(ctx, group.sessionId, group.groupId);
+      }
+      return result;
     },
   };
   pi.registerTool(tool);

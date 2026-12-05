@@ -16,12 +16,7 @@ import { AgentApprovalDialog, showAgentApproval, type ApprovalField } from "./ag
 import { registerAgentTool } from "./agent.ts";
 
 const QUESTION = "Allow creating a new main-agent session?";
-const OPTIONS = [
-  "Allow once",
-  "Allow in this turn",
-  "Allow in this session",
-  "No, deny (reason next)",
-];
+const OPTIONS = ["Allow once", "No, deny (reason next)"];
 const theme = {
   fg(_color: string, text: string): string {
     return `\x1b[90m${text}\x1b[39m`;
@@ -355,11 +350,11 @@ for (const mode of ["regular", "fullscreen"] as const) {
     for (const [index, keys] of [
       [0, []],
       [1, ["\t"]],
-      [2, ["\t", "\t"]],
-      [3, ["\x1b[Z"]],
+      [0, ["\t", "\t"]],
+      [1, ["\x1b[Z"]],
       [1, ["\x1b[B"]],
-      [2, ["\x1b[B", "\x1b[B"]],
-      [3, ["\x1b[A"]],
+      [0, ["\x1b[B", "\x1b[B"]],
+      [1, ["\x1b[A"]],
     ] as const) {
       it(`confirms choice ${index} with Tab, Shift+Tab or arrow keys`, () => {
         const harness = approvalHarness(mode, [{ label: "message", text: "message: test" }]);
@@ -458,22 +453,19 @@ function customUi(tui: TUI) {
 }
 
 describe("approval lifecycle and tool routing", () => {
-  for (const answer of ["once", "turn", "session", "deny", "escape", "abort"] as const) {
+  for (const answer of ["once", "deny", "escape", "abort"] as const) {
     it(`preserves execution and approval state for a TUI ${answer} answer`, async () => {
       const previousAgent = process.env.PI_AGENT_NAME;
       process.env.PI_AGENT_NAME = "main";
       const tui = new TuiMainScreen(new MemoryTerminal());
       const harness = customUi(tui);
-      const handlers = new Map<string, (event: any) => unknown>();
       const tools: any[] = [];
       registerAgentTool(
         {
           registerTool(tool: unknown) {
             tools.push(tool);
           },
-          on(event: string, handler: (event: any) => unknown) {
-            handlers.set(event, handler);
-          },
+          on() {},
         } as any,
         () => "standard",
       );
@@ -503,10 +495,11 @@ describe("approval lifecycle and tool routing", () => {
         await harness.opened;
         const dialog = harness.getComponent()!;
         dialog.render(80);
+        assert.equal(executions, 0);
         if (answer === "abort") controller.abort();
         else if (answer === "escape") dialog.handleInput!("\x1b");
         else {
-          const index = ["once", "turn", "session", "deny"].indexOf(answer);
+          const index = ["once", "deny"].indexOf(answer);
           for (let tab = 0; tab < index; tab++) dialog.handleInput!("\t");
           dialog.handleInput!("\r");
         }
@@ -520,25 +513,14 @@ describe("approval lifecycle and tool routing", () => {
           if (answer === "deny" || answer === "escape")
             assert.match(result.content[0].text, /not now/);
         }
-        assert.equal(executions, ["once", "turn", "session"].includes(answer) ? 1 : 0);
+        assert.equal(executions, answer === "once" ? 1 : 0);
         assert.equal(tui.hasOverlay(), false);
-        const second = tools[0].execute("test", { message: "next" }, undefined, undefined, context);
-        if (answer !== "turn" && answer !== "session") harness.getComponent()!.handleInput!("\r");
+        const second = tools[0].execute("test", { message: "test" }, undefined, undefined, context);
+        assert.equal(harness.calls.custom, 2);
+        assert.equal(executions, answer === "once" ? 1 : 0);
+        harness.getComponent()!.handleInput!("\r");
         await second;
-        assert.equal(harness.calls.custom, answer === "turn" || answer === "session" ? 1 : 2);
-        if (answer === "turn" || answer === "session") {
-          handlers.get("input")!({ source: "interactive" });
-          const third = tools[0].execute(
-            "test",
-            { message: "third" },
-            undefined,
-            undefined,
-            context,
-          );
-          if (answer === "turn") harness.getComponent()!.handleInput!("\r");
-          await third;
-          assert.equal(harness.calls.custom, answer === "turn" ? 2 : 1);
-        }
+        assert.equal(executions, answer === "once" ? 2 : 1);
       } finally {
         if (previousAgent === undefined) delete process.env.PI_AGENT_NAME;
         else process.env.PI_AGENT_NAME = previousAgent;

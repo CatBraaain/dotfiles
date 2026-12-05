@@ -27,6 +27,7 @@ export type Operation =
       request?: string;
       cwd?: string;
       max?: true;
+      groupId?: string;
     }
   | { kind: "open"; id: string; temporary: boolean; detached: boolean }
   | { kind: "open-exact"; id: string; file: string }
@@ -102,6 +103,7 @@ export function parseOperation(argv: string[]): Operation {
     let clientPid: number | undefined;
     let cwd: string | undefined;
     let max = false;
+    let groupId: string | undefined;
     while (index < argv.length) {
       if (argv[index] === "--detached" && !detached) {
         detached = true;
@@ -122,14 +124,24 @@ export function parseOperation(argv: string[]): Operation {
         index += 2;
         continue;
       }
-      const cwdValue = argv[index + 1];
+      const value = argv[index + 1];
+      if (
+        argv[index] === "--group-id" &&
+        groupId === undefined &&
+        value &&
+        SESSION_ID_PATTERN.test(value)
+      ) {
+        groupId = value;
+        index += 2;
+        continue;
+      }
       if (
         argv[index] === "--cwd" &&
         cwd === undefined &&
-        cwdValue !== undefined &&
-        isAbsolute(cwdValue)
+        value !== undefined &&
+        isAbsolute(value)
       ) {
-        cwd = cwdValue;
+        cwd = value;
         index += 2;
         continue;
       }
@@ -139,6 +151,8 @@ export function parseOperation(argv: string[]): Operation {
     const request = requests[0];
     if (requests.length === 0) {
       if (max) throw new Error("pi-mux new: --max requires an initial request");
+      if (groupId !== undefined)
+        throw new Error("pi-mux new: --group-id requires an initial request");
       return { kind: "new", detached, clientPid, cwd };
     }
     if (requests.length === 1 && request?.trim() && !request.includes("\0")) {
@@ -149,6 +163,7 @@ export function parseOperation(argv: string[]): Operation {
         clientPid,
         request,
         cwd,
+        ...(groupId === undefined ? {} : { groupId }),
         ...(max ? { max: true } : {}),
       };
     }
@@ -349,7 +364,7 @@ export function parseOperation(argv: string[]): Operation {
   if ((argv.length === 1 || argv.length === 2) && argv[0] === "snapshot")
     return { kind: "snapshot", generation: argv[1] };
   throw new Error(
-    "usage: pi-mux [new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [initial-request] | open [--temporary] [--detached] <session-id> | open --detached --expect-file <absolute-jsonl-path> <session-id> | inspect <session-id> | inspect --paths | metadata <session-id> | state <session-id> <state> --source <JSON> --title <JSON> | state <session-id> --clear --source <JSON> | state <session-id> --send-delay <JSON> --source <JSON> | send [--wait <seconds>] <session-id> <text...> | close [--if-temporary | --force] <session-id> | list [--json] | list --active [--json] | list --all [--cwd <absolute-cwd>] [--json] | list --displayed [--client-pid <pid>] [--json] | gc [--exclude <session-id>]... [--json] | switch <session-id> [--client-pid <pid>] | workspace register|unregister <cwd> | snapshot [server-generation] | restore | stop [--force] | reload [<session-id>] | restart [--force]]",
+    "usage: pi-mux [new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [--group-id <group-id>] [initial-request] | open [--temporary] [--detached] <session-id> | open --detached --expect-file <absolute-jsonl-path> <session-id> | inspect <session-id> | inspect --paths | metadata <session-id> | state <session-id> <state> --source <JSON> --title <JSON> | state <session-id> --clear --source <JSON> | state <session-id> --send-delay <JSON> --source <JSON> | send [--wait <seconds>] <session-id> <text...> | close [--if-temporary | --force] <session-id> | list [--json] | list --active [--json] | list --all [--cwd <absolute-cwd>] [--json] | list --displayed [--client-pid <pid>] [--json] | gc [--exclude <session-id>]... [--json] | switch <session-id> [--client-pid <pid>] | workspace register|unregister <cwd> | snapshot [server-generation] | restore | stop [--force] | reload [<session-id>] | restart [--force]]",
   );
 }
 

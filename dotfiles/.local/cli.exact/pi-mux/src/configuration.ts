@@ -31,6 +31,7 @@ export const PARENT_ENV_KEYS = new Set([
   "PI_REASONING_LEVEL",
   "PI_AGENT_NAME",
   "PI_AGENT_CONFIG",
+  "PI_AGENT_GROUP_ID",
   "PI_TMUX_SESSION_ID",
   "PI_TMUX_TEMPORARY",
   "PI_TMUX_STARTUP_COMMAND",
@@ -53,6 +54,12 @@ export const PSMUX_ROUTING = new Set([
   "PSMUX_TARGET_FULL",
   "PSMUX_ROUTE_WARM",
 ]);
+
+export function conversationIdentityEnvKey(key: string): string {
+  if (!platform.windows) return key;
+  const upper = key.toUpperCase();
+  return upper === "PI_AGENT_GROUP_ID" || upper === "PI_TMUX_SESSION_ID" ? upper : key;
+}
 
 export function configuration() {
   const config = tmuxConfiguration();
@@ -83,7 +90,7 @@ export function tmuxConfiguration(api: PlatformApi = platform) {
     Object.entries(process.env).filter(
       (entry): entry is [string, string] =>
         entry[1] !== undefined &&
-        !PARENT_ENV_KEYS.has(entry[0]) &&
+        !PARENT_ENV_KEYS.has(conversationIdentityEnvKey(entry[0])) &&
         (!api.windows ||
           (!PSMUX_ROUTING.has(entry[0]) && entry[0].toUpperCase() !== PI_HARDWARE_CURSOR_ENV)),
     ),

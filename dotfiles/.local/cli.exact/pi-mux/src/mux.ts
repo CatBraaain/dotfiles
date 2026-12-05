@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { cliInvocation, GENERATED_ENV_KEYS, type TmuxConfig } from "./configuration";
+import {
+  cliInvocation,
+  conversationIdentityEnvKey,
+  GENERATED_ENV_KEYS,
+  type TmuxConfig,
+} from "./configuration";
 import { platform } from "./platform";
 import { WindowsManagement } from "./windows/windows-management";
 
@@ -110,7 +115,10 @@ export async function excludedGlobalEnvironment(
   const assignments = global.stdout.replace(/"(?:\\.|[^"\\])*"/gs, "");
   return [...assignments.matchAll(/; export ([^;\n]+);/g)]
     .map((match) => match[1]!)
-    .filter((key) => !Object.hasOwn(desired, key) && !GENERATED_ENV_KEYS.has(key));
+    .filter(
+      (key) =>
+        !Object.hasOwn(desired, conversationIdentityEnvKey(key)) && !GENERATED_ENV_KEYS.has(key),
+    );
 }
 
 export async function tmuxQueries(config: TmuxConfig, commands: string[][]) {

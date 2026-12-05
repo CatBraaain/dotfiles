@@ -72,7 +72,9 @@ export async function createNew(
     windowsBasis,
     onCreated,
     max,
+    groupId,
   }: {
+    groupId?: string;
     windowsBasis?: WindowsManagementBasis;
     onCreated?: (target: SessionTarget) => void;
     max?: true;
@@ -119,6 +121,7 @@ export async function createNew(
         id,
         cwd,
         ...(request === undefined ? { warm: true } : { request }),
+        groupId,
         ...(max ? { max: true } : {}),
         handoff,
         onCreated,
@@ -546,6 +549,7 @@ export async function prepareResolvedSession(
 async function createSession(
   config: Config,
   session: {
+    groupId?: string;
     id: string;
     cwd: string;
     file?: string;
@@ -573,6 +577,7 @@ async function createSession(
       ? { PI_TMUX_STARTUP_MODE: "create" }
       : { PI_TMUX_STARTUP_COMMAND: startupCommand }),
     ...(session.warm ? { PI_TMUX_STARTUP_MODE: "warm" } : {}),
+    ...(session.groupId === undefined ? {} : { PI_AGENT_GROUP_ID: session.groupId }),
   };
   const selection = session.file ? ["--session", session.file] : ["--session-id", session.id];
   const command = [

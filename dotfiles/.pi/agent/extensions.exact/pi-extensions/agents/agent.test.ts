@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { afterAll, beforeAll, describe, it } from "bun:test";
+import { runToolCall, type AgentToolCall } from "@earendil-works/pi-agent-core";
 import { parse } from "shell-quote";
 import { PARENT_PI_ENV_KEYS } from "../pi-mux-bridge/shared.ts";
 import {
@@ -37,11 +38,16 @@ type ExecuteTool = (
 
 type CapturedHandlers = Map<string, (event: any, context?: any) => unknown>;
 
-function captureTool(handlers?: CapturedHandlers, currentMode = () => "standard"): any {
+function captureTool(
+  handlers?: CapturedHandlers,
+  currentMode = () => "standard",
+  appendEntry?: (customType: string, data: unknown) => void,
+): any {
   const tools: any[] = [];
   registerAgentTool(
     {
       registerTool: (tool: any) => tools.push(tool),
+      appendEntry,
       on: (event: string, handler: (event: any, context?: any) => unknown) =>
         handlers?.set(event, handler),
     } as any,
@@ -65,11 +71,9 @@ function bashOutcome(exitCode = 0, output = CREATE_OUTPUT) {
   };
 }
 
-type ApprovalAnswer = "once" | "turn" | "session" | "deny";
+type ApprovalAnswer = "once" | "deny";
 const ANSWER_LABELS: Record<ApprovalAnswer, string> = {
   once: "Allow once",
-  turn: "Allow in this turn",
-  session: "Allow in this session",
   deny: "No, deny (reason next)",
 };
 
@@ -433,6 +437,7 @@ describe("ツールの登録", () => {
       "cwd",
       "message",
       "mode",
+      "same-group",
       "session-id",
       "wait",
     ]);
@@ -440,10 +445,250 @@ describe("ツールの登録", () => {
   });
 });
 
+describe("session groups", () => {
+  const peer = { ...request, "same-group": true };
+
+  function conversation(id: string, output = CREATE_OUTPUT) {
+    const handlers: CapturedHandlers = new Map();
+    const entries: { type: string; customType: string; data: unknown }[] = [];
+    const tool = captureTool(handlers, undefined, (customType, data) => {
+      entries.push({ type: "custom", customType, data });
+    });
+    const answer: { dialog: ApprovalAnswer } = { dialog: "once" };
+    const { ui, calls } = approvalUi(answer);
+    const executor = recordingExecutor(output);
+    const context = mockContext(ui, executor.executeTool);
+    context.sessionManager = { getSessionId: () => id, getEntries: () => entries };
+    return {
+      entries,
+      calls,
+      answer,
+      context,
+      commands: executor.commands,
+      run: (input: AgentInput) => tool.execute("test", input, undefined, undefined, context),
+      start(reason: string) {
+        handlers.get("session_start")!({ reason }, context);
+      },
+    };
+  }
+
+  it("creates independent sessions by default; only confirmed peer creation joins the caller once", async () => {
+    const parent = conversation("A-1");
+    for (const independent of [request, { ...request, "same-group": false }]) {
+      await parent.run(independent);
+      assert.ok(!commandTokens(parent.commands.at(-1)!).includes("--group-id"));
+    }
+    assert.deepEqual(parent.entries, []);
+    for (let i = 0; i < 2; i++) {
+      await parent.run(peer);
+      assert.deepEqual(commandTokens(parent.commands.at(-1)!).slice(-3), [
+        "--group-id",
+        "A-1",
+        request.message,
+      ]);
+      assert.match(parent.calls.selections.at(-1)!.title, /same-group: true/);
+    }
+    assert.deepEqual(parent.entries, [
+      { type: "custom", customType: "agents.group", data: { sessionId: "A-1", groupId: "A-1" } },
+    ]);
+    await parent.run(request);
+    assert.ok(!commandTokens(parent.commands.at(-1)!).includes("--group-id"));
+    assert.equal(parent.calls.selections.length, 5);
+  });
+
+  it("does not join the caller on denial, missing UI or a failed launch", async () => {
+    const parent = conversation("A", "Usage: pi-mux new");
+    parent.answer.dialog = "deny";
+    assert.equal((await parent.run(peer)).structuredContent.status, "denied");
+    parent.context.hasUI = false;
+    await assert.rejects(parent.run(peer), /requires interactive approval/);
+    assert.equal(parent.commands.length, 0);
+    parent.context.hasUI = true;
+    parent.answer.dialog = "once";
+    assert.equal((await parent.run(peer)).structuredContent.status, "error");
+    assert.equal(parent.commands.length, 1);
+    assert.deepEqual(parent.entries, []);
+  });
+
+  it("rejects raw same-group values before SDK normalization but still normalizes wait", async () => {
+    const tool = captureTool();
+    const { ui, calls } = approvalUi({ dialog: "once" });
+    const executor = recordingExecutor();
+    const context = mockContext(ui, executor.executeTool);
+    function run(args: AgentToolCall["arguments"]) {
+      const call: AgentToolCall = { type: "toolCall", name: "agent", id: "test", arguments: args };
+      return runToolCall(call, {
+        tools: [
+          {
+            ...tool,
+            execute: (id, input, signal, update) =>
+              tool.execute(id, input, signal, update, context),
+          },
+        ],
+        context: { messages: [] },
+        assistantMessage: {
+          role: "assistant",
+          content: [call],
+          stopReason: "toolUse",
+          timestamp: 0,
+          api: "openai-responses",
+          provider: "openai",
+          model: "test",
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+        },
+      });
+    }
+    const invalid: AgentToolCall["arguments"][] = [
+      { ...request, "same-group": "true" },
+      { ...request, "same-group": "false" },
+      { ...request, "same-group": null },
+      { ...sendRequest, "same-group": null },
+    ];
+    for (const args of invalid) {
+      const outcome = await run(args);
+      assert.equal(outcome.isError, true);
+      assert.match(
+        outcome.result.content[0]?.type === "text" ? outcome.result.content[0].text : "",
+        /same-group/,
+      );
+    }
+    assert.equal(calls.selections.length, 0);
+    assert.deepEqual(executor.commands, []);
+
+    const valid = await run({ message: "send", "session-id": "abc", wait: "3" });
+    assert.equal(valid.isError, false);
+    assert.equal(calls.selections.length, 1);
+    assert.deepEqual(commandTokens(executor.commands[0]!).slice(-4), [
+      "--wait",
+      "3",
+      "abc",
+      "send",
+    ]);
+  });
+
+  it("rejects either boolean on send and an explicit group ID before confirmation", async () => {
+    const parent = conversation("A");
+    for (const input of [
+      { ...sendRequest, "same-group": true },
+      { ...sendRequest, "same-group": false },
+    ])
+      await assert.rejects(parent.run(input), /same-group/);
+    await assert.rejects(
+      parent.run({ ...request, groupId: "other" } as AgentInput),
+      /Invalid agent parameters/,
+    );
+    assert.equal(parent.calls.selections.length, 0);
+    assert.equal(parent.commands.length, 0);
+  });
+
+  it("does not create a peer without a valid current conversation ID", async () => {
+    const parent = conversation("invalid/id");
+    await assert.rejects(parent.run(peer), /Invalid current session ID/);
+    assert.equal(parent.calls.selections.length, 0);
+    assert.equal(parent.commands.length, 0);
+  });
+
+  it("joins at startup, reuses the same group after resume and isolates switched and forked conversations", async () => {
+    const previous = {
+      PI_AGENT_GROUP_ID: process.env.PI_AGENT_GROUP_ID,
+      PI_TMUX_SESSION_ID: process.env.PI_TMUX_SESSION_ID,
+    };
+    try {
+      process.env.PI_AGENT_GROUP_ID = "A-1";
+      process.env.PI_TMUX_SESSION_ID = "B-2";
+      const b = conversation("B-2");
+      b.start("startup");
+      b.start("startup");
+      assert.deepEqual(b.entries, [
+        { type: "custom", customType: "agents.group", data: { sessionId: "B-2", groupId: "A-1" } },
+      ]);
+      await b.run(peer);
+      assert.deepEqual(commandTokens(b.commands.at(-1)!).slice(-3), [
+        "--group-id",
+        "A-1",
+        request.message,
+      ]);
+      const fork = conversation("D");
+      fork.entries.push(...b.entries);
+      fork.start("fork");
+      fork.start("startup");
+      assert.deepEqual(fork.entries, b.entries);
+      await fork.run(peer);
+      assert.deepEqual(commandTokens(fork.commands.at(-1)!).slice(-3), [
+        "--group-id",
+        "D",
+        request.message,
+      ]);
+      assert.equal(fork.entries.length, 2);
+      const invalid = conversation("B-2");
+      process.env.PI_AGENT_GROUP_ID = "invalid/id";
+      invalid.start("startup");
+      assert.equal(invalid.entries.length, 0);
+      invalid.entries.push({
+        type: "custom",
+        customType: "agents.group",
+        data: { sessionId: "B-2", groupId: "bad/id" },
+      });
+      await invalid.run(peer);
+      assert.deepEqual(commandTokens(invalid.commands.at(-1)!).slice(-3), [
+        "--group-id",
+        "B-2",
+        request.message,
+      ]);
+
+      const independent = conversation("E");
+      independent.start("new");
+      assert.deepEqual(independent.entries, []);
+
+      delete process.env.PI_AGENT_GROUP_ID;
+      delete process.env.PI_TMUX_SESSION_ID;
+      const resumed = conversation("B-2");
+      resumed.entries.push(...b.entries);
+      resumed.start("resume");
+      await resumed.run(peer);
+      assert.deepEqual(commandTokens(resumed.commands.at(-1)!).slice(-3), [
+        "--group-id",
+        "A-1",
+        request.message,
+      ]);
+      assert.equal(resumed.entries.length, 1);
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it("combines a peer group with max mode and a native Windows working directory", () => {
+    const cwd = "C:\\working directory";
+    const tokens = commandTokens(
+      buildCreateCommand({ cwd, message: request.message, groupId: "A-1", mode: "max" }, "win32"),
+    );
+    assert.deepEqual(tokens.slice(tokens.indexOf("new")), [
+      "new",
+      "--detached",
+      "--cwd",
+      cwd,
+      "--group-id",
+      "A-1",
+      "--max",
+      request.message,
+    ]);
+  });
+});
+
 describe("承認", () => {
-  for (const [action, input, otherInput, status] of [
-    ["creation", request, sendRequest, "created"],
-    ["sending", sendRequest, request, "delivered"],
+  for (const [action, input, status] of [
+    ["creation", request, "created"],
+    ["sending", sendRequest, "delivered"],
   ] as const) {
     it(`allows ${action} once and prompts on the next call`, async () => {
       const tool = captureTool();
@@ -457,33 +702,6 @@ describe("承認", () => {
       assert.equal(calls.selections.length, 2);
       assert.equal(executor.commands.length, 2);
     });
-
-    for (const grant of ["turn", "session"] as const) {
-      it(`limits ${grant} approval to ${action} and honors its lifetime`, async () => {
-        const handlers: CapturedHandlers = new Map();
-        const tool = captureTool(handlers);
-        const allowed = approvalUi({ dialog: grant });
-        const denied = approvalUi({ dialog: "deny" });
-        const executor = recordingExecutor();
-        const allowedContext = mockContext(allowed.ui, executor.executeTool);
-        const deniedContext = mockContext(denied.ui, executor.executeTool);
-
-        const first = await tool.execute("t", input, undefined, undefined, allowedContext);
-        assert.equal(first.structuredContent.status, status);
-        const other = await tool.execute("t", otherInput, undefined, undefined, deniedContext);
-        assert.equal(other.structuredContent.status, "denied");
-        assert.equal(executor.commands.length, 1);
-
-        const same = await tool.execute("t", input, undefined, undefined, deniedContext);
-        assert.equal(same.structuredContent.status, status);
-        assert.equal(denied.calls.selections.length, 1);
-
-        handlers.get("input")!({});
-        const nextTurn = await tool.execute("t", input, undefined, undefined, deniedContext);
-        assert.equal(nextTurn.structuredContent.status, grant === "turn" ? "denied" : status);
-        assert.equal(executor.commands.length, grant === "turn" ? 2 : 3);
-      });
-    }
   }
 
   it("Deny は理由なしで実行を中止する", async () => {
@@ -574,7 +792,7 @@ describe("承認", () => {
     assert.equal(executor.commands.length, 0);
   });
 
-  it("uses the standard select with the four approval labels and cancellation signal", async () => {
+  it("uses the standard select with two approval labels and cancellation signal", async () => {
     const tool = captureTool();
     const controller = new AbortController();
     const { ui, calls } = approvalUi({ dialog: "once" });
@@ -588,28 +806,25 @@ describe("承認", () => {
     );
     assert.deepEqual(calls.selections, [
       {
-        title:
-          "Allow creating a new main-agent session?\nTurn and session approvals apply to session creation only.\nmessage: fix the failing build",
-        options: [
-          "Allow once",
-          "Allow in this turn",
-          "Allow in this session",
-          "No, deny (reason next)",
-        ],
+        title: "Allow creating a new main-agent session?\nmessage: fix the failing build",
+        options: ["Allow once", "No, deny (reason next)"],
         signal: controller.signal,
       },
     ]);
     assert.equal(calls.confirmations.length, 0);
   });
 
-  it("offers the four approval choices in RPC mode", async () => {
+  it("offers two approval choices on each call in RPC mode", async () => {
     const tool = captureTool();
-    const { ui, calls } = approvalUi({ dialog: "session" });
+    const { ui, calls } = approvalUi({ dialog: "once" });
     const executor = recordingExecutor();
     const context = mockContext(ui, executor.executeTool, "/project", "rpc");
     await tool.execute("t", request, undefined, undefined, context);
     await tool.execute("t", request, undefined, undefined, context);
-    assert.equal(calls.selections.length, 1);
+    assert.equal(calls.selections.length, 2);
+    for (const selection of calls.selections) {
+      assert.deepEqual(selection.options, ["Allow once", "No, deny (reason next)"]);
+    }
     assert.equal(calls.confirmations.length, 0);
     assert.equal(executor.commands.length, 2);
   });
@@ -628,7 +843,7 @@ describe("承認", () => {
     );
     assert.equal(
       calls.selections[0]?.title,
-      `Allow creating a new main-agent session?\nTurn and session approvals apply to session creation only.\nmessage: ${message}`,
+      `Allow creating a new main-agent session?\nmessage: ${message}`,
     );
     assert.equal(commandTokens(executor.commands[0]!).at(-1), message);
   });
@@ -647,7 +862,7 @@ describe("承認", () => {
     );
     assert.equal(
       calls.selections[0]?.title,
-      `Allow sending a message to another session?\nTurn and session approvals apply to message sending only.\nmessage: ${message}\nsession-id: abc123\nwait: 7 seconds`,
+      `Allow sending a message to another session?\nmessage: ${message}\nsession-id: abc123\nwait: 7 seconds`,
     );
     assert.equal(commandTokens(executor.commands[0]!).at(-1), message);
   });
@@ -801,7 +1016,7 @@ describe("interrupted approval", () => {
     assert.equal(executor.commands.length, 0);
   });
 
-  for (const answer of ["once", "turn", "session"] as const) {
+  for (const answer of ["once"] as const) {
     it(`does not execute or retain approval after aborting ${answer}`, async () => {
       const tool = captureTool();
       const controller = new AbortController();
@@ -879,78 +1094,6 @@ describe("interrupted approval", () => {
     );
     await tool.execute("t", request, controller.signal, undefined, context);
     assert.deepEqual(signals, [controller.signal]);
-  });
-});
-
-describe("turn 承認の失効", () => {
-  it("input イベントで turn 承認が失効し、次の呼び出しは再確認する", async () => {
-    const handlers: CapturedHandlers = new Map();
-    const tool = captureTool(handlers);
-    const { ui, calls } = approvalUi({ dialog: "turn" });
-    const executor = recordingExecutor();
-    const context = mockContext(ui, executor.executeTool);
-    await tool.execute("t", request, undefined, undefined, context);
-    await handlers.get("input")!({ source: "interactive" });
-    await tool.execute("t", request, undefined, undefined, context);
-    assert.equal(calls.selections.length, 2);
-  });
-
-  it("ユーザーの message_start で turn 承認が失効する", async () => {
-    const handlers: CapturedHandlers = new Map();
-    const tool = captureTool(handlers);
-    const { ui, calls } = approvalUi({ dialog: "turn" });
-    const executor = recordingExecutor();
-    const context = mockContext(ui, executor.executeTool);
-    await tool.execute("t", request, undefined, undefined, context);
-    await handlers.get("message_start")!({ message: { role: "user" } });
-    await tool.execute("t", request, undefined, undefined, context);
-    assert.equal(calls.selections.length, 2);
-  });
-
-  it("assistant と toolResult のメッセージでは失効しない", async () => {
-    const handlers: CapturedHandlers = new Map();
-    const tool = captureTool(handlers);
-    const { ui, calls } = approvalUi({ dialog: "turn" });
-    const executor = recordingExecutor();
-    const context = mockContext(ui, executor.executeTool);
-    await tool.execute("t", request, undefined, undefined, context);
-    await handlers.get("message_start")!({ message: { role: "assistant" } });
-    await handlers.get("message_start")!({ message: { role: "toolResult" } });
-    await tool.execute("t", request, undefined, undefined, context);
-    assert.equal(calls.selections.length, 1);
-  });
-
-  it("session 承認は input イベントの後も有効である", async () => {
-    const handlers: CapturedHandlers = new Map();
-    const tool = captureTool(handlers);
-    const { ui, calls } = approvalUi({ dialog: "session" });
-    const executor = recordingExecutor();
-    const context = mockContext(ui, executor.executeTool);
-    await tool.execute("t", request, undefined, undefined, context);
-    await handlers.get("input")!({ source: "interactive" });
-    await tool.execute("t", request, undefined, undefined, context);
-    assert.equal(calls.selections.length, 1);
-  });
-
-  it("ダイアログ表示中に失効した turn 回答を拒否する", async () => {
-    const handlers: CapturedHandlers = new Map();
-    const tool = captureTool(handlers);
-    const answer = Promise.withResolvers<ApprovalAnswer>();
-    const { ui } = approvalUi({ dialog: answer.promise });
-    const executor = recordingExecutor();
-    const pending = tool.execute(
-      "t",
-      request,
-      undefined,
-      undefined,
-      mockContext(ui, executor.executeTool),
-    );
-    await handlers.get("input")!({ source: "interactive" });
-    answer.resolve("turn");
-    const result = await pending;
-    assert.equal(result.isError, true);
-    assert.match(result.content[0].text, /Turn approval expired/);
-    assert.equal(executor.commands.length, 0);
   });
 });
 
@@ -1127,7 +1270,7 @@ describe("実行", () => {
     );
     assert.equal(
       calls.selections[0]?.title,
-      `Allow creating a new main-agent session?\nTurn and session approvals apply to session creation only.\nmessage: ${request.message}\nmode: max`,
+      `Allow creating a new main-agent session?\nmessage: ${request.message}\nmode: max`,
     );
     const tokens = commandTokens(executor.commands[0]!);
     assert.deepEqual(tokens.slice(tokens.indexOf("new")), [
@@ -1177,7 +1320,7 @@ describe("実行", () => {
       const result = await tool.execute("t", { ...request, cwd }, undefined, undefined, context);
       assert.equal(
         calls.selections[0]?.title,
-        `Allow creating a new main-agent session?\nTurn and session approvals apply to session creation only.\nmessage: ${request.message}\ncwd: ${resolvedCwd}`,
+        `Allow creating a new main-agent session?\nmessage: ${request.message}\ncwd: ${resolvedCwd}`,
       );
       const command = commandTokens(executor.commands[0]!);
       assert.equal(command[command.indexOf("--cwd") + 1], resolvedCwd);
@@ -1319,7 +1462,7 @@ describe("実行", () => {
 
   it("uses the bash registered in each execution context", async () => {
     const tool = captureTool();
-    const { ui } = approvalUi({ dialog: "session" });
+    const { ui } = approvalUi({ dialog: "once" });
     const first = recordingExecutor();
     const second = recordingExecutor();
     await tool.execute("t", request, undefined, undefined, mockContext(ui, first.executeTool));

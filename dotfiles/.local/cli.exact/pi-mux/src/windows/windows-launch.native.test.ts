@@ -55,9 +55,9 @@ if (id) {
     writeFileSync(file, JSON.stringify({ type: "session", version: 3, id, cwd, timestamp: new Date().toISOString() }) + "\n");
   if (process.env.PI_MUX_TEST_PANE_CAPTURE) {
     writeFileSync(process.env.PI_MUX_TEST_PANE_CAPTURE, JSON.stringify({
-      argv, cwd, parentPid: process.ppid, pane, socket,
+      argv, cwd, sessionId: id, parentPid: process.ppid, pane, socket,
       environment: Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-        /^(PI_MUX_TEST_ENV_|PI_TMUX_ENV_|PI_MUX_WINDOWS_START_RIGHT|BUN_BE_BUN$)/i.test(key)
+        /^(PI_MUX_TEST_ENV_|PI_TMUX_ENV_|PI_AGENT_GROUP_ID$|PI_MUX_WINDOWS_START_RIGHT|BUN_BE_BUN$)/i.test(key)
       )),
     }));
   }
@@ -1133,6 +1133,7 @@ test.skipIf(!tmux || !node)(
       if (!isUncPath(workspace)) mkdirSync(workspace);
       const oddValue = " a'\" $name; \\ 雪\r\nsecond line ";
       const environment = {
+        Pi_Agent_Group_Id: "stale-group",
         "PI_MUX_TEST_ENV_(ODD)": oddValue,
         PI_MUX_TEST_ENV_EMPTY: "",
         "PI_MUX_TEST_ENV_(EMPTY)": "",
@@ -1333,6 +1334,47 @@ test.skipIf(!tmux || !node)(
     });
   },
   45_000,
+);
+
+test.skipIf(!tmux || !node)(
+  "keeps Windows group membership specific to the requested new conversation",
+  async () => {
+    await withWindowsPeers(async ({ run, root }) => {
+      const conf = join(root, ".config", "psmux", "pi.conf");
+      writeFileSync(
+        conf,
+        "set -g exit-empty off\nset -g remain-on-exit on\nset-environment -g pi_agent_group_id global\n",
+      );
+      const capture = join(root, "group.json");
+      const env = {
+        Pi_Agent_Group_Id: "caller",
+        Pi_Tmux_Session_Id: "caller-session",
+        PI_MUX_TEST_PANE_CAPTURE: capture,
+      };
+      async function start(expected: Record<string, string>, ...args: string[]) {
+        const result = await run([process.execPath, main, "new", "--detached", ...args], env);
+        assert.equal(result.exitCode, 0, result.stderr);
+        const id = /^Pi session ([a-f0-9-]+)$/m.exec(result.stdout)?.[1];
+        assert.ok(id, result.stdout);
+        await poll(() => existsSync(capture));
+        const received = await Bun.file(capture).json();
+        assert.equal(received.argv[1], id);
+        assert.equal(received.sessionId, id);
+        assert.deepEqual(received.environment, expected);
+        rmSync(capture);
+        return id;
+      }
+      const grouped = await start(
+        { PI_AGENT_GROUP_ID: "A.b_2-c" },
+        "--group-id",
+        "A.b_2-c",
+        "task",
+      );
+      assert.notEqual(await start({}, "independent task"), grouped);
+      assert.notEqual(await start({}), grouped);
+    });
+  },
+  90_000,
 );
 
 test.skipIf(!tmux || !node)(

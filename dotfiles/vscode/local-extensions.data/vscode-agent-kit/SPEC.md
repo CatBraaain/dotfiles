@@ -69,7 +69,9 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 
 ## データソース
 
-拡張機能は `pi-mux list --active --json` の応答（以下 list）を、workspace 登録、稼働中の Pi（`sessions`・`empty`）、一時状態、実行フェーズ、リロード状態、未読判定に使う稼働情報の正とする。応答は `[{cwd,sessions:[{id,file,state,title,publishPending?:{attemptAt:number}|null,lastRun?:{atMs:number,aborted:boolean},temporary?:true,reloadStatus?:"waiting-reload"|"reloading",reloadedAt?:number}],empty:[{id,file,temporary?:true,reloadStatus?:"waiting-reload"|"reloading"}]}]` の JSON 配列であり、`cwd` と `file` は絶対パス、`state` と `title` は文字列または null である。
+拡張機能は `pi-mux list --active --json` の応答（以下 list）を、workspace 登録、稼働中の Pi（`sessions`・`empty`）、一時状態、実行フェーズ、リロード状態、未読判定に使う稼働情報の正とする。応答は `[{cwd,sessions:[{id,file,state,title,publishPending?:{attemptAt:number}|null,lastRun?:{atMs:number,aborted:boolean},temporary?:true,groupId?:string,reloadStatus?:"waiting-reload"|"reloading",reloadedAt?:number}],empty:[{id,file,temporary?:true,reloadStatus?:"waiting-reload"|"reloading"}]}]` の JSON 配列であり、`cwd` と `file` は絶対パス、`state` と `title` は文字列または null である。
+
+同じチームに属する行は `sessions[].groupId` で識別する。稼働行には list の値を、保存履歴だけの行には統合一覧の値を使う。省略は単独のセッションを表す。指定値が会話 ID 形式の文字列でなければ不正応答として扱う。
 
 `publishPending` は実行フェーズ公開の未完了を示す pi-mux の中継値であり、`{attemptAt}`（最後の公開試行の Unix epoch ミリ秒）または null を取る。省略と null は遅延なしとして扱い、`attemptAt` が正の整数でないオブジェクトやその他の値は不正応答として扱う。値の利用は「実行フェーズの表示」に従う。`lastRun` は最後の確定終了の時刻（正の安全な整数、Unix epoch ミリ秒）と中断の有無（真偽値）を表す。省略・型不正は確定終了記録なしとして扱う。`temporary` は一時 Pi にだけ `true` で存在し、省略は通常 Pi を表す。`false` やその他の値は不正応答として扱う。
 
@@ -82,7 +84,7 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 
 会話ファイルのある対象は `sessions` に、ない対象は `empty` に載る。`reloading` 中も、会話ファイルの実在でこの区分を決める。`sessions` に載る `reloading` の要素は `state` と `publishPending` が `null`、`title` は会話ファイルから解決した値（解決できなければ `null`）となる。空 workspace は `sessions: []`・`empty: []` として含まれる。独自のセッション所属集合や復元集合を保存しない。
 
-保存履歴（以下 history）は、[pi-mux の統合一覧](../../../.local/cli.exact/pi-mux/SPEC.md#統合一覧)を `pi-mux list --json` で取得し、`history` を持つセッションから得る。各履歴には、セッションの外側の `id`・`file`・`btime`・`mtime`・`size` と、`history` 内の `cwd`・`title`・`source` を使う。`btime` は有限の `number` と `null` のみを受け入れ、それ以外は不正応答として扱う。所属を判断する保存時の cwd は、統合一覧の workspace の `cwd` ではなく `history.cwd` とする。統合一覧の稼働情報は list の代わりに使わない。
+保存履歴（以下 history）は、[pi-mux の統合一覧](../../../.local/cli.exact/pi-mux/SPEC.md#統合一覧)を `pi-mux list --json` で取得し、`history` を持つセッションから得る。各履歴には、セッションの外側の `id`・`file`・`btime`・`mtime`・`size`・任意の `groupId` と、`history` 内の `cwd`・`title`・`source` を使う。`btime` は有限の `number` と `null` のみを受け入れ、それ以外は不正応答として扱う。所属を判断する保存時の cwd は、統合一覧の workspace の `cwd` ではなく `history.cwd` とする。統合一覧の稼働情報は list の代わりに使わない。
 
 | 項目 | 値 |
 | --- | --- |
@@ -179,6 +181,8 @@ Activity Bar に view container `Agent Kit` を追加し、その中に拡張機
 5. Active の行には `Deactivate` 操作を、Inactive の行には `Activate` 操作を同じ位置に表示する。Inactive の行は All 表示でのみ現れ、行の表示を薄くして Inactive であることを示す
 6. セッション行全体を選択領域とし、選択の視覚表示は行の右端まで及ぶ。更新日時、`Deactivate` または `Activate` は行の右端に重ねて表示する。行内操作のクリックは、行の選択やセッションの再開として扱わない
 7. 一覧の下にフッタを表示する。フッタの `New workspace` の操作は「New Workspace アクション」に従う
+
+同じチームのセッションは同列に表示する。チーム内でも行の表示名と操作は単独のセッションと同じで、チームの見出しに操作メニューは設けない。
 
 表示名・更新日時・グループ・並び順は「グルーピングとソート」の規則に従う。行・見出し・操作の寸法と色の値は `DESIGN.md` が定める。
 
@@ -402,12 +406,14 @@ Webview に一覧を描画済みで、グループ・行の集合と順序、表
 | --- | --- |
 | グループ | 追加済みワークスペースごとに 1 グループ。セッションが無い cwd も空のグループを表示する。セッション行は「データソース」、ラベルとパスの表示は「Webview の表示」に従う |
 | グループ順 | ラベル（グループ見出しの basename）のアルファベット順。大文字小文字は区別しない。セッションが無いグループも同じ順で並べる。同一ラベルなら cwd の昇順 |
-| グループ内セッション順 | 開始日時の降順。同一ならセッション ID の昇順。開始日時不明のセッションは有効な開始日時を持つセッションの後方に並べ、不明同士はセッション ID の昇順とする |
+| cwd グループ内の配置 | 単独のセッションを直下に並べ、その後に、同じ cwd 内で `groupId` が一致するセッションをチームごとにまとめる。チーム内には親子の階層を作らない |
+| チームの順序 | `groupId` の昇順 |
+| 直下およびチーム内のセッション順 | 開始日時の降順。同一ならセッション ID の昇順。開始日時不明のセッションは有効な開始日時を持つセッションの後方に並べ、不明同士はセッション ID の昇順とする |
 | セッション行の更新日時 | 下記「更新日時の表示」の規則に従う |
 | セッション行の補足情報 | 表示名、セッション ID、cwd、更新日時、実行フェーズを確認できる。セッション ID と実行フェーズは行ホバーのヒント、cwd はグループ見出しのホバーのヒントで確認する |
 | 空のとき | 「一覧の取得状態」に従う |
 
-開始日時が変わらない限り、メッセージや compaction の追記、ファイルの更新日時の変更を経ても、セッション同士の相対順を保つ。
+所属と開始日時が変わらない限り、メッセージや compaction の追記、ファイルの更新日時の変更を経ても、セッション同士の相対順を保つ。
 
 #### 更新日時の表示
 

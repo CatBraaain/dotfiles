@@ -135,7 +135,8 @@ async function secureSession(
       : await createNew(config, operation.request, {
           windowsBasis: basis,
           onCreated,
-          ...(operation.max ? { max: true } : {}),
+          groupId: operation.groupId,
+          max: operation.max,
         });
   if (management && basis) await management.assertLive(basis);
   if (operation.kind === "open") {

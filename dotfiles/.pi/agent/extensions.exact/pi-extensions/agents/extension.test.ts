@@ -718,7 +718,7 @@ function captureAgentsExtension(
         const handled = await handler({ text, source, images, streamingBehavior }, context);
         if (handled) result = handled;
       }
-      return result;
+      return result ?? { action: "continue" };
     },
     async modelSelect(source: string, model?: { provider: string; id: string; input?: string[] }) {
       for (const handler of handlers.get("model_select") ?? [])
@@ -2243,7 +2243,7 @@ describe("拡張の接続", () => {
     }
   });
 
-  it("preserves agent approval expiry alongside agents lifecycle handlers", async () => {
+  it("requires a fresh approval for each agent call across lifecycle events", async () => {
     const previousAgentName = process.env.PI_AGENT_NAME;
     const extension = captureAgentsExtension({ config: modeConfig }, { flags: { agent: "main" } });
     const agentTool = extension.registeredTools.find((tool) => tool.name === "agent")!;
@@ -2256,7 +2256,7 @@ describe("拡張の接続", () => {
         ...extension.context.ui,
         async select() {
           approvalCount++;
-          return "Allow in this turn";
+          return "Allow once";
         },
       },
       async executeTool(name: string) {
@@ -2274,13 +2274,13 @@ describe("拡張の接続", () => {
       await extension.sessionStart();
       assert.deepEqual((await executeAgentTool()).structuredContent, { status: "created" });
       await executeAgentTool();
-      assert.equal(approvalCount, 1);
+      assert.equal(approvalCount, 2);
       await extension.preflightInput("next request", "interactive");
       await executeAgentTool();
-      assert.equal(approvalCount, 2);
+      assert.equal(approvalCount, 3);
       await extension.messageStart({ role: "user", content: "next request" });
       await executeAgentTool();
-      assert.equal(approvalCount, 3);
+      assert.equal(approvalCount, 4);
       assert.deepEqual(bashCalls, ["bash", "bash", "bash", "bash"]);
       await extension.runCommand("worker");
       await assert.rejects(executeAgentTool(), /restricted to the main agent/);

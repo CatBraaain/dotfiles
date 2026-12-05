@@ -65,7 +65,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       console.log(`Usage:
   pi-mux
   pi-mux -h | --help
-  pi-mux new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [initial-request]
+  pi-mux new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [--group-id <group-id>] [initial-request]
   pi-mux open [--temporary] [--detached] <session-id>
   pi-mux open --detached --expect-file <absolute-jsonl-path> <session-id>
   pi-mux inspect <session-id>

@@ -5470,15 +5470,87 @@ describe("new initial request", () => {
   });
 });
 
-function prepareNewEmpty(fixture: SessionFixture): void {
+describe("new group membership", () => {
+  it("accepts one complete group ID only with an initial request", () => {
+    for (const groupId of ["0", "A.b_2-c"]) {
+      assert.deepEqual(parseOperation(["new", "--group-id", groupId, "--detached", "request"]), {
+        kind: "new",
+        detached: true,
+        clientPid: undefined,
+        cwd: undefined,
+        groupId,
+        request: "request",
+      });
+      assert.throws(
+        () => parseOperation(["new", "--group-id", groupId]),
+        /requires an initial request/,
+      );
+    }
+    for (const invalid of ["", "-x", "x.", "x/y", "a b", "x\0y"]) {
+      assert.throws(() => parseOperation(["new", "--group-id", invalid, "request"]), /usage/);
+    }
+    assert.throws(
+      () => parseOperation(["new", "--group-id", "a", "--group-id", "b", "request"]),
+      /usage/,
+    );
+    assert.deepEqual(parseOperation(["new", "--group-id"]), {
+      kind: "new",
+      detached: false,
+      clientPid: undefined,
+      cwd: undefined,
+      request: "--group-id",
+    });
+  });
+
+  it.skipIf(process.platform !== "linux" || !realTmux)(
+    "passes only the requested group to Pi and keeps warm sessions independent",
+    async () => {
+      const fixture = new SessionFixture();
+      try {
+        prepareNewEmpty(fixture, true);
+        fixture.env.PI_AGENT_GROUP_ID = "caller";
+        fixture.plainSession("seed");
+        fixture.tmux(["set-environment", "-g", "PI_AGENT_GROUP_ID", "global"]);
+        async function start(...args: string[]) {
+          const result = fixture.run(["new", "--detached", ...args]);
+          assert.equal(result.status, 0, result.stderr);
+          const id = /^Pi session (\S+)\n/.exec(result.stdout)?.[1];
+          assert.ok(id);
+          const capture = join(fixture.directory, id + ".launch");
+          await waitUntil(() => existsSync(capture));
+          return { id, ...JSON.parse(readFileSync(capture, "utf8")) };
+        }
+        const grouped = await start("--group-id", "A.b_2-c", "task");
+        assert.equal(grouped.groupId, "A.b_2-c");
+        assert.deepEqual(grouped.argv.slice(-4), ["--agent", "main", "--", "task"]);
+        const warm = await start();
+        assert.notEqual(warm.id, grouped.id);
+        assert.equal(warm.groupId, undefined);
+        assert.equal((await start()).id, warm.id);
+        assert.equal((await start("independent task")).groupId, undefined);
+        assert.equal(
+          fixture.tmux(["show-environment", "-g", "PI_AGENT_GROUP_ID"]),
+          "PI_AGENT_GROUP_ID=global",
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    30_000,
+  );
+});
+
+function prepareNewEmpty(fixture: SessionFixture, publishWarm = false): void {
   writeFileSync(
     join(fixture.directory, "bin/pi"),
     `#!${process.execPath}
 import { spawnSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 const id = process.env.PI_TMUX_SESSION_ID;
 const pane = process.env.TMUX_PANE;
 const file = ${JSON.stringify(join(fixture.directory, "conversations"))} + "/" + id + ".jsonl";
-const metadata = { id, cwd: process.cwd(), file, pid: process.pid, startup: "ready" };
+const metadata = { id, cwd: process.cwd(), file, pid: process.pid, startup: "ready", token: process.env.PI_TMUX_LAUNCH_TOKEN, warm: ${publishWarm} && process.env.PI_TMUX_STARTUP_MODE === "warm" };
+if (${publishWarm}) writeFileSync(${JSON.stringify(fixture.directory)} + "/" + id + ".launch", JSON.stringify({ groupId: process.env.PI_AGENT_GROUP_ID, argv: process.argv.slice(2) }));
 function tmux(args) {
   const result = spawnSync(${JSON.stringify(realTmux)}, ["-S", ${JSON.stringify(fixture.socket)}, ...args]);
   if (result.status !== 0) process.exit(99);

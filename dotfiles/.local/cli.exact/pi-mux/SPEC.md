@@ -67,7 +67,7 @@ frontmatter に許可するキーは `cron` と `cwd` のみ。定期タスク�
 | --- | --- |
 | `pi-mux` | `pi-mux new` と同じ |
 | `pi-mux -h`、`pi-mux --help` | ヘルプを表示する |
-| `pi-mux new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [initial-request]` | 初期依頼がなければ同じ起動cwdのwarm会話を再利用し、該当がなければ新規起動する。初期依頼があれば独立会話を起動する。通常はTUIへ接続する。`--detached` では会話IDと接続コマンドを返す。`--max` ではpiに `--max` を付けて起動する。`--client-pid <pid>` では会話確保後に指定クライアントの表示をその会話へ切替え、会話IDと接続コマンドを返す。`--cwd <absolute-cwd>` では指定cwdで会話を確保する |
+| `pi-mux new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [--group-id <group-id>] [initial-request]` | 初期依頼がなければ[再利用条件](#new)に合う warm 会話を使い、該当がなければ新規起動する。初期依頼があれば独立会話を起動する。通常はTUIへ接続する。`--detached` では会話IDと接続コマンドを返す。`--max` ではpiに `--max` を付けて起動する。`--client-pid <pid>` では会話確保後に指定クライアントの表示をその会話へ切替え、会話IDと接続コマンドを返す。`--cwd <absolute-cwd>` では指定cwdで会話を確保する |
 | `pi-mux open [--temporary] [--detached] <session-id>` | 完全一致する会話IDのpi実体へ接続する。稼働していなければ、保存会話を元のcwdで再開する。`--temporary` は一時再開、`--detached` は非接続を指定する |
 | `pi-mux open --detached --expect-file <absolute-jsonl-path> <session-id>` | 指定した保存ファイルに限定して、非接続で旧会話を再開する |
 | `pi-mux inspect <session-id>` | 完全一致する会話IDの稼働状態と、停止中なら保存会話ファイルを調べる |
@@ -123,11 +123,12 @@ frontmatter に許可するキーは `cron` と `cwd` のみ。定期タスク�
 | `new --client-pid <pid> 'fix the build'` | 初期依頼ありで非接続起動し、指定クライアントをその会話へ切替える |
 | `new --cwd <absolute-cwd>` | 指定cwdで起動し、初期依頼なしで会話を確保する |
 | `new --cwd <absolute-cwd> 'fix the build'` | 指定cwdで初期依頼ありの独立会話を起動する |
+| `new --group-id <group-id> 'fix the build'` | 指定グループの新規会話を起動する。グループ ID は会話 ID と同じ形式（`^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$`）に限る。形式外の値を指定した場合や、ID だけ指定して初期依頼がない場合はエラーにする |
 | `new --cwd relative/path` | 複数の末尾引数としてエラーにする |
 | `new --detached --detached` | 先頭を非接続指定、末尾を初期依頼文字列 `--detached` として扱う |
 | `new --max`、`new --detached --max` | 初期依頼がない `--max` はエラーにする |
 
-`new` の直後にある先頭1個の `--detached`・`--max` と、初期依頼より前の1個の `--client-pid <pid>`・`--cwd <absolute-cwd>` だけをオプションとして消費し、順序は問わない。`--client-pid` の値は `switch` と同じ正の整数、`--cwd` の値はabsoluteパスとする。指定の重複・不正値・値の欠落の位置から先は、オプションとして解釈せず初期依頼の規則に従う。区切りの `--` は使わない。その後の1引数が `-h` または `--help` のときはヘルプを表示し、それ以外は初期依頼としてそのまま渡す。`@file` を含め、pi CLIへ渡した後の処理は標準pi CLIに従う。
+`new` の直後にある先頭1個の `--detached`・`--max` と、初期依頼より前の1個の `--client-pid <pid>`・`--cwd <absolute-cwd>`・`--group-id <group-id>` をオプションとして消費し、順序は問わない。`--client-pid` の値は `switch` と同じ正の整数、`--cwd` の値はabsoluteパスとする。指定の重複・不正値・値の欠落の位置から先は、オプションとして解釈せず初期依頼の規則に従う。区切りの `--` は使わない。その後の1引数が `-h` または `--help` のときはヘルプを表示し、それ以外は初期依頼としてそのまま渡す。`@file` を含め、pi CLIへ渡した後の処理は標準pi CLIに従う。
 
 `--max` は初期依頼と併用する。指定時は、起動するpiの引数に `--max` を付ける。
 
@@ -143,7 +144,9 @@ Windows の `new --client-pid` は、切替指示後、特定した実クライ�
 
 保存済みになった会話は、`open` で同じpi実体へ戻れる。
 
-新しいpi は、初期依頼があれば標準mainとして起動する。初期依頼ありの起動では、会話ID・piプロセス・paneを確認した作成受付で接続または結果返却へ進み、全拡張の初期化完了や初期依頼の完了は待たない。
+初期依頼があれば、新しい pi は標準の `main` として起動する。`--group-id` 指定時は、起動する pi の環境に `PI_AGENT_GROUP_ID`（指定グループ ID）と `PI_TMUX_SESSION_ID`（新たに採番した会話 ID）を渡す。未指定の新規会話には、呼び出し元や tmux サーバーに `PI_AGENT_GROUP_ID` があっても渡さない。
+
+初期依頼ありの起動では、会話ID・piプロセス・paneを確認した作成受付で接続または結果返却へ進み、全拡張の初期化完了や初期依頼の完了は待たない。
 
 初期依頼なしの起動では、paneに公開されたmetadataの初期化完了（`startup` が `ready`）を確認し、workspace登録へ進む。Linux（WSLを含む）またはWindowsで呼び出し元端末に接続する場合、新しく作成したpaneを識別できた時点で、初期化完了を待たずに接続する。Windowsでは同じ管理世代のpsmuxセッションを完全一致名で指定する。それ以外の場合は、初期化完了を確認してから接続または結果返却へ進む。
 
@@ -547,7 +550,7 @@ Windows では、Git for Windows の Bash で使う `/c/path` などのドライ
 
 `normal` の履歴に会話IDがない場合、稼働一覧の `sessions` にあるpaneが公開したファイルから履歴を個別に取得する。対象は、親ディレクトリが既定の保存先における登録済みcwdグループの `archive/` とファイルシステム上で同一であり、ヘッダーの会話IDが一致する、読み取り可能な `.jsonl` の通常ファイルに限る。末尾のファイル名がシンボリックリンクの場合は参照先を読み取らない。この方法で取得した履歴の出所を `live-archive` とする。archive側は列挙せず、公開されたパスから取得できない場合も別のファイルを探さない。
 
-JSONは `[{cwd,sessions:[{id,file,active,saved,state,title,publishPending,lastRun?,btime,mtime,size,temporary?,history?}]}]` の配列。セッション0件の登録済みworkspaceも含める。workspaceは稼働一覧の順とし、履歴だけに現れるcwdはその後に並べる。同じ会話IDはcwdが異なっても1件にまとめる。IDごとに稼働一覧と履歴の各先頭を採用し、所属cwdは稼働一覧の値を優先する。各workspaceでは稼働一覧の順に稼働中の会話を並べた後、保存済みだけの会話を保存済み一覧と同じ順に並べる。
+JSONは `[{cwd,sessions:[{id,file,active,saved,state,title,publishPending,lastRun?,btime,mtime,size,temporary?,groupId?,history?}]}]` の配列。セッション0件の登録済みworkspaceも含める。workspaceは稼働一覧の順とし、履歴だけに現れるcwdはその後に並べる。同じ会話IDはcwdが異なっても1件にまとめる。IDごとに稼働一覧と履歴の各先頭を採用し、所属cwdは稼働一覧の値を優先する。各workspaceでは稼働一覧の順に稼働中の会話を並べた後、保存済みだけの会話を保存済み一覧と同じ順に並べる。
 
 | 項目 | 値 |
 | --- | --- |
@@ -557,6 +560,7 @@ JSONは `[{cwd,sessions:[{id,file,active,saved,state,title,publishPending,lastRu
 | `state`・`publishPending` | 稼働一覧の値。値がないときは `null` |
 | `lastRun` | 稼働一覧に値があるときだけ、その値を含める |
 | `temporary` | 稼働一覧で一時再開中の場合にだけ `true` |
+| `groupId` | 稼働中・保存済みだけの会話ともに、[稼働一覧](#稼働一覧)と同じ規則で所属グループを返す。単独の会話では省略する |
 | `title` | 稼働一覧のタイトル、なければ履歴のタイトル。どちらもなければ `null` |
 | `btime`・`mtime`・`size` | 履歴の値。値がないときは `null` |
 | `history` | 保存会話の履歴を取得できたときだけ `{cwd: string, title: string \| null, source: "normal" \| "live-archive"}` を含める。`cwd` は保存ファイルのヘッダーのcwd、`title` は保存ファイルから解決したタイトル（解決できなければ `null`）、`source` は履歴の出所とする。履歴のファイルパスと日時・サイズは外側の `file`・`btime`・`mtime`・`size` を使う |
@@ -569,7 +573,7 @@ JSONは `[{cwd,sessions:[{id,file,active,saved,state,title,publishPending,lastRu
 
 登録済みcwdと専用tmuxの稼働piを統合する。表は `WORKSPACE`・`SESSION ID`・`STATE`・`TITLE` の順で、稼働piごとに1行を表示する。workspaceはJSONと同じ順で、各workspaceでは `sessions`、`empty` の順に表示する。`empty` の行は送信待ちなら `waiting-send`、それ以外は `unsaved` とする。稼働piがないworkspaceは表に行を作らない。
 
-JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?,reloadStatus?,reloadedAt?}],empty:[{id,file,state?,temporary?,reloadStatus?}]}]` 形式の配列と末尾改行を返す。workspaceの `cwd` は絶対パスで、`sessions` と `empty` は該当する会話がなければ空配列になる。復元候補を稼働piとして代用しない。PID・tmux targetは内部検証に使う。
+JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?,groupId?,reloadStatus?,reloadedAt?}],empty:[{id,file,state?,temporary?,reloadStatus?}]}]` 形式の配列と末尾改行を返す。workspaceの `cwd` は絶対パスで、`sessions` と `empty` は該当する会話がなければ空配列になる。復元候補を稼働piとして代用しない。PID・tmux targetは内部検証に使う。
 
 稼働piは、metadataの `file` が存在すれば `sessions` に、未作成なら `empty` に掲載する。`empty` の要素は送信待ちの間だけ `state: "waiting-send"` を持ち、`title`・`publishPending`・`lastRun` は持たない。どちらの配列でも一時再開中だけ `temporary: true` を追加する。
 
@@ -587,6 +591,7 @@ JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?
 | --- | --- | --- |
 | `id` | `string` | 会話ID |
 | `file` | `string` | 会話ファイルの絶対パス。未作成の保存予定先も含む |
+| `groupId` | `string` | 会話ファイルの custom entry `agents.group` の `data`（`{sessionId,groupId}`）から、`sessionId` がその会話の `id` に一致し、`groupId` が会話 ID 形式の文字列である最初の記録を採用する。該当する記録がなければ単独の会話として省略する |
 | `state` | `string \| null` | `running`・`compacting`・`waiting-approval`・`waiting-user`・`waiting-send` のいずれか。確認できない場合は `null` |
 | `title` | `string \| null` | セッションのタイトル。公開値を優先し、公開値がなければ会話ファイルから解決したタイトル（保存済みセッション名、なければ最初の user メッセージ）を使う。いずれも確認できない場合は `null` |
 | `publishPending` | `{"attemptAt": number} \| null` | pane に未完了の昇格・修復の試行が記録されているとき、その試行時刻を含むオブジェクト。それ以外は `null` |
