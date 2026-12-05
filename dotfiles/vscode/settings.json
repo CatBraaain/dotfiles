@@ -595,6 +595,7 @@
   "window.newWindowDimensions": "maximized",
   "window.openFilesInNewWindow": "off",
   "window.titleBarStyle": "custom",
+  "workbench.browser.enableRemoteProxy": true,
   "workbench.browser.openLocalhostLinks": false,
   "workbench.colorCustomizations": {
     "minimap.background": "#00000030"
