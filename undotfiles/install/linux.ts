@@ -13,6 +13,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { markingPath, readInstallProfile, type InstallProfile } from "./marking.ts";
+import { installOpenWhispr } from "./openwhispr-linux.ts";
 
 export type Key =
   | "apt"
@@ -78,8 +79,6 @@ const androidSdkDir = join(homedir(), ".android-sdk");
 const flathubRepoUrl = "https://dl.flathub.org/repo/flathub.flatpakrepo";
 export const openDesignDir = join(homedir(), "mirrors", "github.com", "nexu-io", "open-design");
 export const openDesignRepoUrl = "https://github.com/nexu-io/open-design.git";
-const openWhisprRepo = "OpenWhispr/openwhispr";
-const openWhisprPackageName = "open-whispr";
 const rustDeskRepo = "rustdesk/rustdesk";
 const rustDeskPackageName = "rustdesk";
 const surgeXtRepo = "surge-synthesizer/releases-xt";
@@ -355,7 +354,7 @@ export class Bootstrap {
       ["camoufox", () => installCamoufox(this.runtime)],
       ["drawio", (profile) => this.installDrawio(profile)],
       ["musescore", () => this.installMuseScore()],
-      ["openwhispr", (profile) => this.installOpenWhispr(profile)],
+      ["openwhispr", () => installOpenWhispr(this.runtime)],
       ["rustdesk", (profile) => this.installRustDesk(profile)],
       ["surge-xt", (profile) => this.installSurgeXt(profile)],
       ["opendesign", () => this.installOpenDesign()],
@@ -495,54 +494,6 @@ export class Bootstrap {
       ]);
       const file = readdirSync(directory).find((name) => name.endsWith(".deb"));
       if (!file) throw new Error("draw.io release archive is missing a deb package");
-      this.installApt([join(directory, file)], profile);
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
-  }
-
-  private async installOpenWhispr(profile: InstallProfile): Promise<void> {
-    if (this.runtime.output(["uname", "-m"]) !== "x86_64")
-      throw new Error("OpenWhispr Linux release supports x86_64 only");
-
-    const tag = this.runtime.output([
-      "gh",
-      "release",
-      "view",
-      "--repo",
-      openWhisprRepo,
-      "--json",
-      "tagName",
-      "--jq",
-      ".tagName",
-    ]);
-    const version = tag.replace(/^v/, "");
-    if (
-      this.runtime.outputAllowFailure([
-        "dpkg-query",
-        "-W",
-        "-f=${Version}",
-        openWhisprPackageName,
-      ]) === version
-    )
-      return;
-
-    const directory = await mkdtemp(join(tmpdir(), "bootstrap-openwhispr-"));
-    try {
-      this.runtime.execute([
-        "gh",
-        "release",
-        "download",
-        tag,
-        "--repo",
-        openWhisprRepo,
-        "--pattern",
-        `OpenWhispr-${version}-linux-amd64.deb`,
-        "--dir",
-        directory,
-      ]);
-      const file = readdirSync(directory).find((name) => name.endsWith(".deb"));
-      if (!file) throw new Error("OpenWhispr release archive is missing a deb package");
       this.installApt([join(directory, file)], profile);
     } finally {
       await rm(directory, { recursive: true, force: true });

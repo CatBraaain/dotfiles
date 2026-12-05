@@ -21,6 +21,7 @@ import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { parse as parseYaml } from "yaml";
+import { isManagedLinuxOpenWhisprApp, linuxOpenWhisprAppDir } from "./app-path.data";
 
 declare const EMBEDDED_MANAGED_KEYS_YAML: string | null | undefined;
 
@@ -51,7 +52,6 @@ export class HookError extends Error {
 export type PlatformName = "linux" | "win32";
 export type PathEnv = Record<string, string | undefined>;
 
-const linuxAppDir = "/opt/OpenWhispr";
 const linuxProfileSuffix = join(".config", "open-whispr");
 const windowsAppDirSuffix = join("Programs", "OpenWhispr");
 const windowsProfileSuffix = "open-whispr";
@@ -121,7 +121,7 @@ function linuxPaths(platform: PlatformName, env: PathEnv, isE2E: boolean): Resol
       managedKeysDir,
       profileDir: productionProfileDir!,
       bridgeFilePath,
-      appDir: linuxAppDir,
+      appDir: linuxOpenWhisprAppDir(env),
       appBinaryName: linuxAppBinaryName,
       timeouts,
       isE2E,
@@ -130,7 +130,7 @@ function linuxPaths(platform: PlatformName, env: PathEnv, isE2E: boolean): Resol
   if (!env.OPENWHISPR_E2E_PROFILE && !productionProfileDir)
     throw new HookError("INVALID_INPUT", "HOME is not set");
   const e2eProfile = env.OPENWHISPR_E2E_PROFILE ?? productionProfileDir!;
-  const e2eAppDir = env.OPENWHISPR_E2E_APP_DIR ?? linuxAppDir;
+  const e2eAppDir = env.OPENWHISPR_E2E_APP_DIR ?? linuxOpenWhisprAppDir(env);
   if (!isAbsolute(e2eProfile) || !isAbsoluteTmpPath(e2eProfile))
     throw new HookError("INVALID_INPUT", "e2e profile must be an absolute path under tmpdir");
   return {
@@ -1347,6 +1347,8 @@ export async function manageConfig(options: {
     const recognizedProfile = isRecognizedProfile(paths.profileDir);
     if (recognizedProfile)
       releaseHookLock = await acquireHookLock(paths.profileDir, paths.timeouts.lockWaitMs);
+    if (paths.platform === "linux" && !paths.isE2E && !isManagedLinuxOpenWhisprApp(paths.appDir))
+      throw new HookError("INVALID_INPUT", `not a managed OpenWhispr installation: ${paths.appDir}`);
     verifyAppIdentity(paths.appDir);
     if (!recognizedProfile)
       return {

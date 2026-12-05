@@ -15,6 +15,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
+import { linuxOpenWhisprAppDir } from "./app-path.data";
 import {
   HookError,
   MANAGED_KEYS_FILE,
@@ -52,10 +53,16 @@ function verifyPaths(): void {
     const paths = resolvePaths("linux", { HOME: "/home/example" });
     assert.equal(paths.managedKeysDir, import.meta.dir);
     assert.equal(paths.profileDir, expectedProfileDir);
-    assert.equal(paths.appDir, "/opt/OpenWhispr");
+    assert.equal(paths.appDir, join("/home/example", ".local", "share", "openwhispr", "app"));
     assert.equal(paths.appBinaryName, "open-whispr-app");
     assert.equal(paths.bridgeFilePath, join(homedir(), ".openwhispr", "cli-bridge.json"));
     assert.equal(paths.isE2E, false);
+  }
+  {
+    const dataHome = join(tmpdir(), "openwhispr-data");
+    const paths = resolvePaths("linux", { HOME: "/home/example", XDG_DATA_HOME: dataHome });
+    assert.equal(paths.appDir, join(dataHome, "openwhispr", "app"));
+    assert.equal(paths.profileDir, join("/home/example", ".config", "open-whispr"));
   }
   // resolves Windows production defaults from APPDATA and LOCALAPPDATA
   {
@@ -1667,7 +1674,7 @@ async function verifyInstalledRuntime(): Promise<void> {
   const e2eAppDir =
     e2ePlatform === "win32"
       ? join(process.env.LOCALAPPDATA ?? "", "Programs", "OpenWhispr")
-      : "/opt/OpenWhispr";
+      : linuxOpenWhisprAppDir(process.env);
   const promptText =
     'Remove only unambiguous fillers: "uh", "um", "えー", "えーと".\n' +
     "Keep 来週、いや、再来週 and code: `x = 1`.\n";

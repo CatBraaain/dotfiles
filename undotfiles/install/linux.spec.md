@@ -80,7 +80,21 @@
 
 `blender`の目的状態は、download.blender.orgの最新安定版releaseのlinux-x64 tarballを`/opt/blender-{version}-linux-x64`（`{version}`は`数字.数字.数字`）へ展開し、`/usr/local/bin/blender`がその中の`blender`実行ファイルへのsymlinkであることとする。同じrelease versionが既に`/opt`に展開済みなら再取得せず、symlinkが目的と異なるときだけ張り直す。workプロファイルでの削除対象は、`/usr/local/bin/blender`のsymlink先が`/opt/blender-{version}-linux-x64/blender`に一致するときのsymlinkと、`/opt`直下で`blender-{version}-linux-x64`に一致するディレクトリであり、それ以外のblender関連パスは管理外として削除しない。releaseの一覧の取得に失敗した場合、またはx86_64以外のLinuxで実行した場合は失敗として記録する。
 
-`openwhispr`の目的状態は、OpenWhisprのx86_64 Linux向け最新GitHub releaseに含まれる`.deb`を導入し、既に同じrelease versionが導入済みなら再導入しないこととする。releaseの取得に失敗した場合、またはx86_64以外のLinuxで実行した場合は失敗として記録する。
+`openwhispr` は、[OpenWhispr の最新 GitHub release](https://github.com/OpenWhispr/openwhispr/releases/latest) の x86_64 Linux 向け `OpenWhispr-{version}-linux-x64.tar.gz` をユーザー領域に導入する。以下の配置先はデータディレクトリからの相対パス。データディレクトリには絶対パスの `XDG_DATA_HOME` を使い、未設定・空・相対パスなら `$HOME/.local/share` を使う。
+
+管理対象の本体は、固定配置の実ディレクトリで、インストーラーが記録した release tag を持つものに限る。メニュー項目は、固定配置向けにこの Handler が生成する内容と完全に一致する通常ファイルだけを管理対象とする。
+
+| 条件 | 結果 |
+| --- | --- |
+| 初回または release tag が異なる | アーカイブのルート `OpenWhispr-{version}-linux-x64`、実行可能な `open-whispr` と `open-whispr-app`、`resources/app.asar`、`resources/src/assets/icon.png` を確認してから、`openwhispr/app` に配置する |
+| 管理下の配置が同じ tag | 本体を再取得・再展開せず、パッチ済みの ASAR を保持する |
+| 専用のメニュー項目がない | 同じ tag でも `applications/open-whispr-dotfiles.desktop` を表示名 `OpenWhispr (User)` で作成し、固定配置のランチャーとアイコンを参照させる |
+| 本体の配置先またはメニュー項目が管理外 | 上書きせず、失敗として記録する |
+| x86_64 以外、または取得・検証に失敗 | 失敗として記録し、導入済みの旧版を保持する |
+| 旧版を退避してから新版の配置に失敗 | 旧版を元の場所に戻す。復元にも失敗した場合は旧版を退避先に残し、その場所を報告する |
+| 旧版の退避後、新版の配置前にインストーラーが強制終了 | 旧版は退避先 `openwhispr/.openwhispr-install-*/previous` に残る。次回実行時にも自動復元しない |
+
+この Handler は既存の `open-whispr.desktop` を変更せず、システム版のメニュー項目を隠さない。専用の項目に MIME 型は登録しない。システムに導入済みのパッケージ、起動中のアプリ、MIME 関連付け、自動起動、sandbox の設定・権限は変更しない。
 
 `rustdesk`の目的状態は、RustDeskのx86_64 Linux向け最新GitHub releaseに含まれる`.deb`（`rustdesk-{version}-x86_64.deb`）を導入し、既に同じrelease versionが導入済みなら再導入しないこととする。releaseの取得に失敗した場合、またはx86_64以外のLinuxで実行した場合は失敗として記録する。
 
@@ -143,7 +157,7 @@ exec "/opt/musescore-4.7.6-x86_64/AppRun" "$@"
 | `go` | 指定されたGo toolに対して`go install`を実行する。バージョンsuffixがない値には`@latest`を付けて実行する。 |
 | `brew` | 指定されたFormulaに対して `HOMEBREW_NO_ENV_HINTS=1 brew install --quiet` を実行する。already-installed警告、reinstall案内、Homebrew の環境ヒントと進捗表示は出ない。 |
 | `brew-cask` | 指定されたCaskに対して `HOMEBREW_NO_ENV_HINTS=1 brew install --quiet --cask` を実行する。Not upgrading警告、Homebrew の環境ヒントと進捗表示は出ない。 |
-| `custom` | 名前に対応するCustom Handlerを呼び出し、Handlerが定義する目的状態を保証する。Personal-only Handlerの適用範囲は同名の節に従う。`openwhispr`はGitHub releaseの`.deb`を`sudo apt install -y`で導入する。`rustdesk`と`surge-xt`もGitHub releaseの`.deb`を同様に導入する。名前に対応するHandlerがなければ失敗として記録する。 |
+| `custom` | 名前に対応するCustom Handlerを呼び出し、Handlerが定義する目的状態を保証する。Personal-only Handlerの適用範囲は同名の節に従う。`rustdesk`と`surge-xt`はGitHub releaseの`.deb`を`sudo apt install -y`で導入する。名前に対応するHandlerがなければ失敗として記録する。 |
 | `run` | 指定されたコマンドを`bash -c`で実行する。同期ごとに必ず実行する。 |
 
 ### 2. State Read
