@@ -165,7 +165,7 @@ function commands(
     PI_CODING_AGENT_SESSION_DIR: sessions,
     PSMUX_DATA_DIR: registry,
     PSMUX_NO_WARM: "1",
-    TICKET_TEST_TMUX_SOCKET: socket,
+    PI_TMUX_SOCKET: socket,
     TICKET_TEST_TICK_MS: String(tickMs),
     npm_config_prefix: root,
   };

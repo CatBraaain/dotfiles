@@ -13,6 +13,13 @@ const SDK_URL = import.meta.resolve("@earendil-works/pi-coding-agent");
 const MODULE_DIR = fileURLToPath(new URL(".", import.meta.url));
 const REPORT_FILENAME = "result.json";
 
+const INSPECT_PATHS_COMMAND = "pi-mux inspect --paths";
+
+function hasCliTimeout(execution: ScenarioResult["executions"][number]): boolean {
+  const expectedMs = execution.command.startsWith(INSPECT_PATHS_COMMAND) ? 5_000 : 1_000;
+  return execution.timeout === expectedMs;
+}
+
 const SCENARIO_REPORT_WRITER = String.raw`
 import { renameSync } from "node:fs";
 
@@ -263,14 +270,14 @@ try {
       return execProcess(file, args, { timeout: 1000 });
     }
     const [actualSocket] = process.env.TMUX.split(",");
-    const mismatchedServerEnv = await detectManagedPane(run, { ...process.env, TMUX: actualSocket + ",99999999" });
+    const mismatchedServerEnv = await detectManagedPane(run, socket, { ...process.env, TMUX: actualSocket + ",99999999" });
     assert.equal(mismatchedServerEnv.status, "managed", JSON.stringify(mismatchedServerEnv));
     cli("set-option", "-p", "-t", pane, "@pi-mux-launch", JSON.stringify({ id: "session-external", pid: process.pid, token: "00000000-0000-4000-8000-000000000000" }));
-    const wrongLaunchToken = await detectManagedPane(run, process.env);
+    const wrongLaunchToken = await detectManagedPane(run, socket, process.env);
     assert.equal(wrongLaunchToken.status, "unmanaged", JSON.stringify(wrongLaunchToken));
     cli("set-option", "-pu", "-t", pane, "@pi-mux-launch");
     const callsBefore = sandboxCommands.length;
-    const ordinary = await detectManagedPane(run, { ...process.env, TMUX: "/tmp/unrelated.sock,1" });
+    const ordinary = await detectManagedPane(run, socket, { ...process.env, TMUX: "/tmp/unrelated.sock,1" });
     assert.equal(ordinary.status, "unmanaged");
     assert.equal(sandboxCommands.length, callsBefore);
 
@@ -487,7 +494,7 @@ describe("session-state with a dedicated headless tmux and pi.exec", () => {
       const result = await runScenario("session-first", false, SDK_TITLE_SCENARIO);
       assert.equal(result.ok, true, result.error ?? "scenario failed");
       assert.ok(result.sandboxCommands.length > 0);
-      assert.ok(result.executions.every((execution) => execution.timeout === 1_000));
+      assert.ok(result.executions.every(hasCliTimeout));
     },
     TEST_TIMEOUT_MS,
   );
@@ -507,7 +514,7 @@ describe("session-state with a dedicated headless tmux and pi.exec", () => {
           const result = await runScenario(order, false, SCENARIO, initialRestoreRecord);
           assert.equal(result.ok, true, result.error ?? "scenario failed");
           assert.ok(result.sandboxCommands.length >= 8);
-          assert.ok(result.executions.every((execution) => execution.timeout === 1_000));
+          assert.ok(result.executions.every(hasCliTimeout));
         },
         TEST_TIMEOUT_MS,
       );

@@ -1,6 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
-import { dirname } from "node:path";
 import { cliInvocation, type Config, type TmuxConfig } from "./configuration";
 import { prepareResolvedSession, resolveSaved } from "./launch-session";
 import { windowsClaimLock } from "./locks";
@@ -22,6 +20,7 @@ import {
 } from "./session-model";
 import {
   type ServerLifetime,
+  initializeLinuxServer,
   serverOption,
   tmux,
   tmuxQueries,
@@ -46,19 +45,11 @@ export async function bootstrapServer(
   config: Config,
   mode: WindowsBootstrap | "existing" = "start",
 ): Promise<{ generation: string; basis?: WindowsManagementBasis }> {
-  const invocation = cliInvocation();
-  const hookCommand = platform.hookCommand(
-    [...invocation, "snapshot"],
-    platform.windows
-      ? { PI_CODING_AGENT_DIR: config.agentDir }
-      : {
-          HOME: config.env.HOME || homedir(),
-          PATH: config.env.PATH || "",
-          XDG_RUNTIME_DIR: dirname(config.directory),
-          PI_CODING_AGENT_DIR: config.agentDir,
-        },
-  );
   if (platform.windows) {
+    const hookCommand = platform.hookCommand([...cliInvocation(), "snapshot"], {
+      PI_CODING_AGENT_DIR: config.agentDir,
+      PI_TMUX_SOCKET: config.socket,
+    });
     const management = windowsManagement(config);
     const existing = typeof mode === "object" ? mode : await management.currentBasis();
     let proof: string | undefined;
@@ -87,12 +78,7 @@ export async function bootstrapServer(
     return { generation: audit.basis.instance, basis: audit.basis };
   }
   if (mode !== "existing") await tmux(config, ["start-server"]);
-  await tmux(config, ["source-file", config.tmuxConfig]);
-  const existing = await serverOption(config, "@pi-mux-generation");
-  const generation = existing || randomUUID();
-  if (!existing) await tmux(config, ["set-option", "-g", "@pi-mux-generation", generation]);
-  await tmux(config, ["set-option", "-g", "@pi-mux-snapshot", hookCommand]);
-  return { generation };
+  return await initializeLinuxServer(config);
 }
 
 export async function startAndRestore(

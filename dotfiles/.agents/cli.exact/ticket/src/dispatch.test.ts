@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -13,25 +14,38 @@ import assert from "node:assert/strict";
 import {
   buildPrompt,
   dispatcherName,
+  withDispatcherLock,
   DispatchInventoryUnavailable,
-  hasSession,
   parseDispatchArgs,
   parseDispatchInventory,
   planTick,
   run,
   sessionName,
-  shQuote,
   type RunDeps,
   type TicketSnapshot,
 } from "./dispatch";
 
 describe("dispatch inventory", () => {
   it("keeps the management generation and rejects a partial or duplicate result instead of reducing the tracked session count", () => {
-    const session = { name: "handle_old", project: "a", ticketId: "20260626-123456", created: 17 };
-    const inventory = (sessions: unknown[], generation = "0123456789abcdef") =>
-      JSON.stringify({ generation, sessions });
+    const windows = process.platform === "win32";
+    const generation = windows ? "0123456789abcdef" : "123:456";
+    const name = windows ? "handle_old" : "prior 調査 session";
+    const fields = { name, project: "a", ticketId: "20260626-123456", created: 17 };
+    const session = windows ? fields : { ...fields, session: "$2" };
+    const inventory = (sessions: unknown[], server = generation) =>
+      JSON.stringify({ generation: server, sessions });
+    if (!windows) {
+      for (const invalid of [fields, { ...fields, session: "2" }, { ...fields, session: "$2x" }])
+        assert.throws(() => parseDispatchInventory(inventory([invalid])), /Malformed/);
+      for (const invalid of ["", "123", "abc:456"])
+        assert.throws(() => parseDispatchInventory(inventory([session], invalid)), /Malformed/);
+      assert.throws(
+        () => parseDispatchInventory(inventory([session, { ...session, name: "other" }])),
+        /duplicate/,
+      );
+    }
     assert.deepEqual(parseDispatchInventory(inventory([session])), {
-      generation: "0123456789abcdef",
+      generation,
       sessions: [session],
     });
     assert.deepEqual(parseDispatchInventory(inventory([], "")), { generation: "", sessions: [] });
@@ -42,6 +56,87 @@ describe("dispatch inventory", () => {
     assert.throws(() => parseDispatchInventory(inventory([session, session])), /duplicate/);
     assert.throws(() => parseDispatchInventory(JSON.stringify({ sessions: [] })), /Malformed/);
   });
+
+  for (const changed of ["session", "generation"]) {
+    it.skipIf(process.platform !== "linux")(
+      `counts a same-name replacement when only its Linux ${changed} changes`,
+      () => {
+        const { home, store, socket } = fixture();
+        const project = basename(home);
+        mkdirSync(join(home, "projects", project), { recursive: true });
+        const ids = ["20260101-000001", "20260101-000002", "20260101-000003"] as const;
+        for (const id of ids)
+          writeFileSync(join(store, id + ".md"), "---\nstatus: open\n---\n\n# Ticket\n");
+        const first = {
+          name: sessionName("handle_", project + "/" + ids[0], true),
+          project,
+          ticketId: ids[0],
+          created: 17,
+          session: "$1",
+        };
+        const next = { ...first, session: changed === "session" ? "$2" : "$1" };
+        const nextGeneration = changed === "generation" ? "123:99" : "123:45";
+        const row = (generation: string, sessions: (typeof first)[]) =>
+          JSON.stringify({ generation, sessions });
+        writeFileSync(join(home, "tick"), "0");
+        writeFileSync(
+          join(home, "pi-mux"),
+          `#!/bin/sh
+set -eu
+case "$2" in
+  --paths) echo '${JSON.stringify({ socket, config: join(home, "pi.conf") })}' ;;
+  --dispatch-inventory)
+    tick=$(($(cat "$HOME/tick")+1))
+    echo "$tick" > "$HOME/tick"
+    case "$tick" in
+      2) echo '${row("123:45", [first])}' ;;
+      3) echo '${row(nextGeneration, [next])}' ;;
+      4) echo '${row(nextGeneration, [])}'; exit 1 ;;
+      *) echo '${row(nextGeneration, [])}' ;;
+    esac ;;
+  --dispatch-open-ticket)
+    echo "$(cat "$HOME/tick") $5" >> "$HOME/attempts"
+    case "$5" in
+      ${ids[0]}) sed -i 's/status: open/status: closed/' '${store}/${ids[0]}.md'; echo '{"state":"launched","session":"$1","generation":"123:45"}' ;;
+      ${ids[1]}) sed -i 's/status: closed/status: open/' '${store}/${ids[0]}.md'; exit 1 ;;
+      ${ids[2]}) echo '{"state":"launched","session":"$9","generation":"${nextGeneration}"}' ;;
+    esac ;;
+  *) exit 2 ;;
+esac
+`,
+        );
+        const result = Bun.spawnSync(
+          [process.execPath, CLI, "__ticket_dispatch_worker", "", "--max", "1"],
+          {
+            cwd: home,
+            env: {
+              ...process.env,
+              HOME: home,
+              PATH: `${home}:${process.env.PATH}`,
+              TICKET_TEST_TICK_MS: "1",
+            },
+            timeout: 5000,
+          },
+        );
+        assert.equal(result.exitCode, 0, result.stderr.toString());
+        assert.deepEqual(readFileSync(join(home, "attempts"), "utf8").trimEnd().split("\n"), [
+          "1 " + ids[0],
+          "2 " + ids[1],
+          "5 " + ids[2],
+        ]);
+        const log = result.stdout.toString().split("\n");
+        assert.equal(
+          log.filter((line) => line.endsWith(`done ${project}/${ids[0]} status=closed`)).length,
+          1,
+        );
+        for (const id of ids)
+          assert.equal(
+            log.filter((line) => line.includes(`incomplete ${project}/${id} `)).length,
+            1,
+          );
+      },
+    );
+  }
 
   it("defers releasing capacity and launching until an authoritative inventory returns", async () => {
     const ticket = { id: "existing", status: "open", actionable: true };
@@ -584,7 +679,7 @@ await assert.rejects(startDispatcher({
 }), /ENOENT/);
 `;
     const result = Bun.spawnSync([process.execPath, "-e", script], {
-      env: { ...process.env, TICKET_TEST_TMUX_SOCKET: socket },
+      env: { ...process.env, PI_TMUX_SOCKET: socket, PATH: `${home}:${process.env.PATH}` },
       stdout: "pipe",
       stderr: "pipe",
       timeout: 5000,
@@ -900,7 +995,12 @@ try {
 }
 `;
     const result = Bun.spawnSync([process.execPath, "-e", script], {
-      env: { ...process.env, HOME: home, TICKET_TEST_TMUX_SOCKET: socket },
+      env: {
+        ...process.env,
+        HOME: home,
+        PI_TMUX_SOCKET: socket,
+        PATH: `${home}:${process.env.PATH}`,
+      },
       stdout: "pipe",
       stderr: "pipe",
       timeout: 5000,
@@ -956,10 +1056,13 @@ function fixture() {
   fixtures.push({ home, socket });
   const store = join(home, ".agents", "tickets", basename(home));
   mkdirSync(store, { recursive: true });
-  mkdirSync(dirname(socket), { recursive: true });
+  mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
+  const config = join(home, ".config", "tmux");
+  mkdirSync(config, { recursive: true });
+  writeFileSync(join(config, "pi.conf"), "set -g exit-empty off\n");
   writeFileSync(
     join(home, "pi-mux"),
-    `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(MUX)} "$@"\n`,
+    `#!/bin/sh\nexec ${Bun.$.escape(process.execPath)} ${Bun.$.escape(MUX)} "$@"\n`,
     { mode: 0o700 },
   );
   const options = parseDispatchArgs(["--max", "2"]).options!;
@@ -980,7 +1083,7 @@ function invoke(
     env: {
       ...process.env,
       HOME: home,
-      TICKET_TEST_TMUX_SOCKET: socket,
+      PI_TMUX_SOCKET: socket,
       XDG_RUNTIME_DIR: dirname(dirname(socket)),
       PATH: `${home}:${process.env.PATH ?? ""}`,
       ...extraEnv,
@@ -1028,6 +1131,42 @@ afterEach(() => {
 });
 
 describe("dispatch execution", () => {
+  it.skipIf(process.platform !== "linux")(
+    "uses one Linux dispatcher lock across socket aliases before and after creation",
+    async () => {
+      const { home, socket } = fixture();
+      const directLink = join(home, "socket-link");
+      const parentLink = join(home, "parent-link");
+      symlinkSync(socket, directLink);
+      symlinkSync(dirname(socket), parentLink);
+      const events: string[] = [];
+      const others: Promise<unknown>[] = [];
+      const observe = (path: string) =>
+        others.push(withDispatcherLock(path, async () => events.push("alias")));
+      await withDispatcherLock(directLink, async () => {
+        assert.equal(existsSync(socket), false);
+        const alias = parentLink + "/./" + basename(socket);
+        observe(alias);
+        const server = Bun.spawnSync([
+          "tmux",
+          "-S",
+          socket,
+          "-f",
+          "/dev/null",
+          "new-session",
+          "-d",
+          "sleep 60",
+        ]);
+        assert.equal(server.exitCode, 0, server.stderr.toString());
+        observe(alias);
+        observe(socket);
+        events.push("release");
+      });
+      await Promise.all(others);
+      assert.deepEqual(events, ["release", "alias", "alias", "alias"]);
+    },
+  );
+
   it.each(["closed", "blocked"])(
     "rescans and refills slots released by %s without restarting reopened tickets",
     async (releasedStatus) => {
@@ -1133,13 +1272,6 @@ describe("dispatch execution", () => {
       "dispatcher finished",
     ]);
   });
-
-  it("quotes prompt text without expansion and preserves trailing newlines", () => {
-    const prompt = "a 'b' \"double\" $HOME `x` \\ {{ TICKET_ID }}\n\n";
-    const result = Bun.spawnSync(["/bin/sh", "-c", `printf %s ${shQuote(prompt)}`]);
-    assert.equal(result.exitCode, 0);
-    assert.equal(new TextDecoder().decode(result.stdout), prompt);
-  });
 });
 
 describe("dispatch CLI", () => {
@@ -1211,60 +1343,21 @@ esac
     },
   );
 
-  it.skipIf(process.platform === "win32").each(["complete", "malformed"])(
-    "rejects duplicate launches with %s bulk inventory",
-    (inventory) => {
-      const { home, socket, store } = fixture();
-      const project = basename(home);
-      const log = join(home, "tmux-calls");
-      const id = "existing";
-      mkdirSync(join(home, "projects", project), { recursive: true });
-      writeFileSync(join(store, `${id}.md`), "---\nstatus: open\n---\n# Existing\n");
-      const rows = Array.from(
-        { length: 50 },
-        (_, index) =>
-          `$${index}|v1|TICKET_DISPATCH_ID=${index === 0 ? id : index}|TICKET_DISPATCH_PROJECT=${project}|TICKET_DISPATCH_ROLE=pi\n`,
-      ).join("");
-      const malformed = inventory === "malformed";
-      const stdout = malformed ? "unexpected row\n" : rows;
-      writeFileSync(
-        join(home, "tmux"),
-        `#!/bin/sh
-[ "$1" = "-S" ] && [ "$2" = ${shQuote(socket)} ] || exit 99
-printf '%s\\n' "$3" >> ${shQuote(log)}
-case "$3:$5" in
-  list-sessions:*'#{V/s:'*) printf %s ${shQuote(stdout)} ;;
-  list-sessions:'#{session_id}') printf '%s\\n' '$0' ;;
-  show-environment:'$0')
-    case "$6" in
-      TICKET_DISPATCH_ROLE) printf '%s\\n' TICKET_DISPATCH_ROLE=pi ;;
-      TICKET_DISPATCH_PROJECT) printf '%s\\n' ${shQuote(`TICKET_DISPATCH_PROJECT=${project}`)} ;;
-      TICKET_DISPATCH_ID) printf '%s\\n' ${shQuote(`TICKET_DISPATCH_ID=${id}`)} ;;
-      *) exit 97 ;;
-    esac ;;
-  *) exit 98 ;;
-esac
-`,
-        { mode: 0o755 },
-      );
-      const result = invoke(home, ["one", "--project", project, id], socket, { PATH: home });
-      assert.equal(result.code, 1);
-      assert.match(result.stderr, /ticket already running/);
-      const calls = readFileSync(log, "utf8").trimEnd().split("\n");
-      assert.deepEqual(
-        calls,
-        malformed
-          ? [
-              "list-sessions",
-              "list-sessions",
-              "show-environment",
-              "show-environment",
-              "show-environment",
-            ]
-          : ["list-sessions"],
-      );
-    },
-  );
+  it.each([
+    '{"socket":"relative","config":"/pi.conf"}',
+    '{"socket":"/isolated","config":"relative"}',
+    '{"socket":"/isolated","config":"/pi.conf"}\\n{}',
+  ])("rejects malformed management paths before a mux operation: %s", (response) => {
+    const { home } = fixture();
+    writeFileSync(
+      join(home, "pi-mux"),
+      `#!/bin/sh\n[ "$*" = "inspect --paths" ] || exit 99\nprintf '%b\\n' ${Bun.$.escape(response)}\n`,
+      { mode: 0o700 },
+    );
+    const result = invoke(home, ["status", "--json"]);
+    assert.equal(result.code, 1);
+    assert.match(JSON.parse(result.stdout).error, /dispatch paths/);
+  });
 
   it("prints dispatch help without a ticket store or tmux", () => {
     const { home, socket } = fixture();
@@ -1330,8 +1423,8 @@ esac
 
   it("returns code 1 when tmux cannot create the detached dispatcher session", () => {
     const { home } = fixture();
-    const unavailableSocket = join(home, "m", "pi-tmux", "server.sock");
-    const result = invoke(home, [], unavailableSocket);
+    rmSync(join(home, ".config", "tmux", "pi.conf"));
+    const result = invoke(home, []);
     assert.equal(result.code, 1);
     assert.match(result.stderr, /^I\/O error: dispatcher start failed for ticket_dispatch_/);
     assert.equal(result.stdout, "");
@@ -1385,7 +1478,12 @@ esac
       assert.equal(server.exitCode, 0, new TextDecoder().decode(server.stderr));
       const result = Bun.spawnSync([process.execPath, CLI, "__ticket_dispatch_worker", ""], {
         cwd: home,
-        env: { ...process.env, HOME: home, TICKET_TEST_TMUX_SOCKET: socket },
+        env: {
+          ...process.env,
+          HOME: home,
+          PI_TMUX_SOCKET: socket,
+          PATH: `${home}:${process.env.PATH}`,
+        },
         stdout: "pipe",
         stderr: "pipe",
         timeout: 5000,
@@ -1501,7 +1599,12 @@ await startDispatcher({
         ],
         {
           cwd: home,
-          env: { ...process.env, HOME: home, TICKET_TEST_TMUX_SOCKET: socket },
+          env: {
+            ...process.env,
+            HOME: home,
+            PI_TMUX_SOCKET: socket,
+            PATH: `${home}:${process.env.PATH}`,
+          },
           stdout: "pipe",
           stderr: "pipe",
         },
@@ -1516,10 +1619,7 @@ await startDispatcher({
         assert.equal(recovered.code, 0, recovered.stderr);
         assert.equal(recovered.stderr, "");
         assert.match(recovered.stdout, /dispatcher (started|already stopped):/);
-        const name = dispatcherName(null);
-        const deadline = Date.now() + 5000;
-        while (hasSession(socket, name) && Date.now() < deadline) await Bun.sleep(10);
-        assert.equal(hasSession(socket, name), false);
+        await waitStopped(home, socket, null);
       } finally {
         holder.kill("SIGKILL");
         await holder.exited;

@@ -1116,7 +1116,7 @@ status --json shows whether the dispatcher is running, its settings, and which p
     switch (parsed.action) {
       case "status": {
         const [settings, projects] = await Promise.all([
-          readDispatcherSettings(dispatchSocket()),
+          dispatchSocket().then(readDispatcherSettings),
           allProjects({ allowMissing: true }),
         ]);
         output({

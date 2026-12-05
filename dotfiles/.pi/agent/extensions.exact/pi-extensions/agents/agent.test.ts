@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { afterAll, beforeAll, describe, it } from "bun:test";
 import { parse } from "shell-quote";
-import { getTmuxPaths, PARENT_PI_ENV_KEYS } from "../pi-mux-bridge/shared.ts";
+import { PARENT_PI_ENV_KEYS } from "../pi-mux-bridge/shared.ts";
 import {
   registerAgentTool,
   buildCreateCommand,
@@ -226,19 +226,23 @@ describe("入力の検証", () => {
 });
 
 describe.skipIf(windows)("common independent startup command", () => {
-  it("uses the dedicated runtime and common CLI without calling tmux directly", () => {
-    const paths = getTmuxPaths({ XDG_RUNTIME_DIR: "/isolated runtime" });
-    const command = buildCreateCommand({ message: "fix it", cwd: "/repo" }, paths);
+  it("leaves the runtime directory to pi-mux and calls the common CLI without touching tmux", () => {
+    const command = buildCreateCommand({ message: "fix it", cwd: "/repo" });
     const tokens = parse(command);
     assert.deepEqual(tokens.slice(0, 2), ["bash", "-lc"]);
     const script = tokens[2] as string;
     const inner = parse(script);
-    assert.ok(inner.includes("XDG_RUNTIME_DIR=/isolated runtime"));
+    assert.equal(
+      inner.some((token) => String(token).startsWith("XDG_RUNTIME_DIR=")),
+      false,
+    );
     assert.deepEqual(inner.slice(inner.indexOf("exec")), [
       "exec",
       "pi-mux",
       "new",
       "--detached",
+      "--cwd",
+      "/repo",
       "fix it",
     ]);
     assert.equal(inner.includes("tmux"), false);
@@ -254,16 +258,20 @@ describe.skipIf(windows)("common independent startup command", () => {
       "pi-mux",
       "new",
       "--detached",
+      "--cwd",
+      "/repo",
       "--max",
       "fix it",
     ]);
   });
 
-  it("removes parent conversation state before entering the shared launcher", () => {
+  it("removes parent conversation state without dropping the inherited socket", () => {
     const command = buildCreateCommand({ message: "x", cwd: "/r" });
     const script = parse(command)[2] as string;
     const tokens = parse(script);
     assert.deepEqual(tokens.slice(1, 1 + PARENT_PI_ENV_KEYS.length), [...PARENT_PI_ENV_KEYS]);
+    assert.equal(PARENT_PI_ENV_KEYS.includes("PI_TMUX_SOCKET"), false);
+    assert.equal(script.includes("PI_TMUX_SOCKET"), false);
     assert.equal(script.includes("unset TERM"), false);
   });
 
@@ -282,28 +290,30 @@ describe.skipIf(windows)("common independent startup command", () => {
       assert.equal(decoded.status, 0, String(decoded.stderr));
       const script = decoded.stdout.toString();
       const tokens = parse(script);
-      assert.deepEqual(tokens.slice(tokens.indexOf("cd") + 1, tokens.indexOf("cd") + 3), [
-        "--",
+      assert.deepEqual(tokens.slice(tokens.indexOf("--cwd"), tokens.indexOf("--cwd") + 2), [
+        "--cwd",
         cwd,
       ]);
       const invocation = script.slice(script.indexOf("exec ") + "exec ".length);
       const expanded = spawnSync("bash", ["-c", `set -- ${invocation}\nprintf '%s\\0' "$@"`]);
       assert.equal(expanded.status, 0, String(expanded.stderr));
       const argumentsPassed = expanded.stdout.toString().split("\0").slice(0, -1);
-      assert.deepEqual(argumentsPassed, ["pi-mux", "new", "--detached", message]);
+      assert.deepEqual(argumentsPassed, ["pi-mux", "new", "--detached", "--cwd", cwd, message]);
     });
   }
 });
 
 describe.skipIf(windows)("send command", () => {
-  it("uses the dedicated runtime and keeps the sender environment", () => {
-    const paths = getTmuxPaths({ XDG_RUNTIME_DIR: "/isolated runtime" });
-    const command = buildSendCommand({ sessionId: "abc123", message: "the current status" }, paths);
+  it("leaves the runtime directory to pi-mux and keeps the sender environment", () => {
+    const command = buildSendCommand({ sessionId: "abc123", message: "the current status" });
     const tokens = parse(command);
     assert.deepEqual(tokens.slice(0, 2), ["bash", "-lc"]);
     const script = tokens[2] as string;
     const inner = parse(script);
-    assert.ok(inner.includes("XDG_RUNTIME_DIR=/isolated runtime"));
+    assert.equal(
+      inner.some((token) => String(token).startsWith("XDG_RUNTIME_DIR=")),
+      false,
+    );
     assert.deepEqual(inner.slice(inner.indexOf("exec")), [
       "exec",
       "pi-mux",
@@ -356,7 +366,7 @@ describe("Windows commands", () => {
 
   for (const cwd of ["C:\\作業 場所\\O'Brien", "\\\\server\\share\\作業 場所"]) {
     it(`clears parent state and passes the native cwd and initial request for ${cwd}`, () => {
-      const command = buildCreateCommand({ cwd, message }, undefined, "win32");
+      const command = buildCreateCommand({ cwd, message }, "win32");
       assert.deepEqual(parse(command), [
         "unset",
         ...PARENT_PI_ENV_KEYS,
@@ -374,7 +384,7 @@ describe("Windows commands", () => {
 
   it("passes the send inputs without changing the sender environment", () => {
     const sessionId = "exact \\ ' \"\nID";
-    const command = buildSendCommand({ sessionId, message, wait: 4 }, undefined, "win32");
+    const command = buildSendCommand({ sessionId, message, wait: 4 }, "win32");
     assert.deepEqual(parse(command), [
       "MSYS2_ARG_CONV_EXCL=*",
       "pi-mux.exe",
@@ -389,7 +399,6 @@ describe("Windows commands", () => {
   it("places --max after the cwd and before the initial request when mode is max", () => {
     const command = buildCreateCommand(
       { cwd: "C:\\work", message: "fix it", mode: "max" },
-      undefined,
       "win32",
     );
     const tokens = parse(command) as (string | { op: string })[];
@@ -402,6 +411,16 @@ describe("Windows commands", () => {
       "--max",
       "fix it",
     ]);
+  });
+
+  it("places --cwd right after new --detached on both platforms", () => {
+    const expected = ["new", "--detached", "--cwd", projectCwd];
+    const posix = parse(
+      parse(buildCreateCommand({ cwd: projectCwd, message: "fix it" }, "linux"))[2] as string,
+    );
+    assert.deepEqual(posix.slice(posix.indexOf("new"), posix.indexOf("new") + 4), expected);
+    const win32 = parse(buildCreateCommand({ cwd: projectCwd, message: "fix it" }, "win32"));
+    assert.deepEqual(win32.slice(win32.indexOf("new"), win32.indexOf("new") + 4), expected);
   });
 });
 
@@ -1024,7 +1043,7 @@ describe("実行", () => {
     ]);
     assert.equal(
       tokens.some((token) => String(token).startsWith("XDG_RUNTIME_DIR=")),
-      !windows,
+      false,
     );
     assert.equal(result.structuredContent.status, "created");
     assert.deepEqual(result.structuredContent, { status: "created" });
@@ -1068,12 +1087,13 @@ describe("実行", () => {
     );
     assert.equal(executor.commands.length, 1);
     const tokens = commandTokens(executor.commands[0]!);
-    assert.deepEqual(
-      tokens.slice(tokens.indexOf("new")),
-      windows
-        ? ["new", "--detached", "--cwd", projectCwd, "--detached"]
-        : ["new", "--detached", "--detached"],
-    );
+    assert.deepEqual(tokens.slice(tokens.indexOf("new")), [
+      "new",
+      "--detached",
+      "--cwd",
+      projectCwd,
+      "--detached",
+    ]);
     assert.deepEqual(result.structuredContent, { status: "created" });
   });
 
@@ -1090,7 +1110,7 @@ describe("実行", () => {
       mockContext(ui, executor.executeTool, cwd),
     );
     const command = commandTokens(executor.commands[0]!);
-    assert.equal(command[command.indexOf(windows ? "--cwd" : "--") + 1], cwd);
+    assert.equal(command[command.indexOf("--cwd") + 1], cwd);
     assert.deepEqual(result.structuredContent, { status: "created" });
   });
 
@@ -1110,12 +1130,14 @@ describe("実行", () => {
       `Allow creating a new main-agent session?\nTurn and session approvals apply to session creation only.\nmessage: ${request.message}\nmode: max`,
     );
     const tokens = commandTokens(executor.commands[0]!);
-    assert.deepEqual(
-      tokens.slice(tokens.indexOf("new")),
-      windows
-        ? ["new", "--detached", "--cwd", projectCwd, "--max", request.message]
-        : ["new", "--detached", "--max", request.message],
-    );
+    assert.deepEqual(tokens.slice(tokens.indexOf("new")), [
+      "new",
+      "--detached",
+      "--cwd",
+      projectCwd,
+      "--max",
+      request.message,
+    ]);
     assert.deepEqual(result.structuredContent, { status: "created" });
   });
 
@@ -1158,7 +1180,7 @@ describe("実行", () => {
         `Allow creating a new main-agent session?\nTurn and session approvals apply to session creation only.\nmessage: ${request.message}\ncwd: ${resolvedCwd}`,
       );
       const command = commandTokens(executor.commands[0]!);
-      assert.equal(command[command.indexOf(windows ? "--cwd" : "--") + 1], resolvedCwd);
+      assert.equal(command[command.indexOf("--cwd") + 1], resolvedCwd);
       assert.deepEqual(result.structuredContent, { status: "created" });
     });
   }

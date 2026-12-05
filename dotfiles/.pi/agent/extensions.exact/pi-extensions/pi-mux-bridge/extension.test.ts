@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { homedir } from "node:os";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { describe, it, spyOn } from "bun:test";
@@ -23,7 +24,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { parse } from "shell-quote";
-import { dedicatedSocketPath } from "./session-state-tmux.ts";
+import { resolveTmuxPaths, resolvedTmuxPaths } from "./shared.ts";
 import extension, {
   drainAgentMessages,
   rejectSessionChange,
@@ -32,6 +33,22 @@ import extension, {
 
 type Handler = (event: any, ctx: any) => unknown;
 let modelRegistry = {} as ExtensionContext["modelRegistry"];
+
+const UNIT_SOCKET = "/tmp/work/dotfiles/pi-mux-unit/pi-tmux/server.sock";
+const UNIT_CONFIG = "/tmp/work/dotfiles/pi-mux-unit/tmux/pi.conf";
+
+function pathsOutput(socket = UNIT_SOCKET, config = UNIT_CONFIG): string {
+  return `${JSON.stringify({ socket, config })}\n`;
+}
+
+function isPathsInspection(command: string, args: string[]): boolean {
+  return command === "pi-mux" && args[0] === "inspect";
+}
+
+function withPathsInspection(execute: ExtensionAPI["exec"]): ExtensionAPI["exec"] {
+  return async (command, args, options) =>
+    isPathsInspection(command, args) ? execResult(pathsOutput()) : execute(command, args, options);
+}
 
 function captureHandlers(
   execute?: ExtensionAPI["exec"],
@@ -45,45 +62,54 @@ function captureHandlers(
   const entryRenderers = new Map<string, EntryRenderer>();
   const events = createEventBus();
   modelRegistry = {} as ExtensionContext["modelRegistry"];
-  factory(
-    {
-      events,
-      on(event: string, handler: Handler) {
-        const previous = handlers.get(event);
-        handlers.set(
-          event,
-          previous
-            ? async (eventData: any, ctxData: any) => {
-                await previous(eventData, ctxData);
-                await handler(eventData, ctxData);
-              }
-            : handler,
-        );
-      },
-      registerCommand(name: string, definition: { handler: Handler }) {
-        assert.equal(name, process.env.PI_TMUX_STARTUP_COMMAND);
-        handlers.set("startup", definition.handler);
-      },
-      registerEntryRenderer(customType: string, renderer: EntryRenderer) {
-        entryRenderers.set(customType, renderer);
-      },
-      appendEntry:
-        appendEntry ??
-        ((customType: string, data: unknown) => sessionManager.appendCustomEntry(customType, data)),
-      exec:
-        execute ??
-        (async () => {
-          throw new Error("No process fixture");
-        }),
-      sendMessage:
-        sendMessage ??
-        (() => {
-          throw new Error("No message fixture");
-        }),
-    } as unknown as ExtensionAPI,
-    piVersion,
-  );
-  return Object.assign(handlers, { entryRenderers, sessionManager });
+  const pi = {
+    events,
+    on(event: string, handler: Handler) {
+      const previous = handlers.get(event);
+      handlers.set(
+        event,
+        previous
+          ? async (eventData: any, ctxData: any) => {
+              await previous(eventData, ctxData);
+              await handler(eventData, ctxData);
+            }
+          : handler,
+      );
+    },
+    registerCommand(name: string, definition: { handler: Handler }) {
+      assert.equal(name, process.env.PI_TMUX_STARTUP_COMMAND);
+      handlers.set("startup", definition.handler);
+    },
+    registerEntryRenderer(customType: string, renderer: EntryRenderer) {
+      entryRenderers.set(customType, renderer);
+    },
+    appendEntry:
+      appendEntry ??
+      ((customType: string, data: unknown) => sessionManager.appendCustomEntry(customType, data)),
+    exec:
+      execute ??
+      (async () => {
+        throw new Error("No process fixture");
+      }),
+    sendMessage:
+      sendMessage ??
+      (() => {
+        throw new Error("No message fixture");
+      }),
+  } as unknown as ExtensionAPI;
+  factory(pi, piVersion);
+  return Object.assign(handlers, { entryRenderers, sessionManager, pi });
+}
+
+type Handlers = ReturnType<typeof captureHandlers>;
+
+async function discoverResources(
+  handlers: Handlers,
+  ctx: ExtensionContext,
+  reason: "startup" | "reload" = "startup",
+): Promise<void> {
+  await resolveTmuxPaths(handlers.pi);
+  await handlers.get("resources_discover")!({ reason }, ctx);
 }
 
 function context(mode = "tui") {
@@ -116,7 +142,6 @@ function context(mode = "tui") {
 
 async function withManagedEnvironment(test: () => Promise<void>): Promise<void> {
   const updates = {
-    XDG_RUNTIME_DIR: "/tmp/work/dotfiles/pi-mux-unit",
     TMUX: "/tmp/work/dotfiles/pi-mux-unit/pi-tmux/server.sock,123,0",
     TMUX_PANE: "%3",
     PI_TMUX_SESSION_ID: "fixed-id",
@@ -152,7 +177,10 @@ async function withStartupTransport(
     const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { ...originalPlatform, value: platform });
     try {
-      const socket = dedicatedSocketPath();
+      const socket =
+        platform === "win32"
+          ? join(homedir(), ".local", "state", "pi-tmux", "server.sock")
+          : UNIT_SOCKET;
       process.env.TMUX = `${socket},123,0`;
       await test(socket);
     } finally {
@@ -161,9 +189,9 @@ async function withStartupTransport(
   });
 }
 
-function managedPaneOutput(): string {
+function managedPaneOutput(socket = UNIT_SOCKET): string {
   return [
-    "/tmp/work/dotfiles/pi-mux-unit/pi-tmux/server.sock",
+    socket,
     "123",
     "%3",
     JSON.stringify({ id: "fixed-id", pid: process.pid, token: UNIT_TOKEN }),
@@ -190,6 +218,7 @@ function startupPaneFixture({
   const legacyWrites: Array<Record<string, unknown>> = [];
   const proofCalls: string[][] = [];
   const execute: ExtensionAPI["exec"] = async (command, args) => {
+    if (isPathsInspection(command, args)) return execResult(pathsOutput(socket));
     if (command === "pi-mux") {
       proofCalls.push(args);
       function commit(): ReturnType<typeof execResult> {
@@ -303,7 +332,7 @@ describe("reload input proof", () => {
         try {
           await beginInteractiveStartup({
             ctx: () => ctx,
-            initialize: async () => handlers.get("resources_discover")!({ reason: "startup" }, ctx),
+            initialize: async () => discoverResources(handlers, ctx),
             async handlePrompt(message) {
               if (message === slash && isOpen) await handlers.get("startup")!("", ctx);
               if (message === "file prompt") queued.push(queuedInput);
@@ -364,8 +393,8 @@ describe("reload input proof", () => {
           const fixture = startupPaneFixture();
           const original = captureHandlers(fixture.execute);
           const { ctx } = context();
-          if (timing === "after")
-            await original.get("resources_discover")!({ reason: "startup" }, ctx);
+          if (timing === "after") await discoverResources(original, ctx);
+          else await resolveTmuxPaths(original.pi);
           await original.get("session_shutdown")!({ reason: "reload" }, ctx);
           const stale = new Proxy(ctx, { get: () => assert.fail("The old context is invalid") });
           await original.get("resources_discover")!({ reason: "startup" }, stale);
@@ -382,7 +411,7 @@ describe("reload input proof", () => {
           if (timing === "other session")
             Object.assign(next.sessionManager, { getSessionId: () => "other-id" });
           try {
-            await reloaded.get("resources_discover")!({ reason: "reload" }, next);
+            await discoverResources(reloaded, next, "reload");
             await reloaded.get("resources_discover")!({ reason: "reload" }, next);
             const sameLaunch = timing === "before" || timing === "after";
             assert.equal(fixture.legacyWrites.length, sameLaunch ? 1 : 0);
@@ -414,7 +443,7 @@ describe("reload input proof", () => {
       try {
         const waiting = beginInteractiveStartup({
           ctx: () => ctx,
-          initialize: async () => handlers.get("resources_discover")!({ reason: "startup" }, ctx),
+          initialize: async () => discoverResources(handlers, ctx),
           async handlePrompt(message) {
             if (message !== "/slow") return;
             finalPromptStarted.resolve();
@@ -445,7 +474,7 @@ describe("reload input proof", () => {
           reloaded.default,
         );
         ctx = context().ctx;
-        await handlers.get("resources_discover")!({ reason: "reload" }, ctx);
+        await discoverResources(handlers, ctx, "reload");
         await settleStartupPublication();
         assert.equal(callsAfterDetach, 0);
         assert.equal(fixture.reloadReadiness, "drained");
@@ -471,13 +500,12 @@ describe("reload input proof", () => {
         const { ctx, notifications } = context();
         try {
           if (observer === "missing") {
-            await handlers.get("resources_discover")!({ reason: "startup" }, ctx);
+            await discoverResources(handlers, ctx);
             await handlers.get("startup")!("", ctx);
           } else {
             await beginInteractiveStartup({
               ctx: () => ctx,
-              initialize: async () =>
-                handlers.get("resources_discover")!({ reason: "startup" }, ctx),
+              initialize: async () => discoverResources(handlers, ctx),
               handlePrompt: async () => handlers.get("startup")!("", ctx),
               initialMessages: [],
               queued: [],
@@ -535,6 +563,7 @@ describe("reload input proof", () => {
             JSON.stringify({ id, cwd: ctx.cwd, request: randomUUID() }),
             { mode: 0o600 },
           );
+          await resolveTmuxPaths(handlers.pi);
           await handlers.get("startup")!("", ctx);
           assert.equal(fixture.startup, "ready");
           assert.equal(fixture.reloadReadiness, undefined);
@@ -553,7 +582,7 @@ describe("reload input proof", () => {
         const fixture = startupPaneFixture();
         const original = captureHandlers(fixture.execute);
         const { ctx } = context();
-        await original.get("resources_discover")!({ reason: "startup" }, ctx);
+        await discoverResources(original, ctx);
         if (order === "before") await original.get("startup")!("", ctx);
         await original.get("session_shutdown")!({ reason: "reload" }, ctx);
         if (order === "during") {
@@ -577,7 +606,7 @@ describe("reload input proof", () => {
         );
         const next = context().ctx;
         try {
-          await handlers.get("resources_discover")!({ reason: "reload" }, next);
+          await discoverResources(handlers, next, "reload");
           assert.equal(fixture.startup, order === "after" ? undefined : "ready");
           await handlers.get("startup")!("", next);
           await handlers.get("startup")!("", next);
@@ -612,6 +641,7 @@ describe("reload input proof", () => {
         }
         return fixture.execute(command, args, options);
       });
+      await resolveTmuxPaths(handlers.pi);
       const startup = handlers.get("startup")!("", active);
       await paneInspectionStarted.promise;
       const shutdown = Promise.resolve(
@@ -665,7 +695,7 @@ describe("reload input proof", () => {
         try {
           await beginInteractiveStartup({
             ctx: () => ctx,
-            initialize: async () => handlers.get("resources_discover")!({ reason: "startup" }, ctx),
+            initialize: async () => discoverResources(handlers, ctx),
             handlePrompt: async () => handlers.get("startup")!("", ctx),
             initialMessages: [],
             queued: [],
@@ -715,7 +745,7 @@ describe("reload input proof", () => {
           });
           const { ctx } = context();
           let handlers = captureHandlers(async (command, args, options) => {
-            if (command === "pi-mux") {
+            if (command === "pi-mux" && !isPathsInspection(command, args)) {
               oldAttempts++;
               firstAttempt.resolve(options);
             }
@@ -724,8 +754,7 @@ describe("reload input proof", () => {
           try {
             await beginInteractiveStartup({
               ctx: () => ctx,
-              initialize: async () =>
-                handlers.get("resources_discover")!({ reason: "startup" }, ctx),
+              initialize: async () => discoverResources(handlers, ctx),
               handlePrompt: async () => {},
               initialMessages: [],
               queued: [],
@@ -738,7 +767,7 @@ describe("reload input proof", () => {
             assert.equal(options?.signal?.aborted, isWindows ? undefined : reason === "quit");
             if (reason === "reload") {
               handlers = captureHandlers(fixture.execute);
-              await handlers.get("resources_discover")!({ reason }, ctx);
+              await discoverResources(handlers, ctx, "reload");
             }
             assert.equal(fixture.proofCalls.length, 1);
             finishAttempt.resolve({ ...execResult(), code: 1 });
@@ -766,13 +795,13 @@ describe("reload input proof", () => {
         let oldAttempts = 0;
         let { ctx } = context();
         let handlers = captureHandlers(async (command, args, options) => {
-          if (command === "pi-mux") oldAttempts++;
+          if (command === "pi-mux" && !isPathsInspection(command, args)) oldAttempts++;
           return fixture.execute(command, args, options);
         });
         try {
           await beginInteractiveStartup({
             ctx: () => ctx,
-            initialize: async () => handlers.get("resources_discover")!({ reason: "startup" }, ctx),
+            initialize: async () => discoverResources(handlers, ctx),
             handlePrompt: async () => {},
             initialMessages: [],
             queued: [],
@@ -793,7 +822,7 @@ describe("reload input proof", () => {
               reloaded.default,
             );
             ctx = context().ctx;
-            await handlers.get("resources_discover")!({ reason }, ctx);
+            await discoverResources(handlers, ctx, "reload");
             await settleStartupPublication();
             assert.equal(fixture.proofCalls.length, 2);
           }
@@ -811,48 +840,41 @@ describe("reload input proof", () => {
   }
 
   it("uses the same literal Windows state source with the Pi PID distinct from the pane PID", async () => {
-    await withManagedEnvironment(async () => {
-      const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
-      Object.defineProperty(process, "platform", { ...originalPlatform, value: "win32" });
+    await withStartupTransport("win32", async (socket) => {
+      process.env.TMUX = `${socket},456,0`;
+      const panePid = process.pid + 1;
+      const fixture = startupPaneFixture({ socket, panePid });
+      const handlers = captureHandlers(fixture.execute);
+      const { ctx } = context();
       try {
-        const socket = dedicatedSocketPath();
-        process.env.TMUX = `${socket},456,0`;
-        const panePid = process.pid + 1;
-        const fixture = startupPaneFixture({ socket, panePid });
-        const handlers = captureHandlers(fixture.execute);
-        const { ctx } = context();
-        try {
-          await beginInteractiveStartup({
-            ctx: () => ctx,
-            initialize: async () => handlers.get("resources_discover")!({ reason: "startup" }, ctx),
-            handlePrompt: async () => handlers.get("startup")!("", ctx),
-            initialMessages: [],
-            queued: [],
-          });
-          await settleStartupPublication();
-          assert.equal(fixture.reloadReadiness, "drained");
-          assert.equal(fixture.legacyWrites[0]?.processPid, process.pid);
-          assert.equal(fixture.legacyWrites[0]?.pid, panePid);
-          assert.deepEqual(fixture.proofCalls, [
-            [
-              "state",
-              "fixed-id",
-              "--startup-input-drained",
-              "--source",
-              JSON.stringify({
-                socket,
-                serverPid: 123,
-                pane: "%3",
-                pid: process.pid,
-                token: UNIT_TOKEN,
-              }),
-            ],
-          ]);
-        } finally {
-          await handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
-        }
+        await beginInteractiveStartup({
+          ctx: () => ctx,
+          initialize: async () => discoverResources(handlers, ctx),
+          handlePrompt: async () => handlers.get("startup")!("", ctx),
+          initialMessages: [],
+          queued: [],
+        });
+        await settleStartupPublication();
+        assert.equal(fixture.reloadReadiness, "drained");
+        assert.equal(fixture.legacyWrites[0]?.processPid, process.pid);
+        assert.equal(fixture.legacyWrites[0]?.pid, panePid);
+        assert.deepEqual(fixture.proofCalls, [
+          [
+            "state",
+            "fixed-id",
+            "--startup-input-drained",
+            "--source",
+            JSON.stringify({
+              socket,
+              serverPid: 123,
+              pane: "%3",
+              pid: process.pid,
+              token: UNIT_TOKEN,
+            }),
+          ],
+        ]);
       } finally {
-        Object.defineProperty(process, "platform", originalPlatform);
+        await handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
       }
     });
   });
@@ -865,14 +887,20 @@ describe("startup notification timeouts", () => {
       const handlers = captureHandlers(async (_command, args, options) => {
         timeouts.push(options?.timeout);
         return {
-          stdout: args.includes("display-message") ? managedPaneOutput() : "",
+          stdout: isPathsInspection(_command, args)
+            ? pathsOutput()
+            : args.includes("display-message")
+              ? managedPaneOutput()
+              : "",
           stderr: "",
           code: 0,
           killed: false,
         };
       });
-      await handlers.get("startup")!("", context().ctx);
-      assert.deepEqual(timeouts, [5_000, 1_000]);
+      const { ctx } = context();
+      await resolveTmuxPaths(handlers.pi);
+      await handlers.get("startup")!("", ctx);
+      assert.deepEqual(timeouts, [5_000, 5_000, 1_000]);
     });
   });
 });
@@ -881,10 +909,12 @@ describe("fixed conversation identity", () => {
   it("does not publish managed readiness from an initialization hook", async () => {
     await withManagedEnvironment(async () => {
       const commands: string[][] = [];
-      const handlers = captureHandlers(async (_command, args) => {
-        commands.push(args);
-        return { stdout: "", stderr: "", code: 0, killed: false };
-      });
+      const handlers = captureHandlers(
+        withPathsInspection(async (_command, args) => {
+          commands.push(args);
+          return { stdout: "", stderr: "", code: 0, killed: false };
+        }),
+      );
       const { ctx } = context();
       try {
         await handlers.get("session_start")!({}, ctx);
@@ -902,8 +932,11 @@ describe("fixed conversation identity", () => {
   for (const reason of ["new", "resume"]) {
     it(`rejects ${reason} before switching a TUI session in the dedicated tmux`, async () => {
       await withManagedEnvironment(async () => {
-        const handlers = captureHandlers();
+        const handlers = captureHandlers(
+          withPathsInspection(async () => assert.fail("No tmux command is needed")),
+        );
         const { ctx, notifications } = context();
+        await resolveTmuxPaths(handlers.pi);
         const result = await handlers.get("session_before_switch")!({ reason }, ctx);
         assert.deepEqual(result, { cancel: true });
         assert.equal(notifications[0]?.type, "error");
@@ -915,8 +948,11 @@ describe("fixed conversation identity", () => {
   for (const position of ["before", "at"]) {
     it(`rejects a fork at position ${position} before changing identity in the dedicated tmux`, async () => {
       await withManagedEnvironment(async () => {
-        const handlers = captureHandlers();
+        const handlers = captureHandlers(
+          withPathsInspection(async () => assert.fail("No tmux command is needed")),
+        );
         const { ctx } = context();
+        await resolveTmuxPaths(handlers.pi);
         const result = await handlers.get("session_before_fork")!({ position }, ctx);
         assert.deepEqual(result, { cancel: true });
       });
@@ -939,8 +975,11 @@ describe("fixed conversation identity", () => {
         ])
           delete process.env[key];
         if (tmux !== undefined) process.env.TMUX = tmux;
-        const handlers = captureHandlers();
+        const handlers = captureHandlers(
+          withPathsInspection(async () => assert.fail("No tmux command is needed")),
+        );
         const { ctx, notifications } = context();
+        await resolveTmuxPaths(handlers.pi);
         const switched = await handlers.get("session_before_switch")!({ reason: "new" }, ctx);
         const forked = await handlers.get("session_before_fork")!({ position: "before" }, ctx);
         assert.equal(switched, undefined);
@@ -959,8 +998,11 @@ describe("fixed conversation identity", () => {
         "PI_TMUX_LAUNCH_TOKEN",
       ])
         delete process.env[key];
-      const handlers = captureHandlers();
+      const handlers = captureHandlers(
+        withPathsInspection(async () => assert.fail("No tmux command is needed")),
+      );
       const { ctx, notifications } = context();
+      await resolveTmuxPaths(handlers.pi);
       const result = await handlers.get("session_before_switch")!({ reason: "new" }, ctx);
       assert.deepEqual(result, { cancel: true });
       assert.equal(notifications[0]?.type, "error");
@@ -971,8 +1013,9 @@ describe("fixed conversation identity", () => {
     it(`preserves the standard identity behavior in ${mode} mode`, async () => {
       await withManagedEnvironment(async () => {
         const { ctx, notifications } = context(mode);
-        assert.equal(rejectSessionChange(ctx), undefined);
-        await captureHandlers().get("startup")!("", ctx);
+        const handlers = captureHandlers();
+        assert.equal(rejectSessionChange(handlers.pi, ctx), undefined);
+        await handlers.get("startup")!("", ctx);
         assert.deepEqual(notifications, []);
       });
     });
@@ -986,18 +1029,21 @@ describe("fixed conversation identity", () => {
           process.env.PI_TMUX_STARTUP_MODE = "create";
         }
         const commands: string[][] = [];
-        const handlers = captureHandlers(async (_command, args) => {
-          commands.push(args);
-          return {
-            stdout: args.includes("display-message") ? managedPaneOutput() : "",
-            stderr: "",
-            code: 0,
-            killed: false,
-          };
-        });
+        const handlers = captureHandlers(
+          withPathsInspection(async (_command, args) => {
+            commands.push(args);
+            return {
+              stdout: args.includes("display-message") ? managedPaneOutput() : "",
+              stderr: "",
+              code: 0,
+              killed: false,
+            };
+          }),
+        );
         assert.equal(commands.length, 0);
         const { ctx } = context();
         const boundary = startup === "accepted" ? "resources_discover" : "startup";
+        await resolveTmuxPaths(handlers.pi);
         if (startup === "accepted") assert.equal(handlers.has("startup"), false);
         else await handlers.get("resources_discover")!({}, ctx);
         await handlers.get(boundary)!({}, ctx);
@@ -1028,41 +1074,43 @@ describe("fixed conversation identity", () => {
         await withManagedEnvironment(async () => {
           let published = false;
           let restoring = true;
-          const handlers = captureHandlers(async (_command, args) => {
-            const fails =
-              phase === "confirmation"
-                ? args.includes("if-shell")
-                : args.includes("@pi-tmux-session");
-            if (fails) {
-              if (phase === "committed-publication" || phase === "unverifiable-publication")
-                published = true;
-              return { stdout: "", stderr: failure, code: 1, killed: failure === "timeout" };
-            }
-            if (published && phase === "unverifiable-publication")
-              return { stdout: "", stderr: "verification unavailable", code: 1, killed: false };
-            if (args.includes("@pi-tmux-session")) published = true;
-            if (args.includes("if-shell")) restoring = false;
-            const metadata = published
-              ? Buffer.from(
-                  JSON.stringify({
-                    id: "fixed-id",
-                    pid: process.pid,
-                    startup: "ready",
-                    token: UNIT_TOKEN,
-                  }),
-                ).toString("base64")
-              : "";
-            return {
-              stdout: args.includes("#{@pi-tmux-session}")
-                ? metadata
-                : args.includes("display-message")
-                  ? managedPaneOutput()
-                  : "",
-              stderr: "",
-              code: 0,
-              killed: false,
-            };
-          });
+          const handlers = captureHandlers(
+            withPathsInspection(async (_command, args) => {
+              const fails =
+                phase === "confirmation"
+                  ? args.includes("if-shell")
+                  : args.includes("@pi-tmux-session");
+              if (fails) {
+                if (phase === "committed-publication" || phase === "unverifiable-publication")
+                  published = true;
+                return { stdout: "", stderr: failure, code: 1, killed: failure === "timeout" };
+              }
+              if (published && phase === "unverifiable-publication")
+                return { stdout: "", stderr: "verification unavailable", code: 1, killed: false };
+              if (args.includes("@pi-tmux-session")) published = true;
+              if (args.includes("if-shell")) restoring = false;
+              const metadata = published
+                ? Buffer.from(
+                    JSON.stringify({
+                      id: "fixed-id",
+                      pid: process.pid,
+                      startup: "ready",
+                      token: UNIT_TOKEN,
+                    }),
+                  ).toString("base64")
+                : "";
+              return {
+                stdout: args.includes("#{@pi-tmux-session}")
+                  ? metadata
+                  : args.includes("display-message")
+                    ? managedPaneOutput()
+                    : "",
+                stderr: "",
+                code: 0,
+                killed: false,
+              };
+            }),
+          );
           const { ctx, notifications } = context();
           let shutdowns = 0;
           Object.assign(ctx, {
@@ -1072,6 +1120,7 @@ describe("fixed conversation identity", () => {
           });
           const previousExitCode = process.exitCode;
           try {
+            await resolveTmuxPaths(handlers.pi);
             await handlers.get("startup")!("", ctx);
             assert.equal(published, phase !== "publication");
             assert.equal(shutdowns, phase === "publication" ? 1 : 0);
@@ -1133,15 +1182,18 @@ describe("fixed conversation identity", () => {
             file: "/planned/session.jsonl",
             cwd: "/original cwd",
           });
-        const handlers = captureHandlers(async () => ({
-          stdout: "",
-          stderr: "denied",
-          code: 1,
-          killed: false,
-        }));
+        const handlers = captureHandlers(
+          withPathsInspection(async () => ({
+            stdout: "",
+            stderr: "denied",
+            code: 1,
+            killed: false,
+          })),
+        );
         const stderr = spyOn(process.stderr, "write").mockReturnValue(true);
         const { ctx, notifications } = context();
         try {
+          await resolveTmuxPaths(handlers.pi);
           await handlers.get(event)!({ reason: "reload" }, ctx);
           assert.deepEqual(notifications, [{ text: diagnostic, type: "warning" }]);
           assert.deepEqual(stderr.mock.calls, []);
@@ -1157,17 +1209,20 @@ describe("fixed conversation identity", () => {
     await withManagedEnvironment(async () => {
       let restoring = true;
       const commands: string[][] = [];
-      const handlers = captureHandlers(async (_command, args) => {
-        commands.push(args);
-        if (args.includes("if-shell")) restoring = false;
-        return {
-          stdout: args.includes("display-message") ? managedPaneOutput() : "",
-          stderr: "",
-          code: 0,
-          killed: false,
-        };
-      });
+      const handlers = captureHandlers(
+        withPathsInspection(async (_command, args) => {
+          commands.push(args);
+          if (args.includes("if-shell")) restoring = false;
+          return {
+            stdout: args.includes("display-message") ? managedPaneOutput() : "",
+            stderr: "",
+            code: 0,
+            killed: false,
+          };
+        }),
+      );
       const { ctx } = context();
+      await resolveTmuxPaths(handlers.pi);
       await handlers.get("startup")!("", ctx);
       assert.equal(restoring, true);
       await handlers.get("session_shutdown")!({}, ctx);
@@ -1190,20 +1245,23 @@ describe("fixed conversation identity", () => {
         const metadata = Buffer.from(
           JSON.stringify({ id: "fixed-id", pid: process.pid, startup, token: UNIT_TOKEN }),
         ).toString("base64");
-        const handlers = captureHandlers(async (_command, args) => {
-          if (args.includes("if-shell")) confirmations++;
-          return {
-            stdout: args.includes("#{@pi-tmux-session}")
-              ? metadata
-              : args.includes("display-message")
-                ? managedPaneOutput()
-                : "",
-            stderr: "",
-            code: 0,
-            killed: false,
-          };
-        });
+        const handlers = captureHandlers(
+          withPathsInspection(async (_command, args) => {
+            if (args.includes("if-shell")) confirmations++;
+            return {
+              stdout: args.includes("#{@pi-tmux-session}")
+                ? metadata
+                : args.includes("display-message")
+                  ? managedPaneOutput()
+                  : "",
+              stderr: "",
+              code: 0,
+              killed: false,
+            };
+          }),
+        );
         const { ctx } = context();
+        await resolveTmuxPaths(handlers.pi);
         await handlers.get("session_shutdown")!({}, ctx);
         assert.equal(confirmations, startup === "ready" ? 1 : 0);
       });
@@ -1213,10 +1271,12 @@ describe("fixed conversation identity", () => {
   it("shuts down instead of publishing a mismatched identity", async () => {
     await withManagedEnvironment(async () => {
       let commandCount = 0;
-      const handlers = captureHandlers(async () => {
-        commandCount++;
-        return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
-      });
+      const handlers = captureHandlers(
+        withPathsInspection(async () => {
+          commandCount++;
+          return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
+        }),
+      );
       const { ctx, notifications } = context();
       let shutdownCount = 0;
       Object.assign(ctx, {
@@ -1231,6 +1291,7 @@ describe("fixed conversation identity", () => {
       });
       const previousExitCode = process.exitCode;
       try {
+        await resolveTmuxPaths(handlers.pi);
         await handlers.get("startup")!("", ctx);
         assert.equal(process.exitCode, 1);
         assert.equal(shutdownCount, 1);
@@ -1246,9 +1307,13 @@ describe("fixed conversation identity", () => {
     it(`shuts down after a ${failure} process failure`, async () => {
       await withManagedEnvironment(async () => {
         const handlers = captureHandlers(
-          failure === "unavailable"
-            ? undefined
-            : async () => ({ stdout: "", stderr: "denied", code: 1, killed: false }),
+          withPathsInspection(
+            failure === "unavailable"
+              ? async () => {
+                  throw new Error("No process fixture");
+                }
+              : async () => ({ stdout: "", stderr: "denied", code: 1, killed: false }),
+          ),
         );
         const { ctx, notifications } = context();
         let shutdowns = 0;
@@ -1259,6 +1324,7 @@ describe("fixed conversation identity", () => {
         });
         const previousExitCode = process.exitCode;
         try {
+          await resolveTmuxPaths(handlers.pi);
           await handlers.get("startup")!("", ctx);
           assert.equal(shutdowns, 1);
           assert.equal(process.exitCode, 1);
@@ -1278,17 +1344,19 @@ describe("fixed conversation identity", () => {
       delete process.env.PI_TMUX_STARTUP_COMMAND;
       delete process.env.PI_TMUX_SESSION_ID;
       const commands: string[][] = [];
-      const handlers = captureHandlers(async (_command, args) => {
-        commands.push(args);
-        return {
-          stdout: args.includes("display-message") ? managedPaneOutput() : "",
-          stderr: "",
-          code: 0,
-          killed: false,
-        };
-      });
+      const handlers = captureHandlers(
+        withPathsInspection(async (_command, args) => {
+          commands.push(args);
+          return {
+            stdout: args.includes("display-message") ? managedPaneOutput() : "",
+            stderr: "",
+            code: 0,
+            killed: false,
+          };
+        }),
+      );
       const { ctx } = context();
-      await handlers.get("resources_discover")!({}, ctx);
+      await discoverResources(handlers, ctx);
       const metadata = JSON.parse(Buffer.from(commands.at(-1)!.at(-1)!, "base64").toString("utf8"));
       assert.equal(metadata.id, "fixed-id");
       assert.equal(metadata.startup, "accepted");
@@ -1301,8 +1369,8 @@ describe("fixed conversation identity", () => {
       delete process.env.PI_TMUX_STARTUP_COMMAND;
       delete process.env.PI_TMUX_SESSION_ID;
       process.env.TMUX = "/tmp/other-server.sock,123,0";
-      const handlers = captureHandlers(async () =>
-        assert.fail("Unrelated tmux must not be inspected"),
+      const handlers = captureHandlers(
+        withPathsInspection(async () => assert.fail("Unrelated tmux must not be inspected")),
       );
       const { ctx, notifications } = context();
       await handlers.get("session_start")!({}, ctx);
@@ -1341,6 +1409,129 @@ describe("fixed conversation identity", () => {
         "agent_settled",
         "session_shutdown",
       ]);
+    });
+  });
+});
+
+describe("dedicated tmux paths from pi-mux", () => {
+  it("passes the paths reported by pi-mux inspect --paths to every tmux call and asks once", async () => {
+    await withManagedEnvironment(async () => {
+      delete process.env.PI_TMUX_STARTUP_COMMAND;
+      delete process.env.PI_TMUX_SESSION_ID;
+      process.env.TMUX = "/custom/socket,123,0";
+      const calls: Array<[string, string[]]> = [];
+      const handlers = captureHandlers(async (command, args) => {
+        calls.push([command, args]);
+        return {
+          stdout: isPathsInspection(command, args)
+            ? pathsOutput("/custom/socket", "/custom/tmux/pi.conf")
+            : args.includes("display-message")
+              ? managedPaneOutput("/custom/socket")
+              : "",
+          stderr: "",
+          code: 0,
+          killed: false,
+        };
+      });
+      const { ctx } = context();
+      try {
+        await handlers.get("session_start")!({}, ctx);
+        await handlers.get("resources_discover")!({}, ctx);
+        assert.deepEqual(await handlers.get("session_before_switch")!({ reason: "new" }, ctx), {
+          cancel: true,
+        });
+        assert.deepEqual(
+          calls.filter(([command, args]) => isPathsInspection(command, args)),
+          [["pi-mux", ["inspect", "--paths"]]],
+        );
+        for (const [command, args] of calls) {
+          if (command === "tmux")
+            assert.deepEqual(args.slice(0, 4), [
+              "-S",
+              "/custom/socket",
+              "-f",
+              "/custom/tmux/pi.conf",
+            ]);
+        }
+        assert.ok(calls.some(([, args]) => args.includes("@pi-tmux-session")));
+      } finally {
+        await handlers.get("session_shutdown")!({}, ctx);
+      }
+    });
+  });
+
+  it("stays unmanaged without calling tmux or pi-mux state when pi-mux inspect --paths fails", async () => {
+    await withManagedEnvironment(async () => {
+      delete process.env.PI_TMUX_STARTUP_COMMAND;
+      const calls: Array<[string, string[]]> = [];
+      const handlers = captureHandlers(async (command, args) => {
+        calls.push([command, args]);
+        return { stdout: "", stderr: "denied", code: 1, killed: false };
+      });
+      const { ctx, notifications } = context();
+      let switched: unknown;
+      try {
+        await handlers.get("session_start")!({}, ctx);
+        await handlers.get("resources_discover")!({}, ctx);
+        await drainAgentMessages(handlers.pi, ctx);
+        switched = await handlers.get("session_before_switch")!({ reason: "new" }, ctx);
+      } finally {
+        await handlers.get("session_shutdown")!({}, ctx);
+      }
+      assert.equal(switched, undefined);
+      assert.deepEqual(notifications, [
+        {
+          text: "pi-mux: this session is not managed: pi-mux inspect --paths exited with code 1: denied",
+          type: "warning",
+        },
+      ]);
+      assert.deepEqual(calls, [["pi-mux", ["inspect", "--paths"]]]);
+    });
+  });
+
+  it("shuts down a pi-mux launched session instead of publishing readiness when pi-mux inspect --paths fails", async () => {
+    await withManagedEnvironment(async () => {
+      const calls: Array<[string, string[]]> = [];
+      const handlers = captureHandlers(async (command, args) => {
+        calls.push([command, args]);
+        return { stdout: "", stderr: "denied", code: 1, killed: false };
+      });
+      const { ctx, notifications } = context();
+      let shutdowns = 0;
+      Object.assign(ctx, {
+        shutdown() {
+          shutdowns++;
+        },
+      });
+      const previousExitCode = process.exitCode;
+      try {
+        await handlers.get("session_start")!({}, ctx);
+        await handlers.get("startup")!("", ctx);
+        assert.equal(process.exitCode, 1);
+        assert.equal(shutdowns, 1);
+        assert.deepEqual(notifications, [
+          {
+            text: "pi-mux: this session is not managed: pi-mux inspect --paths exited with code 1: denied",
+            type: "warning",
+          },
+          { text: "pi-mux did not provide the dedicated tmux paths", type: "error" },
+        ]);
+        assert.deepEqual(calls, [["pi-mux", ["inspect", "--paths"]]]);
+      } finally {
+        process.exitCode = previousExitCode ?? 0;
+      }
+    });
+  });
+
+  it("does not ask pi-mux for paths outside tmux", async () => {
+    await withManagedEnvironment(async () => {
+      delete process.env.TMUX;
+      const handlers = captureHandlers(async () => assert.fail("pi-mux must not run outside tmux"));
+      const { ctx, notifications } = context();
+      await handlers.get("session_start")!({}, ctx);
+      await handlers.get("resources_discover")!({}, ctx);
+      assert.deepEqual(notifications, []);
+      assert.equal(resolvedTmuxPaths(handlers.pi), undefined);
     });
   });
 });
@@ -1424,6 +1615,7 @@ describe("agent message reception", () => {
         let hasDeferred = false;
         const handlers = captureHandlers(
           async (_command, args) => {
+            if (isPathsInspection(_command, args)) return execResult(pathsOutput());
             const operation = args.includes("display-message")
               ? "inspect"
               : isPaneOptionListing(args)
@@ -1540,22 +1732,24 @@ describe("agent message reception", () => {
       await withManagedEnvironment(async () => {
         let nowMs = 0;
         let listAttempts = 0;
-        const handlers = captureHandlers(async (_command, args) => {
-          if (args.includes("display-message"))
-            return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
-          assert.ok(isPaneOptionListing(args));
-          listAttempts++;
-          nowMs += listAttempts * 1_000;
-          if (listAttempts === 3)
-            return { stdout: paneListing([]), stderr: "", code: 0, killed: false };
-          const payload = `${paneListing([])}\n@mouse-force ${listAttempts}\n@pi-mux-msg-fixture secret`;
-          if (!result) throw new Error(payload);
-          return {
-            ...result,
-            stdout: `${payload}\n@label no such pane`,
-            stderr: hasInitialStderr || listAttempts > 1 ? payload : "",
-          };
-        });
+        const handlers = captureHandlers(
+          withPathsInspection(async (_command, args) => {
+            if (args.includes("display-message"))
+              return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
+            assert.ok(isPaneOptionListing(args));
+            listAttempts++;
+            nowMs += listAttempts * 1_000;
+            if (listAttempts === 3)
+              return { stdout: paneListing([]), stderr: "", code: 0, killed: false };
+            const payload = `${paneListing([])}\n@mouse-force ${listAttempts}\n@pi-mux-msg-fixture secret`;
+            if (!result) throw new Error(payload);
+            return {
+              ...result,
+              stdout: `${payload}\n@label no such pane`,
+              stderr: hasInitialStderr || listAttempts > 1 ? payload : "",
+            };
+          }),
+        );
         const interval = spyOn(globalThis, "setInterval").mockReturnValue(
           {} as ReturnType<typeof setInterval>,
         );
@@ -1607,6 +1801,7 @@ describe("agent message reception", () => {
       };
       const handlers = captureHandlers(
         async (_command, args) => {
+          if (isPathsInspection(_command, args)) return execResult(pathsOutput());
           if (args.includes("display-message"))
             return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
           if (isPaneOptionListing(args))
@@ -1681,6 +1876,7 @@ describe("agent message reception", () => {
         let listAttempts = 0;
         const handlers = captureHandlers(
           async (_command, args) => {
+            if (isPathsInspection(_command, args)) return execResult(pathsOutput());
             if (args.includes("display-message"))
               return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
             assert.ok(isPaneOptionListing(args));
@@ -1739,6 +1935,7 @@ describe("agent message reception", () => {
       let listAttempts = 0;
       const handlers = captureHandlers(
         async (_command, args) => {
+          if (isPathsInspection(_command, args)) return execResult(pathsOutput());
           if (args.includes("display-message"))
             return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
           if (!isPaneOptionListing(args)) return { stdout: "", stderr: "", code: 0, killed: false };
@@ -1798,6 +1995,7 @@ describe("agent message reception", () => {
         const attemptedRemovals: unknown[] = [];
         const handlers = captureHandlers(
           async (_command, args) => {
+            if (isPathsInspection(_command, args)) return execResult(pathsOutput());
             if (args.includes("display-message"))
               return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
             const isListing = isPaneOptionListing(args);
@@ -1876,6 +2074,7 @@ describe("agent message reception", () => {
       let isReplaced = false;
       const handlers = captureHandlers(
         async (_command, args) => {
+          if (isPathsInspection(_command, args)) return execResult(pathsOutput());
           if (args.includes("display-message"))
             return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
           assert.ok(isPaneOptionListing(args), "A replacement pane's options must not be removed");
@@ -1917,6 +2116,7 @@ describe("agent message reception", () => {
       const pi = {
         exec: async (_command: string, args: string[]) => {
           commands.push(args);
+          if (isPathsInspection(_command, args)) return execResult(pathsOutput());
           if (args.includes("display-message"))
             return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
           if (isPaneOptionListing(args))
@@ -1942,6 +2142,7 @@ describe("agent message reception", () => {
           delivered.push({ message, options });
         },
       };
+      await resolveTmuxPaths(pi as unknown as ExtensionAPI);
       await drainAgentMessages(pi as unknown as ExtensionAPI, context().ctx);
       assert.deepEqual(
         delivered.map((entry) => entry.message.content),
@@ -1983,9 +2184,13 @@ describe("agent message reception", () => {
       stopMessageWatcher();
       process.env.TMUX = "/tmp/other-server.sock,123,0";
       const pi = {
-        exec: async () => assert.fail("An unrelated server must not be inspected"),
+        exec: async (command: string, args: string[]) => {
+          assert.ok(isPathsInspection(command, args), "An unrelated server must not be inspected");
+          return execResult(pathsOutput());
+        },
         sendMessage: () => assert.fail("No message may be delivered"),
       };
+      await resolveTmuxPaths(pi as unknown as ExtensionAPI);
       await drainAgentMessages(pi as unknown as ExtensionAPI, context().ctx);
     });
   });
@@ -2026,6 +2231,7 @@ describe("agent message reception", () => {
         let isFailureActive = true;
         const pi: Parameters<typeof drainAgentMessages>[0] = {
           exec: async (_command, args) => {
+            if (isPathsInspection(_command, args)) return execResult(pathsOutput());
             if (args.includes("display-message"))
               return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
             if (isPaneOptionListing(args))
@@ -2054,6 +2260,7 @@ describe("agent message reception", () => {
         };
         try {
           const { ctx } = context();
+          await resolveTmuxPaths(pi);
           for (let attempt = 0; attempt < 2; attempt++) {
             await assert.rejects(() => drainAgentMessages(pi, ctx), expectedFailure);
             assert.deepEqual(injected, injectedBeforeRecovery);

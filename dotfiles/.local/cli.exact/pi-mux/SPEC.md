@@ -71,6 +71,7 @@ frontmatter に許可するキーは `cron` と `cwd` のみ。定期タスク�
 | `pi-mux open [--temporary] [--detached] <session-id>` | 完全一致する会話IDのpi実体へ接続する。稼働していなければ、保存会話を元のcwdで再開する。`--temporary` は一時再開、`--detached` は非接続を指定する |
 | `pi-mux open --detached --expect-file <absolute-jsonl-path> <session-id>` | 指定した保存ファイルに限定して、非接続で旧会話を再開する |
 | `pi-mux inspect <session-id>` | 完全一致する会話IDの稼働状態と、停止中なら保存会話ファイルを調べる |
+| `pi-mux inspect --paths` | 管理先の専用socketとtmux設定ファイルの絶対パスをJSONで返す |
 | `pi-mux metadata <session-id>` | 完全一致する保存会話の担当・最終更新・最終閲覧・未読を取得する |
 | `pi-mux state <session-id> <state> --source <JSON> --title <JSON>` | 通知元を照合して実行フェーズ・タイトル・確定終了を公開する。`running` は一時再開を通常へ昇格させる |
 | `pi-mux state <session-id> --clear --source <JSON>` | 通知元が公開した実行フェーズ・タイトル・確定終了を除去する |
@@ -212,9 +213,11 @@ warm会話の初回送信は、稼働中のpiプロセスで通常のpi入力と
 | ライフサイクルロックが競合した | 標準出力なし。終了コード75。理由を標準エラーに出す |
 | 専用serverに接続できない、その他の照会失敗、同定不能な起動や対象の重複 | 標準出力なし。終了コード1。理由を標準エラーに出す |
 
+`pi-mux inspect --paths` は引数を取らず、管理先の解決だけを行い、標準出力の1行に `{"socket":"<専用socketの絶対パス>","config":"<tmux設定ファイルの絶対パス>"}` を返して終了コード0で終了する。`socket` は「専用tmux」の管理先の規則で解決した専用socket、`config` は起動時に専用serverへ明示指定する設定ファイルである。[ヘルプ](#ヘルプ) と同じ扱いとし、拡張ファイルや設定ファイルの存在確認、依存コマンドの確認、tmux操作、状態ディレクトリの作成・変更、ライフサイクルロックの取得、serverの起動を行わない。引数を付けた場合はエラーにする。
+
 #### チケットディスパッチ用の内部起動
 
-`pi-mux inspect --dispatch-ticket <owner-id> <socket> <project> <ticket-id> <session-name> <absolute-cwd> <prompt>` は、Linux と Windows の専用サーバーで所有者会話の不在を再確認し、通常の新規 piを起動する内部インターフェースである。`pi-mux inspect --dispatch-open-ticket <socket> <project> <ticket-id> <session-name> <absolute-cwd> <prompt>` は、Windows の専用サーバーで、所有者会話ではなく同一project と ticket ID の組の不在を確認して起動する。どちらも保存会話ファイルは探索しない。
+`pi-mux inspect --dispatch-ticket <owner-id> <socket> <project> <ticket-id> <session-name> <absolute-cwd> <prompt>` は、Linux と Windows の専用サーバーで所有者会話の不在を再確認し、通常の新規 piを起動する内部インターフェースである。`pi-mux inspect --dispatch-open-ticket <socket> <project> <ticket-id> <session-name> <absolute-cwd> <prompt>` は、両 OS の専用サーバーで、所有者会話ではなく同一project と ticket ID の組の不在を確認して起動する。どちらも保存会話ファイルは探索しない。
 
 | 引数 | 条件 |
 | --- | --- |
@@ -226,15 +229,18 @@ warm会話の初回送信は、稼働中のpiプロセスで通常のpi入力と
 | `absolute-cwd` | 実在するディレクトリの絶対パス |
 | `prompt` | 空ではなく、NUL を含まない1引数 |
 
-ライフサイクルロックを待機せず取得し、同一の管理先の世代で稼働・起動・復元状態を監査する。不在を確認した場合に限り、実体へ解決したcwdを履歴用workspaceに登録し、そのcwdで通常の `pi` を起動する。初期プロンプトは改行や引用符を含めて1引数として渡す。ディスパッチの識別にはセッション環境の `TICKET_DISPATCH_ROLE=pi`、`TICKET_DISPATCH_PROJECT`、`TICKET_DISPATCH_ID` を使う。起動元の `HOME`・`PATH` と pi保存先の環境設定を維持し、過去の管理セッションの `PI_TMUX_*` 値は引き継がない。
+ライフサイクルロックを待機せず取得する。Linux の `--dispatch-open-ticket` と `--create-dispatch-worker` は、専用サーバーが停止中なら起動し、未初期化なら `pi.conf`・世代・snapshot hook を設定する。稼働中のセッションはそのまま維持し、保存した会話集合は復元しない。Linux の `--dispatch-ticket` は初期化済みで稼働中のサーバーを必要とする。Windows では両方のチケット起動に初期復元済みの管理先を必要とする。
+
+所有者を指定した場合は、同一世代でその会話の稼働・起動・復元状態を監査する。不在を確認した場合に限り、実体へ解決したcwdを履歴用workspaceに登録し、そのcwdで通常の `pi` を起動する。初期プロンプトは改行や引用符を含めて1引数として渡す。ディスパッチの識別にはセッション環境の `TICKET_DISPATCH_ROLE=pi`、`TICKET_DISPATCH_PROJECT`、`TICKET_DISPATCH_ID` を使う。起動元の `HOME`・`PATH` と pi保存先の環境設定を維持し、過去の管理セッションの `PI_TMUX_*` 値は引き継がない。起動するpiには、pi-mux が解決済みの専用socketの絶対パスを `PI_TMUX_SOCKET` として渡す。
 
 | 結果 | 出力 |
 | --- | --- |
 | 所有者が稼働・起動・復元中、または `--dispatch-open-ticket` で同じチケットの起動済み pi が存在 | 標準出力に `{"state":"present"}`。workspace登録と起動は行わない |
-| 不在を確認し、新規起動を確定した | 標準出力に `{"state":"launched","session":"$<数値>"}`。Linux では tmux の作成成功、Windows では起動権で開始した pi の実体との照合を起動の確定とする |
+| `present` に該当せず、要求した名前と完全一致するセッションが存在する、または新規作成時に同名で競合した | 標準出力に `{"state":"collision"}`、終了コード0。管理外も含め既存セッションを維持する |
+| 不在を確認し、新規起動を確定した | Linux では tmux の作成成功時に `{"state":"launched","session":"$<数値>","generation":"<pid>:<start_time>"}` を標準出力に返す。Windows では起動権で開始した pi の実体と照合できたときに `{"state":"launched","session":"$<数値>"}` を返す |
 | 不正な引数、監査不能、workspace登録または起動の失敗 | 標準出力なし。非0終了し、理由を標準エラーに出す |
 
-同名セッションがあれば既存セッションを維持し、起動失敗を返す。Linux では監査したサーバーが停止または世代交代した場合は起動に失敗し、別サーバーに切り替えたりサーバーを新設したりしない。Windows では「管理先と起動権」の規則に従う。呼び出し元は完全一致で同名セッションの有無を確認し、衝突時は起動を再試行しない。Linux ではロックを tmux の起動コマンドが完了するまで保持する。Windows では不在の最終確認から起動の確定または起動権の失効まで、同じチケットを起動する操作を排他する。所有者を指定した場合は担当会話を開く操作も排他する。呼び出し元はこの内部起動にタイムアウトを設けず、実行中のプロセスを終了させない。
+Linux では監査したサーバーが停止または世代交代した場合は起動に失敗し、別サーバーに切り替えたりサーバーを新設したりしない。Windows では「管理先と起動権」の規則に従う。呼び出し元は `collision` を受けた場合、同じ名前で起動を再試行しない。Linux ではロックを tmux の起動コマンドが完了するまで保持する。Windows では不在の最終確認から起動の確定または起動権の失効まで、同じチケットを起動する操作を排他する。所有者を指定した場合は担当会話を開く操作も排他する。呼び出し元はこの内部起動にタイムアウトを設けず、実行中のプロセスを終了させない。
 
 #### チケットディスパッチ用の dispatcher lifecycle
 
@@ -261,17 +267,19 @@ warm会話の初回送信は、稼働中のpiプロセスで通常のpi入力と
 
 すべてのインターフェースで、専用の状態ディレクトリを用意してからライフサイクルロックを取得する。`--create-dispatch-worker` は取得できなければ即座に失敗し、ほかは待機して取得する。
 
-`--dispatch-inventory` は、Windows では「チケットディスパッチ用の内部起動」と同じ監査で起動済み pi を集め、管理先の世代を `server` として返す。Linux では `TICKET_DISPATCH_ROLE=pi` のセッションを `TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_ID` とともに列挙し、server の `#{pid}:#{start_time}` を `server` として返す。server が停止している場合は `server` を空文字、pi を空の一覧として返し、server を起動しない。
+`--dispatch-inventory` は、Windows では「チケットディスパッチ用の内部起動」と同じ監査で起動済み pi を集め、管理先の世代を `generation` として返す。Linux では `TICKET_DISPATCH_ROLE=pi` のセッションを `TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_ID` とともに列挙し、server の `#{pid}:#{start_time}` を `generation` として返す。照合開始時に server が停止していれば `generation` を空文字、pi を空の一覧として返し、server を起動しない。
+
+Linux では所有判定に使う環境変数を対象セッションから読む。tmux の hidden 環境変数は未設定として扱い、global 環境変数や user option で補わない。識別に必要な環境変数が未設定のセッションは一覧から除く。環境を照会できない場合は、同じ server でそのセッションの消滅を確認できた場合だけ除く。それ以外の照会失敗、および照合中の server の停止・交代・識別失敗では、一覧を出力せず非0終了する。
 
 `--dispatch-status` と `--stop-dispatch-worker` の所有の認定では、一覧した dispatcher用セッションの session ID と名前を照合し、`TICKET_DISPATCH_ROLE` が `dispatcher`、`TICKET_DISPATCH_PROJECT` から導いた名前がセッション名と一致することを確認する。Windows では `TICKET_DISPATCH_WORKER_TOKEN` が引数の表の形式であることも確認し、Linux では値があれば形式を確認する。認定したセッションの生存中の pane は `pane_dead` が `0` の pane の有無で判定する。`--dispatch-status` は生存中のセッションについてだけ `TICKET_DISPATCH_SETTINGS` を読み、未設定なら `settings` を `null` として返す。照合の途中で一覧から消えたセッションは結果に含めない。
 
-`--create-dispatch-worker` は、Windows では管理先を監査して初期復元済みで稼働中であることと `server` が管理先の世代と一致することを確認し、同名セッションがなければ `TICKET_DISPATCH_WORKER_TOKEN`・`TICKET_DISPATCH_ROLE`・`TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_SETTINGS` をセッション環境に置き、呼出元の `HOME`・`USERPROFILE`・`PATH`・`PSMUX_DATA_DIR`・`TICKET_TEST_TMUX_SOCKET`・`TICKET_TEST_TICK_MS`・`PI_CODING_AGENT_DIR`・`PI_CODING_AGENT_SESSION_DIR` を PowerShell の `-EncodedCommand` で設定してから `command` を起動するセッションを作り、作成後に管理先が同じ世代であることを再確認する。Linux では `server` が空でなければ現在の server と一致することを確認し、同名セッションがなければ `HOME`・`PATH`・`TICKET_TEST_TMUX_SOCKET`・`TICKET_TEST_TICK_MS` と上記の4変数をセッション環境に置き、`locked` が `1` なら `XDG_RUNTIME_DIR`・`PI_CODING_AGENT_DIR` も置いて `PI_CODING_AGENT_SESSION_DIR` を設定または除去してから `command` を `exec` する `/bin/sh -c` を、`0` なら `command` を `exec` する文字列を pane として起動する。server が停止している場合は server を起動する。
+`--create-dispatch-worker` は、Windows では管理先を監査して初期復元済みで稼働中であることと `server` が管理先の世代と一致することを確認し、同名セッションがなければ `TICKET_DISPATCH_WORKER_TOKEN`・`TICKET_DISPATCH_ROLE`・`TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_SETTINGS`・`PI_TMUX_SOCKET` をセッション環境に置き、呼出元の `HOME`・`USERPROFILE`・`PATH`・`PSMUX_DATA_DIR`・`TICKET_TEST_TMUX_SOCKET`・`TICKET_TEST_TICK_MS`・`PI_CODING_AGENT_DIR`・`PI_CODING_AGENT_SESSION_DIR` を PowerShell の `-EncodedCommand` で設定してから `command` を起動するセッションを作り、作成後に管理先が同じ世代であることを再確認する。Linux では `server` が空でなければ現在の server と一致することを確認し、同名セッションがなければ `HOME`・`PATH`・`TICKET_TEST_TMUX_SOCKET`・`TICKET_TEST_TICK_MS` と上記の5変数をセッション環境に置き、`locked` が `1` なら `XDG_RUNTIME_DIR`・`PI_CODING_AGENT_DIR` も置いて `PI_CODING_AGENT_SESSION_DIR` を設定または除去してから `command` を `exec` する `/bin/sh -c` を、`0` なら `command` を `exec` する文字列を pane として起動する。専用サーバーの初期化は「チケットディスパッチ用の内部起動」に従う。
 
 `--stop-dispatch-worker` は、Windows では「管理先と起動権」の監査で終了対象のセッションを受け持つ server process を特定し、その process への認証済み接続で session ID と `TICKET_DISPATCH_WORKER_TOKEN` を再照合してから、同じ接続先にだけ `kill-session` を送り、process の終了と session が一覧から消えることを確認する。照合後に process が変わった場合は停止しない。Linux では終了対象の server を `#{pid}:#{start_time}` で照合し、一致した場合だけ `kill-session` を送り、session が一覧から消えることを確認する。一致しなければ停止しない。終了対象が照合の途中で消えた場合はそのセッションを終了済みとして扱う。
 
 | 結果 | 出力 |
 | --- | --- |
-| `--dispatch-inventory` が成功 | 終了コード0。標準出力に `{"generation":...,"sessions":[{"name":"<セッション名>","project":...,"ticketId":...,"created":<整数>}]}` |
+| `--dispatch-inventory` が成功 | 終了コード0。標準出力に `{"generation":...,"sessions":[{"name":"<セッション名>","project":...,"ticketId":...,"created":<整数>}]}`。Linux では各要素に tmux のセッションID `session:"$<数値>"` も含む |
 | `--dispatch-status` が成功 | 終了コード0。標準出力に `{"dispatchers":[{"name":"<セッション名>","live":<真偽値>,"settings":<文字列またはnull>}]}` |
 | `--stop-dispatch-worker` が成功 | 終了コード0。標準出力に `{"stopped":["<セッション名>"]}`。認定したセッションがなければ空配列 |
 | `--create-dispatch-worker` が成功 | 終了コード0。標準出力なし |
@@ -769,7 +777,7 @@ snapshotと復元候補の更新は、登録workspaceを保持したまま `sess
 | 正常稼働中にsessionを作成・終了 | 新しい管理会話を `sessions` に加え、通常終了した会話を除く。最後の復元対象がなくなっても登録workspaceを `sessions: []` で保持する |
 | serverが消失・接続拒否・shutdown中、または採取に失敗 | 保存完了済みの集合を保持し、失敗理由を報告する |
 | 古いserver世代のhookが遅延実行 | 新しい世代の記録を変更しない |
-| server起動または `restore` | 保存集合のうち保存会話があるものを、同じID・cwd、1会話1sessionで非接続起動する。起動準備と復元記録の更新は直列に行う。初期化完了の待機だけを最大2件並行し、枠が空き次第、次の候補の起動準備に進む |
+| server起動（[チケットディスパッチ用の内部起動](#チケットディスパッチ用の内部起動)・dispatcher作成を除く）または `restore` | 保存集合のうち保存会話があるものを、同じID・cwd、1会話1sessionで非接続起動する。起動準備と復元記録の更新は直列に行う。初期化完了の待機だけを最大2件並行し、枠が空き次第、次の候補の起動準備に進む |
 | 保存会話が存在しないことが確定 | その候補を記録から除外する。未保存の空新規もこの条件に従う |
 | 作成受付だけ確認済みの稼働pi が復元候補に含まれる | 作成受付を復元成功と見なさず、初期化完了を確認できない候補として理由を報告し、次回の復元対象に保持する |
 | 復元するpi の拡張初期化中 | 起動成功として扱わず、その候補を次回の復元対象に保持する |
@@ -934,7 +942,7 @@ Windows 以外の対象環境は、PATH上の pi と tmux 3.8である。Windows
 
 | 項目 | 振る舞い |
 | --- | --- |
-| 管理先 | POSIX では `${XDG_RUNTIME_DIR:-/run/user/<uid>}/pi-tmux/server.sock` を、Windows では `~/.local/state/pi-tmux/server.sock` を使う。管理ディレクトリは所有者専用とする。Windows では `-S` のパスをサーバー識別に使い、socketファイルは作成・検査しない |
+| 管理先 | 環境変数 `PI_TMUX_SOCKET` に絶対パスがあればそれを専用socketとして使う。なければ POSIX では `${XDG_RUNTIME_DIR:-/run/user/<uid>}/pi-tmux/server.sock` を、Windows では `~/.local/state/pi-tmux/server.sock` を使う。`PI_TMUX_SOCKET` が設定されていて絶対パスでない場合はエラーにする。管理ディレクトリは専用socketの親ディレクトリとし、所有者専用とする。Windows では `-S` のパスをサーバー識別に使い、socketファイルは作成・検査しない。呼出元は pi-mux が pi へ渡す `PI_TMUX_SOCKET` の値をそのまま使い、自分で指定する場合は `<ディレクトリ>/pi-tmux/server.sock` の形で `<ディレクトリ>` を所有者専用にする。`reload` と初期依頼ファイルがこの形と配置を前提とし、管理先の解決では検証しない |
 | 起動 | `new`・`open`・`restore` は専用serverがなければ起動して復元する |
 | 存続 | クライアントや会話がなくなってもサーバーを存続させる |
 | 設定 | 起動時に、POSIX の tmux には `~/.config/tmux/pi.conf`、Windows の psmux には `~/.config/psmux/pi.conf` を明示指定する。通常の mux 設定を読み込まず、他のサーバーへ作用しない |
@@ -947,6 +955,8 @@ Windows 以外の対象環境は、PATH上の pi と tmux 3.8である。Windows
 上記の未対応による例外以外で設定の適用に失敗した場合は、起動準備のエラーとして扱う。
 
 新しいpi実体は、現在の呼び出し環境とtmux・CLIが必要とする生成値で起動する。過去の呼び出しにだけ存在した環境変数を持ち越さない。同時起動でも環境を混線させず、既に稼働しているpi実体の環境は変更しない。
+
+pi-mux は、`new`・`open`・`restore`・`reload`・`restart`・チケットディスパッチの内部起動で起動するすべてのpi pane と、dispatcher用セッション、snapshotのhookに、解決済みの専用socketの絶対パスを `PI_TMUX_SOCKET` として渡す。`PI_TMUX_SOCKET` は親の呼び出し環境から子へ引き継ぐ値であり、過去の呼び出しの値の除去対象には含めない。`TICKET_TEST_TMUX_SOCKET` は dispatcher用セッションの環境へ渡すだけで、pi-mux 自身の管理先の解決には使わない。解決結果は `pi-mux inspect --paths` で確認できる。
 
 ## Windows での挙動差
 

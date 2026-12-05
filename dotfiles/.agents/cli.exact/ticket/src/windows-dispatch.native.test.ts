@@ -62,7 +62,7 @@ async function nativeFixture(
     PSMUX_DATA_DIR: data,
     PSMUX_CONFIG_FILE: config,
     PSMUX_NO_WARM: "1",
-    TICKET_TEST_TMUX_SOCKET: socket,
+    PI_TMUX_SOCKET: socket,
     TICKET_TEST_TICK_MS: "100",
     PI_CODING_AGENT_DIR: join(root, "agent"),
     PATH: `${bin};${dirname(psmux)};${process.env.PATH}`,
@@ -134,6 +134,11 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 const [inspect, action, socket, ...args] = process.argv.slice(2);
 assert.equal(inspect, "inspect");
+if (action === "--paths") {
+  assert.equal(socket, undefined);
+  console.log(JSON.stringify({ socket: process.env.PI_TMUX_SOCKET, config: process.env.PSMUX_CONFIG_FILE }));
+  process.exit(0);
+}
 assert.equal(socket, ${JSON.stringify(socket)});
 function query(...args) {
   return Bun.spawnSync(["psmux.exe", "-S", socket, ...args], {windowsHide: true});

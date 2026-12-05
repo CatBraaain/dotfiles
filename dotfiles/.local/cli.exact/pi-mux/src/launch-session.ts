@@ -10,6 +10,11 @@ import {
   prepareDirectory,
   type TmuxConfig,
 } from "./configuration";
+import {
+  dispatchSessionNameExists,
+  ensureLinuxDispatchServer,
+  readLinuxDispatchSessions,
+} from "./dispatch-lifecycle";
 import { InitialRequestFiles } from "./initial-request-files";
 import { LockBusyError, windowsClaimLock, withLock } from "./locks";
 import {
@@ -34,6 +39,8 @@ import {
   type Session,
 } from "./session-model";
 import {
+  createNamedSession,
+  DuplicateSessionError,
   excludedGlobalEnvironment,
   serverLifetime,
   type ServerLifetime,
@@ -187,18 +194,23 @@ export async function resolveSaved(
 
 type SessionInspection = { state: "present" } | { state: "absent"; file: string | null };
 
-type DispatchTicketLaunch = { state: "present" } | { state: "launched"; session: string };
+type DispatchTicketLaunch =
+  | { state: "present" | "collision" }
+  | { state: "launched"; session: string; generation?: string };
 
 async function withSessionAudit<T>(
   config: TmuxConfig,
   inspect: (lifetime: ServerLifetime) => Promise<T>,
+  mode: "existing" | "dispatch-open" = "existing",
 ): Promise<T> {
-  const stateDirectory = lstatSync(config.stateDirectory);
-  platform.assertDirectorySafety(stateDirectory, config.stateDirectory);
+  if (mode === "dispatch-open") prepareDirectory(config.stateDirectory);
+  else platform.assertDirectorySafety(lstatSync(config.stateDirectory), config.stateDirectory);
   return await withLock(
     config,
     async () => {
-      const lifetime = await serverLifetime(config);
+      const existing = await serverLifetime(config);
+      const lifetime =
+        mode === "dispatch-open" ? await ensureLinuxDispatchServer(config, existing) : existing;
       if (!lifetime) throw new Error("The dedicated tmux server is not running");
       if (!lifetime.generation)
         throw new Error("Dedicated server has not been initialized by pi-mux");
@@ -243,8 +255,6 @@ export async function launchDispatchedTicket(
   if (!platform.windows && process.platform !== "linux")
     throw new Error("Ticket dispatch launch requires Linux or Windows");
   const { ownerId } = operation;
-  if (ownerId === undefined && !platform.windows)
-    throw new Error("Open ticket dispatch launch requires Windows");
   if (operation.socket !== config.socket)
     throw new Error("Ticket dispatch socket does not match pi-mux");
   const cwd = realpathSync(operation.cwd);
@@ -279,37 +289,62 @@ export async function launchDispatchedTicket(
           const audit = await management.audit(PANE_FORMAT);
           names = audit.panes.map(({ peer }) => peer.name);
         }
-        if (names.includes(operation.sessionName))
-          throw new Error(`Ticket tmux session already exists: ${operation.sessionName}`);
+        if (names.includes(operation.sessionName)) {
+          await management.assertLive(basis);
+          return { state: "collision" };
+        }
         const piCommand = windowsNpmPiCommand();
         prepareDirectory(config.stateDirectory);
         registerWorkspaces(config, [cwd]);
-        const session = await startWindowsLaunch(config, {
-          keys,
-          basis,
-          name: operation.sessionName,
-          cwd,
-          ownerId,
-          environment: { ...config.env, ...dispatchTicketEnvironment(config, operation) },
-          command: [...piCommand, "--", operation.prompt],
-        });
-        return { state: "launched", session };
+        try {
+          const session = await startWindowsLaunch(config, {
+            keys,
+            basis,
+            name: operation.sessionName,
+            cwd,
+            ownerId,
+            environment: { ...config.env, ...dispatchTicketEnvironment(config, operation) },
+            command: [...piCommand, "--", operation.prompt],
+          });
+          return { state: "launched", session };
+        } catch (error) {
+          if (!(error instanceof DuplicateSessionError)) throw error;
+          await management.assertLive(basis);
+          return { state: "collision" };
+        }
       },
       "try",
     );
-  return await withSessionAudit<DispatchTicketLaunch>(config, async (lifetime) => {
-    const isPresent = await auditSessionPresence(config, ownerId!);
-    await verifyServerLifetime(config, lifetime, "ticket dispatch launch");
-    if (isPresent) return { state: "present" };
-
-    const args = dispatchTicketSessionArgs(config, operation, cwd);
-    registerWorkspaces(config, [cwd]);
-    const result = await tmux(config, args);
-    const session = result.stdout.trimEnd();
-    if (!/^\$[0-9]+$/.test(session))
-      throw new Error("Cannot identify the created ticket tmux session");
-    return { state: "launched", session };
-  });
+  return await withSessionAudit<DispatchTicketLaunch>(
+    config,
+    async (lifetime) => {
+      const isPresent =
+        ownerId === undefined
+          ? (await readLinuxDispatchSessions(config, "launch")).some(
+              ({ project, ticketId }) =>
+                project === operation.project && ticketId === operation.ticketId,
+            )
+          : await auditSessionPresence(config, ownerId);
+      const name = operation.sessionName;
+      const occupied = !isPresent && (await dispatchSessionNameExists(config, name));
+      await verifyServerLifetime(config, lifetime, "ticket dispatch launch");
+      if (isPresent) return { state: "present" };
+      if (occupied) return { state: "collision" };
+      const args = dispatchTicketSessionArgs(config, operation, cwd);
+      registerWorkspaces(config, [cwd]);
+      try {
+        const result = await createNamedSession(config, name, args, lifetime);
+        const identity = /^(\$\d+) (\d+:\d+)$/.exec(result.stdout.trimEnd());
+        if (!identity) throw new Error("Cannot identify the created ticket tmux session");
+        return { state: "launched", session: identity[1]!, generation: identity[2]! };
+      } catch (error) {
+        if (!(error instanceof DuplicateSessionError)) throw error;
+        await verifyServerLifetime(config, lifetime, "ticket dispatch launch");
+        return { state: "collision" };
+      }
+    },
+    ownerId === undefined ? "dispatch-open" : "existing",
+  );
 }
 
 function dispatchTicketEnvironment(
@@ -318,6 +353,7 @@ function dispatchTicketEnvironment(
 ): Record<string, string> {
   const desired: Record<string, string> = {
     PI_CODING_AGENT_DIR: config.agentDir,
+    PI_TMUX_SOCKET: config.socket,
     TICKET_DISPATCH_ROLE: "pi",
     TICKET_DISPATCH_PROJECT: project,
     TICKET_DISPATCH_ID: ticketId,
@@ -346,11 +382,10 @@ function dispatchTicketSessionArgs(
   const environment = Object.entries(desired).flatMap(([key, value]) => ["-e", `${key}=${value}`]);
   const command = platform.paneCommand([executable("pi"), "--", prompt], unset);
   return [
-    "new-session",
     "-d",
     "-P",
     "-F",
-    "#{session_id}",
+    "#{session_id} #{pid}:#{start_time}",
     "-s",
     sessionName,
     "-c",
@@ -358,7 +393,7 @@ function dispatchTicketSessionArgs(
     ...environment,
     "--",
     `exec ${command}`,
-  ].map((arg) => (arg.endsWith(";") ? arg.slice(0, -1) + "\\;" : arg));
+  ];
 }
 
 async function auditSessionPresence(config: TmuxConfig, id: string): Promise<boolean> {
@@ -531,6 +566,7 @@ async function createSession(
   const desired = {
     ...config.env,
     PI_TMUX_SESSION_ID: session.id,
+    PI_TMUX_SOCKET: config.socket,
     PI_TMUX_LAUNCH_TOKEN: launchToken,
     ...(session.temporary ? { PI_TMUX_TEMPORARY: session.id } : {}),
     ...(startupCommand === undefined

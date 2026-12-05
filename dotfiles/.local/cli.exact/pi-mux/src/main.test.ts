@@ -3781,7 +3781,7 @@ function tmux(args) {
   if (result.status !== 0) process.exit(99);
 }
 ${beforeMetadata}
-appendFileSync(${JSON.stringify(join(fixture.directory, "launches.jsonl"))}, JSON.stringify({id,cwd:process.cwd(),args:process.argv.slice(2)}) + "\\n");
+appendFileSync(${JSON.stringify(join(fixture.directory, "launches.jsonl"))}, JSON.stringify({id,cwd:process.cwd(),args:process.argv.slice(2),socket:process.env.PI_TMUX_SOCKET}) + "\\n");
 tmux(["set-option", "-p", "-t", pane, "@pi-tmux-session", Buffer.from(JSON.stringify(metadata)).toString("base64")]);
 ${beforeState}
 tmux(["set-option", "-p", "-t", pane, "@pi_session_state", JSON.stringify({version:1,sessionId:id,state:"waiting-user"})]);
@@ -4166,6 +4166,283 @@ fi`);
   });
 });
 
+describe("inspect --paths", () => {
+  function runInspectPaths(environment: Record<string, string>, ...args: string[]) {
+    return spawnSync(process.execPath, ["run", source, "inspect", "--paths", ...args], {
+      env: environment,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+  }
+
+  it("takes no arguments", () => {
+    assert.deepEqual(parseOperation(["inspect", "--paths"]), { kind: "inspect-paths" });
+    for (const args of [["extra"], ["--paths"], [""]])
+      assert.throws(() => parseOperation(["inspect", "--paths", ...args]), /usage:/);
+  });
+
+  it("prints the resolved socket and tmux configuration without touching state or dependencies", () => {
+    mkdirSync(temporaryRoot, { recursive: true });
+    const root = mkdtempSync(join(temporaryRoot, "paths-"));
+    const env = {
+      PATH: join(root, "bin"),
+      HOME: join(root, "home"),
+      XDG_RUNTIME_DIR: join(root, "runtime"),
+      PI_CODING_AGENT_DIR: join(root, "agent"),
+    };
+    try {
+      for (const directory of [env.PATH, env.XDG_RUNTIME_DIR, env.PI_CODING_AGENT_DIR])
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const tmuxConfig = join(env.HOME, ".config", "tmux", "pi.conf");
+      const defaultSocket = join(env.XDG_RUNTIME_DIR, "pi-tmux", "server.sock");
+      const overriddenSocket = join(root, "custom", "server.sock");
+
+      const byDefault = runInspectPaths(env);
+      assert.equal(byDefault.status, 0, byDefault.stderr);
+      assert.equal(byDefault.stderr, "");
+      assert.equal(
+        byDefault.stdout,
+        JSON.stringify({ socket: defaultSocket, config: tmuxConfig }) + "\n",
+      );
+
+      const overridden = runInspectPaths({ ...env, PI_TMUX_SOCKET: overriddenSocket });
+      assert.equal(overridden.status, 0, overridden.stderr);
+      assert.equal(
+        overridden.stdout,
+        JSON.stringify({ socket: overriddenSocket, config: tmuxConfig }) + "\n",
+      );
+
+      const relative = runInspectPaths({ ...env, PI_TMUX_SOCKET: "relative/server.sock" });
+      assert.equal(relative.status, 1);
+      assert.equal(relative.stdout, "");
+      assert.equal(relative.stderr, "pi-mux: PI_TMUX_SOCKET must be absolute\n");
+
+      const extra = runInspectPaths(env, "extra");
+      assert.equal(extra.status, 1);
+      assert.equal(extra.stdout, "");
+      assert.match(extra.stderr, /usage: pi-mux/);
+
+      assert.deepEqual(readdirSync(env.XDG_RUNTIME_DIR), []);
+      assert.deepEqual(readdirSync(env.PI_CODING_AGENT_DIR), []);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PI_TMUX_SOCKET", () => {
+  function launches(fixture: SessionFixture): { id: string; socket: string | undefined }[] {
+    return readFileSync(join(fixture.directory, "launches.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  }
+
+  it("passes the dedicated socket to a new pi pane", async () => {
+    const fixture = new SessionFixture();
+    try {
+      prepareManagedPi(fixture);
+      const result = fixture.run(["new", "--detached"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(
+        launches(fixture).map(({ socket }) => socket),
+        [fixture.socket],
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
+  it("passes the dedicated socket to a dispatcher session", async () => {
+    const fixture = new SessionFixture();
+    try {
+      const command = Buffer.from(JSON.stringify(["/bin/sleep", "300"])).toString("base64");
+      const created = fixture.run([
+        "inspect",
+        "--create-dispatch-worker",
+        fixture.socket,
+        "",
+        "ticket_dispatch_all",
+        "",
+        randomUUID(),
+        "settings",
+        "0",
+        fixture.cwd,
+        command,
+      ]);
+      assert.equal(created.status, 0, created.stderr);
+      assert.equal(
+        fixture.tmux(["show-environment", "-t", "ticket_dispatch_all", "PI_TMUX_SOCKET"]),
+        `PI_TMUX_SOCKET=${fixture.socket}`,
+      );
+      const stopped = fixture.run(["inspect", "--stop-dispatch-worker", fixture.socket]);
+      assert.equal(stopped.status, 0, stopped.stderr);
+      assert.deepEqual(JSON.parse(stopped.stdout), { stopped: ["ticket_dispatch_all"] });
+      assert.equal(fixture.tmux(["list-sessions", "-F", "#{session_name}"]), "");
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20_000);
+});
+
+describe("inspect --dispatch-inventory", () => {
+  function inventory(fixture: SessionFixture, env: Record<string, string> = {}) {
+    return fixture.run(["inspect", "--dispatch-inventory", fixture.socket], env);
+  }
+
+  it("returns an empty inventory without starting a stopped server", async () => {
+    const fixture = new SessionFixture();
+    try {
+      const result = inventory(fixture);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), { generation: "", sessions: [] });
+      assert.equal(existsSync(fixture.socket), false);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("omits hidden ticket metadata only when its hidden status can be confirmed", async () => {
+    const fixture = new SessionFixture();
+    try {
+      fixture.plainSession("ticket");
+      fixture.tmux(["set-environment", "-h", "-t", "ticket", "TICKET_DISPATCH_ROLE", "pi"]);
+      fixture.tmux(["set-environment", "-t", "ticket", "TICKET_DISPATCH_PROJECT", "example"]);
+      fixture.tmux(["set-environment", "-t", "ticket", "TICKET_DISPATCH_ID", "20260920-120418"]);
+      fixture.beforeCliTmux(`if [ "$6" = show-environment ] && [ "$7" = -h ]; then
+  case "$HIDDEN_FAULT" in
+    malformed) echo "OTHER=private-marker"; exit 0 ;;
+    truncated) printf 'TICKET_DISPATCH_ROLE=private-marker'; exit 0 ;;
+    failed) echo "private-marker" >&2; exit 1 ;;
+  esac
+fi`);
+      const result = inventory(fixture);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), {
+        generation: fixture.tmux(["display-message", "-p", "#{pid}:#{start_time}"]),
+        sessions: [],
+      });
+      for (const fault of ["malformed", "truncated", "failed"]) {
+        const failed = inventory(fixture, { HIDDEN_FAULT: fault });
+        assert.equal(failed.status, 1, failed.stderr);
+        assert.equal(failed.stdout, "");
+        assert.match(failed.stderr, /Cannot audit TICKET_DISPATCH_ROLE/);
+        assert.doesNotMatch(failed.stderr, /private-marker/);
+      }
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("does not treat a socket name containing absence text as proof of absence", async () => {
+    const fixture = new SessionFixture();
+    try {
+      const socket = join(fixture.directory, "no server running on test.sock");
+      const wrapper = join(fixture.directory, "bin/tmux");
+      writeFileSync(
+        wrapper,
+        readFileSync(wrapper, "utf8").replace(
+          `[ "$2" != ${JSON.stringify(fixture.socket)} ]`,
+          `{ [ "$2" != ${JSON.stringify(fixture.socket)} ] && [ "$2" != ${JSON.stringify(socket)} ]; }`,
+        ),
+      );
+      const args = ["inspect", "--dispatch-inventory", socket];
+      const environment = { PI_TMUX_SOCKET: socket };
+      const absent = fixture.run(args, environment);
+      assert.equal(absent.status, 0, absent.stderr);
+      assert.deepEqual(JSON.parse(absent.stdout), { generation: "", sessions: [] });
+      fixture.beforeCliTmux(`if [ "$6" = display-message ]; then
+  echo "error connecting to $2 (Permission denied)" >&2; exit 1
+fi`);
+      const denied = fixture.run(args, environment);
+      assert.equal(denied.status, 1);
+      assert.equal(denied.stdout, "");
+      assert.match(denied.stderr, /Permission denied/);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("rejects unreadable ticket fields even when the owning session is live", async () => {
+    const fixture = new SessionFixture();
+    try {
+      fixture.plainSession("unmanaged");
+      fixture.plainSession("ticket");
+      const fields = {
+        TICKET_DISPATCH_ROLE: "pi",
+        TICKET_DISPATCH_PROJECT: "example",
+        TICKET_DISPATCH_ID: "20260920-120418",
+      };
+      for (const [key, value] of Object.entries(fields))
+        fixture.tmux(["set-environment", "-t", "ticket", key, value]);
+      const id = fixture.tmux(["display-message", "-p", "-t", "ticket", "#{session_id}"]);
+      fixture.beforeCliTmux(`if [ "$6" = show-environment ] && [ "$8" = '${id}' ] && [ "$9" = "$FAIL_KEY" ]; then
+  echo "cannot read $9" >&2; exit 1
+fi`);
+      for (const key of Object.keys(fields)) {
+        const failed = inventory(fixture, { FAIL_KEY: key });
+        assert.equal(failed.status, 1, failed.stderr);
+        assert.equal(failed.stdout, "");
+        assert.ok(failed.stderr.includes(key), failed.stderr);
+      }
+      const result = inventory(fixture);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), {
+        generation: fixture.tmux(["display-message", "-p", "#{pid}:#{start_time}"]),
+        sessions: [
+          {
+            name: "ticket",
+            session: id,
+            project: fields.TICKET_DISPATCH_PROJECT,
+            ticketId: fields.TICKET_DISPATCH_ID,
+            created: Number(
+              fixture.tmux(["display-message", "-p", "-t", id, "#{session_created}"]),
+            ),
+          },
+        ],
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("omits a vanished session only when its absence can be confirmed on the same server", async () => {
+    const fixture = new SessionFixture();
+    try {
+      fixture.plainSession("unmanaged");
+      const generation = fixture.tmux(["display-message", "-p", "#{pid}:#{start_time}"]);
+      const marker = join(fixture.directory, "queried");
+      fixture.beforeCliTmux(`if [ "$6" = show-environment ] && [ "$8" = "$VANISH_ID" ]; then
+  ${JSON.stringify(realTmux)} -S "$2" kill-session -t "$8" || exit 1
+  touch ${JSON.stringify(marker)}
+fi
+if [ -f ${JSON.stringify(marker)} ]; then
+  case "$FAULT:$6" in
+    list:list-sessions) echo "no server running on $2" >&2; exit 1 ;;
+    replaced:display-message) echo "1:1"; exit 0 ;;
+    identity:display-message) echo "identity unavailable" >&2; exit 1 ;;
+  esac
+fi`);
+      for (const fault of ["", "list", "replaced", "identity"]) {
+        rmSync(marker, { force: true });
+        fixture.plainSession("vanishing");
+        const id = fixture.tmux(["display-message", "-p", "-t", "vanishing", "#{session_id}"]);
+        const result = inventory(fixture, { VANISH_ID: id, FAULT: fault });
+        if (!fault) {
+          assert.equal(result.status, 0, result.stderr);
+          assert.deepEqual(JSON.parse(result.stdout), { generation, sessions: [] });
+        } else {
+          assert.equal(result.status, 1, result.stderr);
+          assert.equal(result.stdout, "");
+          assert.notEqual(result.stderr, "");
+        }
+      }
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+});
+
 describe("inspect --dispatch-ticket", () => {
   const ownerId = "ticket-owner";
   const project = "調査;";
@@ -4217,7 +4494,7 @@ describe("inspect --dispatch-ticket", () => {
     }
   });
 
-  it("accepts the Windows open ticket launch shape without weakening owner or ticket validation", () => {
+  it("accepts the open ticket launch shape without weakening owner or ticket validation", () => {
     const [, , , ...sharedArgs] = dispatchArgs("/socket", "/workspace");
     const args = ["inspect", "--dispatch-open-ticket", ...sharedArgs];
     assert.deepEqual(parseOperation(args), {
@@ -4280,7 +4557,7 @@ describe("inspect --dispatch-ticket", () => {
       for (const key of staleKeys.slice(1)) fixture.tmux(["set-environment", "-g", key, "stale"]);
 
       const reached = join(fixture.directory, "start-reached");
-      fixture.beforeCliTmux(`if [ "$6" = new-session ]; then
+      fixture.beforeCliTmux(`if [ "$6" = if-shell ]; then
   touch ${JSON.stringify(reached)}
   while [ ! -f ${JSON.stringify(gate)} ]; do sleep 0.02; done
 fi`);
@@ -4296,7 +4573,7 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(runner)} -- "$@"
       writeFileSync(
         runner,
         `import { renameSync, writeFileSync } from "node:fs";
-const keys = ${JSON.stringify(["HOME", "PATH", "PI_CODING_AGENT_DIR", ...staleKeys])};
+const keys = ${JSON.stringify(["HOME", "PATH", "PI_CODING_AGENT_DIR", "PI_TMUX_SOCKET", ...staleKeys])};
 const captured = ${JSON.stringify(captured)};
 writeFileSync(captured + ".tmp", JSON.stringify({
   cwd: process.cwd(),
@@ -4335,7 +4612,11 @@ await Bun.sleep(300000);
       assert.equal(stderr, "");
       const session = fixture.tmux(["display-message", "-p", "-t", name, "#{session_id}"]);
       assert.match(session, /^\$\d+$/);
-      assert.equal(stdout, JSON.stringify({ state: "launched", session }) + "\n");
+      assert.deepEqual(JSON.parse(stdout), {
+        state: "launched",
+        session,
+        generation: fixture.tmux(["display-message", "-p", "#{pid}:#{start_time}"]),
+      });
       await waitUntil(() => existsSync(captured));
       assert.deepEqual(JSON.parse(readFileSync(captured, "utf8")), {
         cwd: actualCwd,
@@ -4344,12 +4625,14 @@ await Bun.sleep(300000);
           HOME: fixture.env.HOME,
           PATH: fixture.env.PATH,
           PI_CODING_AGENT_DIR: fixture.agentDir,
+          PI_TMUX_SOCKET: fixture.socket,
           PI_TMUX_SESSION_ID: null,
           PI_TMUX_FIRST_INPUT: null,
           PI_SESSION_ID: null,
         },
       });
       for (const [key, value] of Object.entries({
+        PI_TMUX_SOCKET: fixture.socket,
         TICKET_DISPATCH_ROLE: "pi",
         TICKET_DISPATCH_PROJECT: project,
         TICKET_DISPATCH_ID: ticketId,
@@ -4427,23 +4710,306 @@ fi`);
     }
   });
 
-  it("reports a tmux name collision without replacing the existing session", async () => {
+  function openArgs(fixture: SessionFixture) {
+    return [
+      "inspect",
+      "--dispatch-open-ticket",
+      ...dispatchArgs(fixture.socket, fixture.cwd).slice(3),
+    ];
+  }
+
+  function workerArgs(fixture: SessionFixture, server = "") {
+    return [
+      "inspect",
+      "--create-dispatch-worker",
+      fixture.socket,
+      server,
+      "ticket_dispatch_all",
+      "",
+      randomUUID(),
+      "settings",
+      "1",
+      fixture.cwd,
+      Buffer.from(JSON.stringify(["/bin/sleep", "300"])).toString("base64"),
+    ];
+  }
+
+  for (const operation of ["open", "locked", "worker"] as const) {
+    it(`only creates a ${operation} session on the audited PID and generation`, async () => {
+      const fixture = new SessionFixture();
+      try {
+        initialize(fixture);
+        prepareManagedPi(fixture);
+        const identity = fixture.tmux(["display-message", "-p", "#{pid}:#{start_time}"]);
+        const args =
+          operation === "worker"
+            ? workerArgs(fixture, identity)
+            : operation === "open"
+              ? openArgs(fixture)
+              : dispatchArgs(fixture.socket, fixture.cwd);
+        const serverPid = Number(identity.split(":")[0]);
+        fixture.beforeCliTmux(`if [ "$6:$8" = 'display-message:#{pid}' ]; then
+  case "$AUDIT_FIELD" in
+    pid) printf '%s\\n' ${serverPid + 1} stable; exit 0 ;;
+    generation) printf '%s\\n' ${serverPid} earlier; exit 0 ;;
+  esac
+fi`);
+        for (const field of ["pid", "generation"]) {
+          const result = fixture.run(args, { AUDIT_FIELD: field });
+          assert.equal(result.status, 1, result.stderr);
+          assert.equal(result.stdout, "");
+          assert.match(result.stderr, /Dedicated server changed/);
+          assert.equal(fixture.tmux(["list-sessions", "-F", "#{session_name}"]), "plain");
+        }
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  }
+
+  it("retries incomplete initialization before allowing dispatch", async () => {
     const fixture = new SessionFixture();
     try {
-      initialize(fixture, name);
       prepareManagedPi(fixture);
-      const panePid = () => fixture.tmux(["display-message", "-p", "-t", name, "#{pane_pid}"]);
-      const before = panePid();
-      const result = fixture.run(dispatchArgs(fixture.socket, fixture.cwd));
-      assert.equal(result.status, 1);
-      assert.equal(result.stdout, "");
-      assert.match(result.stderr, /duplicate session/);
-      assert.equal(panePid(), before);
-      assert.equal(existsSync(join(fixture.directory, "launches.jsonl")), false);
+      const conf = join(fixture.env.HOME!, ".config/tmux/pi.conf");
+      const original = readFileSync(conf);
+      fixture.plainSession("plain");
+      writeFileSync(conf, "unknown-test-command\n");
+      const invalid = fixture.run(openArgs(fixture));
+      assert.equal(invalid.status, 1);
+      assert.match(invalid.stderr, /tmux source-file failed/);
+      assert.equal(fixture.tmux(["show-options", "-gqv", "@pi-mux-generation"]), "");
+      writeFileSync(conf, original);
+      fixture.beforeCliTmux(`if [ "$6:$FAIL_HOOK" = 'if-shell:1' ]; then
+  case "$9" in *'"@pi-mux-snapshot"'*) echo 'cannot configure snapshot' >&2; exit 1 ;; esac
+fi`);
+      const failed = fixture.run(openArgs(fixture), { FAIL_HOOK: "1" });
+      assert.equal(failed.status, 1);
+      assert.match(failed.stderr, /cannot configure snapshot/);
+      assert.equal(fixture.tmux(["show-options", "-gqv", "@pi-mux-generation"]), "");
+      const locked = fixture.run(dispatchArgs(fixture.socket, fixture.cwd));
+      assert.equal(locked.status, 1);
+      assert.match(locked.stderr, /not been initialized/);
+      const retried = fixture.run(workerArgs(fixture));
+      assert.equal(retried.status, 0, retried.stderr);
+      assert.match(fixture.tmux(["show-options", "-gqv", "@pi-mux-generation"]), /\S/);
+      assert.match(fixture.tmux(["show-options", "-gqv", "@pi-mux-snapshot"]), /snapshot/);
     } finally {
       await fixture.cleanup();
     }
   });
+
+  it("does not record initialization on a server other than the one sourced", async () => {
+    const fixture = new SessionFixture();
+    const replacement = join(fixture.directory, "replacement.sock");
+    function replacementTmux(args: string[]) {
+      return spawnSync(realTmux!, ["-S", replacement, "-f", "/dev/null", ...args], {
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+    }
+    try {
+      fixture.plainSession("plain");
+      const started = replacementTmux(["new-session", "-d", "-s", "plain", "sleep 300"]);
+      assert.equal(started.status, 0, started.stderr);
+      fixture.beforeCliTmux(`if [ "$6" = if-shell ]; then
+  case "$9" in
+    *'"@pi-mux-snapshot"'*) shift 2; exec ${JSON.stringify(realTmux)} -S ${JSON.stringify(replacement)} "$@" ;;
+  esac
+fi`);
+      const result = fixture.run(openArgs(fixture));
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /Dedicated server changed during initialization/);
+      const generation = replacementTmux(["show-options", "-gqv", "@pi-mux-generation"]);
+      assert.equal(generation.status, 0, generation.stderr);
+      assert.equal(generation.stdout, "");
+    } finally {
+      replacementTmux(["kill-server"]);
+      await fixture.cleanup();
+    }
+  });
+
+  it("runs both configured snapshot hooks with an overridden socket even without a writable log", async () => {
+    const fixture = new SessionFixture();
+    try {
+      fixture.env.PI_TMUX_SOCKET = fixture.socket;
+      fixture.env.XDG_RUNTIME_DIR = join(fixture.directory, "unused-runtime");
+      const conf = join(fixture.env.HOME!, ".config/tmux/pi.conf");
+      writeFileSync(conf, readFileSync(new URL("../../../../tmux/pi.conf", import.meta.url)));
+      const originalSocket = join(fixture.directory, "original.sock");
+      symlinkSync(originalSocket, fixture.socket);
+      const server = spawnSync(realTmux!, ["-S", originalSocket, "-f", conf, "start-server"], {
+        env: fixture.env,
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      assert.equal(server.status, 0, server.stderr);
+      prepareManagedPi(fixture);
+      const started = fixture.run(workerArgs(fixture));
+      assert.equal(started.status, 0, started.stderr);
+      const generation = fixture.tmux(["show-options", "-gqv", "@pi-mux-generation"]);
+      await waitUntil(() => restoreDocument(fixture).generation === generation);
+      const log = join(dirname(fixture.socket), "snapshot.log");
+      assert.ok(statSync(log).isFile());
+      const id = randomUUID();
+      fixture.tmux([
+        "new-session",
+        "-d",
+        "-s",
+        "observed",
+        "-c",
+        fixture.cwd,
+        "-e",
+        `PI_TMUX_SESSION_ID=${id}`,
+        "sleep 300",
+      ]);
+      const observed = () =>
+        restoreDocument(fixture).workspaces.some(({ sessions }) => sessions.includes(id));
+      await waitUntil(observed);
+      renameSync(log, log + ".saved");
+      mkdirSync(log);
+      fixture.tmux(["kill-session", "-t", "observed"]);
+      await waitUntil(() => !observed());
+      assert.equal(existsSync(fixture.env.XDG_RUNTIME_DIR), false);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  for (const first of ["open", "worker"] as const) {
+    it(`initializes a stopped server for ${first} without restoring saved sessions`, async () => {
+      const fixture = new SessionFixture();
+      try {
+        const saved = randomUUID();
+        conversationFile(fixture.agentDir, fixture.cwd, saved);
+        const previous = {
+          version: 1,
+          generation: "old",
+          workspaces: [{ cwd: fixture.cwd, sessions: [saved] }],
+        };
+        writeFileSync(restoreFile(fixture), JSON.stringify(previous));
+        appendFileSync(
+          join(fixture.env.HOME!, ".config/tmux/pi.conf"),
+          "set -g @loaded-config yes\n",
+        );
+        writeFileSync(join(fixture.directory, "bin/pi"), "#!/bin/sh\nexec sleep 300\n", {
+          mode: 0o700,
+        });
+        const locked = dispatchArgs(fixture.socket, fixture.cwd);
+        const unavailable = fixture.run(locked);
+        assert.equal(unavailable.status, 1);
+        assert.equal(unavailable.stdout, "");
+        const worker = "ticket_dispatch_all";
+        const result = fixture.run(first === "open" ? openArgs(fixture) : workerArgs(fixture));
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(fixture.tmux(["show-options", "-gqv", "@loaded-config"]), "yes");
+        assert.match(
+          fixture.tmux(["show-options", "-gqv", "@pi-mux-generation"]),
+          /^[a-f\d-]{36}$/,
+        );
+        assert.match(fixture.tmux(["show-options", "-gqv", "@pi-mux-snapshot"]), /snapshot/);
+        assert.equal(fixture.tmux(["show-options", "-gqv", "@pi-mux-restored"]), "");
+        assert.deepEqual(restoreDocument(fixture), previous);
+        assert.equal(
+          fixture.tmux(["list-sessions", "-F", "#{session_name}"]),
+          first === "open" ? name : worker,
+        );
+        if (first === "worker") {
+          assert.equal(result.stdout, "");
+          const launched = fixture.run(locked);
+          assert.equal(launched.status, 0, launched.stderr);
+          assert.equal(JSON.parse(launched.stdout).state, "launched");
+        } else {
+          assert.deepEqual(JSON.parse(result.stdout), {
+            state: "launched",
+            session: fixture.tmux(["display-message", "-p", "-t", name, "#{session_id}"]),
+            generation: fixture.tmux(["display-message", "-p", "#{pid}:#{start_time}"]),
+          });
+        }
+        const present = fixture.run(openArgs(fixture));
+        assert.equal(present.status, 0, present.stderr);
+        assert.equal(present.stdout, '{"state":"present"}\n');
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  }
+
+  it("opens on an uninitialized server without replacing a session with a longer name", async () => {
+    const fixture = new SessionFixture();
+    try {
+      const existing = `${name}-other`;
+      fixture.plainSession(existing);
+      const identity = () =>
+        fixture.tmux(["display-message", "-p", "-t", existing, "#{pid}:#{pane_pid}"]);
+      const original = identity();
+      const refused = fixture.run(dispatchArgs(fixture.socket, fixture.cwd));
+      assert.equal(refused.status, 1);
+      assert.match(refused.stderr, /not been initialized/);
+      writeFileSync(join(fixture.directory, "bin/pi"), "#!/bin/sh\nexec sleep 300\n", {
+        mode: 0o700,
+      });
+      const launched = fixture.run(openArgs(fixture));
+      assert.equal(launched.status, 0, launched.stderr);
+      assert.equal(JSON.parse(launched.stdout).state, "launched");
+      assert.equal(identity(), original);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("distinguishes an unverifiable ticket inventory and unrelated create failures from a collision", async () => {
+    const fixture = new SessionFixture();
+    try {
+      initialize(fixture);
+      prepareManagedPi(fixture);
+      fixture.beforeCliTmux(`if [ "$6" = show-environment ]; then echo 'inventory unavailable' >&2; exit 1; fi
+if [ "$6" = if-shell ]; then echo 'duplicate session: unrelated-name' >&2; exit 1; fi`);
+      const audit = fixture.run(openArgs(fixture));
+      assert.equal(audit.status, 1);
+      assert.equal(audit.stdout, "");
+      assert.match(audit.stderr, /inventory unavailable/);
+      const failed = fixture.run(dispatchArgs(fixture.socket, fixture.cwd));
+      assert.equal(failed.status, 1);
+      assert.equal(failed.stdout, "");
+      assert.match(failed.stderr, /duplicate session: unrelated-name/);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  for (const locked of [false, true]) {
+    for (const race of [false, true]) {
+      it(`preserves the unmanaged session on a ${race ? "racing" : "pre-existing"} ${locked ? "locked" : "open"} name collision`, async () => {
+        const fixture = new SessionFixture();
+        try {
+          initialize(fixture);
+          prepareManagedPi(fixture);
+          const recorded = join(fixture.directory, "occupant");
+          const occupant = () =>
+            fixture.tmux(["display-message", "-p", "-t", name, "#{session_id}:#{pane_pid}"]);
+          if (race) {
+            fixture.beforeCliTmux(`if [ "$6" = if-shell ]; then
+  ${JSON.stringify(realTmux)} -S "$2" new-session -d -P -F '#{session_id}:#{pane_pid}' -s ${name} sleep 300 > ${JSON.stringify(recorded)} || exit 1
+fi`);
+          } else {
+            fixture.plainSession(name);
+            writeFileSync(recorded, occupant());
+          }
+          const result = fixture.run(
+            locked ? dispatchArgs(fixture.socket, fixture.cwd) : openArgs(fixture),
+          );
+          assert.equal(result.status, 0, result.stderr);
+          assert.equal(result.stdout, '{"state":"collision"}\n');
+          assert.equal(occupant(), readFileSync(recorded, "utf8").trim());
+          assert.equal(existsSync(join(fixture.directory, "launches.jsonl")), false);
+        } finally {
+          await fixture.cleanup();
+        }
+      });
+    }
+  }
 });
 
 describe("open detached with an expected file", () => {
@@ -5697,6 +6263,7 @@ describe("restart", () => {
         assert.equal(launched.id, id);
         assert.equal(launched.cwd, fixture.cwd);
         assert.ok(launched.args.includes("--session"));
+        assert.equal(launched.socket, fixture.socket);
         assert.notEqual(restoreDocument(fixture).generation, "before-restart");
         assert.deepEqual(restoreDocument(fixture).workspaces, [
           { cwd: fixture.cwd, sessions: [id] },
@@ -7704,12 +8271,14 @@ exec `,
       const hook = fixture.tmux(["show-options", "-gqv", "@pi-mux-snapshot"]);
       assert.ok(hook.includes(source), hook);
       assert.ok(hook.includes("snapshot"), hook);
+      assert.ok(hook.includes(`PI_TMUX_SOCKET='${fixture.socket}'`), hook);
       const launched = JSON.parse(
         readFileSync(join(fixture.directory, "launches.jsonl"), "utf8").trim(),
       );
       assert.equal(launched.id, id);
       assert.equal(launched.cwd, fixture.cwd);
       assert.ok(launched.args.includes("--session"));
+      assert.equal(launched.socket, fixture.socket);
       assert.deepEqual(restoreDocument(fixture), {
         version: 1,
         generation: "before-restart",

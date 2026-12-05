@@ -28,7 +28,7 @@ import {
   STARTUP_TIMEOUT_MS,
   UUID,
 } from "../session-model";
-import { excludedGlobalEnvironment, tmux, windowsManagement } from "../mux";
+import { createNamedSession, excludedGlobalEnvironment, tmux, windowsManagement } from "../mux";
 import {
   conversationLaunchKey,
   launchBasisStillLive,
@@ -281,8 +281,7 @@ export async function startWindowsLaunch(
         platform.acceptsTmuxEnvironmentKey(key) ? ["-e", `${key}=${value}`] : [],
       );
     const paneCommand = shell ? platform.tmuxPaneCommand(shell.paneCommand) : invocation;
-    await tmux(useDirectPane ? { ...config, env } : config, [
-      "new-session",
+    await createNamedSession(useDirectPane ? { ...config, env } : config, name, [
       "-d",
       "-s",
       name,

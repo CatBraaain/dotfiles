@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
-import { isAbsolute, join, win32 } from "node:path";
+import { isAbsolute, win32 } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { quote } from "shell-quote";
 
-export type TmuxPaths = ReturnType<typeof getTmuxPaths>;
+export interface TmuxPaths {
+  socketPath: string;
+  configPath: string;
+}
 export type Execute = ExtensionAPI["exec"];
+export type TmuxPathsSource = Pick<ExtensionAPI, "exec">;
+export type TmuxPathsResolution = { paths: TmuxPaths } | { failure: string };
 export const PARENT_PI_ENV_KEYS = [
   "PI_TMUX_SESSION_ID",
   "PI_TMUX_STARTUP_COMMAND",
@@ -17,6 +21,7 @@ export const PARENT_PI_ENV_KEYS = [
   "PI_MODEL",
   "PI_REASONING_LEVEL",
 ];
+const INSPECT_PATHS_COMMAND = "pi-mux inspect --paths";
 const TMUX_TIMEOUT_MS = 5_000;
 
 export function launchToken(env: NodeJS.ProcessEnv = process.env): string {
@@ -27,26 +32,74 @@ export function launchToken(env: NodeJS.ProcessEnv = process.env): string {
   return token;
 }
 
-export function getTmuxPaths(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform | string = process.platform,
-) {
-  if (platform === "win32") {
-    const directory = join(homedir(), ".local", "state", "pi-tmux");
+export async function inspectTmuxPaths(execute: Execute): Promise<TmuxPathsResolution> {
+  const command = INSPECT_PATHS_COMMAND;
+  let result: Awaited<ReturnType<Execute>>;
+  try {
+    result = await execute("pi-mux", ["inspect", "--paths"], { timeout: TMUX_TIMEOUT_MS });
+  } catch (error) {
     return {
-      directory,
-      socketPath: join(directory, "server.sock"),
-      configPath: join(homedir(), ".config", "psmux", "pi.conf"),
+      failure: `${command} could not run: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
-  const runtime = env.XDG_RUNTIME_DIR || `/run/user/${process.getuid!()}`;
-  if (!isAbsolute(runtime)) throw new Error("XDG_RUNTIME_DIR must be absolute");
-  const directory = join(runtime, "pi-tmux");
-  return {
-    directory,
-    socketPath: join(directory, "server.sock"),
-    configPath: join(homedir(), ".config", "tmux", "pi.conf"),
+  if (result.killed) return { failure: `${command} was interrupted or timed out` };
+  if ("truncated" in result && result.truncated === true)
+    return { failure: `${command} output was truncated` };
+  if (result.code !== 0) {
+    const reason = result.stderr.trim() || result.stdout.trim();
+    return {
+      failure: `${command} exited with code ${result.code}${reason ? `: ${reason}` : ""}`,
+    };
+  }
+  return parseTmuxPaths(result.stdout);
+}
+
+function parseTmuxPaths(stdout: string): TmuxPathsResolution {
+  const command = INSPECT_PATHS_COMMAND;
+  let value: unknown;
+  try {
+    value = JSON.parse(stdout.trimEnd());
+  } catch {
+    return { failure: `${command} did not return JSON` };
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    return { failure: `${command} did not return a JSON object` };
+  const { socket, config } = value as { socket?: unknown; config?: unknown };
+  if (
+    typeof socket !== "string" ||
+    !isAbsolute(socket) ||
+    typeof config !== "string" ||
+    !isAbsolute(config)
+  )
+    return { failure: `${command} did not return absolute socket and config paths` };
+  return { paths: { socketPath: socket, configPath: config } };
+}
+
+interface TmuxPathsCache {
+  resolution?: TmuxPathsResolution;
+  promise: Promise<TmuxPathsResolution>;
+}
+const tmuxPathsCaches = new WeakMap<TmuxPathsSource, TmuxPathsCache>();
+
+function createTmuxPathsCache(pi: TmuxPathsSource): TmuxPathsCache {
+  const cache: TmuxPathsCache = {
+    promise: inspectTmuxPaths((file, args, options) => pi.exec(file, args, options)),
   };
+  void cache.promise.then((resolution) => {
+    cache.resolution = resolution;
+  });
+  return cache;
+}
+
+export function resolveTmuxPaths(pi: TmuxPathsSource): Promise<TmuxPathsResolution> {
+  let cache = tmuxPathsCaches.get(pi);
+  if (!cache) tmuxPathsCaches.set(pi, (cache = createTmuxPathsCache(pi)));
+  return cache.promise;
+}
+
+export function resolvedTmuxPaths(pi: TmuxPathsSource): TmuxPaths | undefined {
+  const resolution = tmuxPathsCaches.get(pi)?.resolution;
+  return resolution && "paths" in resolution ? resolution.paths : undefined;
 }
 
 export function tmuxArgs(paths: TmuxPaths, args: string[]): string[] {

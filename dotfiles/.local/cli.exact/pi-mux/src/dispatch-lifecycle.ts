@@ -1,7 +1,16 @@
 import { realpathSync, statSync } from "node:fs";
 import type { DispatchWorkerOperation } from "./cli-arguments";
-import type { TmuxConfig } from "./configuration";
-import { serverIsAbsent, tmux, windowsManagement } from "./mux";
+import { prepareDirectory, type TmuxConfig } from "./configuration";
+import {
+  createNamedSession,
+  initializeLinuxServer,
+  type ServerLifetime,
+  serverIsAbsent,
+  serverLifetime,
+  tmux,
+  verifyServerLifetime,
+  windowsManagement,
+} from "./mux";
 import { platform } from "./platform";
 import { POLL_INTERVAL_MS, STARTUP_TIMEOUT_MS, UUID } from "./session-model";
 import { auditWindowsDispatchInventory } from "./windows/windows-launch";
@@ -53,22 +62,37 @@ export async function readDispatchInventory(config: TmuxConfig): Promise<Dispatc
     return { generation: basis.instance, sessions };
   }
   const generation = await serverIdentity(config);
-  const sessions: DispatchSession[] = [];
-  for (const row of await listSessionRows(config)) {
-    const role = await readSessionEnvironment(config, row, ROLE_ENV);
-    if (role.state !== "set" || role.value !== "pi") continue;
-    const project = await readSessionEnvironment(config, row, PROJECT_ENV);
-    if (project.state !== "set" || !project.value) continue;
-    const ticketId = await readSessionEnvironment(config, row, ID_ENV);
-    if (ticketId.state !== "set" || !ticketId.value) continue;
-    sessions.push({
-      name: row.name,
-      project: project.value,
-      ticketId: ticketId.value,
-      created: row.created,
-    });
-  }
+  if (!generation) return { generation, sessions: [] };
+  const sessions = await readLinuxDispatchSessions(config, "inventory");
+  if ((await serverIdentity(config)) !== generation)
+    throw new Error("Dedicated tmux server changed during dispatch inventory");
   return { generation, sessions };
+}
+
+export async function readLinuxDispatchSessions(
+  config: TmuxConfig,
+  purpose: "inventory" | "launch",
+) {
+  async function field(row: SessionRow, key: string) {
+    const result = await readSessionEnvironment(config, row, key);
+    if (result.state === "set") return result.value;
+    if (result.state === "unset") return undefined;
+    if (purpose === "inventory" && !serverIsAbsent(config, result.detail)) {
+      const remaining = await listSessionRows(config, "running");
+      if (!remaining.some((entry) => entry.id === row.id)) return undefined;
+    }
+    throw new Error(`Cannot audit ${key} in ${row.name}: ${result.detail}`);
+  }
+  const sessions: (DispatchSession & { session: string })[] = [];
+  for (const row of await listSessionRows(config, "running")) {
+    if ((await field(row, ROLE_ENV)) !== "pi") continue;
+    const project = await field(row, PROJECT_ENV);
+    if (!project) continue;
+    const ticketId = await field(row, ID_ENV);
+    if (ticketId)
+      sessions.push({ session: row.id, name: row.name, project, ticketId, created: row.created });
+  }
+  return sessions;
 }
 
 export async function readDispatchStatus(config: TmuxConfig): Promise<DispatchWorker[]> {
@@ -103,14 +127,24 @@ export async function createDispatchWorker(
   return await createLinuxDispatchWorker(config, worker, cwd);
 }
 
-async function listSessionRows(config: TmuxConfig): Promise<SessionRow[]> {
+export async function dispatchSessionNameExists(
+  config: TmuxConfig,
+  name: string,
+): Promise<boolean> {
+  return (await listSessionRows(config)).some((row) => row.name === name);
+}
+
+async function listSessionRows(
+  config: TmuxConfig,
+  server: "optional" | "running" = "optional",
+): Promise<SessionRow[]> {
   const result = await tmux(
     config,
     ["list-sessions", "-F", "#{session_id}\t#{session_created}\t#{session_name}"],
     true,
   );
   if (result.exitCode !== 0) {
-    if (serverIsAbsent(config, result.stderr)) return [];
+    if (server === "optional" && serverIsAbsent(config, result.stderr)) return [];
     throw new Error(`cannot list dispatcher sessions: ${result.stderr.trim()}`);
   }
   return result.stdout
@@ -133,6 +167,17 @@ async function readSessionEnvironment(
     const line = result.stdout.replace(/\n$/, "");
     if (line.startsWith(`${key}=`)) return { state: "set", value: line.slice(key.length + 1) };
     if (line === `-${key}`) return { state: "unset" };
+    if (!platform.windows && result.stdout === "" && result.stderr === "") {
+      const hidden = await tmux(config, ["show-environment", "-h", "-t", row.id, key], true);
+      if (
+        hidden.exitCode === 0 &&
+        hidden.stderr === "" &&
+        hidden.stdout.endsWith("\n") &&
+        (hidden.stdout.startsWith(`${key}=`) || hidden.stdout === `-${key}\n`)
+      )
+        return { state: "unset" };
+      return { state: "failed", detail: `cannot confirm hidden ${key}` };
+    }
     return { state: "failed", detail: `unexpected ${key}: ${line || "(empty)"}` };
   }
   const detail = result.stderr.trim();
@@ -262,20 +307,43 @@ async function serverIdentity(config: TmuxConfig): Promise<string> {
   throw new Error(`Cannot identify the dedicated tmux server: ${result.stderr.trim()}`);
 }
 
+export async function ensureLinuxDispatchServer(
+  config: TmuxConfig,
+  existing: ServerLifetime | undefined,
+): Promise<ServerLifetime> {
+  if (existing?.generation) return existing;
+  if (!existing) {
+    prepareDirectory(config.directory);
+    await tmux({ ...config, noStart: undefined }, ["start-server"]);
+  }
+  const lifetime = existing ?? (await serverLifetime(config));
+  if (!lifetime) throw new Error("The dedicated tmux server is not running");
+  const { generation } = await initializeLinuxServer(config, lifetime);
+  const initialized = { pid: lifetime.pid, generation };
+  await verifyServerLifetime(config, initialized, "dispatcher initialization");
+  return initialized;
+}
+
 async function createLinuxDispatchWorker(
   config: TmuxConfig,
   worker: CreateDispatchWorker,
   cwd: string,
 ): Promise<void> {
-  if (worker.generation !== "" && (await serverIdentity(config)) !== worker.generation)
+  const existing = await serverLifetime(config);
+  if (
+    worker.generation !== "" &&
+    (!existing || (await serverIdentity(config)) !== worker.generation)
+  )
     throw new Error("Dedicated tmux server changed before dispatcher creation");
-  if ((await listSessionRows(config)).some((row) => row.name === worker.name))
+  const lifetime = await ensureLinuxDispatchServer(config, existing);
+  if (await dispatchSessionNameExists(config, worker.name))
     throw new Error(`Dispatcher session already exists: ${worker.name}`);
   const entries = {
     HOME: process.env.HOME,
     PATH: process.env.PATH,
     TICKET_TEST_TMUX_SOCKET: process.env.TICKET_TEST_TMUX_SOCKET,
     TICKET_TEST_TICK_MS: process.env.TICKET_TEST_TICK_MS,
+    PI_TMUX_SOCKET: config.socket,
     [PROJECT_ENV]: worker.project,
     [ROLE_ENV]: "dispatcher",
     [TOKEN_ENV]: worker.token,
@@ -292,21 +360,26 @@ async function createLinuxDispatchWorker(
         `PI_CODING_AGENT_DIR=${process.env.PI_CODING_AGENT_DIR ?? ""}`,
       ]
     : [];
-  await tmux(config, [
-    "new-session",
-    "-d",
-    "-s",
+  await verifyServerLifetime(config, lifetime, "dispatcher creation");
+  await createNamedSession(
+    config,
     worker.name,
-    "-c",
-    cwd,
-    ...environmentArgs,
-    ...lockedArgs,
-    "--",
-    ...platform.dispatcherPaneCommand(worker.command, {
-      windowsEnvironment: {},
-      locked: worker.locked,
-    }),
-  ]);
+    [
+      "-d",
+      "-s",
+      worker.name,
+      "-c",
+      cwd,
+      ...environmentArgs,
+      ...lockedArgs,
+      "--",
+      ...platform.dispatcherPaneCommand(worker.command, {
+        windowsEnvironment: {},
+        locked: worker.locked,
+      }),
+    ],
+    lifetime,
+  );
 }
 
 async function stopLinuxDispatcher(config: TmuxConfig, dispatcher: Dispatcher): Promise<void> {
@@ -380,6 +453,8 @@ async function createWindowsDispatchWorker(
     `${PROJECT_ENV}=${worker.project}`,
     "-e",
     `${SETTINGS_ENV}=${worker.settings}`,
+    "-e",
+    `PI_TMUX_SOCKET=${config.socket}`,
     "--",
     ...platform.dispatcherPaneCommand(worker.command, {
       windowsEnvironment,

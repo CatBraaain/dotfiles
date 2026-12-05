@@ -1,8 +1,8 @@
 import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { platform } from "./platform";
+import { type PlatformApi, platform } from "./platform";
 import { windowsNpmPiCommand } from "./windows/windows-pi-command";
 
 export type Config = ReturnType<typeof configuration>;
@@ -68,17 +68,23 @@ export function resolveAgentDirectory(): string {
   return expandPath(process.env.PI_CODING_AGENT_DIR || "~/.pi/agent");
 }
 
-export function tmuxConfiguration() {
-  const directory = join(platform.runtimeStateRoot(), "pi-tmux");
+export function tmuxConfiguration(api: PlatformApi = platform) {
+  const configuredSocket = process.env.PI_TMUX_SOCKET;
+  if (configuredSocket !== undefined && !isAbsolute(configuredSocket))
+    throw new Error("PI_TMUX_SOCKET must be absolute");
+  const directory =
+    configuredSocket === undefined
+      ? join(api.runtimeStateRoot(), "pi-tmux")
+      : dirname(configuredSocket);
   const agentDir = resolveAgentDirectory();
   const extension = join(agentDir, "extensions", "pi-extensions", "index.ts");
-  const tmuxConfig = join(homedir(), ".config", platform.windows ? "psmux" : "tmux", "pi.conf");
+  const tmuxConfig = join(homedir(), ".config", api.windows ? "psmux" : "tmux", "pi.conf");
   const env = Object.fromEntries(
     Object.entries(process.env).filter(
       (entry): entry is [string, string] =>
         entry[1] !== undefined &&
         !PARENT_ENV_KEYS.has(entry[0]) &&
-        (!platform.windows ||
+        (!api.windows ||
           (!PSMUX_ROUTING.has(entry[0]) && entry[0].toUpperCase() !== PI_HARDWARE_CURSOR_ENV)),
     ),
   );
@@ -89,8 +95,10 @@ export function tmuxConfiguration() {
     extension,
     tmuxConfig,
     env,
-    socket: join(directory, "server.sock"),
-    tmux: executable("tmux"),
+    socket: configuredSocket ?? join(directory, "server.sock"),
+    get tmux() {
+      return executable("tmux");
+    },
   };
 }
 

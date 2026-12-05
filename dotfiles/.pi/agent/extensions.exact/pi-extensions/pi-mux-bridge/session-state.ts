@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ExecResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { subagentSessionDir } from "../agents/session-path.ts";
 import { SEND_DELAY_STATUS_EVENT } from "../send-delay/status.ts";
+import { resolveTmuxPaths, resolvedTmuxPaths } from "./shared.ts";
 import {
   detectManagedPane,
   launchToken,
@@ -66,7 +67,7 @@ interface PublicationGeneration {
   sessionId: string;
   run: CommandRunner;
   lastFailure: () => unknown;
-  environment: Pick<NodeJS.ProcessEnv, "XDG_RUNTIME_DIR" | "TMUX" | "TMUX_PANE">;
+  environment: Pick<NodeJS.ProcessEnv, "TMUX" | "TMUX_PANE">;
 }
 
 export function registerSessionState(pi: ExtensionAPI): void {
@@ -180,7 +181,7 @@ export function registerSessionState(pi: ExtensionAPI): void {
     publishSendDelay(gen, gen.sendDelayDeadline);
   });
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
     publicationProcess.controller?.abort();
     if (generation?.sendDelayDeadline != null) publishSendDelay(generation, null);
     generation = undefined;
@@ -190,11 +191,7 @@ export function registerSessionState(pi: ExtensionAPI): void {
     const sessionId = ctx.sessionManager.getSessionId();
     const controller = new AbortController();
     publicationProcess.controller = controller;
-    const environment = {
-      XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
-      TMUX: process.env.TMUX,
-      TMUX_PANE: process.env.TMUX_PANE,
-    };
+    const environment = { TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
     const runner = makeProcessRunner(pi);
     generation = {
       controller,
@@ -209,16 +206,22 @@ export function registerSessionState(pi: ExtensionAPI): void {
       lastFailure: runner.lastFailure,
       environment,
     };
+    if (process.env.TMUX) await resolveTmuxPaths(pi);
   });
 
   pi.on("resources_discover", () => {
     const gen = generation;
     if (!gen || gen.initializationStarted) return;
     gen.initializationStarted = true;
+    const socketPath = resolvedTmuxPaths(pi)?.socketPath;
+    if (!socketPath) {
+      gen.settlementsBeforeBinding = undefined;
+      return;
+    }
     enqueuePublication(async () => {
       while (!gen.controller.signal.aborted) {
         if (!(await waitForPriorExecution(gen))) return;
-        const detection = await detectManagedPane(gen.run, {
+        const detection = await detectManagedPane(gen.run, socketPath, {
           ...gen.environment,
           PI_TMUX_LAUNCH_TOKEN: launchToken(),
         });

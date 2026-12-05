@@ -436,6 +436,7 @@ export async function reloadWindowsPanes(
     const invocation = cliInvocation();
     const hookCommand = platform.hookCommand([...invocation, "snapshot", original.instance], {
       PI_CODING_AGENT_DIR: config.agentDir,
+      PI_TMUX_SOCKET: config.socket,
     });
     for (const { peer } of audit.panes)
       await configureWindowsPeer(management.scope, audit, {
@@ -966,6 +967,7 @@ async function respawnWindowsReloadTarget(
       ...callerEnvironment,
       PI_CODING_AGENT_DIR: config.agentDir,
       PI_TMUX_SESSION_ID: pane.id,
+      PI_TMUX_SOCKET: config.socket,
       PI_TMUX_LAUNCH_TOKEN: launchToken,
       PI_TMUX_STARTUP_COMMAND: startup,
       [WINDOWS_RIGHT_ENV]: right,

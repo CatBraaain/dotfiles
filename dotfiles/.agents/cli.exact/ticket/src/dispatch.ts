@@ -1,20 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, mkdirSync } from "node:fs";
+import { constants, mkdirSync, readlinkSync, realpathSync } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { Database, SQLiteError } from "bun:sqlite";
 import dispatchPromptPath from "../dispatch-prompt.md" with { type: "file" };
 import lockedPromptPath from "../dispatch-locked-prompt.md" with { type: "file" };
 import { LockHistory, type LockHistoryOwner, type LockHistoryTarget } from "./lock-history";
 import { storeRoot } from "./store";
-import {
-  piMuxEnvironment,
-  requireWindowsManagement,
-  runPiMuxInspection,
-  windowsDispatchDirectory,
-} from "./pi-mux";
+import { requireWindowsManagement, runPiMuxInspection, windowsDispatchDirectory } from "./pi-mux";
 
 const START_OPTIONS = ["--max", "--status", "--include", "--exclude"];
 const DEFAULT_MAX = 5;
@@ -289,31 +284,6 @@ function timestamp(date = new Date()): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
-export function shQuote(value: string): string {
-  return `'${value.split("'").join(`'\\''`)}'`;
-}
-
-export function tmux(socket: string, args: string[]) {
-  const result =
-    process.platform === "win32"
-      ? spawnSync("psmux.exe", ["-S", socket, ...args], {
-          encoding: "utf8",
-          env: piMuxEnvironment(),
-          timeout: INSPECT_TIMEOUT_MS,
-          windowsHide: true,
-        })
-      : spawnSync("tmux", ["-S", socket, ...args], { encoding: "utf8" });
-  return {
-    ok: result.status === 0,
-    stdout: result.stdout ?? "",
-    stderr: result.error?.message ?? result.stderr ?? "",
-  };
-}
-
-const PROJECT_ENV = "TICKET_DISPATCH_PROJECT";
-const ROLE_ENV = "TICKET_DISPATCH_ROLE";
-const ID_ENV = "TICKET_DISPATCH_ID";
-
 function inspectOwner(id: string, cwd: string): OwnerInspection {
   const result = spawnSync("pi-mux", ["inspect", id], {
     cwd,
@@ -337,41 +307,42 @@ function inspectOwner(id: string, cwd: string): OwnerInspection {
   return "unknown";
 }
 
-export function dispatchSocket(): string {
-  return (
-    process.env.TICKET_TEST_TMUX_SOCKET ??
-    (process.platform === "win32"
-      ? join(homedir(), ".local", "state", "pi-tmux", "server.sock")
-      : "/run/user/1000/pi-tmux/server.sock")
-  );
+function parseInspectionObject(stdout: string): Record<string, unknown> | undefined {
+  const line = stdout.replace(/\r?\n$/, "");
+  if (/[\r\n]/.test(line)) return undefined;
+  try {
+    const data: unknown = JSON.parse(line);
+    if (data && typeof data === "object" && !Array.isArray(data))
+      return data as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function dispatchSocket(): Promise<string> {
+  const result = await runPiMuxInspection(["--paths"], INSPECT_TIMEOUT_MS);
+  if (result.exitCode !== 0 || result.stderr.trim())
+    throw new Error(
+      `cannot resolve dispatch socket: ${result.stderr.trim() || "pi-mux rejected paths request"}`,
+    );
+  const paths = parseInspectionObject(result.stdout);
+  function validPath(path: unknown): path is string {
+    return typeof path === "string" && isAbsolute(path) && !path.includes("\0");
+  }
+  if (
+    !paths ||
+    Object.keys(paths).length !== 2 ||
+    !validPath(paths.socket) ||
+    !validPath(paths.config)
+  )
+    throw new Error("Malformed pi-mux dispatch paths");
+  return paths.socket;
 }
 
 export function dispatcherName(project: string | null): string {
   return project === null
     ? "ticket_dispatch_all"
     : `ticket_dispatch_${Buffer.from(project).toString("hex")}`;
-}
-
-function sessionEnv(socket: string, target: string, key: string): string | undefined {
-  const result = tmux(socket, ["show-environment", "-t", target, key]);
-  if (!result.ok || !result.stdout.startsWith(`${key}=`)) return undefined;
-  if (process.platform === "win32")
-    return result.stdout.slice(key.length + 1).replace(/\r?\n$/, "");
-  return result.stdout.slice(key.length + 1, -1);
-}
-
-function sessionEnvArgs(project: string | null, role: string): string[] {
-  const entries = {
-    HOME: process.env.HOME,
-    PATH: process.env.PATH,
-    TICKET_TEST_TMUX_SOCKET: process.env.TICKET_TEST_TMUX_SOCKET,
-    TICKET_TEST_TICK_MS: process.env.TICKET_TEST_TICK_MS,
-    [PROJECT_ENV]: project ?? "",
-    [ROLE_ENV]: role,
-  };
-  return Object.entries(entries).flatMap(([key, value]) =>
-    value === undefined ? [] : ["-e", `${key}=${value}`],
-  );
 }
 
 export function workerCommand(entry: string, argv: string[], options: DispatchOptions): string[] {
@@ -397,14 +368,35 @@ const DISPATCH_LOCK_RETRY_MS = 10;
 
 class DispatchLockBusy extends Error {}
 
-async function withDispatcherLock<T>(socket: string, operation: () => Promise<T>): Promise<T> {
+function physicalSocketPath(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const parent = physicalSocketPath(dirname(path));
+  let link: string;
+  try {
+    link = readlinkSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "EINVAL") throw error;
+    return join(parent, basename(path));
+  }
+  return physicalSocketPath(isAbsolute(link) ? link : `${parent}/${link}`);
+}
+
+export async function withDispatcherLock<T>(
+  socket: string,
+  operation: () => Promise<T>,
+): Promise<T> {
   let path: string;
   if (process.platform === "win32") {
     const directory = windowsDispatchDirectory(socket);
     mkdirSync(directory, { recursive: true });
     path = join(directory, "lifecycle.sqlite");
   } else {
-    const key = createHash("sha256").update(socket).digest("hex");
+    const key = createHash("sha256").update(physicalSocketPath(socket)).digest("hex");
     path = `/tmp/ticket-dispatch-${key}.sqlite`;
   }
   const database = new Database(path);
@@ -577,7 +569,7 @@ interface StartDispatcherInput {
 }
 
 export async function startDispatcher(input: StartDispatcherInput): Promise<void> {
-  const socket = dispatchSocket();
+  const socket = await dispatchSocket();
   const name = dispatcherName(null);
   const options = input.options ?? { max: DEFAULT_MAX };
   await withDispatcherLock(socket, async () => {
@@ -616,90 +608,22 @@ export async function startDispatcher(input: StartDispatcherInput): Promise<void
 }
 
 export async function stopDispatcher(): Promise<void> {
-  const socket = dispatchSocket();
+  const socket = await dispatchSocket();
   await withDispatcherLock(socket, async () => {
     const stopped = (await stopDispatchers(socket)).length > 0;
     console.log(`dispatcher ${stopped ? "stopped" : "already stopped"}: ${dispatcherName(null)}`);
   });
 }
 
-const DISPATCH_METADATA_KEYS = new Set([ROLE_ENV, PROJECT_ENV, ID_ENV]);
-const VISIBLE_ENV_ENTRY = "#{&&:#{==:#{environ_hidden},0},#{==:#{environ_removed},0}}";
-const DISPATCH_ENV_ENTRY = `#{m/r:^(${[...DISPATCH_METADATA_KEYS].join("|")})$,#{environ_name}}`;
-const INVENTORY_VERSION = "v1";
-const ENV_LOOP_MARKER = `#{V/c:#{?#{==:#{environ_name},HOME},${INVENTORY_VERSION},}}`;
-const INVENTORY_SEPARATOR = "|";
-const UNFRAMED_FIELD = "!";
-const DISPATCH_ENV_FIELD = `#{?#{m/r:[${INVENTORY_SEPARATOR}[:cntrl:]],#{environ_value}},${UNFRAMED_FIELD},#{environ_name}=#{environ_value}}`;
-const PI_SESSIONS_FORMAT = `#{session_id}${INVENTORY_SEPARATOR}${ENV_LOOP_MARKER}#{V/s:#{?#{&&:${VISIBLE_ENV_ENTRY},${DISPATCH_ENV_ENTRY}},${INVENTORY_SEPARATOR}${DISPATCH_ENV_FIELD},}}`;
+const LINUX_GENERATION = /^\d+:\d+$/;
 
-function readPiSessions(socket: string, project: string | null): Map<string, string> {
-  const result = tmux(socket, ["list-sessions", "-F", PI_SESSIONS_FORMAT]);
-  if (!result.ok && isMissingTmuxServer(result.stderr)) return new Map();
-  const inventory = result.ok ? parsePiSessionInventory(result.stdout) : undefined;
-  const sessions = new Map<string, string>();
-  for (const [session, metadata] of inventory ?? readPiSessionIds(socket)) {
-    function readMetadata(key: string): string | undefined {
-      return metadata ? metadata.get(key) : sessionEnv(socket, session, key);
-    }
-    if (readMetadata(ROLE_ENV) !== "pi") continue;
-    const owner = readMetadata(PROJECT_ENV);
-    if (!owner || (project !== null && owner !== project)) continue;
-    const id = readMetadata(ID_ENV);
-    if (id) sessions.set(session, project === null ? `${owner}/${id}` : id);
-  }
-  return sessions;
-}
-
-function isMissingTmuxServer(stderr: string): boolean {
-  return /^(?:psmux: )?no server running on |^error connecting to .*\(No such file or directory\)/.test(
-    stderr,
-  );
-}
-
-type PiSessionInventory = Map<string, Map<string, string> | undefined>;
-
-function parsePiSessionInventory(stdout: string): PiSessionInventory | undefined {
-  const lines = stdout.split("\n");
-  if (lines.pop() !== "") return undefined;
-  const inventory: PiSessionInventory = new Map();
-  for (const line of lines) {
-    const [session, version, ...fields] = line.split(INVENTORY_SEPARATOR);
-    if (
-      !session ||
-      !/^\$\d+$/.test(session) ||
-      version !== INVENTORY_VERSION ||
-      inventory.has(session)
-    )
-      return undefined;
-    const metadata = new Map<string, string>();
-    for (const field of fields) {
-      if (field === UNFRAMED_FIELD) continue;
-      const equals = field.indexOf("=");
-      const key = field.slice(0, equals);
-      if (equals < 0 || !DISPATCH_METADATA_KEYS.has(key) || metadata.has(key)) return undefined;
-      metadata.set(key, field.slice(equals + 1));
-    }
-    inventory.set(session, fields.includes(UNFRAMED_FIELD) ? undefined : metadata);
-  }
-  return inventory;
-}
-
-function readPiSessionIds(socket: string): PiSessionInventory {
-  const result = tmux(socket, ["list-sessions", "-F", "#{session_id}"]);
-  if (!result.ok) {
-    if (isMissingTmuxServer(result.stderr)) return new Map();
-    throw new Error(`cannot list dispatch sessions: ${result.stderr.trim()}`);
-  }
-  return new Map(
-    result.stdout
-      .trimEnd()
-      .split("\n")
-      .map((session) => [session, undefined]),
-  );
-}
-
-type DispatchSession = { name: string; project: string; ticketId: string; created: number };
+type DispatchSession = {
+  name: string;
+  project: string;
+  ticketId: string;
+  created: number;
+  session?: string;
+};
 
 type DispatchInventory = { generation: string; sessions: DispatchSession[] };
 
@@ -714,15 +638,22 @@ export function parseDispatchInventory(stdout: string): DispatchInventory {
     !Array.isArray(data.sessions) ||
     !("generation" in data) ||
     typeof data.generation !== "string" ||
-    /[\0\r\n]/.test(data.generation)
+    /[\0\r\n]/.test(data.generation) ||
+    (process.platform !== "win32" &&
+      !(data.generation === "" && data.sessions.length === 0) &&
+      !LINUX_GENERATION.test(data.generation))
   )
     throw new Error("Malformed pi-mux dispatch inventory");
+  const windows = process.platform === "win32";
   const names = new Set<string>();
+  const sessionIds = new Set<string>();
   const sessions = data.sessions.map((value: Partial<DispatchSession> | null) => {
     if (
       !value ||
       typeof value.name !== "string" ||
-      !/^[A-Za-z0-9_-]+$/.test(value.name) ||
+      (windows
+        ? !/^[A-Za-z0-9_-]+$/.test(value.name)
+        : !value.name || /[\0\r\n\t]/.test(value.name)) ||
       typeof value.project !== "string" ||
       !value.project ||
       /[\\/\0]/.test(value.project) ||
@@ -738,6 +669,13 @@ export function parseDispatchInventory(stdout: string): DispatchInventory {
       throw new Error("Malformed or duplicate pi-mux dispatch inventory entry");
     const { name, project, ticketId, created } = value;
     names.add(name);
+    if (!windows) {
+      const session = value.session;
+      if (typeof session !== "string" || !/^\$\d+$/.test(session) || sessionIds.has(session))
+        throw new Error("Malformed or duplicate pi-mux dispatch session ID");
+      sessionIds.add(session);
+      return { name, project, ticketId, created, session };
+    }
     return { name, project, ticketId, created };
   });
   return { generation: data.generation, sessions };
@@ -756,21 +694,33 @@ async function readDispatchInventory(socket: string): Promise<DispatchInventory>
   }
 }
 
-function windowsPiSessions(socket: string, project: string | null) {
+function dispatchSessions(getSocket: () => Promise<string>) {
   const accepted = new Map<string, { id: string; created?: number }>();
   return {
-    launched(name: string, id: string): string {
+    launched(
+      name: string,
+      id: string,
+      launch: Extract<PiMuxLaunch, { state: "launched" }>,
+    ): string {
+      if (launch.generation !== undefined)
+        return JSON.stringify([launch.generation, launch.session]);
       accepted.set(name, { id });
       return name;
     },
     async read(snapshot: TicketSnapshot[]): Promise<ReadonlyMap<string, string>> {
-      const { sessions: rows } = await readDispatchInventory(socket);
-      const ticketIds = new Map(snapshot.map(({ id }) => [id.toLowerCase(), id]));
+      const { sessions: rows, generation } = await readDispatchInventory(await getSocket());
+      const ticketIds =
+        process.platform === "win32"
+          ? new Map(snapshot.map(({ id }) => [id.toLowerCase(), id]))
+          : undefined;
       const sessions = new Map<string, string>();
-      for (const { name, project: owner, ticketId, created } of rows) {
-        if (project !== null && project.toLowerCase() !== owner.toLowerCase()) continue;
-        const observedId = project === null ? `${owner}/${ticketId}` : ticketId;
-        const id = ticketIds.get(observedId.toLowerCase()) ?? observedId;
+      for (const { name, project: owner, ticketId, created, session } of rows) {
+        const observedId = `${owner}/${ticketId}`;
+        if (session !== undefined) {
+          sessions.set(JSON.stringify([generation, session]), observedId);
+          continue;
+        }
+        const id = ticketIds?.get(observedId.toLowerCase()) ?? observedId;
         const launch = accepted.get(name);
         if (launch?.id === id) launch.created ??= created;
         const identity =
@@ -781,18 +731,6 @@ function windowsPiSessions(socket: string, project: string | null) {
       return sessions;
     },
   };
-}
-
-export function hasSession(socket: string, name: string): boolean {
-  return tmux(socket, ["has-session", "-t", `=${name}`]).ok;
-}
-
-export async function dispatchWorker(
-  options: DispatchOptions,
-  loadSnapshot: LoadSnapshot,
-  loadExcludedRunning: LoadExcludedRunning,
-): Promise<void> {
-  return dispatch(options, loadSnapshot, loadExcludedRunning, dispatchSocket());
 }
 
 interface LockedAssignment {
@@ -1178,35 +1116,10 @@ export async function run(deps: RunDeps): Promise<void> {
   deps.log("dispatcher finished");
 }
 
-function startPiSession(input: {
-  socket: string;
-  project: string;
-  id: string;
-  name: string;
-  cwd: string;
-  prompt: string;
-}) {
-  const { socket, project, id, name, cwd, prompt } = input;
-  return tmux(socket, [
-    "new-session",
-    "-d",
-    "-P",
-    "-F",
-    "#{session_id}",
-    "-s",
-    name,
-    "-c",
-    cwd,
-    ...sessionEnvArgs(project, "pi"),
-    "-e",
-    `${ID_ENV}=${id}`,
-    `exec pi -- ${shQuote(prompt)}`,
-  ]);
-}
-
 type PiMuxLaunch =
-  | { state: "launched"; session: string }
+  | { state: "launched"; session: string; generation?: string }
   | { state: "present" }
+  | { state: "collision" }
   | { state: "unknown"; detail: string };
 
 async function startPiMuxSession(input: {
@@ -1222,31 +1135,31 @@ async function startPiMuxSession(input: {
   const mode = ownerId === undefined ? ["--dispatch-open-ticket"] : ["--dispatch-ticket", ownerId];
   const args = [...mode, socket, project, id, name, cwd, prompt];
   try {
-    let response: { exitCode: number; stdout: string; stderr: string };
-    if (process.platform === "win32") {
-      response = await runPiMuxInspection(args);
-    } else {
-      const child = Bun.spawn(["pi-mux", "inspect", ...args], { stdout: "pipe", stderr: "pipe" });
-      const [exitCode, stdout, stderr] = await Promise.all([
-        child.exited,
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-      ]);
-      response = { exitCode, stdout, stderr };
-    }
-    const { exitCode, stdout, stderr } = response;
+    const { exitCode, stdout, stderr } = await runPiMuxInspection(args);
     if (exitCode !== 0)
       return { state: "unknown", detail: stderr.trim().replace(/\s*\r?\n\s*/g, " ") };
-    const value = JSON.parse(stdout);
-    if (value?.state === "present") return { state: "present" };
+    const value = parseInspectionObject(stdout);
+    if (!value) return { state: "unknown", detail: "invalid pi-mux response" };
+    const fields = Object.keys(value).length;
+    if (fields === 1 && (value.state === "present" || value.state === "collision"))
+      return { state: value.state };
     if (
-      value?.state === "launched" &&
+      value.state === "launched" &&
       typeof value.session === "string" &&
       /^\$\d+$/.test(value.session)
-    )
-      return { state: "launched", session: value.session };
+    ) {
+      if (process.platform === "win32" && fields === 2)
+        return { state: "launched", session: value.session };
+      if (
+        process.platform !== "win32" &&
+        fields === 3 &&
+        typeof value.generation === "string" &&
+        LINUX_GENERATION.test(value.generation)
+      )
+        return { state: "launched", session: value.session, generation: value.generation };
+    }
   } catch (error) {
-    if (!(error instanceof SyntaxError)) return { state: "unknown", detail: String(error) };
+    return { state: "unknown", detail: String(error) };
   }
   return { state: "unknown", detail: "invalid pi-mux response" };
 }
@@ -1257,7 +1170,7 @@ export async function dispatchOne(input: {
   validate: () => Promise<void>;
 }): Promise<void> {
   const { project, id } = input;
-  const socket = dispatchSocket();
+  const socket = await dispatchSocket();
   const template = await Bun.file(dispatchPromptPath).text();
   await withDispatcherLock(socket, async () => {
     await input.validate();
@@ -1270,30 +1183,30 @@ export async function dispatchOne(input: {
       cwd: process.cwd(),
       prompt: buildPrompt(template, id),
     };
-    if (process.platform === "win32") {
-      await requireWindowsManagement(socket);
-      const result = await startPiMuxSession(launch);
-      if (result.state === "present") throw new Error(`ticket already running: ${project}/${id}`);
-      if (result.state === "unknown")
-        throw new Error(`tmux new-session failed for ${name}: ${result.detail}`);
-      return;
+    if (process.platform === "win32") await requireWindowsManagement(socket);
+    const result = await startPiMuxSession(launch);
+    if (result.state === "present") throw new Error(`ticket already running: ${project}/${id}`);
+    if (result.state !== "launched") {
+      const detail = result.state === "unknown" ? result.detail : `duplicate session: ${name}`;
+      throw new Error(`tmux new-session failed for ${name}: ${detail}`);
     }
-
-    if ([...readPiSessions(socket, project).values()].includes(id))
-      throw new Error(`ticket already running: ${project}/${id}`);
-    const result = startPiSession(launch);
-    if (!result.ok) throw new Error(`tmux new-session failed for ${name}: ${result.stderr.trim()}`);
   });
 }
 
-async function dispatch(
+export async function dispatchWorker(
   options: DispatchOptions,
   loadSnapshot: LoadSnapshot,
   loadExcludedRunning: LoadExcludedRunning,
-  socket: string,
 ): Promise<void> {
-  const windowsSessions =
-    process.platform === "win32" ? windowsPiSessions(socket, null) : undefined;
+  let resolvedSocket: string | undefined;
+  async function getSocket(): Promise<string> {
+    try {
+      return (resolvedSocket ??= await dispatchSocket());
+    } catch (error) {
+      throw new DispatchInventoryUnavailable((error as Error).message);
+    }
+  }
+  const sessions = dispatchSessions(getSocket);
   function log(line: string): void {
     const stamped = `[${timestamp()}] ${line}`;
     console.log(stamped);
@@ -1310,26 +1223,24 @@ async function dispatch(
     assignment?: LockedAssignment,
   ): Promise<LaunchResult> {
     const [owner, id] = splitTicketKey(key);
-    const targetCwd = projectCwd(owner);
-    const launch = { socket, project: owner, id, name, cwd: targetCwd, prompt };
-    if (!assignment && !windowsSessions) {
-      const result = startPiSession(launch);
-      if (result.ok) return result.stdout.trim();
-      reportSessionFailure(name, result.stderr.trim());
-      return hasSession(socket, name) ? false : name;
-    }
-
-    const result = await startPiMuxSession({ ...launch, ownerId: assignment?.ownerId });
-    if (result.state === "launched") return windowsSessions?.launched(name, key) ?? result.session;
-    if (!assignment) {
-      if (result.state === "present") return false;
-      reportSessionFailure(name, result.detail);
-      return hasSession(socket, name) ? false : { unconfirmed: name };
-    }
-    if (result.state === "present") return { retry: "lock owner present" };
-    if (hasSession(socket, name)) {
-      reportSessionFailure(name, result.detail);
+    const result = await startPiMuxSession({
+      socket: await getSocket(),
+      project: owner,
+      id,
+      name,
+      cwd: projectCwd(owner),
+      prompt,
+      ownerId: assignment?.ownerId,
+    });
+    if (result.state === "launched") return sessions.launched(name, key, result);
+    if (result.state === "present") return assignment ? { retry: "lock owner present" } : false;
+    if (result.state === "collision") {
+      reportSessionFailure(name, `duplicate session: ${name}`);
       return false;
+    }
+    if (!assignment) {
+      reportSessionFailure(name, result.detail);
+      return process.platform === "win32" ? { unconfirmed: name } : name;
     }
     const detail = result.detail ? `: ${result.detail}` : "";
     return { retry: `locked launch unavailable${detail}` };
@@ -1342,8 +1253,8 @@ async function dispatch(
       loadSnapshot,
       loadExcludedRunning,
       log,
-      withTickLock: (tick) => withDispatcherLock(socket, tick),
-      readPiSessions: windowsSessions?.read ?? (() => readPiSessions(socket, null)),
+      withTickLock: async (tick) => withDispatcherLock(await getSocket(), tick),
+      readPiSessions: sessions.read,
       locked: history
         ? {
             findOwners: (targets) => history.findOwners(targets),

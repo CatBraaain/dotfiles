@@ -7,12 +7,12 @@ import { createServer } from "node:net";
 import { describe, it } from "bun:test";
 import type { ExecResult } from "@earendil-works/pi-coding-agent";
 import {
-  dedicatedSocketPath,
   detectManagedPane,
   stateOptionValue,
   publishState,
   unsetStateOption,
   stateCommandArgs,
+  tmuxCommandArgs,
   type CommandRunner,
   type ManagedPaneBinding,
 } from "./session-state-tmux.ts";
@@ -94,7 +94,6 @@ class FakeTmuxServer {
 
 function dedicatedEnv(overrides: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   return {
-    XDG_RUNTIME_DIR: "/run/user/dedicated",
     TMUX: `${DEDICATED_SOCKET},${process.pid}`,
     TMUX_PANE: "%0",
     PI_TMUX_LAUNCH_TOKEN: TEST_TOKEN,
@@ -117,7 +116,6 @@ async function createDedicatedCandidate() {
     socket.listen(socketPath, resolve);
   });
   const env = {
-    XDG_RUNTIME_DIR: runtimeDir,
     TMUX: `${socketPath},${process.pid}`,
     TMUX_PANE: "%0",
     PI_TMUX_LAUNCH_TOKEN: TEST_TOKEN,
@@ -131,26 +129,6 @@ async function createDedicatedCandidate() {
     },
   };
 }
-
-describe("dedicatedSocketPath", () => {
-  it("builds the absolute path to the dedicated socket from XDG_RUNTIME_DIR", () => {
-    assert.equal(
-      dedicatedSocketPath({ XDG_RUNTIME_DIR: "/run/user/1000" }),
-      "/run/user/1000/pi-tmux/server.sock",
-    );
-  });
-
-  it("uses /run/user/<uid> when XDG_RUNTIME_DIR is unset", () => {
-    assert.equal(dedicatedSocketPath({}), `/run/user/${process.getuid!()}/pi-tmux/server.sock`);
-  });
-
-  it("uses ~/.local/state on Windows regardless of XDG_RUNTIME_DIR", () => {
-    assert.equal(
-      dedicatedSocketPath({ XDG_RUNTIME_DIR: "/isolated" }, "win32"),
-      join(homedir(), ".local", "state", "pi-tmux", "server.sock"),
-    );
-  });
-});
 
 describe("state option value", () => {
   it("builds one JSON object with a null title when no name is set", () => {
@@ -200,9 +178,7 @@ describe("state command builder", () => {
 describe("detectManagedPane", () => {
   it("does not run and treats the environment as unmanaged when TMUX is missing", async () => {
     const server = new FakeTmuxServer();
-    const detection = await detectManagedPane(server.run, {
-      XDG_RUNTIME_DIR: "/run/user/dedicated",
-    });
+    const detection = await detectManagedPane(server.run, DEDICATED_SOCKET, {});
     assert.deepEqual(detection, { status: "unmanaged" });
     assert.deepEqual(server.commands, []);
   });
@@ -214,7 +190,11 @@ describe("detectManagedPane", () => {
       { TMUX: undefined },
     ] as const) {
       const server = new FakeTmuxServer();
-      const detection = await detectManagedPane(server.run, dedicatedEnv(overrides));
+      const detection = await detectManagedPane(
+        server.run,
+        DEDICATED_SOCKET,
+        dedicatedEnv(overrides),
+      );
       assert.deepEqual(
         detection,
         { status: "unmanaged" },
@@ -228,13 +208,9 @@ describe("detectManagedPane", () => {
     const runtimeDir = mkdtempSync("/tmp/work/dotfiles/session-state-tmux-unit-");
     try {
       const socketPath = join(runtimeDir, "pi-tmux/server.sock");
-      const env = {
-        XDG_RUNTIME_DIR: runtimeDir,
-        TMUX: `${socketPath},${process.pid}`,
-        TMUX_PANE: "%0",
-      };
+      const env = { TMUX: `${socketPath},${process.pid}`, TMUX_PANE: "%0" };
       const server = new FakeTmuxServer();
-      const detection = await detectManagedPane(server.run, env);
+      const detection = await detectManagedPane(server.run, socketPath, env);
       assert.deepEqual(detection, { status: "unmanaged" });
       assert.deepEqual(server.commands, []);
     } finally {
@@ -246,7 +222,7 @@ describe("detectManagedPane", () => {
     const candidate = await createDedicatedCandidate();
     try {
       const server = new FakeTmuxServer({}, candidate.socketPath);
-      const detection = await detectManagedPane(server.run, candidate.env);
+      const detection = await detectManagedPane(server.run, candidate.socketPath, candidate.env);
       assert.deepEqual(detection, {
         status: "managed",
         binding: { ...verifiedBinding, socketPath: candidate.socketPath },
@@ -293,7 +269,12 @@ describe("detectManagedPane", () => {
           { "display-message": () => completedResult(reply) },
           socketPath,
         );
-        const detection = await detectManagedPane(server.run, candidate.env, selfPid);
+        const detection = await detectManagedPane(
+          server.run,
+          candidate.socketPath,
+          candidate.env,
+          selfPid,
+        );
         assert.deepEqual(detection, { status: "unmanaged" }, `field: ${field}`);
       }
 
@@ -301,10 +282,13 @@ describe("detectManagedPane", () => {
         { "display-message": () => completedResult(matching) },
         socketPath,
       );
-      assert.deepEqual(await detectManagedPane(verified.run, candidate.env, selfPid), {
-        status: "managed",
-        binding: { ...verifiedBinding, socketPath },
-      });
+      assert.deepEqual(
+        await detectManagedPane(verified.run, candidate.socketPath, candidate.env, selfPid),
+        {
+          status: "managed",
+          binding: { ...verifiedBinding, socketPath },
+        },
+      );
     } finally {
       await candidate.cleanup();
     }
@@ -323,7 +307,7 @@ describe("detectManagedPane", () => {
         },
         socketPath,
       );
-      const detection = await detectManagedPane(server.run, {
+      const detection = await detectManagedPane(server.run, candidate.socketPath, {
         ...candidate.env,
         PI_TMUX_LAUNCH_TOKEN: undefined,
       });
@@ -342,7 +326,7 @@ describe("detectManagedPane", () => {
     try {
       const socketPath = candidate.socketPath;
       const server = new FakeTmuxServer({}, socketPath);
-      const detection = await detectManagedPane(server.run, {
+      const detection = await detectManagedPane(server.run, candidate.socketPath, {
         ...candidate.env,
         TMUX: `${socketPath},9999`,
       });
@@ -356,11 +340,12 @@ describe("detectManagedPane", () => {
   });
 
   it("verifies a Windows pane without a socket file", async () => {
-    const socketPath = dedicatedSocketPath({}, "win32");
+    const socketPath = join(homedir(), ".local", "state", "pi-tmux", "server.sock");
     const server = new FakeTmuxServer({}, socketPath);
     const detection = await detectManagedPane(
       server.run,
-      { XDG_RUNTIME_DIR: "/ignored", TMUX: `${socketPath},7`, TMUX_PANE: "%0" },
+      socketPath,
+      { TMUX: `${socketPath},7`, TMUX_PANE: "%0" },
       process.pid,
       "win32",
     );
@@ -384,7 +369,7 @@ describe("detectManagedPane", () => {
         { "display-message": () => Promise.reject(new Error("worker rejected")) },
         candidate.socketPath,
       );
-      assert.deepEqual(await detectManagedPane(failed.run, candidate.env), {
+      assert.deepEqual(await detectManagedPane(failed.run, candidate.socketPath, candidate.env), {
         status: "failed",
         message: "worker rejected",
       });
@@ -400,7 +385,7 @@ describe("detectManagedPane", () => {
         { "display-message": () => completedResult("", 1, "no such server") },
         candidate.socketPath,
       );
-      assert.deepEqual(await detectManagedPane(server.run, candidate.env), {
+      assert.deepEqual(await detectManagedPane(server.run, candidate.socketPath, candidate.env), {
         status: "failed",
         message: "no such server",
       });
@@ -416,7 +401,7 @@ describe("detectManagedPane", () => {
         { "display-message": () => ({ ...completedResult("", 1, "interrupted"), killed: true }) },
         candidate.socketPath,
       );
-      assert.deepEqual(await detectManagedPane(server.run, candidate.env), {
+      assert.deepEqual(await detectManagedPane(server.run, candidate.socketPath, candidate.env), {
         status: "failed",
         message: "Process was interrupted or timed out",
       });
@@ -484,8 +469,8 @@ describe("unsetStateOption", () => {
 });
 
 describe("pane publication failure boundaries", () => {
-  it("rejects a relative runtime or socket path before dispatch", () => {
-    assert.throws(() => dedicatedSocketPath({ XDG_RUNTIME_DIR: "relative" }), /must be absolute/);
+  it("rejects a relative socket path before dispatch", () => {
+    assert.throws(() => tmuxCommandArgs("relative/socket", []), /must be absolute/);
   });
 
   it("does not trust a regular file as a managed socket", async () => {
@@ -495,12 +480,10 @@ describe("pane publication failure boundaries", () => {
     writeFileSync(socketPath, "not a socket");
     const server = new FakeTmuxServer({}, socketPath);
     try {
-      const env = {
-        XDG_RUNTIME_DIR: runtimeDir,
-        TMUX: `${socketPath},${process.pid}`,
-        TMUX_PANE: "%0",
-      };
-      assert.deepEqual(await detectManagedPane(server.run, env), { status: "unmanaged" });
+      const env = { TMUX: `${socketPath},${process.pid}`, TMUX_PANE: "%0" };
+      assert.deepEqual(await detectManagedPane(server.run, socketPath, env), {
+        status: "unmanaged",
+      });
       assert.deepEqual(server.commands, []);
     } finally {
       rmSync(runtimeDir, { recursive: true, force: true });
@@ -532,7 +515,7 @@ describe("pane publication failure boundaries", () => {
       candidate.socketPath,
     );
     try {
-      assert.deepEqual(await detectManagedPane(server.run, candidate.env), {
+      assert.deepEqual(await detectManagedPane(server.run, candidate.socketPath, candidate.env), {
         status: "failed",
         message: "Process output was truncated",
       });

@@ -1238,6 +1238,74 @@ test.skipIf(!tmux || !node)(
   60_000,
 );
 
+test.skipIf(!tmux || !node)(
+  "returns present or collision for Windows ticket launches without replacing the occupant",
+  async () => {
+    await withWindowsPeers(async ({ root, socket, run, create }) => {
+      const owner = await create();
+      const exe = await compileNativeMux(root, run);
+      const environment = { RECEIVED_PATH: join(root, "received.json") };
+      const shared = [socket, "dotfiles", ticketId, name, root, prompt];
+      const open = ["inspect", "--dispatch-open-ticket", ...shared];
+      const locked = (ownerId: string) => ["inspect", "--dispatch-ticket", ownerId, ...shared];
+      async function launch(command: string[]) {
+        const result = await run(command, environment);
+        assert.equal(result.exitCode, 0, result.stderr);
+        return JSON.parse(result.stdout);
+      }
+      assert.equal((await launch([exe, ...open])).state, "launched");
+      assert.deepEqual(await launch([exe, ...open]), { state: "present" });
+      assert.deepEqual(await launch([exe, ...locked(owner)]), { state: "present" });
+      assert.deepEqual(await launch([exe, ...locked("absent-owner")]), { state: "collision" });
+
+      const raceId = ticketId + "-race";
+      const raceName = `handle_${raceId}`;
+      const raceArgs = [
+        "inspect",
+        "--dispatch-open-ticket",
+        socket,
+        "dotfiles",
+        raceId,
+        raceName,
+        root,
+        prompt,
+      ];
+      const race = join(root, "occupy-name.ts");
+      const occupant = [
+        tmux,
+        "-S",
+        socket,
+        "new-session",
+        "-d",
+        "-s",
+        raceName,
+        "--",
+        node,
+        "-e",
+        "setInterval(()=>{},1000)",
+      ];
+      writeFileSync(
+        race,
+        `
+        const spawn = Bun.spawn;
+        Bun.spawn = (argv, options) => {
+          if (argv.includes("new-session") && argv.includes(${JSON.stringify(raceName)})) {
+            const result = Bun.spawnSync(${JSON.stringify(occupant)}, { env: options.env, windowsHide: true });
+            if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+          }
+          return spawn(argv, options);
+        };
+      `,
+      );
+      assert.deepEqual(await launch([process.execPath, "--preload", race, main, ...raceArgs]), {
+        state: "collision",
+      });
+      assert.deepEqual(await launch([exe, ...raceArgs]), { state: "collision" });
+    });
+  },
+  90_000,
+);
+
 async function compileNativeMux(root: string, run: ReturnType<typeof windowsPeerFixture>["run"]) {
   const installed = join(root, "packaged cli");
   mkdirSync(installed);

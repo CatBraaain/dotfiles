@@ -107,7 +107,9 @@ dispatcher は ticket store から起動可能な ticket を探してプロン�
 | `ticket dispatch one --project <project> <id>` | 指定した ticket 1件を手動で起動する |
 | `ticket dispatch --help` | usage を stdout に表示し、終了コード0を返す。dispatcher や ticket store は参照・変更しない |
 
-dispatcher は同じ専用 tmux socket に最大1つ。呼出時のディレクトリ・worktree や対象project に依存せず同じ dispatcher を操作する。
+dispatcher は同じ専用 tmux socket に最大1つ。呼出時のディレクトリ・worktree や対象project に依存せず同じ dispatcher を操作する。Linux では、同じ socket パスを指す別表記やシンボリックリンク経由の操作も、socket の作成前から同じ排他を使う。
+
+Linux の `start` と `one` は、専用サーバーが停止中なら pi-mux で起動する。未初期化なら `pi.conf`・世代・snapshot hook を設定し、保存会話は復元しない。
 
 Windows ネイティブでは、[pi-mux の専用管理先](../../../.local/cli.exact/pi-mux/SPEC.md#管理先と起動権) を使い、WSL を必要としない。`start` と `one` にも以下の共通ルールを適用する。専用管理先が初期復元済みで稼働中でなければ、`start` と `one` は管理先を初期化せず、理由を stderr に表示して終了コード1を返す。
 
@@ -127,7 +129,7 @@ include・exclude の値は「ストアと安全境界」のproject名の制約�
 | 入出力 | パス・規則 |
 | --- | --- |
 | 固定本文 | `open` は `dispatch-prompt.md` に ticket ID を埋め込む。`locked` は `dispatch-locked-prompt.md` に対象project、ticket ID、担当会話の完全な ID と履歴ファイルの絶対パスを渡す |
-| tmux socket | Windows では `~/.local/state/pi-tmux/server.sock`、それ以外では `/run/user/1000/pi-tmux/server.sock`。`TICKET_TEST_TMUX_SOCKET` 指定時はその socket を使う |
+| tmux socket | `pi-mux inspect --paths` が返す専用socket。`PI_TMUX_SOCKET` の解決も pi-mux が行う |
 | tick間隔の上書き（テスト用） | `TICKET_TEST_TICK_MS` に0より大きい数値を指定すると、その値をミリ秒としてtick間隔に使う。不正な値・0以下の場合は既定の3秒を使う |
 
 固定本文は dispatch の実行ごとに読み込む。作業ディレクトリにテンプレートを用意する必要はなく、ソースからの実行とコンパイル済みCLI のどちらでも同梱本文を使う。dispatch は ticket と作業ディレクトリの既存ファイルを変更しない。dispatch の引数、ticket読取り、ログ、終了条件は本節に従う。
@@ -160,7 +162,7 @@ include・exclude の値は「ストアと安全境界」のproject名の制約�
 
 同じ socket の start は事前確認から起動確定までを直列化する。事前確認を通った時点で start を受理し、後から受理されて起動に成功した設定を有効にする。呼出元でコマンドを実行した時刻では順序を決めない。以前のバージョンの dispatcher が残っている場合も、start はこの CLI の dispatcher であると照合したものをすべて停止してから起動する。stop は起動先ディレクトリへの移動を行わず、ticket store と起動先ディレクトリに依存しない。
 
-dispatcher の start・stop・status は、OS ごとの tmux・psmux の操作を pi-mux の内部インターフェースに委ね、この CLI は pi-mux だけを呼ぶ。dispatcher用セッションの所有をセッション名の一致だけでは認定しない。セッション環境の `TICKET_DISPATCH_ROLE`・`TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_WORKER_TOKEN` から、この CLI が起動した dispatcher であり、セッション名に対応するproject の dispatcher であることを pi-mux が確認する。確認できないセッションは所有せず、停止も置き換えもしない。稼働中は、所有を認定した `ticket_dispatch_all` に生存中の pane があることとし、pane の process だけが終了した場合と、dispatcher の終了などで pane が1つも残っていない場合を停止中として扱う。照合の途中でそのセッションが一覧から消えた場合は、そのセッションを対象から外す。
+Linux と Windows のどちらでも、dispatcher の操作、稼働中の ticket の在庫取得、pi の起動は pi-mux に委ねる。在庫照会が非0で終了した場合など、在庫を確認できない tick では、稼働枠の解放、新規起動、終了のいずれも判定せず、次の tick を待つ。dispatcher用セッションの所有をセッション名の一致だけでは認定しない。セッション環境の `TICKET_DISPATCH_ROLE`・`TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_WORKER_TOKEN` から、この CLI が起動した dispatcher であり、セッション名に対応するproject の dispatcher であることを pi-mux が確認する。確認できないセッションは所有せず、停止も置き換えもしない。稼働中は、所有を認定した `ticket_dispatch_all` に生存中の pane があることとし、pane の process だけが終了した場合と、dispatcher の終了などで pane が1つも残っていない場合を停止中として扱う。照合の途中でそのセッションが一覧から消えた場合は、そのセッションを対象から外す。
 
 start は事前確認で専用サーバーを識別する値を pi-mux から受け取り、作成直前に同じサーバーであることを pi-mux が再確認する。stop と start による置き換えでは、所有を認定したセッションだけを終了し、名前やセッションIDで停止対象を引き直さない。Windows では、終了対象のセッションを受け持つ psmux の server process を管理先の監査で特定し、その process への認証済み接続でセッションIDと `TICKET_DISPATCH_WORKER_TOKEN` を再照合してから、同じ接続先にだけ停止を送る。照合後に接続先の process が変わった場合は停止しない。Linux では、終了対象の server を pid と起動時刻で照合し、変わっていれば停止しない。停止は対象の終了と、そのセッションIDが一覧から消えたことを確認してから完了し、置き換えでは確認の後に次の作成に進む。セッション一覧の取得や所有の照合に失敗した場合は、不在や停止成功として扱わずエラーとする。
 
@@ -186,7 +188,7 @@ ticket はproject と ID の組で識別し、異なるproject に同じ ID が�
 
 起動対象ごとに生成した prompt の内容全体を単一引数として `pi` へ直接渡す。本文の空白・引用符・末尾改行を保持する。
 
-存在確認は `has-session -t =<セッション名>` の完全一致で行う。他project または dispatcher管理外の既存セッションと名前が衝突する場合は、そのセッションを変更せず、その ticket の起動失敗を記録する。衝突したセッションを稼働中として扱わず、今回の実行中はその ticket を再起動しない。
+pi-mux は `open` では同じ project と ID の pi、`locked` では担当会話の存在を、名前の衝突より先に判定する。不在でも、既存セッションと名前が完全一致する場合や作成時に同名で競合した場合は、そのセッションを変更せず、その ticket の起動失敗を記録する。衝突したセッションを稼働中として扱わず、今回の実行中はその ticket を再起動しない。
 
 `open` の自動起動で tmux のセッション作成に失敗した場合、または `locked` の起動で名前が衝突した場合は、`tmux new-session failed for <セッション名>: <エラー内容>` を dispatcher の stderr と stdout へ出す。`open` で名前の衝突以外の失敗が起きた場合は稼働として登録し、以降の tick の解放条件で判定する。
 
@@ -196,7 +198,7 @@ Windows の `open` は、`one` と自動起動のどちらでも、専用管理�
 
 起動時に `dispatcher start max=<max>` を記録する。最初の tick を直ちに行い、その後は3秒ごとに次の順で繰り返す。各 tick でproject一覧を読み直し、絞り込みの対象project の ticket store から起動可能ticket を判定する。対象外のストアでは、稼働枠の解放判定に必要な ticket の status だけを確認する。
 
-各 tick では、下表の判定前に、全project の新たな手動起動を起動済み・稼働中として取り込む。自動補充に使う稼働数には、手動・自動を問わず、枠を解放していない piセッションを数える。
+各 tick では、下表の判定前に、全project の新たな手動起動を起動済み・稼働中として取り込む。Linux では、起動応答と在庫に共通のサーバー世代（`pid:start_time`）と tmux セッションID（`$<数値>`）の組で実体を追跡する。名前と作成秒が同じでも、実体が変われば新たなセッションとして数える。自動補充に使う稼働数には、手動・自動を問わず、枠を解放していない piセッションを数える。
 
 | 順 | 条件 | 結果 |
 | --- | --- | --- |

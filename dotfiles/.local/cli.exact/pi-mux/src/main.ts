@@ -69,6 +69,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   pi-mux open [--temporary] [--detached] <session-id>
   pi-mux open --detached --expect-file <absolute-jsonl-path> <session-id>
   pi-mux inspect <session-id>
+  pi-mux inspect --paths
   pi-mux metadata <session-id>
   pi-mux state <session-id> <state> --source <JSON> --title <JSON>
   pi-mux state <session-id> --clear --source <JSON>
@@ -88,6 +89,11 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   pi-mux stop [--force]
   pi-mux reload [<session-id>]
   pi-mux restart [--force]`);
+      return 0;
+    }
+    if (operation.kind === "inspect-paths") {
+      const { socket, tmuxConfig } = tmuxConfiguration();
+      console.log(JSON.stringify({ socket, config: tmuxConfig }));
       return 0;
     }
     if (operation.kind === "inspect") {
@@ -124,13 +130,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       operation.kind === "inspect-create-dispatch-worker" ||
       operation.kind === "inspect-stop-dispatch-worker"
     ) {
-      const config = tmuxConfiguration();
+      const config = { ...tmuxConfiguration(), noStart: true } as const;
       if (operation.socket !== config.socket)
         throw new Error("Ticket dispatch socket does not match pi-mux");
       prepareDirectory(config.stateDirectory);
-      const startsServer = !platform.windows && operation.kind === "inspect-create-dispatch-worker";
       await withLock(
-        startsServer ? config : { ...config, noStart: true },
+        config,
         async () => {
           if (operation.kind === "inspect-dispatch-inventory")
             console.log(JSON.stringify(await readDispatchInventory(config)));

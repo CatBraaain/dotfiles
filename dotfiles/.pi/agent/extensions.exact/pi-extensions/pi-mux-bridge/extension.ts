@@ -11,19 +11,17 @@ import { partitionMessageOptions, messageOptions, type AgentMessage } from "./me
 import { registerLegacyDraftRecovery } from "./first-input-handoff.ts";
 import { recordDispatchTicket, recordViewReceipt, viewOptions } from "./session-metadata.ts";
 import { registerSessionState } from "./session-state.ts";
+import { stateCommandArgs, type ManagedPaneBinding } from "./session-state-tmux.ts";
 import {
-  dedicatedSocketPath,
-  stateCommandArgs,
-  type ManagedPaneBinding,
-} from "./session-state-tmux.ts";
-import {
-  getTmuxPaths,
   inspectManagedPane,
   launchToken,
+  resolvedTmuxPaths,
+  resolveTmuxPaths,
   tmuxArgs,
   type Execute,
   type ManagedPaneIdentity,
   type TmuxPaths,
+  type TmuxPathsSource,
 } from "./shared.ts";
 
 const TMUX_TIMEOUT_MS = 1_000;
@@ -36,8 +34,11 @@ const PANE_IDENTITY_MARKER = "pi-mux-rx:";
 const PANE_IDENTITY_FORMAT = `${PANE_IDENTITY_MARKER}#{pid},#{pane_id},#{pane_pid}`;
 const PANE_IDENTITY_LINE = /^pi-mux-rx:\d+,%\d+,\d+$/;
 
-export function rejectSessionChange(ctx: ExtensionContext): { cancel: true } | undefined {
-  if (ctx.mode !== "tui" || !isDedicatedSocket()) return;
+export function rejectSessionChange(
+  pi: TmuxPathsSource,
+  ctx: ExtensionContext,
+): { cancel: true } | undefined {
+  if (ctx.mode !== "tui" || !isDedicatedSocket(pi)) return;
   ctx.ui.notify("Conversation ID is fixed. Use pi-mux new or pi-mux open <session-id>.", "error");
   return { cancel: true };
 }
@@ -65,8 +66,7 @@ function startMessageWatcher(
   saveDiagnostics: boolean,
 ): void {
   stopMessageWatcher();
-  if (ctx.mode !== "tui") return;
-  if ((process.env.TMUX ?? "").split(",")[0] !== getTmuxPaths().socketPath) return;
+  if (ctx.mode !== "tui" || !isDedicatedSocket(pi)) return;
   const generation = messageWatcherGeneration;
   const reportedFailures = new Set<string>();
   let polling = false;
@@ -141,7 +141,8 @@ export async function drainAgentMessages(
     return generation === messageWatcherGeneration;
   }
 
-  const paths = getTmuxPaths();
+  const paths = resolvedTmuxPaths(pi);
+  if (!paths) return;
   const execute = messageExecutor(pi, ctx);
   let identity = messageIdentity;
   if (!identity) {
@@ -276,13 +277,18 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
     if (!Number.isFinite(time)) return;
     return new Text(formatMessagePollError(new Date(time).toISOString(), data), 0, 0);
   });
-  pi.on("session_before_switch", (_event, ctx) => rejectSessionChange(ctx));
-  pi.on("session_before_fork", (_event, ctx) => rejectSessionChange(ctx));
+  pi.on("session_before_switch", (_event, ctx) => rejectSessionChange(pi, ctx));
+  pi.on("session_before_fork", (_event, ctx) => rejectSessionChange(pi, ctx));
   let hasReloaded = false;
-  pi.on("session_start", (event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     hasReloaded ||= event?.reason === "reload";
-    startMessageWatcher(pi, ctx, saveDiagnostics);
-    if (ctx.mode === "tui") recordDispatchTicket(pi, ctx.sessionManager, process.env);
+    if (ctx.mode !== "tui") return;
+    if (process.env.TMUX) {
+      const resolution = await resolveTmuxPaths(pi);
+      if ("paths" in resolution) startMessageWatcher(pi, ctx, saveDiagnostics);
+      else ctx.ui.notify(`pi-mux: this session is not managed: ${resolution.failure}`, "warning");
+    }
+    recordDispatchTicket(pi, ctx.sessionManager, process.env);
   });
   const reloadMode = captureInteractiveMode();
   let reloadProof: ReloadProof | undefined;
@@ -324,7 +330,7 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
       hasReloaded = true;
       reloadMode?.stop();
       const proof = currentReloadProof();
-      if (proof && matchesReloadContext(proof, ctx)) {
+      if (proof && matchesReloadContext(proof, ctx, pi)) {
         reloadProof = proof;
         startReloadPublisher();
       } else if (proof) {
@@ -347,7 +353,7 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
       }
       return;
     }
-    if (isCreate || (!startupCommand && isDedicatedSocket()))
+    if (isCreate || (!startupCommand && isDedicatedSocket(pi)))
       await startStartupPublication(ctx, "accepted");
   });
   registerSessionState(pi);
@@ -355,10 +361,12 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
   async function deferAcceptance(ctx: ExtensionContext): Promise<void> {
     if (ctx.mode !== "tui") return;
     try {
-      if (!isDedicatedSocket()) return;
+      if (!isDedicatedSocket(pi)) return;
       const key = startupRequestKey(acceptRoute, launchToken());
       if (!key) return;
-      const identity = await inspectManagedPane(backgroundExecutor(pi, ctx), getTmuxPaths());
+      const paths = dedicatedPaths(pi);
+      if (!paths) return;
+      const identity = await inspectManagedPane(backgroundExecutor(pi, ctx), paths);
       const file = ctx.sessionManager.getSessionFile();
       if (!identity || !file) return;
       const acceptance: DeferredAcceptance = {
@@ -377,8 +385,9 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
   async function currentReady(ctx: ExtensionContext): Promise<typeof ready> {
     if (ctx.mode !== "tui") return;
     if (ready) return ready;
+    const paths = resolvedTmuxPaths(pi);
+    if (!paths) return;
     const execute = backgroundExecutor(pi, ctx);
-    const paths = getTmuxPaths();
     const identity = await inspectManagedPane(execute, paths);
     if (!identity) return;
     const { pane, pid } = identity;
@@ -403,10 +412,12 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
   async function confirmReady(ctx: ExtensionContext): Promise<void> {
     const identity = await currentReady(ctx);
     if (!identity) return;
+    const paths = resolvedTmuxPaths(pi);
+    if (!paths) return;
     const { id, pane, serverPid, panePid } = identity;
     await backgroundExecutor(pi, ctx)(
       "tmux",
-      tmuxArgs(getTmuxPaths(), [
+      tmuxArgs(paths, [
         "if-shell",
         "-F",
         "-t",
@@ -442,8 +453,12 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
     let publishingReady = false;
     let verifyingAcceptance = acceptance !== undefined;
     try {
+      const paths = resolvedTmuxPaths(pi);
+      if (!paths) {
+        if (acceptance) return;
+        throw new Error("pi-mux did not provide the dedicated tmux paths");
+      }
       const execute = backgroundExecutor(pi, ctx);
-      const paths = getTmuxPaths();
       if (acceptance && (await readStartupMetadata(execute, paths, acceptance.identity.pane)))
         return;
       const identity = await inspectManagedPane(execute, paths);
@@ -478,7 +493,14 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
       const token = launchToken();
       if (!isShuttingDown && !hasReloaded) {
         try {
-          reloadProof = prepareReloadProof(reloadMode?.take(), ctx, sessionFile, identity, token);
+          reloadProof = prepareReloadProof(
+            reloadMode?.take(),
+            ctx,
+            sessionFile,
+            paths.socketPath,
+            identity,
+            token,
+          );
         } catch (error) {
           reloadDiagnostic(ctx, `cannot install the input wait observer: ${String(error)}`);
         }
@@ -600,8 +622,13 @@ async function readStartupMetadata(
   return result.stdout.trim();
 }
 
-function isDedicatedSocket(): boolean {
-  return (process.env.TMUX ?? "").split(",")[0] === dedicatedSocketPath();
+function dedicatedPaths(pi: TmuxPathsSource): TmuxPaths | undefined {
+  const paths = resolvedTmuxPaths(pi);
+  return paths && (process.env.TMUX ?? "").split(",")[0] === paths.socketPath ? paths : undefined;
+}
+
+function isDedicatedSocket(pi: TmuxPathsSource): boolean {
+  return dedicatedPaths(pi) !== undefined;
 }
 
 function currentReloadProof(): ReloadProof | undefined {
@@ -614,12 +641,7 @@ function captureInteractiveMode() {
   if (!prototype || currentReloadProof()) return;
   const run = prototype.run;
   if (typeof run !== "function" || typeof prototype.getUserInput !== "function") return;
-  try {
-    if (!process.env.TMUX || !isDedicatedSocket()) return;
-  } catch (error) {
-    reloadDiagnostic(undefined, String(error));
-    return;
-  }
+  if (!process.env.TMUX) return;
   let getMode: (() => InteractiveMode) | undefined;
   if (!Reflect.set(prototype, "run", captureRun)) return;
   return { stop, take };
@@ -642,15 +664,16 @@ function captureInteractiveMode() {
   }
 }
 
-function matchesReloadContext(proof: ReloadProof, ctx: ExtensionContext): boolean {
+function matchesReloadContext(proof: ReloadProof, ctx: ExtensionContext, pi: TmuxPathsSource) {
   const file = ctx.sessionManager.getSessionFile();
+  const socketPath = dedicatedPaths(pi)?.socketPath;
   return (
+    socketPath !== undefined &&
     !!file &&
     proof.id === ctx.sessionManager.getSessionId() &&
     proof.file === resolve(file) &&
     proof.cwd === ctx.cwd &&
-    isDedicatedSocket() &&
-    proof.source.socketPath === dedicatedSocketPath() &&
+    proof.source.socketPath === socketPath &&
     proof.source.paneId === process.env.TMUX_PANE &&
     proof.source.token === process.env.PI_TMUX_LAUNCH_TOKEN
   );
@@ -669,6 +692,7 @@ function prepareReloadProof(
   mode: InteractiveMode | undefined,
   ctx: ExtensionContext,
   file: string,
+  socketPath: string,
   { pane, serverPid, pid }: ManagedPaneIdentity,
   token: string,
 ): ReloadProof | undefined {
@@ -698,7 +722,7 @@ function prepareReloadProof(
     id,
     file,
     cwd: ctx.cwd,
-    source: { socketPath: dedicatedSocketPath(), serverPid, paneId: pane, pid: process.pid, token },
+    source: { socketPath, serverPid, paneId: pane, pid: process.pid, token },
     observed: false,
     publishing: false,
     controller: new AbortController(),
@@ -824,10 +848,8 @@ function attachReloadPublisher(proof: ReloadProof, pi: Pick<ExtensionAPI, "exec"
   }
 }
 
-function reloadDiagnostic(ctx: ExtensionContext | undefined, reason: string): void {
-  const message = `pi-mux: reload readiness not published: ${reason}`;
-  if (ctx) ctx.ui.notify(message, "warning");
-  else process.stderr.write(`${message}\n`);
+function reloadDiagnostic(ctx: ExtensionContext, reason: string): void {
+  ctx.ui.notify(`pi-mux: reload readiness not published: ${reason}`, "warning");
 }
 
 function backgroundExecutor(pi: Pick<ExtensionAPI, "exec">, ctx: ExtensionContext): Execute {

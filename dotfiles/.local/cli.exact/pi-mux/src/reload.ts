@@ -52,6 +52,7 @@ import {
   STARTUP_TIMEOUT_MS,
 } from "./session-model";
 import {
+  formatEquals,
   guardedTmuxLine,
   serverLifetime,
   type ServerLifetime,
@@ -470,6 +471,7 @@ async function respawnReloadTarget(
     ...config.env,
     ...identified,
     PI_TMUX_SESSION_ID: pane.id,
+    PI_TMUX_SOCKET: config.socket,
     PI_TMUX_LAUNCH_TOKEN: launchToken,
     PI_TMUX_STARTUP_COMMAND: startupCommand,
     ...(temporary ? { PI_TMUX_TEMPORARY: pane.id } : {}),
@@ -518,7 +520,7 @@ async function respawnReloadTarget(
   try {
     const changes = [
       ...(temporary ? [] : [["set-option", "-g", `@pi-mux-restoring-${pane.id}`, "1"]]),
-      respawnCommand(config.directory, pane, launchToken),
+      respawnCommand(config, pane, launchToken),
       ["set-option", "-pu", "-t", pane.pane, "@pi-tmux-session"],
       ["set-option", "-pu", "-t", pane.pane, "@pi_session_state"],
       ["set-option", "-pu", "-t", pane.pane, "@pi-mux-state-source"],
@@ -743,10 +745,6 @@ function removeTmuxNewline(output: string): string {
   return output.replace(/\n$/, "");
 }
 
-function formatEquals(field: string, literal: string): string {
-  return `#{==:#{${field}},${literal.replace(/[#,}]/g, "#$&")}}`;
-}
-
 function allFormats(conditions: string[]): string {
   return conditions.reduce((left, right) => `#{&&:${left},${right}}`);
 }
@@ -929,7 +927,11 @@ function targetIdentifyingEnvironment(pane: Pane): Record<string, string> | unde
   }
 }
 
-function respawnCommand(runtimeDirectory: string, pane: Pane, launchToken: string): string[] {
+function respawnCommand(
+  { directory, socket }: TmuxConfig,
+  pane: Pane,
+  launchToken: string,
+): string[] {
   const invocation = cliInvocation();
   if (invocation.length > 1) invocation.splice(1, 0, "--config=/dev/null", "--no-env-file");
   return [
@@ -938,9 +940,11 @@ function respawnCommand(runtimeDirectory: string, pane: Pane, launchToken: strin
     "-t",
     pane.pane,
     "-c",
-    runtimeDirectory.replaceAll("#", "##"),
+    directory.replaceAll("#", "##"),
     "-e",
     `PI_TMUX_SESSION_ID=${pane.id}`,
+    "-e",
+    `PI_TMUX_SOCKET=${socket}`,
     "-e",
     `PI_TMUX_LAUNCH_TOKEN=${launchToken}`,
     "--",

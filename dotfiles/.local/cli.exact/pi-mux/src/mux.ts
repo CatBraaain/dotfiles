@@ -1,4 +1,7 @@
-import { GENERATED_ENV_KEYS, type TmuxConfig } from "./configuration";
+import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { cliInvocation, GENERATED_ENV_KEYS, type TmuxConfig } from "./configuration";
 import { platform } from "./platform";
 import { WindowsManagement } from "./windows/windows-management";
 
@@ -29,6 +32,39 @@ export function windowsManagement(config: TmuxConfig): WindowsManagement {
 }
 
 export type ServerLifetime = { pid: number; generation: string };
+
+export async function initializeLinuxServer(config: TmuxConfig, expected?: ServerLifetime) {
+  async function apply(commands: string[][]) {
+    const args = expected
+      ? onAuditedServer(expected, commands)
+      : commands.flatMap((command, index) => (index === 0 ? command : [";", ...command]));
+    const result = await tmux(config, args, true);
+    if (result.exitCode !== 0) {
+      const detail = result.stderr.trim() || `exited with code ${result.exitCode}`;
+      throw new Error(`tmux ${commands[0]![0]} failed: ${detail}`);
+    }
+    if (expected && result.stdout.trim() === SERVER_CHANGED)
+      throw new Error("Dedicated server changed during initialization");
+  }
+
+  const hookCommand = platform.hookCommand([...cliInvocation(), "snapshot"], {
+    HOME: config.env.HOME || homedir(),
+    PATH: config.env.PATH || "",
+    XDG_RUNTIME_DIR: dirname(config.directory),
+    PI_CODING_AGENT_DIR: config.agentDir,
+    PI_TMUX_SOCKET: config.socket,
+  });
+  await apply([["source-file", config.tmuxConfig]]);
+  const existing = expected?.generation ?? (await serverOption(config, "@pi-mux-generation"));
+  const generation = existing || randomUUID();
+  const setup = [
+    ["set-option", "-g", "@pi-mux-snapshot", hookCommand],
+    ["set-option", "-g", "@pi-mux-snapshot-log", join(config.directory, "snapshot.log")],
+  ];
+  if (!existing) setup.push(["set-option", "-g", "@pi-mux-generation", generation]);
+  await apply(setup);
+  return { generation };
+}
 
 export async function serverLifetime(config: TmuxConfig): Promise<ServerLifetime | undefined> {
   if (platform.windows) {
@@ -125,10 +161,11 @@ export async function serverOption(config: TmuxConfig, option: string): Promise<
 }
 
 export function serverIsAbsent(config: TmuxConfig, stderr: string): boolean {
-  return (
-    stderr.includes("no server running on ") ||
-    stderr.includes(`error connecting to ${config.socket} (No such file or directory)`)
-  );
+  const missingSocket = `error connecting to ${config.socket} (No such file or directory)`;
+  if (platform.windows)
+    return stderr.includes("no server running on ") || stderr.includes(missingSocket);
+  const diagnostic = stderr.replace(/\n$/, "");
+  return diagnostic === `no server running on ${config.socket}` || diagnostic === missingSocket;
 }
 
 export function tmuxArguments(args: string[]): string {
@@ -137,6 +174,43 @@ export function tmuxArguments(args: string[]): string {
 
 function quoteTmuxArgument(argument: string): string {
   return JSON.stringify(argument).replaceAll("$", "\\$");
+}
+
+export class DuplicateSessionError extends Error {}
+
+export function formatEquals(field: string, literal: string): string {
+  return `#{==:#{${field}},${literal.replace(/[#,}]/g, "#$&")}}`;
+}
+
+const SERVER_CHANGED = "PI_MUX_SERVER_CHANGED";
+
+function onAuditedServer(lifetime: ServerLifetime, commands: string[][]): string[] {
+  const sameGeneration = formatEquals("@pi-mux-generation", lifetime.generation);
+  return [
+    "if-shell",
+    "-F",
+    `#{&&:#{==:#{pid},${lifetime.pid}},${sameGeneration}}`,
+    commands.map(tmuxArguments).join(" ; "),
+    tmuxArguments(["display-message", "-p", SERVER_CHANGED]),
+  ];
+}
+
+export async function createNamedSession(
+  config: TmuxConfig,
+  name: string,
+  args: string[],
+  lifetime?: ServerLifetime,
+) {
+  const create = ["new-session", ...args];
+  const command = lifetime ? onAuditedServer(lifetime, [create]) : create;
+  const result = await tmux(config, command, true);
+  if (lifetime && result.stdout.trim() === SERVER_CHANGED)
+    throw new Error("Dedicated server changed during dispatch creation");
+  if (result.exitCode === 0) return result;
+  const detail = result.stderr.trim();
+  const message = `tmux new-session failed: ${detail}`;
+  if (detail === `duplicate session: ${name}`) throw new DuplicateSessionError(message);
+  throw new Error(message);
 }
 
 export async function tmux(

@@ -5,6 +5,7 @@ import * as fsPromises from "node:fs/promises";
 import * as fs from "node:fs";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { homedir } from "node:os";
 import { createServer } from "node:net";
 import * as timers from "node:timers/promises";
 import { setImmediate } from "node:timers/promises";
@@ -19,7 +20,9 @@ import { childInvocationArgs, subagentSessionDir } from "../agents/extension.ts"
 import type { ExecResult } from "@earendil-works/pi-coding-agent";
 import { SEND_DELAY_STATUS_EVENT } from "../send-delay/status.ts";
 import { registerSessionState } from "./session-state.ts";
-import { dedicatedSocketPath, stateOptionValue } from "./session-state-tmux.ts";
+import { stateOptionValue } from "./session-state-tmux.ts";
+
+const INSPECT_PATHS_ARGS = ["inspect", "--paths"];
 
 type EventHandler = (event: ExtensionEvent, ctx: ExtensionContext) => unknown;
 type KeywordResponse = (
@@ -164,9 +167,10 @@ async function createExtensionHarness(
 
   const runtimeDir = await mkdtemp("/tmp/work/dotfiles/session-state-runtime-");
   const socketPath = join(runtimeDir, "pi-tmux", "server.sock");
-  const managedSocketPath = options.platform
-    ? dedicatedSocketPath({ XDG_RUNTIME_DIR: runtimeDir }, options.platform)
-    : socketPath;
+  const managedSocketPath =
+    options.platform === "win32"
+      ? join(homedir(), ".local", "state", "pi-tmux", "server.sock")
+      : socketPath;
   await mkdir(dirname(socketPath), { recursive: true });
   const socket = createServer();
   await new Promise<void>((resolve, reject) => {
@@ -174,13 +178,11 @@ async function createExtensionHarness(
     socket.listen(socketPath, resolve);
   });
   const previousRuntimeEnv = {
-    XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
     TMUX: process.env.TMUX,
     TMUX_PANE: process.env.TMUX_PANE,
     PI_TMUX_LAUNCH_TOKEN: process.env.PI_TMUX_LAUNCH_TOKEN,
   };
   const agent = options.agent ?? "main";
-  process.env.XDG_RUNTIME_DIR = runtimeDir;
   process.env.PI_TMUX_LAUNCH_TOKEN = randomUUID();
   if (options.dedicated === false) {
     process.env.TMUX = `/other/socket,${process.pid}`;
@@ -245,6 +247,14 @@ async function createExtensionHarness(
       commands.set(name, command);
     },
     exec(command: string, args: string[], options: { timeout?: number; signal?: AbortSignal }) {
+      if (command === "pi-mux" && args[0] === INSPECT_PATHS_ARGS[0]) {
+        assert.deepEqual(args, INSPECT_PATHS_ARGS);
+        return Promise.resolve(
+          completedResult(
+            JSON.stringify({ socket: managedSocketPath, config: join(agentDir, "pi.conf") }) + "\n",
+          ),
+        );
+      }
       assert.deepEqual(options, { timeout: 1_000 });
       if (isStateCall({ file: command, args })) entryCountsAtStateCalls.push(entries.length);
       return server.run(command, args);

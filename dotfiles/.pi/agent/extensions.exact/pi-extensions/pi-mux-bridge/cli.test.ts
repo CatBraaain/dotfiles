@@ -152,7 +152,19 @@ exec ${quote([realPi])} "$@" 2>>${quote([join(root, "pi-stderr.log")])}
 `,
   );
   chmodSync(join(bin, "pi"), 0o700);
-  writeFileSync(join(bin, "pi-mux"), '#!/bin/sh\ntest "$1" = state\n', { mode: 0o700 });
+  writeFileSync(
+    join(bin, "pi-mux"),
+    [
+      "#!/bin/sh",
+      'if [ "$1" = inspect ] && [ "$2" = --paths ]; then',
+      `  printf '%s\\n' ${quote([JSON.stringify({ socket, config: join(home, ".config/tmux/pi.conf") })])}`,
+      "  exit 0",
+      "fi",
+      'test "$1" = state',
+      "",
+    ].join("\n"),
+    { mode: 0o700 },
+  );
   writeFileSync(
     join(agent, "settings.json"),
     JSON.stringify({

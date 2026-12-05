@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute } from "node:path";
 import type { ExecResult } from "@earendil-works/pi-coding-agent";
 
 export type SessionState = "running" | "waiting-approval" | "waiting-user";
@@ -37,16 +36,6 @@ export function launchToken(env: NodeJS.ProcessEnv = process.env): string {
   return token;
 }
 
-export function dedicatedSocketPath(
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform | string = process.platform,
-): string {
-  if (platform === "win32") return join(homedir(), ".local", "state", "pi-tmux", "server.sock");
-  const runtimeDir = env.XDG_RUNTIME_DIR || `/run/user/${process.getuid!()}`;
-  if (!isAbsolute(runtimeDir)) throw new Error("XDG_RUNTIME_DIR must be absolute");
-  return join(runtimeDir, "pi-tmux", "server.sock");
-}
-
 export function stateOptionValue(
   sessionId: string,
   state: SessionState,
@@ -77,6 +66,7 @@ export function stateCommandArgs(
 
 export async function detectManagedPane(
   run: CommandRunner,
+  socketPath: string,
   env: NodeJS.ProcessEnv = process.env,
   selfPid: number = process.pid,
   platform: NodeJS.Platform | string = process.platform,
@@ -84,7 +74,6 @@ export async function detectManagedPane(
   try {
     if (!env.TMUX) return { status: "unmanaged" };
     const windows = platform === "win32";
-    const socketPath = dedicatedSocketPath(env, platform);
     const [tmuxSocket] = env.TMUX.split(",");
     const paneId = env.TMUX_PANE;
     if (tmuxSocket !== socketPath) return { status: "unmanaged" };

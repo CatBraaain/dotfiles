@@ -15,7 +15,6 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, it } from "bun:test";
-import { shQuote } from "./dispatch";
 
 const TEMP_ROOT = "/tmp/work/dotfiles/remove-dispatch-artifacts";
 const CLI = join(import.meta.dir, "main.ts");
@@ -50,9 +49,12 @@ function setup(project = "project", recordByProject = false) {
   const runtime = join(root, "runtime");
   const agent = join(root, "agent dir");
   const sessions = join(root, "sessions");
-  const socket = join(runtime, "pi-tmux", "server.sock");
+  const socket = join(runtime, "pi-tmux", "isolated.sock");
   for (const dir of [cwd, store, bin, records, join(runtime, "pi-tmux"), agent])
-    mkdirSync(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const configDir = join(home, ".config", "tmux");
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(configDir, "pi.conf"), "set -g exit-empty off\n");
   const stub = join(root, "stub.ts");
   writeFileSync(
     stub,
@@ -70,10 +72,10 @@ appendFileSync(join(${JSON.stringify(records)}, "launches"), (${recordByProject}
 writeFileSync(join(recordDir, id + ".pid"), String(process.pid));
 writeFileSync(join(recordDir, id + ".json"), JSON.stringify({ args, cwd: process.cwd() }));
 if (process.env.STUB_WAIT === "1" || process.env.STUB_HOLD_ID === id) await Bun.sleep(60000);
-if (id !== "b") {
+if (id !== "20260101-000002") {
   const store = join(${JSON.stringify(home)}, ".agents", "tickets", project);
   const path = join(store, id + ".md");
-  const status = id === "c" ? "cancelled" : "closed";
+  const status = id === "20260101-000003" ? "cancelled" : "closed";
   const ticket = readFileSync(path, "utf8");
   if (ticket.startsWith("---\\nstatus: locked\\n")) process.exit(0);
   writeFileSync(path, ticket.replace("status: open", "status: " + status));
@@ -83,13 +85,13 @@ if (id !== "b") {
   );
   writeFileSync(
     join(bin, "pi"),
-    `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(stub)} -- "$@"\n`,
+    `#!/bin/sh\nexec ${Bun.$.escape(process.execPath)} ${Bun.$.escape(stub)} -- "$@"\n`,
   );
   chmodSync(join(bin, "pi"), 0o755);
   const mux = join(import.meta.dir, "../../../../.local/cli.exact/pi-mux/src/main.ts");
   writeFileSync(
     join(bin, "pi-mux"),
-    `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(mux)} "$@"\n`,
+    `#!/bin/sh\nexec ${Bun.$.escape(process.execPath)} ${Bun.$.escape(mux)} "$@"\n`,
     { mode: 0o700 },
   );
   const env = {
@@ -97,7 +99,7 @@ if (id !== "b") {
     HOME: home,
     SHELL: "/bin/sh",
     PATH: `${bin}:${process.env.PATH ?? ""}`,
-    TICKET_TEST_TMUX_SOCKET: socket,
+    PI_TMUX_SOCKET: socket,
     TICKET_TEST_TICK_MS: "50",
     XDG_RUNTIME_DIR: runtime,
     PI_CODING_AGENT_DIR: agent,
@@ -121,7 +123,7 @@ function startServer(fixture: Fixture, env: NodeJS.ProcessEnv = fixture.env) {
       "new-session",
       "-d",
       "-s",
-      piName(fixture.project, "a.v1_extra"),
+      piName(fixture.project, "20260101-000001.v1_extra"),
       "-c",
       fixture.cwd,
       "sleep 60",
@@ -185,7 +187,7 @@ function inspectionStub(
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { shQuote } from ${JSON.stringify(join(import.meta.dir, "dispatch.ts"))};
+
 const [command, mode, ...args] = process.argv.slice(2);
 const log = ${JSON.stringify(inspectLog)};
 const failure = ${JSON.stringify(options.failOnce ?? false)};
@@ -195,7 +197,7 @@ const answer = (value) => console.log(JSON.stringify(value));
 assert.equal(command, "inspect");
 assert.equal(process.env.XDG_RUNTIME_DIR, ${JSON.stringify(fixture.env.XDG_RUNTIME_DIR)});
 assert.equal(process.env.PI_CODING_AGENT_DIR, ${JSON.stringify(fixture.env.PI_CODING_AGENT_DIR)});
-const lifecycle = ["--dispatch-inventory", "--dispatch-status", "--create-dispatch-worker", "--stop-dispatch-worker"];
+const lifecycle = ["--paths", "--dispatch-open-ticket", "--dispatch-inventory", "--dispatch-status", "--create-dispatch-worker", "--stop-dispatch-worker"];
 if (lifecycle.includes(mode)) {
   const delegated = spawnSync(${JSON.stringify(process.execPath)}, [${JSON.stringify(join(import.meta.dir, "../../../../.local/cli.exact/pi-mux/src/main.ts"))}, command, mode, ...args], { stdio: "inherit" });
   process.exit(delegated.status ?? 1);
@@ -223,7 +225,7 @@ if (mode !== "--dispatch-ticket") {
   const [ownerId, socket, project, ticketId, name, cwd, prompt] = args;
   const attempted = existsSync(log) && readFileSync(log, "utf8").includes("atomic " + ownerId + "\\n");
   appendFileSync(log, "atomic " + ownerId + "\\n");
-  assert.equal(socket, join(process.env.XDG_RUNTIME_DIR, "pi-tmux", "server.sock"));
+  assert.equal(socket, process.env.PI_TMUX_SOCKET);
   assert.equal(project, ${JSON.stringify(fixture.project)});
   assert.equal(cwd, ${JSON.stringify(fixture.cwd)});
   assert.equal(name, ${JSON.stringify(piName(fixture.project, ""))} + ticketId.replaceAll(".", "_"));
@@ -233,11 +235,15 @@ if (mode !== "--dispatch-ticket") {
     console.error("temporary mux failure");
     process.exitCode = 1;
   } else {
-    const result = spawnSync("tmux", ["-S", socket, "new-session", "-d", "-P", "-F", "#{session_id}", "-s", name, "-c", cwd,
+    const result = spawnSync("tmux", ["-S", socket, "new-session", "-d", "-P", "-F", "#{session_id} #{pid}:#{start_time}", "-s", name, "-c", cwd,
       "-e", "HOME=" + process.env.HOME, "-e", "PATH=" + process.env.PATH,
       "-e", "TICKET_DISPATCH_ROLE=pi", "-e", "TICKET_DISPATCH_PROJECT=" + project, "-e", "TICKET_DISPATCH_ID=" + ticketId,
-      "exec pi -- " + shQuote(prompt)], { encoding: "utf8" });
-    if (result.status === 0) answer({ state: "launched", session: result.stdout.trim() });
+      "exec pi -- " + Bun.$.escape(prompt)], { encoding: "utf8" });
+    if (result.status === 0) {
+      const [session, generation] = result.stdout.trim().split(" ");
+      answer({ state: "launched", session, generation });
+    }
+    else if (result.stderr.trim() === "duplicate session: " + name) answer({ state: "collision" });
     else {
       console.error(result.stderr.trim());
       process.exitCode = 1;
@@ -248,7 +254,7 @@ if (mode !== "--dispatch-ticket") {
   );
   writeFileSync(
     join(fixture.root, "stub-bin", "pi-mux"),
-    `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(stub)} "$@"\n`,
+    `#!/bin/sh\nexec ${Bun.$.escape(process.execPath)} ${Bun.$.escape(stub)} "$@"\n`,
     { mode: 0o700 },
   );
   return inspectLog;
@@ -325,6 +331,30 @@ function seedLockedTicket(
 }
 
 describe("ticket dispatch with real pi-mux", () => {
+  it(
+    "starts a cold worker and launches a locked ticket on its initialized server",
+    async () => {
+      const fixture = setup();
+      const id = "20261123-100001";
+      try {
+        seedLockedTicket(fixture, id, randomUUID());
+        assert.equal(existsSync(fixture.socket), false);
+        const start = cli(fixture, ["dispatch", "start", "--status", "locked"]);
+        assert.equal(start.status, 0, start.stderr);
+        await waitFor(
+          () => existsSync(join(fixture.records, id + ".json")),
+          "locked ticket did not launch",
+        );
+        await waitFinished(fixture);
+        assert.equal(readFileSync(join(fixture.records, "launches"), "utf8"), id + "\n");
+      } finally {
+        isolatedTmux(fixture.socket, ["kill-server"]);
+        rmSync(fixture.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT_MS + 5000,
+  );
+
   it.each(["custom", "unset", "empty", "project"] as const)(
     "uses the caller or project session settings instead of the tmux global (%s)",
     async (rootMode) => {
@@ -340,7 +370,7 @@ describe("ticket dispatch with real pi-mux", () => {
           PATH,
           XDG_RUNTIME_DIR,
           PI_CODING_AGENT_DIR: agent,
-          TICKET_TEST_TMUX_SOCKET: fixture.socket,
+          PI_TMUX_SOCKET: fixture.socket,
           TICKET_TEST_TICK_MS: fixture.env.TICKET_TEST_TICK_MS,
         };
         const sessionDirKey = "PI_CODING_AGENT_SESSION_DIR";
@@ -487,7 +517,7 @@ describe("ticket dispatch real tmux", () => {
         tickets.map(([id, owner]) => [id, seedLockedTicket(fixture, id, owner)]),
       );
       writeTicket(fixture.store, "20261123-100005", "locked");
-      writeTicket(fixture.store, "a", "open");
+      writeTicket(fixture.store, "20260101-000001", "open");
       const started = cli(fixture, ["dispatch", "start", "--status", "locked", "--max", "1"]);
       assert.equal(started.status, 0, started.stderr);
       const report = join(fixture.records, `${absent}.json`);
@@ -708,7 +738,7 @@ describe("ticket dispatch real tmux", () => {
   it("releases the shared slot on a locked ticket status change without stopping its pi", async () => {
     const fixture = setup();
     const id = "20261123-100001";
-    const openId = "a";
+    const openId = "20260101-000001";
     const env = { ...fixture.env, STUB_WAIT: "1" };
     try {
       startServer(fixture, env);
@@ -734,7 +764,13 @@ describe("ticket dispatch real tmux", () => {
       const worker = DISPATCHER;
       const openLaunch = `launched ${fixture.project}/${openId} as ${piName(fixture.project, openId)}`;
       await waitDispatchLog(fixture, worker, openLaunch);
-      const log = isolatedTmux(fixture.socket, ["capture-pane", "-p", "-t", `=${worker}:0.0`]);
+      const log = isolatedTmux(fixture.socket, [
+        "capture-pane",
+        "-p",
+        "-J",
+        "-t",
+        `=${worker}:0.0`,
+      ]);
       assert.equal(log.status, 0, log.stderr);
       const lockedReleaseIndex = log.stdout.indexOf(`done ${fixture.project}/${id} status=closed`);
       assert.ok(
@@ -811,26 +847,26 @@ describe("ticket dispatch real tmux", () => {
       const fixture = setup();
       const { root, cwd, store, socket, records } = fixture;
       try {
-        writeTicket(store, "a.v1", "open");
+        writeTicket(store, "20260101-000001.v1", "open");
         writeFileSync(join(cwd, "fix-prompt-template.txt"), "ticket=wrong-cwd-template");
         startServer(fixture);
         const start = cli(fixture, ["dispatch"]);
         assert.equal(start.status, 0, start.stderr);
         await waitFinished(fixture);
-        const expected = expectedPrompt("a.v1");
-        const recorded = JSON.parse(readFileSync(join(records, "a.v1.json"), "utf8"));
+        const expected = expectedPrompt("20260101-000001.v1");
+        const recorded = JSON.parse(readFileSync(join(records, "20260101-000001.v1.json"), "utf8"));
         assert.ok(expected.endsWith("\n"));
         assert.deepEqual(readdirSync(cwd), ["fix-prompt-template.txt"]);
         assert.deepEqual(recorded, { args: ["--", expected], cwd });
         for (const [key, value] of Object.entries({
           TICKET_DISPATCH_PROJECT: "project",
           TICKET_DISPATCH_ROLE: "pi",
-          TICKET_DISPATCH_ID: "a.v1",
+          TICKET_DISPATCH_ID: "20260101-000001.v1",
         })) {
           const metadata = isolatedTmux(socket, [
             "show-environment",
             "-t",
-            `=${piName(fixture.project, "a.v1")}`,
+            `=${piName(fixture.project, "20260101-000001.v1")}`,
             key,
           ]);
           assert.equal(metadata.status, 0, metadata.stderr);
@@ -869,17 +905,23 @@ describe("ticket dispatch real tmux", () => {
         const callerStore = join(fixture.home, ".agents", "tickets", "caller");
         mkdirSync(callerStore);
         writeTicket(callerStore, "wrong", "open");
-        writeTicket(store, "a.v1", "open");
+        writeTicket(store, "20260101-000001.v1", "open");
         startServer(fixture, env);
         const result = cli(fixture, ["dispatch", ...action, "--include", project], caller, env);
         assert.equal(result.status, 0, result.stderr);
         assert.equal(result.stdout, `dispatcher started: ${DISPATCHER}\n`);
-        await waitFor(() => existsSync(join(records, "a.v1.json")), "target pi did not start");
-        assert.equal(readFileSync(join(records, "launches"), "utf8"), "a.v1\n");
-        assert.deepEqual(JSON.parse(readFileSync(join(records, "a.v1.json"), "utf8")), {
-          args: ["--", expectedPrompt("a.v1")],
-          cwd: target,
-        });
+        await waitFor(
+          () => existsSync(join(records, "20260101-000001.v1.json")),
+          "target pi did not start",
+        );
+        assert.equal(readFileSync(join(records, "launches"), "utf8"), "20260101-000001.v1\n");
+        assert.deepEqual(
+          JSON.parse(readFileSync(join(records, "20260101-000001.v1.json"), "utf8")),
+          {
+            args: ["--", expectedPrompt("20260101-000001.v1")],
+            cwd: target,
+          },
+        );
         const dispatcherCwd = isolatedTmux(socket, [
           "display-message",
           "-p",
@@ -896,7 +938,11 @@ describe("ticket dispatch real tmux", () => {
         assert.equal(stopped.stdout, `dispatcher stopped: ${DISPATCHER}\n`);
         assert.notEqual(isolatedTmux(socket, ["has-session", "-t", `=${DISPATCHER}`]).status, 0);
         assert.equal(
-          isolatedTmux(socket, ["has-session", "-t", `=${piName(fixture.project, "a.v1")}`]).status,
+          isolatedTmux(socket, [
+            "has-session",
+            "-t",
+            `=${piName(fixture.project, "20260101-000001.v1")}`,
+          ]).status,
           0,
         );
       } finally {
@@ -987,33 +1033,44 @@ describe("ticket dispatch real tmux", () => {
       const { root, store, socket, records } = fixture;
       const env = { ...fixture.env, STUB_WAIT: "1" };
       try {
-        writeTicket(store, "a.v1", "open");
-        writeTicket(store, "b.v2", "open");
+        writeTicket(store, "20260101-000001.v1", "open");
+        writeTicket(store, "20260101-000002.v2", "open");
         startServer(fixture, env);
         const first = cli(fixture, ["dispatch", "start", "--max", "1"]);
         assert.equal(first.status, 0, first.stderr);
         assert.match(first.stdout, /dispatcher started:/);
         await waitFor(
-          () => existsSync(join(records, "a.v1.json")),
+          () => existsSync(join(records, "20260101-000001.v1.json")),
           "first dispatcher did not launch a.v1",
         );
         await Bun.sleep(150);
-        assert.equal(readFileSync(join(records, "launches"), "utf8"), "a.v1\n");
+        assert.equal(readFileSync(join(records, "launches"), "utf8"), "20260101-000001.v1\n");
         const second = cli(fixture, ["dispatch", "start", "--max", "2"]);
         assert.equal(second.status, 0, second.stderr);
         assert.match(second.stdout, /dispatcher restarted:/);
         await waitFor(
-          () => existsSync(join(records, "b.v2.json")),
+          () => existsSync(join(records, "20260101-000002.v2.json")),
           "restarted dispatcher did not apply the new max",
         );
-        assert.equal(readFileSync(join(records, "launches"), "utf8"), "a.v1\nb.v2\n");
+        assert.equal(
+          readFileSync(join(records, "launches"), "utf8"),
+          "20260101-000001.v1\n20260101-000002.v2\n",
+        );
         assert.equal(cli(fixture, ["dispatch", "stop"]).status, 0);
         assert.equal(
-          isolatedTmux(socket, ["has-session", "-t", `=${piName(fixture.project, "a.v1")}`]).status,
+          isolatedTmux(socket, [
+            "has-session",
+            "-t",
+            `=${piName(fixture.project, "20260101-000001.v1")}`,
+          ]).status,
           0,
         );
         assert.equal(
-          isolatedTmux(socket, ["has-session", "-t", `=${piName(fixture.project, "b.v2")}`]).status,
+          isolatedTmux(socket, [
+            "has-session",
+            "-t",
+            `=${piName(fixture.project, "20260101-000002.v2")}`,
+          ]).status,
           0,
         );
       } finally {
@@ -1031,10 +1088,10 @@ describe("ticket dispatch real tmux", () => {
       try {
         for (const [id, status] of [
           ["done", "closed"],
-          ["a.v1", "open"],
-          ["b", "open"],
-          ["c", "open"],
-          ["d", "open"],
+          ["20260101-000001.v1", "open"],
+          ["20260101-000002", "open"],
+          ["20260101-000003", "open"],
+          ["20260101-000004", "open"],
           ["draft", "draft"],
         ])
           writeTicket(store, id!, status!);
@@ -1047,9 +1104,14 @@ describe("ticket dispatch real tmux", () => {
         assert.deepEqual(readdirSync(cwd), []);
         assert.deepEqual(
           readFileSync(join(records, "launches"), "utf8").trimEnd().split("\n").sort(),
-          ["a.v1", "b", "c", "d"],
+          ["20260101-000001.v1", "20260101-000002", "20260101-000003", "20260101-000004"],
         );
-        for (const id of ["a.v1", "b", "c", "d"]) {
+        for (const id of [
+          "20260101-000001.v1",
+          "20260101-000002",
+          "20260101-000003",
+          "20260101-000004",
+        ]) {
           const expected = expectedPrompt(id);
           assert.deepEqual(JSON.parse(readFileSync(join(records, `${id}.json`), "utf8")), {
             args: ["--", expected],
@@ -1057,7 +1119,7 @@ describe("ticket dispatch real tmux", () => {
           });
           const name = `=${piName(fixture.project, id)}`;
           const session = isolatedTmux(socket, ["has-session", "-t", name]);
-          if (id === "b") {
+          if (id === "20260101-000002") {
             assert.notEqual(session.status, 0);
           } else {
             assert.equal(session.status, 0, session.stderr);
@@ -1074,8 +1136,11 @@ describe("ticket dispatch real tmux", () => {
           }
         }
         assert.equal(
-          isolatedTmux(socket, ["has-session", "-t", `=${piName(fixture.project, "a.v1_extra")}`])
-            .status,
+          isolatedTmux(socket, [
+            "has-session",
+            "-t",
+            `=${piName(fixture.project, "20260101-000001.v1_extra")}`,
+          ]).status,
           0,
         );
       } finally {
@@ -1091,34 +1156,40 @@ describe("ticket dispatch real tmux", () => {
     async () => {
       const fixture = setup();
       const { root, cwd, store, socket, records } = fixture;
-      const env = { ...fixture.env, STUB_HOLD_ID: "a.v1" };
+      const env = { ...fixture.env, STUB_HOLD_ID: "20260101-000001.v1" };
       try {
-        writeTicket(store, "a.v1", "open");
-        writeFileSync(join(store, "b.md"), "---\nstatus: blocked\nafter: a.v1\n---\n\n# b\n");
+        writeTicket(store, "20260101-000001.v1", "open");
+        writeFileSync(
+          join(store, "20260101-000002.md"),
+          "---\nstatus: blocked\nafter: 20260101-000001.v1\n---\n\n# b\n",
+        );
         startServer(fixture, env);
         const start = cli(fixture, ["dispatch", "start", "--max", "1"], cwd, env);
         assert.equal(start.status, 0, start.stderr);
-        await waitFor(() => existsSync(join(records, "a.v1.json")), "first pi did not start");
-        assert.equal(existsSync(join(records, "b.json")), false);
-        writeTicket(store, "c", "open");
-        const closed = cli(fixture, ["set", "a.v1", '{"status":"closed"}']);
+        await waitFor(
+          () => existsSync(join(records, "20260101-000001.v1.json")),
+          "first pi did not start",
+        );
+        assert.equal(existsSync(join(records, "20260101-000002.json")), false);
+        writeTicket(store, "20260101-000003", "open");
+        const closed = cli(fixture, ["set", "20260101-000001.v1", '{"status":"closed"}']);
         assert.equal(closed.status, 0, closed.stderr);
-        assert.match(readFileSync(join(store, "b.md"), "utf8"), /status: open/);
+        assert.match(readFileSync(join(store, "20260101-000002.md"), "utf8"), /status: open/);
         await waitFinished(fixture);
         assert.deepEqual(readdirSync(cwd), []);
         const [first, ...later] = readFileSync(join(records, "launches"), "utf8")
           .trimEnd()
           .split("\n");
-        assert.equal(first, "a.v1");
-        assert.deepEqual(later.sort(), ["b", "c"]);
-        for (const id of ["a.v1", "b", "c"]) {
+        assert.equal(first, "20260101-000001.v1");
+        assert.deepEqual(later.sort(), ["20260101-000002", "20260101-000003"]);
+        for (const id of ["20260101-000001.v1", "20260101-000002", "20260101-000003"]) {
           assert.deepEqual(JSON.parse(readFileSync(join(records, `${id}.json`), "utf8")), {
             args: ["--", expectedPrompt(id)],
             cwd,
           });
           const name = `=${piName(fixture.project, id)}`;
           const session = isolatedTmux(socket, ["has-session", "-t", name]);
-          if (id === "b") {
+          if (id === "20260101-000002") {
             assert.notEqual(session.status, 0);
           } else {
             assert.equal(session.status, 0, session.stderr);
@@ -1163,18 +1234,21 @@ describe("ticket dispatch real tmux", () => {
           { encoding: "utf8" },
         );
         assert.equal(added.status, 0, added.stderr);
-        writeTicket(store, "a.v1", "open");
+        writeTicket(store, "20260101-000001.v1", "open");
         startServer(fixture, env);
         const first = cli(fixture, ["dispatch", "start", "--max", "2"], cwd, env);
         assert.equal(first.status, 0, first.stderr);
         assert.match(first.stdout, /dispatcher started:/);
-        await waitFor(() => existsSync(join(records, "a.v1.json")), "held pi did not start");
+        await waitFor(
+          () => existsSync(join(records, "20260101-000001.v1.json")),
+          "held pi did not start",
+        );
         assert.equal(isolatedTmux(socket, ["has-session", "-t", `=${DISPATCHER}`]).status, 0);
         const piPid = isolatedTmux(socket, [
           "display-message",
           "-p",
           "-t",
-          `=${piName(fixture.project, "a.v1")}:0.0`,
+          `=${piName(fixture.project, "20260101-000001.v1")}:0.0`,
           "#{pane_pid}",
         ]).stdout;
         assert.match(piPid, /^\d+\n$/);
@@ -1185,12 +1259,16 @@ describe("ticket dispatch real tmux", () => {
         assert.equal(stop.status, 0, stop.stderr);
         assert.match(stop.stdout, /dispatcher stopped:/);
         assert.equal(
-          isolatedTmux(socket, ["has-session", "-t", `=${piName(fixture.project, "a.v1")}`]).status,
+          isolatedTmux(socket, [
+            "has-session",
+            "-t",
+            `=${piName(fixture.project, "20260101-000001.v1")}`,
+          ]).status,
           0,
         );
         assert.notEqual(isolatedTmux(socket, ["has-session", "-t", `=${DISPATCHER}`]).status, 0);
         assert.match(cli(fixture, ["dispatch", "stop"], otherCwd, env).stdout, /already stopped/);
-        writeTicket(store, "c", "open");
+        writeTicket(store, "20260101-000003", "open");
         const restart = cli(
           fixture,
           [
@@ -1204,43 +1282,55 @@ describe("ticket dispatch real tmux", () => {
           env,
         );
         assert.equal(restart.status, 0, restart.stderr);
-        assert.equal(readFileSync(join(records, "launches"), "utf8"), "a.v1\n");
+        assert.equal(readFileSync(join(records, "launches"), "utf8"), "20260101-000001.v1\n");
         assert.equal(
           isolatedTmux(socket, [
             "display-message",
             "-p",
             "-t",
-            `=${piName(fixture.project, "a.v1")}:0.0`,
+            `=${piName(fixture.project, "20260101-000001.v1")}:0.0`,
             "#{pane_pid}",
           ]).stdout,
           piPid,
         );
         assert.equal(
-          cli(fixture, ["set", "a.v1", JSON.stringify({ status: releasedStatus })]).status,
+          cli(fixture, ["set", "20260101-000001.v1", JSON.stringify({ status: releasedStatus })])
+            .status,
           0,
         );
         await waitFor(
-          () => existsSync(join(records, "c.json")),
+          () => existsSync(join(records, "20260101-000003.json")),
           "ticket did not start after adoption release",
         );
         assert.equal(
-          isolatedTmux(socket, ["has-session", "-t", `=${piName(fixture.project, "c")}`]).status,
+          isolatedTmux(socket, [
+            "has-session",
+            "-t",
+            `=${piName(fixture.project, "20260101-000003")}`,
+          ]).status,
           0,
         );
-        assert.deepEqual(JSON.parse(readFileSync(join(records, "c.json"), "utf8")), {
-          args: ["--", expectedPrompt("c")],
+        assert.deepEqual(JSON.parse(readFileSync(join(records, "20260101-000003.json"), "utf8")), {
+          args: ["--", expectedPrompt("20260101-000003")],
           cwd,
         });
-        assert.deepEqual(JSON.parse(readFileSync(join(records, "a.v1.json"), "utf8")), {
-          args: ["--", expectedPrompt("a.v1")],
-          cwd,
-        });
-        assert.equal(cli(fixture, ["set", "a.v1", '{"status":"open"}']).status, 0);
-        assert.equal(cli(fixture, ["set", "c", '{"status":"closed"}']).status, 0);
+        assert.deepEqual(
+          JSON.parse(readFileSync(join(records, "20260101-000001.v1.json"), "utf8")),
+          {
+            args: ["--", expectedPrompt("20260101-000001.v1")],
+            cwd,
+          },
+        );
+        assert.equal(cli(fixture, ["set", "20260101-000001.v1", '{"status":"open"}']).status, 0);
+        assert.equal(cli(fixture, ["set", "20260101-000003", '{"status":"closed"}']).status, 0);
         await waitFinished(fixture);
         assert.deepEqual(readdirSync(otherCwd), [".git"]);
         assert.equal(
-          isolatedTmux(socket, ["has-session", "-t", `=${piName(fixture.project, "a.v1")}`]).status,
+          isolatedTmux(socket, [
+            "has-session",
+            "-t",
+            `=${piName(fixture.project, "20260101-000001.v1")}`,
+          ]).status,
           0,
         );
         assert.equal(
@@ -1248,13 +1338,17 @@ describe("ticket dispatch real tmux", () => {
             "display-message",
             "-p",
             "-t",
-            `=${piName(fixture.project, "a.v1")}:0.0`,
+            `=${piName(fixture.project, "20260101-000001.v1")}:0.0`,
             "#{pane_pid}",
           ]).stdout,
           piPid,
         );
         assert.equal(
-          isolatedTmux(socket, ["has-session", "-t", `=${piName(fixture.project, "c")}`]).status,
+          isolatedTmux(socket, [
+            "has-session",
+            "-t",
+            `=${piName(fixture.project, "20260101-000003")}`,
+          ]).status,
           0,
         );
         assert.equal(
@@ -1262,12 +1356,15 @@ describe("ticket dispatch real tmux", () => {
             "display-message",
             "-p",
             "-t",
-            `=${piName(fixture.project, "c")}:0.0`,
+            `=${piName(fixture.project, "20260101-000003")}:0.0`,
             "#{pane_pid}",
           ]).stdout.trim(),
-          readFileSync(join(records, "c.pid"), "utf8"),
+          readFileSync(join(records, "20260101-000003.pid"), "utf8"),
         );
-        assert.equal(readFileSync(join(records, "launches"), "utf8"), "a.v1\nc\n");
+        assert.equal(
+          readFileSync(join(records, "launches"), "utf8"),
+          "20260101-000001.v1\n20260101-000003\n",
+        );
       } finally {
         isolatedTmux(socket, ["kill-server"]);
         rmSync(root, { recursive: true, force: true });
@@ -1282,25 +1379,25 @@ describe("ticket dispatch real tmux", () => {
       const fixture = setup();
       const { root, store, socket, records } = fixture;
       try {
-        writeTicket(store, "a.v1", "open");
-        writeTicket(store, "b", "open");
+        writeTicket(store, "20260101-000001.v1", "open");
+        writeTicket(store, "20260101-000002", "open");
         const foreignStore = globalStore(fixture, "foreign");
         mkdirSync(foreignStore);
-        writeTicket(foreignStore, "a.v1", "closed");
+        writeTicket(foreignStore, "20260101-000001.v1", "closed");
         startServer(fixture);
         for (const [name, metadata] of [
           [
-            piName(fixture.project, "a.v1"),
+            piName(fixture.project, "20260101-000001.v1"),
             [
               "-e",
               "TICKET_DISPATCH_PROJECT=foreign",
               "-e",
               "TICKET_DISPATCH_ROLE=pi",
               "-e",
-              "TICKET_DISPATCH_ID=a.v1",
+              "TICKET_DISPATCH_ID=20260101-000001.v1",
             ],
           ],
-          [piName(fixture.project, "b"), []],
+          [piName(fixture.project, "20260101-000002"), []],
         ] as const) {
           const result = isolatedTmux(socket, [
             "new-session",
@@ -1317,9 +1414,9 @@ describe("ticket dispatch real tmux", () => {
         await waitFinished(fixture);
         assert.equal(existsSync(join(records, "launches")), false);
         for (const name of [
-          piName(fixture.project, "a.v1"),
-          piName(fixture.project, "b"),
-          piName(fixture.project, "a.v1_extra"),
+          piName(fixture.project, "20260101-000001.v1"),
+          piName(fixture.project, "20260101-000002"),
+          piName(fixture.project, "20260101-000001.v1_extra"),
         ])
           assert.equal(isolatedTmux(socket, ["has-session", "-t", `=${name}`]).status, 0);
         const conflictName = DISPATCHER;
@@ -1393,9 +1490,9 @@ afterEach(() => {
 describe("global ticket dispatch", () => {
   it("replaces verified legacy workers from different projects without stopping their pi", () => {
     const fixture = setupGlobal();
-    writeTicket(globalStore(fixture, "alpha"), "a", "open");
+    writeTicket(globalStore(fixture, "alpha"), "20260101-000001", "open");
     startServer(fixture);
-    const retained = piName("alpha", "a");
+    const retained = piName("alpha", "20260101-000001");
     const pi = isolatedTmux(fixture.socket, [
       "new-session",
       "-d",
@@ -1406,7 +1503,7 @@ describe("global ticket dispatch", () => {
       "-e",
       "TICKET_DISPATCH_PROJECT=alpha",
       "-e",
-      "TICKET_DISPATCH_ID=a",
+      "TICKET_DISPATCH_ID=20260101-000001",
       "sleep 60",
     ]);
     assert.equal(pi.status, 0, pi.stderr);
@@ -1496,8 +1593,8 @@ describe("global ticket dispatch", () => {
     "replaces the dispatcher across cwd changes and counts an excluded pi until it releases its slot",
     async () => {
       const fixture = setupGlobal();
-      writeTicket(fixture.store, "first", "open");
-      writeTicket(globalStore(fixture, "beta"), "second", "open");
+      writeTicket(fixture.store, "20260101-000001", "open");
+      writeTicket(globalStore(fixture, "beta"), "20260101-000002", "open");
       const missing = globalStore(fixture, "missing");
       mkdirSync(missing);
       writeTicket(missing, "third", "open");
@@ -1506,9 +1603,9 @@ describe("global ticket dispatch", () => {
       const first = cli(fixture, ["dispatch", "start", "--include", "alpha"]);
       assert.equal(first.status, 0, first.stderr);
       assert.equal(first.stdout, "dispatcher started: ticket_dispatch_all\n");
-      await waitRecorded(fixture, "alpha/first");
+      await waitRecorded(fixture, "alpha/20260101-000001");
       const originalWorker = tmuxSessionId(fixture, DISPATCHER);
-      const inheritedName = piName("alpha", "first");
+      const inheritedName = piName("alpha", "20260101-000001");
       const inheritedSession = tmuxSessionId(fixture, inheritedName);
       assert.notEqual(originalWorker, "");
       assert.notEqual(inheritedSession, "");
@@ -1523,7 +1620,7 @@ describe("global ticket dispatch", () => {
       const replacementWorker = tmuxSessionId(fixture, DISPATCHER);
       assert.notEqual(replacementWorker, "");
       assert.notEqual(replacementWorker, originalWorker);
-      const excludedPath = join(fixture.store, "first.md");
+      const excludedPath = join(fixture.store, "20260101-000001.md");
       rmSync(excludedPath);
       const fifo = spawnSync("mkfifo", [excludedPath], { encoding: "utf8" });
       assert.equal(fifo.status, 0, fifo.stderr);
@@ -1541,18 +1638,24 @@ describe("global ticket dispatch", () => {
             .length >= 2
         );
       }, "replacement did not tick twice with a special file in the excluded store");
-      assert.deepEqual(recordedLaunches(fixture), ["alpha/first"]);
-      assert.equal(tmuxSessionId(fixture, piName("beta", "second")), "");
+      assert.deepEqual(recordedLaunches(fixture), ["alpha/20260101-000001"]);
+      assert.equal(tmuxSessionId(fixture, piName("beta", "20260101-000002")), "");
       assert.equal(dispatchStatus(fixture).running, true);
 
       rmSync(excludedPath);
-      writeTicket(fixture.store, "first", "open");
-      assert.equal(cli(fixture, ["set", "first", '{"status":"closed"}', "-p", "alpha"]).status, 0);
-      await waitDispatchLog(fixture, DISPATCHER, "done alpha/first status=closed");
-      await waitRecorded(fixture, "beta/second");
+      writeTicket(fixture.store, "20260101-000001", "open");
+      assert.equal(
+        cli(fixture, ["set", "20260101-000001", '{"status":"closed"}', "-p", "alpha"]).status,
+        0,
+      );
+      await waitDispatchLog(fixture, DISPATCHER, "done alpha/20260101-000001 status=closed");
+      await waitRecorded(fixture, "beta/20260101-000002");
       assert.equal(tmuxSessionId(fixture, inheritedName), inheritedSession);
       assert.equal(tmuxSessionId(fixture, DISPATCHER), replacementWorker);
-      assert.deepEqual(recordedLaunches(fixture), ["alpha/first", "beta/second"]);
+      assert.deepEqual(recordedLaunches(fixture), [
+        "alpha/20260101-000001",
+        "beta/20260101-000002",
+      ]);
     },
     TIMEOUT_MS + 5000,
   );
@@ -1561,7 +1664,7 @@ describe("global ticket dispatch", () => {
     "serializes concurrent starts and keeps only the replacement settings without duplicate pi",
     async () => {
       const fixture = setupGlobal();
-      writeTicket(fixture.store, "held", "open");
+      writeTicket(fixture.store, "20260101-000003", "open");
       startServer(fixture);
       const limits = [1, 2];
       const results = await concurrentCli(
@@ -1579,7 +1682,7 @@ describe("global ticket dispatch", () => {
       const status = dispatchStatus(fixture);
       assert.equal(status.running, true);
       assert.equal(status.max, limits[winner]);
-      await waitRecorded(fixture, "alpha/held");
+      await waitRecorded(fixture, "alpha/20260101-000003");
       const live = isolatedTmux(fixture.socket, ["list-sessions", "-F", "#{session_name}"]);
       assert.equal(live.status, 0, live.stderr);
       const workers = live.stdout
@@ -1588,8 +1691,8 @@ describe("global ticket dispatch", () => {
         .filter((name) => name.startsWith("ticket_dispatch_"));
       assert.deepEqual(workers, [DISPATCHER]);
       assert.equal(cli(fixture, ["dispatch", "stop"]).status, 0);
-      assert.deepEqual(recordedLaunches(fixture), ["alpha/held"]);
-      assert.notEqual(tmuxSessionId(fixture, piName("alpha", "held")), "");
+      assert.deepEqual(recordedLaunches(fixture), ["alpha/20260101-000003"]);
+      assert.notEqual(tmuxSessionId(fixture, piName("alpha", "20260101-000003")), "");
     },
     TIMEOUT_MS + 5000,
   );
@@ -1602,7 +1705,7 @@ describe("global ticket dispatch", () => {
       const omitted = "omitted";
       mkdirSync(globalStore(fixture, empty));
       mkdirSync(globalStore(fixture, omitted));
-      writeTicket(fixture.store, "held", "open");
+      writeTicket(fixture.store, "20260101-000003", "open");
       writeTicket(globalStore(fixture, "beta"), "broken", "invalid");
       const candidates = ["alpha", "beta", empty, omitted];
       const stopped = {
@@ -1635,7 +1738,7 @@ describe("global ticket dispatch", () => {
         "open",
       ]);
       assert.equal(start.status, 0, start.stderr);
-      await waitRecorded(fixture, "alpha/held");
+      await waitRecorded(fixture, "alpha/20260101-000003");
       assert.deepEqual(dispatchStatus(fixture), {
         running: true,
         max: 2,
@@ -1649,7 +1752,7 @@ describe("global ticket dispatch", () => {
           { name: omitted, included: false },
         ],
       });
-      assert.deepEqual(recordedLaunches(fixture), ["alpha/held"]);
+      assert.deepEqual(recordedLaunches(fixture), ["alpha/20260101-000003"]);
       assert.equal(cli(fixture, ["dispatch", "stop"], fixture.root).status, 0);
       assert.deepEqual(dispatchStatus(fixture), stopped);
     },
@@ -1660,12 +1763,12 @@ describe("global ticket dispatch", () => {
     "keeps the running worker and settings when a replacement fails preflight",
     async () => {
       const fixture = setupGlobal();
-      writeTicket(fixture.store, "held", "open");
+      writeTicket(fixture.store, "20260101-000003", "open");
       writeTicket(globalStore(fixture, "beta"), "broken", "invalid");
       startServer(fixture);
       const started = cli(fixture, ["dispatch", "start", "--exclude", "beta", "--max", "1"]);
       assert.equal(started.status, 0, started.stderr);
-      await waitRecorded(fixture, "alpha/held");
+      await waitRecorded(fixture, "alpha/20260101-000003");
       const originalWorker = tmuxSessionId(fixture, DISPATCHER);
       assert.notEqual(originalWorker, "");
       const originalSettings = dispatchStatus(fixture);
@@ -1690,15 +1793,15 @@ describe("global ticket dispatch", () => {
       assert.match(rejected.stderr, /invalid status/);
       assert.equal(tmuxSessionId(fixture, DISPATCHER), originalWorker);
       assert.deepEqual(dispatchStatus(fixture), originalSettings);
-      assert.deepEqual(recordedLaunches(fixture), ["alpha/held"]);
+      assert.deepEqual(recordedLaunches(fixture), ["alpha/20260101-000003"]);
     },
     TIMEOUT_MS + 5000,
   );
 
   it.each(["file", "inaccessible"])("fails before any pi launch for a %s candidate cwd", (kind) => {
     const fixture = setupGlobal();
-    writeTicket(fixture.store, "first", "open");
-    writeTicket(globalStore(fixture, "beta"), "second", "open");
+    writeTicket(fixture.store, "20260101-000001", "open");
+    writeTicket(globalStore(fixture, "beta"), "20260101-000002", "open");
     const target = join(fixture.home, "projects", "beta");
     rmSync(target, { recursive: true });
     if (kind === "file") writeFileSync(target, "not a directory");
@@ -1721,13 +1824,13 @@ describe("global ticket dispatch", () => {
     "skips a missing candidate cwd, logs the skip, and launches the other project",
     async () => {
       const fixture = setupGlobal();
-      writeTicket(fixture.store, "first", "open");
-      writeTicket(globalStore(fixture, "beta"), "second", "open");
+      writeTicket(fixture.store, "20260101-000001", "open");
+      writeTicket(globalStore(fixture, "beta"), "20260101-000002", "open");
       rmSync(join(fixture.home, "projects", "beta"), { recursive: true });
       const started = cli(fixture, ["dispatch", "--max", "1"]);
       assert.equal(started.status, 0, started.stderr);
       assert.match(started.stdout, /skipped beta: cwd not found/);
-      await waitRecorded(fixture, "alpha/first");
+      await waitRecorded(fixture, "alpha/20260101-000001");
       const pane = isolatedTmux(fixture.socket, [
         "capture-pane",
         "-p",
@@ -1738,7 +1841,7 @@ describe("global ticket dispatch", () => {
       ]);
       assert.equal(pane.status, 0, pane.stderr);
       assert.match(pane.stdout, /skipped beta: cwd not found/);
-      assert.deepEqual(recordedLaunches(fixture), ["alpha/first"]);
+      assert.deepEqual(recordedLaunches(fixture), ["alpha/20260101-000001"]);
       const stopped = cli(fixture, ["dispatch", "stop"]);
       assert.equal(stopped.status, 0, stopped.stderr);
       assert.match(stopped.stdout, /dispatcher stopped: ticket_dispatch_all/);
@@ -1750,18 +1853,22 @@ describe("global ticket dispatch", () => {
     "fails fast on a new non-directory project during a tick while preserving existing pi",
     async () => {
       const fixture = setupGlobal();
-      writeTicket(fixture.store, "held", "open");
+      writeTicket(fixture.store, "20260101-000003", "open");
       startServer(fixture);
       assert.equal(cli(fixture, ["dispatch", "--max", "1"]).status, 0);
-      await waitRecorded(fixture, "alpha/held");
+      await waitRecorded(fixture, "alpha/20260101-000003");
       const added = globalStore(fixture, "gamma");
       mkdirSync(added);
       writeTicket(added, "new", "open");
       writeFileSync(join(fixture.home, "projects", "gamma"), "not a directory");
       await waitFinished(fixture);
-      assert.deepEqual(recordedLaunches(fixture), ["alpha/held"]);
+      assert.deepEqual(recordedLaunches(fixture), ["alpha/20260101-000003"]);
       assert.equal(
-        isolatedTmux(fixture.socket, ["has-session", "-t", `=${piName("alpha", "held")}`]).status,
+        isolatedTmux(fixture.socket, [
+          "has-session",
+          "-t",
+          `=${piName("alpha", "20260101-000003")}`,
+        ]).status,
         0,
       );
     },
@@ -1772,16 +1879,16 @@ describe("global ticket dispatch", () => {
     "keeps the dispatcher alive when a new project has no target directory during a tick",
     async () => {
       const fixture = setupGlobal();
-      writeTicket(fixture.store, "held", "open");
+      writeTicket(fixture.store, "20260101-000003", "open");
       startServer(fixture);
       assert.equal(cli(fixture, ["dispatch", "--max", "1"]).status, 0);
-      await waitRecorded(fixture, "alpha/held");
+      await waitRecorded(fixture, "alpha/20260101-000003");
       const added = globalStore(fixture, "gamma");
       mkdirSync(added);
       writeTicket(added, "new", "open");
       await Bun.sleep(500);
       assert.equal(isolatedTmux(fixture.socket, ["has-session", "-t", `=${DISPATCHER}`]).status, 0);
-      assert.deepEqual(recordedLaunches(fixture), ["alpha/held"]);
+      assert.deepEqual(recordedLaunches(fixture), ["alpha/20260101-000003"]);
       const stopped = cli(fixture, ["dispatch", "stop"]);
       assert.equal(stopped.status, 0, stopped.stderr);
       assert.match(stopped.stdout, /dispatcher stopped: ticket_dispatch_all/);
@@ -1793,7 +1900,7 @@ describe("global ticket dispatch", () => {
     "stops the global dispatcher independently of removed stores and target directories",
     async () => {
       const fixture = setupGlobal();
-      writeTicket(fixture.store, "held", "open");
+      writeTicket(fixture.store, "20260101-000003", "open");
       startServer(fixture);
       assert.equal(
         cli(fixture, ["dispatch"], fixture.cwd, {
@@ -1802,14 +1909,18 @@ describe("global ticket dispatch", () => {
         }).status,
         0,
       );
-      await waitRecorded(fixture, "alpha/held");
+      await waitRecorded(fixture, "alpha/20260101-000003");
       rmSync(join(fixture.home, ".agents", "tickets"), { recursive: true });
       rmSync(join(fixture.home, "projects"), { recursive: true });
       const stopped = cli(fixture, ["dispatch", "stop"], fixture.root);
       assert.equal(stopped.status, 0, stopped.stderr);
       assert.match(stopped.stdout, /dispatcher stopped: ticket_dispatch_all/);
       assert.equal(
-        isolatedTmux(fixture.socket, ["has-session", "-t", `=${piName("alpha", "held")}`]).status,
+        isolatedTmux(fixture.socket, [
+          "has-session",
+          "-t",
+          `=${piName("alpha", "20260101-000003")}`,
+        ]).status,
         0,
       );
     },
@@ -1871,37 +1982,40 @@ describe("manual ticket dispatch", () => {
       const store = globalStore(fixture, project);
       mkdirSync(store, { recursive: true });
       mkdirSync(join(fixture.home, "projects", project), { recursive: true });
-      writeTicket(store, "same", "open");
+      writeTicket(store, "20260101-000005", "open");
       startServer(fixture);
       const existing = isolatedTmux(fixture.socket, [
         "new-session",
         "-d",
         "-s",
-        "prior",
+        "prior 調査 session",
         "-e",
         "TICKET_DISPATCH_ROLE=pi",
         "-e",
         `TICKET_DISPATCH_PROJECT=${project}`,
         "-e",
-        "TICKET_DISPATCH_ID=same",
+        "TICKET_DISPATCH_ID=20260101-000005",
         "sleep 60",
       ]);
       assert.equal(existing.status, 0, existing.stderr);
-      const duplicate = cli(fixture, oneArgs(project, "same"));
+      const duplicate = cli(fixture, oneArgs(project, "20260101-000005"));
       assert.equal(duplicate.status, 1);
-      assert.equal(duplicate.stderr, `I/O error: ticket already running: ${project}/same\n`);
+      assert.equal(
+        duplicate.stderr,
+        `I/O error: ticket already running: ${project}/20260101-000005\n`,
+      );
       assert.deepEqual(recordedLaunches(fixture), []);
     },
   );
 
   it("does not treat global, hidden, or user-option metadata as a session's ticket ownership", async () => {
     const fixture = setupGlobal();
-    writeTicket(fixture.store, "b", "open");
+    writeTicket(fixture.store, "20260101-000002", "open");
     startServer(fixture);
     const keys = [
       ["TICKET_DISPATCH_ROLE", "pi"],
       ["TICKET_DISPATCH_PROJECT", fixture.project],
-      ["TICKET_DISPATCH_ID", "b"],
+      ["TICKET_DISPATCH_ID", "20260101-000002"],
     ];
     for (const [key, value] of keys) {
       const globalEnv = isolatedTmux(fixture.socket, ["set-environment", "-g", key!, value!]);
@@ -1910,7 +2024,7 @@ describe("manual ticket dispatch", () => {
         "set-environment",
         "-h",
         "-t",
-        piName(fixture.project, "a.v1_extra"),
+        piName(fixture.project, "20260101-000001.v1_extra"),
         key!,
         value!,
       ]);
@@ -1919,14 +2033,14 @@ describe("manual ticket dispatch", () => {
     const userOption = isolatedTmux(fixture.socket, [
       "set-option",
       "-t",
-      piName(fixture.project, "a.v1_extra"),
+      piName(fixture.project, "20260101-000001.v1_extra"),
       "@ticket-dispatch-role",
       "pi",
     ]);
     assert.equal(userOption.status, 0, userOption.stderr);
-    const result = cli(fixture, oneArgs(fixture.project, "b"));
+    const result = cli(fixture, oneArgs(fixture.project, "20260101-000002"));
     assert.equal(result.status, 0, result.stderr);
-    await waitRecorded(fixture, `${fixture.project}/b`);
+    await waitRecorded(fixture, `${fixture.project}/20260101-000002`);
   });
 
   it.each([false, true])(
@@ -1936,46 +2050,50 @@ describe("manual ticket dispatch", () => {
       const { socket, store } = fixture;
       const manualProject = filtered ? "beta" : "alpha";
       const manualStore = globalStore(fixture, manualProject);
-      const manualKey = `${manualProject}/c`;
-      writeTicket(store, "a", "open");
-      writeTicket(store, "b", "open");
-      writeTicket(manualStore, "c", "open");
+      const manualKey = `${manualProject}/20260101-000003`;
+      writeTicket(store, "20260101-000001", "open");
+      writeTicket(store, "20260101-000002", "open");
+      writeTicket(manualStore, "20260101-000003", "open");
       startServer(fixture);
       const flags = filtered ? ["--include", "alpha"] : [];
       const worker = DISPATCHER;
       const started = cli(fixture, ["dispatch", "start", ...flags, "--max", "1"]);
       assert.equal(started.status, 0, started.stderr);
-      await waitRecorded(fixture, "alpha/a");
+      await waitRecorded(fixture, "alpha/20260101-000001");
       const workerSession = tmuxSessionId(fixture, worker);
-      const autoDuplicate = cli(fixture, oneArgs("alpha", "a"));
+      const autoDuplicate = cli(fixture, oneArgs("alpha", "20260101-000001"));
       assert.equal(autoDuplicate.status, 1);
       assert.match(autoDuplicate.stderr, /ticket already running/);
 
-      const manual = cli(fixture, oneArgs(manualProject, "c"));
+      const manual = cli(fixture, oneArgs(manualProject, "20260101-000003"));
       assert.equal(manual.status, 0, manual.stderr);
       await waitRecorded(fixture, manualKey);
-      const manualName = piName(manualProject, "c");
+      const manualName = piName(manualProject, "20260101-000003");
       assert.notEqual(tmuxSessionId(fixture, manualName), "");
-      assert.deepEqual(recordedLaunches(fixture), ["alpha/a", manualKey]);
+      assert.deepEqual(recordedLaunches(fixture), ["alpha/20260101-000001", manualKey]);
       assert.deepEqual(
         JSON.parse(readFileSync(join(fixture.records, `${manualKey}.json`), "utf8")),
         {
-          args: ["--", expectedPrompt("c")],
+          args: ["--", expectedPrompt("20260101-000003")],
           cwd: join(fixture.home, "projects", manualProject),
         },
       );
 
-      writeTicket(store, "a", "closed");
-      await waitDispatchLog(fixture, worker, "done alpha/a status=closed");
-      const duplicate = cli(fixture, oneArgs(manualProject, "c"));
+      writeTicket(store, "20260101-000001", "closed");
+      await waitDispatchLog(fixture, worker, "done alpha/20260101-000001 status=closed");
+      const duplicate = cli(fixture, oneArgs(manualProject, "20260101-000003"));
       assert.equal(duplicate.status, 1);
       assert.match(duplicate.stderr, /ticket already running/);
-      const queuedName = piName("alpha", "b");
+      const queuedName = piName("alpha", "20260101-000002");
       assert.notEqual(isolatedTmux(socket, ["has-session", "-t", `=${queuedName}`]).status, 0);
 
-      writeTicket(manualStore, "c", "closed");
-      await waitRecorded(fixture, "alpha/b");
-      assert.deepEqual(recordedLaunches(fixture), ["alpha/a", manualKey, "alpha/b"]);
+      writeTicket(manualStore, "20260101-000003", "closed");
+      await waitRecorded(fixture, "alpha/20260101-000002");
+      assert.deepEqual(recordedLaunches(fixture), [
+        "alpha/20260101-000001",
+        manualKey,
+        "alpha/20260101-000002",
+      ]);
       assert.equal(tmuxSessionId(fixture, worker), workerSession);
       assert.notEqual(tmuxSessionId(fixture, manualName), "");
     },
@@ -1987,45 +2105,50 @@ describe("manual ticket dispatch", () => {
     async () => {
       const fixture = setupGlobal();
       const { store, socket } = fixture;
-      writeTicket(store, "a", "open");
-      writeTicket(store, "b", "open");
-      writeTicket(store, "c", "open");
+      writeTicket(store, "20260101-000001", "open");
+      writeTicket(store, "20260101-000002", "open");
+      writeTicket(store, "20260101-000003", "open");
       startServer(fixture);
       const started = cli(fixture, ["dispatch", "start", "--max", "1"]);
       assert.equal(started.status, 0, started.stderr);
-      await waitRecorded(fixture, "alpha/a");
-      const manual = cli(fixture, oneArgs("alpha", "b"));
+      await waitRecorded(fixture, "alpha/20260101-000001");
+      const manual = cli(fixture, oneArgs("alpha", "20260101-000002"));
       assert.equal(manual.status, 0, manual.stderr);
-      await waitRecorded(fixture, "alpha/b");
-      const manualName = piName("alpha", "b");
+      await waitRecorded(fixture, "alpha/20260101-000002");
+      const manualName = piName("alpha", "20260101-000002");
       const firstSession = tmuxSessionId(fixture, manualName);
 
-      writeTicket(store, "b", "closed");
+      writeTicket(store, "20260101-000002", "closed");
       const worker = DISPATCHER;
-      await waitDispatchLog(fixture, worker, "done alpha/b status=closed");
-      writeTicket(store, "b", "open");
-      writeTicket(store, "a", "closed");
-      await waitRecorded(fixture, "alpha/c");
+      await waitDispatchLog(fixture, worker, "done alpha/20260101-000002 status=closed");
+      writeTicket(store, "20260101-000002", "open");
+      writeTicket(store, "20260101-000001", "closed");
+      await waitRecorded(fixture, "alpha/20260101-000003");
 
       assert.equal(isolatedTmux(socket, ["kill-session", "-t", `=${manualName}`]).status, 0);
-      const retry = cli(fixture, oneArgs("alpha", "b"));
+      const retry = cli(fixture, oneArgs("alpha", "20260101-000002"));
       assert.equal(retry.status, 0, retry.stderr);
       const replacementSession = tmuxSessionId(fixture, manualName);
       assert.notEqual(replacementSession, "");
       assert.notEqual(replacementSession, firstSession);
       await waitFor(
-        () => recordedLaunches(fixture).filter((key) => key === "alpha/b").length === 2,
+        () =>
+          recordedLaunches(fixture).filter((key) => key === "alpha/20260101-000002").length === 2,
         "replacement pi did not start",
       );
 
-      writeTicket(store, "d", "open");
-      writeTicket(store, "c", "closed");
-      await waitDispatchLog(fixture, worker, "done alpha/c status=closed");
-      const duplicate = cli(fixture, oneArgs("alpha", "b"));
+      writeTicket(store, "20260101-000004", "open");
+      writeTicket(store, "20260101-000003", "closed");
+      await waitDispatchLog(fixture, worker, "done alpha/20260101-000003 status=closed");
+      const duplicate = cli(fixture, oneArgs("alpha", "20260101-000002"));
       assert.equal(duplicate.status, 1);
       assert.match(duplicate.stderr, /ticket already running/);
       assert.notEqual(
-        isolatedTmux(socket, ["has-session", "-t", `=${piName(fixture.project, "d")}`]).status,
+        isolatedTmux(socket, [
+          "has-session",
+          "-t",
+          `=${piName(fixture.project, "20260101-000004")}`,
+        ]).status,
         0,
       );
 
@@ -2033,9 +2156,9 @@ describe("manual ticket dispatch", () => {
       await waitDispatchLog(
         fixture,
         worker,
-        "incomplete alpha/b status=open session exited without close",
+        "incomplete alpha/20260101-000002 status=open session exited without close",
       );
-      await waitRecorded(fixture, "alpha/d");
+      await waitRecorded(fixture, "alpha/20260101-000004");
     },
     TIMEOUT_MS + 5000,
   );
@@ -2044,12 +2167,12 @@ describe("manual ticket dispatch", () => {
     "starts at most one pi when manual requests race each other and automatic dispatch",
     async () => {
       const fixture = setupGlobal();
-      writeTicket(fixture.store, "same", "open");
-      writeTicket(fixture.store, "z-other", "open");
+      writeTicket(fixture.store, "20260101-000005", "open");
+      writeTicket(fixture.store, "20260101-000006", "open");
       startServer(fixture);
       const [first, second, start] = await concurrentCli(fixture, [
-        oneArgs("alpha", "same"),
-        oneArgs("alpha", "same"),
+        oneArgs("alpha", "20260101-000005"),
+        oneArgs("alpha", "20260101-000005"),
         ["dispatch", "start", "--include", "alpha"],
       ]);
       assert.ok(first && second && start);
@@ -2060,13 +2183,16 @@ describe("manual ticket dispatch", () => {
         assert.equal(entry.code, 1);
         assert.match(entry.stderr, /ticket already running/);
       }
-      await waitRecorded(fixture, "alpha/same");
-      await waitRecorded(fixture, "alpha/z-other");
-      const duplicate = cli(fixture, oneArgs("alpha", "same"));
+      await waitRecorded(fixture, "alpha/20260101-000005");
+      await waitRecorded(fixture, "alpha/20260101-000006");
+      const duplicate = cli(fixture, oneArgs("alpha", "20260101-000005"));
       assert.equal(duplicate.status, 1);
       assert.match(duplicate.stderr, /ticket already running/);
-      assert.notEqual(tmuxSessionId(fixture, piName("alpha", "same")), "");
-      assert.deepEqual(recordedLaunches(fixture).sort(), ["alpha/same", "alpha/z-other"]);
+      assert.notEqual(tmuxSessionId(fixture, piName("alpha", "20260101-000005")), "");
+      assert.deepEqual(recordedLaunches(fixture).sort(), [
+        "alpha/20260101-000005",
+        "alpha/20260101-000006",
+      ]);
     },
     TIMEOUT_MS + 5000,
   );
@@ -2075,17 +2201,20 @@ describe("manual ticket dispatch", () => {
     "starts the same ID independently in each explicitly selected project",
     async () => {
       const fixture = setupGlobal();
-      writeTicket(fixture.store, "same", "open");
-      writeTicket(globalStore(fixture, "beta"), "same", "open");
+      writeTicket(fixture.store, "20260101-000005", "open");
+      writeTicket(globalStore(fixture, "beta"), "20260101-000005", "open");
       startServer(fixture);
       const results = await concurrentCli(fixture, [
-        oneArgs("alpha", "same"),
-        oneArgs("beta", "same"),
+        oneArgs("alpha", "20260101-000005"),
+        oneArgs("beta", "20260101-000005"),
       ]);
       for (const result of results) assert.equal(result.code, 0, result.stderr);
-      await waitRecorded(fixture, "alpha/same");
-      await waitRecorded(fixture, "beta/same");
-      assert.deepEqual(recordedLaunches(fixture).sort(), ["alpha/same", "beta/same"]);
+      await waitRecorded(fixture, "alpha/20260101-000005");
+      await waitRecorded(fixture, "beta/20260101-000005");
+      assert.deepEqual(recordedLaunches(fixture).sort(), [
+        "alpha/20260101-000005",
+        "beta/20260101-000005",
+      ]);
       assert.equal(dispatchStatus(fixture).running, false);
     },
     TIMEOUT_MS + 5000,
@@ -2095,12 +2224,12 @@ describe("manual ticket dispatch", () => {
     "starts one pi without an existing tmux server",
     async () => {
       const fixture = setupGlobal();
-      writeTicket(fixture.store, "same", "open");
+      writeTicket(fixture.store, "20260101-000005", "open");
       assert.equal(existsSync(fixture.socket), false);
-      const result = cli(fixture, oneArgs("alpha", "same"));
+      const result = cli(fixture, oneArgs("alpha", "20260101-000005"));
       assert.equal(result.status, 0, result.stderr);
-      await waitRecorded(fixture, "alpha/same");
-      assert.deepEqual(recordedLaunches(fixture), ["alpha/same"]);
+      await waitRecorded(fixture, "alpha/20260101-000005");
+      assert.deepEqual(recordedLaunches(fixture), ["alpha/20260101-000005"]);
       assert.equal(dispatchStatus(fixture).running, false);
     },
     TIMEOUT_MS + 5000,
@@ -2108,14 +2237,14 @@ describe("manual ticket dispatch", () => {
 
   it("rejects a manual session-name collision without replacing the existing session", () => {
     const fixture = setupGlobal();
-    writeTicket(fixture.store, "same", "open");
+    writeTicket(fixture.store, "20260101-000005", "open");
     startServer(fixture);
-    const name = piName("alpha", "same");
+    const name = piName("alpha", "20260101-000005");
     const foreign = isolatedTmux(fixture.socket, ["new-session", "-d", "-s", name, "sleep 60"]);
     assert.equal(foreign.status, 0, foreign.stderr);
     const originalSession = tmuxSessionId(fixture, name);
 
-    const result = cli(fixture, oneArgs("alpha", "same"));
+    const result = cli(fixture, oneArgs("alpha", "20260101-000005"));
     assert.equal(result.status, 1);
     assert.match(result.stderr, /tmux new-session failed/);
     assert.notEqual(originalSession, "");
@@ -2157,27 +2286,36 @@ describe("global dispatch dynamic projects", () => {
     "discovers a new quoted project on a later tick",
     async () => {
       const fixture = setupGlobal();
-      writeTicket(fixture.store, "first", "open");
+      writeTicket(fixture.store, "20260101-000001", "open");
       startServer(fixture);
       const started = cli(fixture, ["dispatch", "--max", "1"]);
       assert.equal(started.status, 0, started.stderr);
-      await waitRecorded(fixture, "alpha/first");
+      await waitRecorded(fixture, "alpha/20260101-000001");
       const project = "quoted 'project'";
       const store = globalStore(fixture, project);
       mkdirSync(join(fixture.home, "projects", project), { recursive: true });
       mkdirSync(store);
-      writeTicket(store, "second", "open");
-      assert.equal(cli(fixture, ["set", "first", '{"status":"closed"}', "-p", "alpha"]).status, 0);
-      await waitRecorded(fixture, `${project}/second`);
-      assert.deepEqual(recordedLaunches(fixture), ["alpha/first", `${project}/second`]);
+      writeTicket(store, "20260101-000002", "open");
+      assert.equal(
+        cli(fixture, ["set", "20260101-000001", '{"status":"closed"}', "-p", "alpha"]).status,
+        0,
+      );
+      await waitRecorded(fixture, `${project}/20260101-000002`);
+      assert.deepEqual(recordedLaunches(fixture), [
+        "alpha/20260101-000001",
+        `${project}/20260101-000002`,
+      ]);
       assert.deepEqual(
-        JSON.parse(readFileSync(join(fixture.records, project, "second.json"), "utf8")),
+        JSON.parse(readFileSync(join(fixture.records, project, "20260101-000002.json"), "utf8")),
         {
-          args: ["--", expectedPrompt("second")],
+          args: ["--", expectedPrompt("20260101-000002")],
           cwd: join(fixture.home, "projects", project),
         },
       );
-      assert.equal(cli(fixture, ["set", "second", '{"status":"closed"}', "-p", project]).status, 0);
+      assert.equal(
+        cli(fixture, ["set", "20260101-000002", '{"status":"closed"}', "-p", project]).status,
+        0,
+      );
       await waitFinished(fixture);
     },
     TIMEOUT_MS + 5000,

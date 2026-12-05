@@ -25,7 +25,7 @@
 
 ## 管理paneの初期照合
 
-専用socketは、POSIX では `${XDG_RUNTIME_DIR:-/run/user/<uid>}/pi-tmux/server.sock`、Windows では `~/.local/state/pi-tmux/server.sock` の絶対パスとする。全tmux操作で `-S <絶対パス>` を指定し、既存サーバーに接続する。Windows では実socketをファイルシステムで確認しない。
+専用socketとtmux設定ファイルは `pi-mux inspect --paths` が返す絶対パスを使い、拡張は自前で解決しない。取得は `TMUX` 環境変数があるときだけ、拡張の読込みごとに1回行い、以降の初期照合で使い回す。取得の完了前と失敗後は管理下でない扱いとする。全tmux操作で `-S <socket>` を指定し、既存サーバーに接続する。`inspect --paths` が返す設定ファイルを `-f` に渡すのは `tmuxArgs` を経由する起動公開とメッセージ受信の呼び出しだけで、実行フェーズの照合・公開は `-S` のみを指定する。Windows では実socketをファイルシステムで確認しない。
 
 `TMUX` のsocketが専用pathと一致し、`TMUX_PANE` がある場合だけ候補とする。POSIX では実socketをファイルシステムで確認した後、`display-message` のtab区切り応答から次の値を照合する。
 
@@ -119,11 +119,12 @@ send-delay のプレビューが始まると、専用tmux 管理下の自セッ�
 
 ## 実行経路と失敗
 
-初期照合のtmux CLIと通知のpi-mux CLIは、拡張が決めた固定補助処理として通常のプロセス起動で実行する。会話ID・source・state・titleはliteral引数として扱い、タイトルなどの内容をshellコマンドとして評価しない。
+パス取得のpi-mux CLI (`inspect --paths`)、初期照合のtmux CLI、通知のpi-mux CLIは、拡張が決めた固定補助処理として通常のプロセス起動で実行する。会話ID・source・state・titleはliteral引数として扱い、タイトルなどの内容をshellコマンドとして評価しない。
 
 | 結果 | 扱い |
 | --- | --- |
 | 中断・timeoutのない通常終端で終了コード0、完全な出力 | 結果を用いて照合・公開を進める |
+| パス取得の起動不能・中断・timeout・出力切詰め・非0終了・socketと設定ファイルの絶対パスを含まない出力 | 管理下でない扱いとし、初期照合も公開もせず、理由を1回だけ通知する |
 | 通常公開のstate操作が非0終了（終了コード75を含む） | 上記の自動復旧に従う |
 | shutdownの除去が終了コード75 | 終了を継続する |
 | 中断・timeout・切詰めのない通常終端で、初期照合またはshutdownの除去が上記以外の非0終了 | 操作失敗として扱う |
