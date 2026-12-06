@@ -29,6 +29,7 @@ function encode(metadata: Record<string, unknown>): string {
 
 function testConfig(root: string, tmux: string): TmuxConfig {
   const directory = join(root, "pi-tmux");
+  const socket = join(directory, "server.sock");
   const agentDir = join(root, "agent");
   const inherited = Object.entries(process.env).filter(
     (entry): entry is [string, string] => entry[1] !== undefined,
@@ -37,6 +38,7 @@ function testConfig(root: string, tmux: string): TmuxConfig {
     XDG_RUNTIME_DIR: root,
     HOME: root,
     PI_CODING_AGENT_DIR: agentDir,
+    PI_TMUX_SOCKET: socket,
   });
   delete env.TMUX;
   delete env.TMUX_PANE;
@@ -47,7 +49,7 @@ function testConfig(root: string, tmux: string): TmuxConfig {
     extension: join(root, "bridge.ts"),
     tmuxConfig: "/dev/null",
     env,
-    socket: join(directory, "server.sock"),
+    socket,
     tmux,
     noStart: true,
     timeout: 3_000,
@@ -176,6 +178,7 @@ describe.skipIf(!tmuxBinary)("startup input publication to tmux", () => {
           { env: fixture.config.env, timeout: 3_000 },
         );
         assert.equal(result.exitCode, 0, result.stderr.toString());
+        assert.equal(result.stdout.toString(), "PI_MUX_STARTUP_INPUT_DRAINED\n");
       });
       const drained = encode({ ...fixture.metadata, reloadReadiness: "drained" });
       assert.equal(fixture.option(metadataOption), drained);
