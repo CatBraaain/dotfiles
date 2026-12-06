@@ -4,7 +4,7 @@
 
 ## 置き場所
 
-- シナリオは、評価対象のそばの `evals.ignore/` に YAML ファイルで置く。評価対象は `evals.ignore/` のある場所で決まる。スキルのディレクトリ内ならそのスキル、`AGENTS.md` と同じディレクトリならその `AGENTS.md` を評価する。ツール説明なら、そのツールを登録する拡張のディレクトリに置く。
+- シナリオは、評価対象のそばの `evals.ignore/` に YAML ファイルで置く。評価対象は `evals.ignore/` のある場所で決まる。スキルのディレクトリ内ならそのスキル、`AGENTS.md` または `AGENTS.md.data/` と同じディレクトリならその指示を評価する。ツール説明なら、そのツールを登録する拡張のディレクトリに置く。
 - ファイルは、まとめて試したい単位 (`AGENTS.md` の節など) ごとに分ける。ファイル名はその単位が分かる英語の kebab-case にする。
 - fixture は、この skill の `references/envs/<name>/` にディレクトリ単位で置き、評価対象をまたいで共有する。`<name>/setup.ts` は cwd に展開せず、展開後に cwd で実行する。git repository の状態など、実行時に作るものはここで作る。
 
@@ -46,7 +46,7 @@ bun "$scenario" validate "$file"
 | `expect` | 合格条件の list。1項目が1つの検証可能な文で、toolCall の有無・並び、実行前のコピーとの `git diff --no-index`、最後の `role: assistant` の `text` で判定できる形にする |
 | `runtime` | スキル・`AGENTS.md` をランナーで評価するときの実行条件。省略時は対象単独で3回 |
 
-評価対象のファイルは fixture に含めない。`AGENTS.md` は試行の cwd に置く。分割した `AGENTS.md.data.parts/` の場合は、直下の Markdown をファイル名順に合成して使う。スキルは評価用データ (`evals.ignore/`) を除いてコピーし、`--skill` で渡す。fixture とスキルには通常のファイルとディレクトリを使う。
+評価対象のファイルは fixture に含めない。`AGENTS.md` は試行の cwd に置く。分割した `AGENTS.md.data/` の場合は、直下の Markdown をファイル名順に合成する。計画表示の前に `AGENTS.md` を生成する必要はない。スキルは評価用データ (`evals.ignore/`) を除いてコピーし、`--skill` で渡す。fixture とスキルには通常のファイルとディレクトリを使う。
 
 ### 実行条件
 

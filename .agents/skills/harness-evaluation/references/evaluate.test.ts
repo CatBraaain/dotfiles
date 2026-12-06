@@ -276,7 +276,7 @@ test("the runner invokes pi for the frozen target and comparison with only the t
   }
 });
 
-for (const kind of ["AGENTS.md", "AGENTS.md.data.parts"]) {
+for (const kind of ["AGENTS.md", "AGENTS.md.data"]) {
   test(`stages ${kind} only for target trials and configures discovery independently`, () => {
     const f = sandbox();
     rmSync(join(f.target, "SKILL.md"));
@@ -318,6 +318,22 @@ for (const kind of ["AGENTS.md", "AGENTS.md.data.parts"]) {
     ]);
   });
 }
+
+test("changing a split AGENTS.md part invalidates the preview digest", () => {
+  const f = sandbox();
+  rmSync(join(f.target, "SKILL.md"));
+  const part = join(f.target, "AGENTS.md.data", "10.md");
+  put(part, "# Original\n");
+  const initial = f.preview();
+  assert.equal(initial.targetKind, "AGENTS.md.data");
+  put(part, "# Updated\n");
+  const updated = f.preview();
+  assert.notEqual(updated.targetHash, initial.targetHash);
+  assert.notEqual(updated.digest, initial.digest);
+  const stale = f.cli(initial.digest);
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /Plan changed/);
+});
 
 test("rejects ambiguous selection, unknown options, invalid values, paths and extra CLI arguments", () => {
   const f = sandbox();

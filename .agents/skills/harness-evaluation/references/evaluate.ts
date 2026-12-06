@@ -40,7 +40,8 @@ function skillTree(path: string) {
 function targetAt(path: string) {
   if (existsSync(join(path, "SKILL.md"))) return { kind: "skill", entries: skillTree(path) };
   const file = join(path, "AGENTS.md");
-  const parts = join(path, "AGENTS.md.data.parts");
+  const partsDirectoryName = "AGENTS.md.data";
+  const parts = join(path, partsDirectoryName);
   if (!existsSync(parts)) return { kind: "AGENTS.md", bytes: readRegular(file) };
   assert(!existsSync(file), `Ambiguous AGENTS.md and parts: ${path}`);
   assert(lstatSync(parts).isDirectory(), `Invalid parts directory: ${parts}`);
@@ -52,7 +53,7 @@ function targetAt(path: string) {
   const sections = names.map(
     (name) => readRegular(join(parts, name)).toString("utf8").trimEnd() + "\n",
   );
-  return { kind: "AGENTS.md.data.parts", bytes: Buffer.from(sections.join("\n")) };
+  return { kind: partsDirectoryName, bytes: Buffer.from(sections.join("\n")) };
 }
 
 function fingerprint(entries: ReturnType<typeof captureTree>) {
