@@ -518,6 +518,72 @@ describe("SessionWebviewProvider", () => {
   describe("automatic list refresh", () => {
     beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] }));
 
+    it.each([{ initiallyVisible: true }, { initiallyVisible: false }])(
+      "restores once on the first visible view (initiallyVisible=$initiallyVisible)",
+      async ({ initiallyVisible }) => {
+        const file = await seedSavedSession(activeSessionId);
+        const restore = deferred<string>();
+        let sessions: PiMuxWorkspace["sessions"] = [];
+        const execute = vi.fn(async (_executable: string, [command, scope]: string[]) => {
+          if (command === "restore") return restore.promise;
+          if (command === "list" && scope === "--active")
+            return JSON.stringify([{ cwd: root, sessions, empty: [] }]);
+          return "[]";
+        });
+        const registry = new TerminalRegistry(editorTerminals(), new PiMux(execute));
+        const startNewSession = vi.fn(async () => undefined);
+        const { provider } = createProvider({ registry, startNewSession });
+        await provider.refresh();
+        expect(execute).not.toHaveBeenCalledWith("pi-mux", ["restore"], undefined);
+
+        const webview = createView();
+        webview.setVisible(initiallyVisible);
+        provider.resolveWebviewView(webview.view as never);
+        if (!initiallyVisible) {
+          expect(execute).not.toHaveBeenCalledWith("pi-mux", ["restore"], undefined);
+          webview.setVisible(true);
+        }
+        expect(execute).toHaveBeenCalledWith("pi-mux", ["restore"], undefined);
+        await finishRefresh(provider);
+        expect(webview.postMessage.mock.lastCall?.[0].state.groups[0].sessions).toEqual([]);
+
+        sessions = [{ id: activeSessionId, file, state: "waiting-user", title: null }];
+        await tick(provider);
+        expect(webview.postMessage.mock.lastCall?.[0].state.groups[0].sessions).toMatchObject([
+          { sessionId: activeSessionId, state: "waiting-user" },
+        ]);
+        restore.resolve("");
+        webview.setVisible(false);
+        webview.setVisible(true);
+        webview.dispose();
+        provider.resolveWebviewView(createView().view as never);
+        await finishRefresh(provider);
+        const actions = execute.mock.calls
+          .map(([, args]) => args)
+          .filter(([cmd]) => cmd !== "list");
+        expect(actions).toEqual([["restore"]]);
+        expect(startNewSession).not.toHaveBeenCalled();
+        expect(vscodeMocks.createTerminal).not.toHaveBeenCalled();
+      },
+    );
+
+    it("continues polling the list after the initial restore fails", async () => {
+      const { registry, mocks } = createRuntimeRegistry();
+      const log = { error: vi.fn() };
+      mocks.restoreSessions.mockRejectedValueOnce(new Error("restore denied"));
+      const { provider } = createProvider({ registry, log });
+      provider.resolveWebviewView(createView().view as never);
+      await finishRefresh(provider);
+      expect(log.error).toHaveBeenCalledExactlyOnceWith(
+        "Failed to restore Pi sessions: restore denied",
+      );
+
+      mocks.list.mockClear();
+      await tick(provider);
+      expect(mocks.list).toHaveBeenCalledOnce();
+      expect(mocks.restoreSessions).toHaveBeenCalledOnce();
+    });
+
     it("does not acquire history for an empty workspace registry", async () => {
       const runtime = providerRuntimes();
       runtime.workspaces.clear();

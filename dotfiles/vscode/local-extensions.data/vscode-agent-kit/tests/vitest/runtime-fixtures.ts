@@ -65,6 +65,7 @@ export function fakeRuntimes() {
       workspaces.add(cwd);
       return sessionId;
     }),
+    restoreSessions: vi.fn(async () => {}),
     reloadSession: vi.fn(async (_sessionId: string) => {}),
     closeSession: vi.fn(async (sessionId: string) => {
       live.delete(sessionId);

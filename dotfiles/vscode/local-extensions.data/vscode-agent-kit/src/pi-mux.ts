@@ -123,6 +123,10 @@ export class PiMux {
     await this.command(["workspace", "unregister", cwd]);
   }
 
+  async restoreSessions(): Promise<void> {
+    await this.command(["restore"]);
+  }
+
   async reloadAllSessions(): Promise<void> {
     await this.command(["reload"]);
   }

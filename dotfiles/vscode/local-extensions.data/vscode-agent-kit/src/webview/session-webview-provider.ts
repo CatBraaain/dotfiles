@@ -63,6 +63,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
   private hasDeliveredList = false;
   private unconfirmedHiddenList: { state: WebviewState } | undefined;
   private hasRequestedDispatchStatus = false;
+  private hasRequestedInitialRestore = false;
   private listVisibleSinceMs = Number.POSITIVE_INFINITY;
   private registeredCwds = new Set<string>();
   private addedCwds = new Set<string>();
@@ -202,9 +203,18 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     void this.refreshHistory();
   }
 
+  private startInitialRestore(): void {
+    if (this.hasRequestedInitialRestore) return;
+    this.hasRequestedInitialRestore = true;
+    void this.deps.registry.mux.restoreSessions().catch((error: unknown) => {
+      this.deps.log?.error(`Failed to restore Pi sessions: ${errorMessage(error)}`);
+    });
+  }
+
   private async requestRefresh(trigger: "automatic" | "manual" | "show"): Promise<void> {
     if (this.disposed) return;
     if (trigger === "show") {
+      this.startInitialRestore();
       this.showRefreshRequestedFor = this.view;
       const previousState = this.state;
       if (previousState !== undefined) {
