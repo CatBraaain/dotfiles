@@ -4,7 +4,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { basename, dirname, join, posix, relative, resolve, sep } from "node:path";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { normalizeToolPath } from "../guardrails/api.ts";
 
 export const SKILL_STATUS_WIDGET_KEY = "skill-status";
@@ -172,7 +172,10 @@ function updateWidget(ctx: ExtensionContext, state: SkillStatusState): void {
     SKILL_STATUS_WIDGET_KEY,
     lines
       ? (_ui, theme) => ({
-          render: (width) => lines.map((line) => truncateToWidth(theme.fg("dim", line), width)),
+          render: (width) =>
+            lines
+              .flatMap((line) => wrapTextWithAnsi(line, width))
+              .map((line) => theme.fg("dim", line)),
           invalidate: () => {},
         })
       : undefined,

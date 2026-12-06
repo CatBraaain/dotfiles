@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { stripVTControlCharacters } from "node:util";
 import { describe, it } from "bun:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import skillShortcut from "../skill-shortcut/extension";
@@ -611,7 +610,7 @@ describe("状態", () => {
 });
 
 describe("UI", () => {
-  it("truncates the reference display to the widget width", () => {
+  it("wraps the full reference display within the widget width", () => {
     const availableWidth = 32;
     const { handlers } = captureExtension();
     const { context, widgetCalls } = widgetContext(true, availableWidth);
@@ -620,9 +619,13 @@ describe("UI", () => {
     emitRead(handlers, context, "coding/references/readable-coding.md");
     emitRead(handlers, context, "coding/references/maintainable-coding.md");
 
-    const renderedWidgetLine = widgetCalls.at(-1)?.[1]?.[0] ?? "";
-    assert.equal(visibleWidth(renderedWidgetLine), availableWidth);
-    assert.match(stripVTControlCharacters(renderedWidgetLine), /\.\.\.$/);
+    const lines: string[] = widgetCalls.at(-1)![1];
+    assert.ok(lines.length > 1);
+    assert.ok(lines.every((line) => visibleWidth(line) <= availableWidth));
+    assert.equal(
+      lines.join(" ").replaceAll(" ", ""),
+      "🎯skills:coding(readable-coding,maintainable-coding)",
+    );
   });
 
   it("UI がなければ path 登録後の成功 read で内部状態だけを更新する", () => {
