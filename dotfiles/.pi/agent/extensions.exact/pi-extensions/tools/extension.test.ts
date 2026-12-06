@@ -85,29 +85,41 @@ describe("tools with the guardrails public API", () => {
       const contexts: unknown[] = [];
       const updates: unknown[] = [];
       const controller = new AbortController();
+      const cancellationReason = new Error("cancelled tool call");
+      let workerSignal: AbortSignal | undefined;
       Guardrail.prototype.authorizeCommand = async (_command, context) => {
         contexts.push(context);
         return false;
       };
-      WorkerPool.prototype.runTool = async (_name, _params, options) => {
-        assert.strictEqual(options.signal, controller.signal);
+      WorkerPool.prototype.runTool = async (_name, params, options) => {
         options.onStderrLine?.("progress");
+        if ((params as { command: string }).command === "echo cancel") {
+          workerSignal = options.signal;
+          controller.abort(cancellationReason);
+          workerSignal?.throwIfAborted();
+        }
         return { content: [], details: {} };
       };
       const first = { hasUI: false } as ExtensionToolContext;
       const second = { hasUI: false } as ExtensionToolContext;
+      const execute = (command: string, context: ExtensionToolContext) =>
+        tools
+          .get("bash")!
+          .execute(
+            "context",
+            { command },
+            controller.signal,
+            (update) => updates.push(update),
+            context,
+          );
       try {
-        for (const context of [first, second]) {
-          await tools
-            .get("bash")!
-            .execute(
-              "context",
-              { command: "echo ok" },
-              controller.signal,
-              (update) => updates.push(update),
-              context,
-            );
-        }
+        await execute("echo ok", first);
+        await assert.rejects(
+          execute("echo cancel", second),
+          (error) => error === cancellationReason,
+        );
+        assert.equal(workerSignal?.aborted, true);
+        assert.strictEqual(workerSignal?.reason, cancellationReason);
         assert.strictEqual(contexts[0], first);
         assert.strictEqual(contexts[1], second);
         assert.equal(updates.length, 2);
@@ -817,10 +829,12 @@ describe("registered Bash RTK authorization", () => {
       const originalRun = WorkerPool.prototype.runTool;
       const executed: string[] = [];
       const controller = new AbortController();
+      const cancellationReason = new Error("cancelled rewrite");
+      let rewriteSignal: AbortSignal | undefined;
       WorkerPool.prototype.runTool = async (_name, params, options) => {
         executed.push((params as { command: string }).command);
-        assert.strictEqual(options.signal, controller.signal);
-        controller.abort(new Error("cancelled rewrite"));
+        rewriteSignal = options.signal;
+        controller.abort(cancellationReason);
         return {
           content: [],
           details: {},
@@ -838,10 +852,12 @@ describe("registered Bash RTK authorization", () => {
               undefined,
               context,
             ),
-          /cancelled rewrite/,
+          (error) => error === cancellationReason,
         );
         assert.equal(executed.length, 1);
         assert.match(executed[0]!, /^rtk rewrite /);
+        assert.equal(rewriteSignal?.aborted, true);
+        assert.strictEqual(rewriteSignal?.reason, cancellationReason);
       } finally {
         WorkerPool.prototype.runTool = originalRun;
       }
