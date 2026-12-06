@@ -9,7 +9,7 @@ import dispatchPromptPath from "../dispatch-prompt.md" with { type: "file" };
 import lockedPromptPath from "../dispatch-locked-prompt.md" with { type: "file" };
 import { LockHistory, type LockHistoryOwner, type LockHistoryTarget } from "./lock-history";
 import { storeRoot } from "./store";
-import { requireWindowsManagement, runPiMuxInspection, windowsDispatchDirectory } from "./pi-mux";
+import { runPiMuxInspection, windowsDispatchDirectory } from "./pi-mux";
 
 const START_OPTIONS = ["--max", "--status", "--include", "--exclude"];
 const DEFAULT_MAX = 5;
@@ -1183,7 +1183,6 @@ export async function dispatchOne(input: {
       cwd: process.cwd(),
       prompt: buildPrompt(template, id),
     };
-    if (process.platform === "win32") await requireWindowsManagement(socket);
     const result = await startPiMuxSession(launch);
     if (result.state === "present") throw new Error(`ticket already running: ${project}/${id}`);
     if (result.state !== "launched") {

@@ -420,13 +420,27 @@ windowsTest(
       fixture.seed(project, secondId, "open", firstId);
       fixture.seed(otherProject, firstId, "open");
       const one = ["one", "--project", project, firstId];
-      await fixture.rejectsDispatch(1, /management/i, ...one);
+      await fixture.rejectsDispatch(
+        1,
+        /tmux new-session failed for .*: .*The dedicated psmux management generation is not running/,
+        ...one,
+      );
       await fixture.rejectsDispatch(1, /management/i, "start", "--include", project);
       assert.equal((await fixture.tmux("list-sessions")).code, 1);
       assert.deepEqual(
         readdirSync(fixture.registry).filter((file) => /\.(pid|port)$/.test(file)),
         [],
       );
+      assert.deepEqual(fixture.launches(), []);
+
+      const unrestoredSession = "unrestored";
+      await fixture.keep(unrestoredSession);
+      await fixture.rejectsDispatch(
+        1,
+        /tmux new-session failed for .*: .*has not completed startup restore/,
+        ...one,
+      );
+      assert.equal(await fixture.hasSession(unrestoredSession), true);
       assert.deepEqual(fixture.launches(), []);
 
       await fixture.restore();

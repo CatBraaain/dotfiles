@@ -1,9 +1,6 @@
 import { homedir } from "node:os";
 import { join, win32 } from "node:path";
 
-const IO_TIMEOUT_MS = 8_000;
-const GENERATION = /^[0-9a-f]{16}$/;
-
 export function piMuxEnvironment(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
@@ -26,20 +23,6 @@ export function runPiMuxInspection(args: string[], timeout?: number) {
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
   ]).then(([exitCode, stdout, stderr]) => ({ exitCode, stdout, stderr }));
-}
-
-export async function requireWindowsManagement(socket: string): Promise<string> {
-  const result = await runPiMuxInspection(["--management", socket], IO_TIMEOUT_MS);
-  if (result.exitCode !== 0)
-    throw new Error("Windows pi-mux management is not ready: " + result.stderr.trim());
-  const value = JSON.parse(result.stdout);
-  if (
-    value?.state !== "ready" ||
-    typeof value.generation !== "string" ||
-    !GENERATION.test(value.generation)
-  )
-    throw new Error("Cannot verify the active restored Windows pi-mux management generation");
-  return value.generation;
 }
 
 export function windowsDispatchDirectory(socket: string): string {
