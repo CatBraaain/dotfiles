@@ -241,7 +241,7 @@ test.skipIf(!tmux || !node)(
     const start = ["start", "--status", "locked", "--include", "empty"];
     const beforeRestore = await run([ticketExe, "dispatch", ...start]);
     assert.equal(beforeRestore.code, 1, beforeRestore.stderr);
-    assert.match(beforeRestore.stderr, /not restored and running/);
+    assert.match(beforeRestore.stderr, /The dedicated psmux management generation is not running/);
     await mux("restore");
     const loadedConfig = await ok([
       tmux,
