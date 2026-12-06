@@ -1601,7 +1601,7 @@ export default function agentsExtension(
     const modeSuffix = currentMode === config.defaultMode ? "" : ` (${currentMode})`;
     const agent = `🤖 agent: ${currentAgent}${modeSuffix}`;
     const className = effectiveClass(currentAgent);
-    const status = className ? `${agent} · 💎 class: ${className} (${selectionSource})` : agent;
+    const status = className ? `${agent} | 💎 class: ${className} (${selectionSource})` : agent;
     pi.events.emit(AGENT_STATUS_EVENT, {
       sessionId: ctx.sessionManager.getSessionId(),
       text: status,

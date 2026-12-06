@@ -27,11 +27,11 @@ Pi の TUIフッターで、現在のセッションと担当、コンテキス�
 
 続けてセッション累計コストを ` · Session $金額` の形式で表示する。金額は米ドルで小数3桁とし、0の場合は `$0.000` と表示する。セッション全体のアシスタントメッセージと、使用量が記録されたツール結果、ブランチ要約、コンパクションの費用を合算する。
 
-右端に `🧬 model: モデルID` を表示する。モデルがなければ `🧬 model: no-model` と表示する。推論対応モデルでは、続けて ` • thinking level` を表示する。thinking level が `off` の場合は ` • thinking off` を表示する。起動時に [モデル選択](../agents/model-routing.spec.md#モデルの適用タイミング) が候補を解決したときは、同じ欄にそのモデルIDを通常の書式で表示する。現在のモデルと異なる候補を表示する間は、thinking level を表示しない。
+右端に `🧬 model: モデルID` を表示する。モデルがなければ `🧬 model: no-model` と表示する。推論対応モデルでは、thinking level を括弧で囲み、モデルIDの直後に空白なしで付ける。thinking level が `off` の場合は `(thinking off)` を付ける。起動時に [モデル選択](../agents/model-routing.spec.md#モデルの適用タイミング) が候補を解決したときは、同じ欄にそのモデルIDを通常の書式で表示する。現在のモデルと異なる候補を表示する間は、thinking level を表示しない。
 
 利用可能なモデルプロバイダーが複数ある場合、左側の表示と2列の間隔を除いた幅に、ラベルと thinking level を含むモデル欄が収まるときだけ、モデルIDに `プロバイダー名/` を前置する。agent・class の幅はこの判定に含めない。
 
-モデル欄の左に `🤖 agent: agent名 · 💎 class: class名 (選択主体)` を置き、モデル欄と `│` で区切る。既定と異なる mode は agent名の直後に ` (mode)` と表示する。class が未選択の場合は agent だけを表示する。選択主体は [Agent表示](../agents/agent-management.spec.md#agent表示) に従う。
+モデル欄の左に `🤖 agent: agent名 | 💎 class: class名 (選択主体)` を置き、モデル欄と `│` で区切る。既定と異なる mode は agent名の直後に ` (mode)` と表示する。class が未選択の場合は agent だけを表示する。選択主体は [Agent表示](../agents/agent-management.spec.md#agent表示) に従う。
 
 トークン値は、1000未満を整数、1000以上10000未満を小数1桁の `k`、10000以上1000000未満を整数の `k`、1000000以上10000000未満を小数1桁の `M`、それ以上を整数の `M` で表す。
 
@@ -63,5 +63,5 @@ Pi の TUIフッターで、現在のセッションと担当、コンテキス�
 ```text
 ~/projects/example (main)                          session: 12345678-1234-1234-1234-abcdefabcdef
 worktree: footer-layout  ticket: example/20260608-123456 (locked)
-Context 22.7% / 500k · Session $0.731    🤖 agent: main · 💎 class: middle (auto) │ 🧬 model: openai-codex/gpt-6.2-sol • high
+Context 22.7% / 500k · Session $0.731    🤖 agent: main | 💎 class: middle (auto) │ 🧬 model: openai-codex/gpt-6.2-sol(high)
 ```

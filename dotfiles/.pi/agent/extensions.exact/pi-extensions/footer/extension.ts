@@ -169,7 +169,7 @@ function modelDisplay(
   if (!model) return `${MODEL_LABEL}no-model`;
 
   const modelName = thinkingLevel
-    ? `${model.id} • ${thinkingLevel === "off" ? "thinking off" : thinkingLevel}`
+    ? `${model.id}(${thinkingLevel === "off" ? "thinking off" : thinkingLevel})`
     : model.id;
   const withProvider = `${MODEL_LABEL}${model.provider}/${modelName}`;
   return availableProviderCount > 1 && visibleWidth(withProvider) <= availableWidth
