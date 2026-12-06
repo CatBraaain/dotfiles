@@ -3,14 +3,22 @@ import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { _electron, errors, expect, test, type Page } from "playwright/test";
+import {
+  _electron,
+  errors,
+  expect,
+  test,
+  type ElectronApplication,
+  type Page,
+} from "playwright/test";
+import { ensureWorkbenchBundle } from "../src/workbench-bundle.ts";
 
 const cachedInstall = join(
   homedir(),
   ".cache/agent-kit-screenshots/vscode-1.138.0/VSCode-linux-x64",
 );
 const startupNotice =
-  /Close and reopen this VS Code window|Custom scripts patch (?:updated|removed)\. Restart/i;
+  /using the installed Custom Patch|Custom scripts patch (?:updated|removed)\. Restart/i;
 
 async function runCommand(page: Page, title: string) {
   await page.keyboard.press("F1");
@@ -65,7 +73,7 @@ test("REQUIREMENTS.md: a pre-applied patch works without restart notices from th
     XAUTHORITY: process.env.XAUTHORITY!,
   };
 
-  async function withWorkbench(observe: (page: Page) => Promise<void>) {
+  async function withWorkbench(observe: (page: Page, app: ElectronApplication) => Promise<void>) {
     const app = await _electron.launch({
       executablePath: code,
       cwd: home,
@@ -80,20 +88,26 @@ test("REQUIREMENTS.md: a pre-applied patch works without restart notices from th
         workspace,
       ],
     });
+    let appClosed = false;
+    app.once("close", () => {
+      appClosed = true;
+    });
     try {
       const page = await app.firstWindow();
       await page.locator(".monaco-workbench").waitFor();
       try {
-        await observe(page);
+        await observe(page, app);
       } catch (error) {
-        await info.attach("failed-workbench", {
-          body: await page.locator("body").ariaSnapshot(),
-          contentType: "text/plain",
-        });
+        if (!page.isClosed()) {
+          await info.attach("failed-workbench", {
+            body: await page.locator("body").ariaSnapshot(),
+            contentType: "text/plain",
+          });
+        }
         throw error;
       }
     } finally {
-      await app.close();
+      if (!appClosed) await app.close();
     }
   }
 
@@ -165,6 +179,35 @@ test("REQUIREMENTS.md: a pre-applied patch works without restart notices from th
         expect(await Promise.all(workbenchFiles.map(fileState))).toEqual(preApplied);
       });
     }
+
+    await test.step("Relaunch VS Code from the stale workbench notice", async () => {
+      expect(ensureWorkbenchBundle(appOut, { sortExplorer: true })).toBe("patched");
+      const relaunchMarker = join(directory, "relaunch");
+      await withWorkbench(async (page, app) => {
+        await app.evaluate(({ app }, marker) => {
+          app.relaunch = () =>
+            process.getBuiltinModule("node:fs")!.writeFileSync(marker, "relaunch");
+        }, relaunchMarker);
+        const announcement = page
+          .getByRole("alert")
+          .filter({ hasText: "This window is not using the installed Custom Patch." })
+          .describe("Stale workbench announcement");
+        await expect(announcement).toHaveCount(1);
+        const center = await notificationCenter(page);
+        const restart = center
+          .getByRole("button", { name: "Relaunch VS Code" })
+          .describe("Relaunch action");
+        await expect(restart).toBeVisible();
+        await info.attach("stale-workbench notice", {
+          body: await center.screenshot(),
+          contentType: "image/png",
+        });
+        const closed = app.waitForEvent("close");
+        await restart.click();
+        await closed;
+        expect(await readFile(relaunchMarker, "utf8")).toBe("relaunch");
+      });
+    });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

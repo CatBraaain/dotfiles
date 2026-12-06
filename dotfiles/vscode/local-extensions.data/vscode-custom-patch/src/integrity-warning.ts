@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { workbenchChecksum } from "./workbench-state.ts";
 
 const integrityServiceDeclaration =
   /(?<![\w$])([A-Za-z_$][\w$]*)=class(?: [$\w]+)?\{constructor\([^)]*\)\{[^{}]*this\.isPurePromise=this\._isPure\(\),this\._compute\(\)\}isPure\(\)\{return this\.isPurePromise\}/g;
@@ -14,31 +14,15 @@ const integrityWarningMethod = new RegExp(
   "g",
 );
 
-export function appendIntegrityWarningPatch(
-  original: string,
-  patched: string,
-  markers: { start: string; end: string },
-): string {
-  if (original === patched) return patched;
+export function prepareIntegrityWarning(original: string): string | undefined {
   const services = [...original.matchAll(integrityServiceDeclaration)];
   const methods = [...original.matchAll(integrityWarningMethod)];
   const serviceName = services.length === 1 ? services[0]?.[1] : undefined;
   const warningMethod = methods.length === 1 ? methods[0]?.[0] : undefined;
-  if (!serviceName || !warningMethod) return patched;
+  if (!serviceName || !warningMethod) return undefined;
 
-  const tail = `");${markers.end}`;
-  const originalChecksum = checksum(original);
-  const checksumSlot = "0".repeat(originalChecksum.length);
-  const args = [warningMethod, originalChecksum, checksumSlot, tail].map((value) =>
-    JSON.stringify(value),
-  );
-  const invocation = `;(${watchIntegrityWarningSource})(${serviceName},import.meta.url,${args.join(",")},"`;
-  const prefix = patched + markers.start + invocation;
-  return prefix + checksum(prefix + checksumSlot + tail) + tail;
-}
-
-function checksum(source: string): string {
-  return createHash("sha256").update(source).digest("base64").replace(/=+$/, "");
+  const args = [warningMethod, workbenchChecksum(original)].map((value) => JSON.stringify(value));
+  return `;(${watchIntegrityWarningSource})(${serviceName},import.meta.url,${args.join(",")},$vscodeCustomPatchSlot,$vscodeCustomPatchTail,$vscodeCustomPatchRevision);`;
 }
 
 // Bun reprints Function.prototype.toString() output, so the CLI (Bun) and the extension host (Node) would write different bytes; embed the renderer source as text.

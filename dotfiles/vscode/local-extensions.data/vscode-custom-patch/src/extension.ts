@@ -2,21 +2,28 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import * as vscode from "vscode";
 import { type EnsureResult, ensurePatched, installRoots, workbenchSearchDirs } from "./patch.ts";
-import { SCM_BRIDGE_REVISION_COMMAND } from "./scm-bridge.ts";
-import { readInstalledScmBridgeRevision } from "./workbench-bundle.ts";
+import { readInstalledWorkbenchRevision } from "./workbench-bundle.ts";
+import {
+  isWorkbenchRevision,
+  RELAUNCH_COMMAND,
+  WORKBENCH_STATE_COMMAND,
+} from "./workbench-state.ts";
 
 declare const BUNDLED_SCM_SELECTION: string;
 
-const SCM_BRIDGE_REVISION_TIMEOUT_MS = 3_000;
+const WORKBENCH_STATE_TIMEOUT_MS = 3_000;
+const RELAUNCH_VSCODE = "Relaunch VS Code";
+const QUIT_AND_REOPEN = "Quit VS Code completely, then reopen it.";
+
+type WorkbenchRestart = { reason: "different" | "unconfirmed"; canRelaunch: boolean };
 
 export async function activate(): Promise<void> {
   const result = applyPatch();
   reportPatchWarning(result);
 
-  if (await shouldReopenForScmBridge()) {
-    void vscode.window.showInformationMessage(
-      "Could not confirm that this window is using the installed Agent Kit SCM patch. Close and reopen this VS Code window.",
-    );
+  const workbenchRestart = await getWorkbenchRestart();
+  if (workbenchRestart) {
+    void promptWorkbenchRestart(workbenchRestart);
   } else if (result === "patched") {
     promptReload("Custom scripts patch updated. Restart to apply.");
   } else if (result === "unpatched") {
@@ -57,29 +64,59 @@ function reportPatchWarning(result: EnsureResult | undefined): void {
     );
 }
 
-async function shouldReopenForScmBridge(): Promise<boolean> {
-  const installedRevision = installedScmBridgeRevision();
-  if (installedRevision === undefined) return false;
+async function getWorkbenchRestart(): Promise<WorkbenchRestart | undefined> {
+  const installedRevision = installedWorkbenchRevision();
+  if (installedRevision === undefined) return undefined;
   const timeout = new AbortController();
   try {
-    const runningRevision = await Promise.race([
-      vscode.commands.executeCommand<unknown>(SCM_BRIDGE_REVISION_COMMAND),
-      delay(SCM_BRIDGE_REVISION_TIMEOUT_MS, undefined, { signal: timeout.signal }),
+    const running = await Promise.race([
+      vscode.commands.executeCommand<{ revision?: unknown; canRelaunch?: unknown }>(
+        WORKBENCH_STATE_COMMAND,
+      ),
+      delay(WORKBENCH_STATE_TIMEOUT_MS, undefined, { signal: timeout.signal }),
     ]);
-    return runningRevision !== installedRevision;
-  } catch {
-    return true;
+    if (running?.revision === installedRevision) return undefined;
+    if (running && isWorkbenchRevision(running.revision)) {
+      return { reason: "different", canRelaunch: running.canRelaunch === true };
+    }
+  } catch (error) {
+    console.info("Custom Patch could not read the running workbench revision.", error);
   } finally {
     timeout.abort();
   }
+  return { reason: "unconfirmed", canRelaunch: false };
 }
 
-function installedScmBridgeRevision(): string | undefined {
+function installedWorkbenchRevision(): string | undefined {
   try {
     const { appRoot } = vscode.env;
-    if (appRoot !== "") return readInstalledScmBridgeRevision(join(appRoot, "out"));
+    if (appRoot !== "") return readInstalledWorkbenchRevision(join(appRoot, "out"));
   } catch (error) {
-    console.warn("Custom patch: could not read the installed SCM bridge revision.", error);
+    console.warn("Custom Patch could not read the installed workbench revision.", error);
+  }
+}
+
+async function promptWorkbenchRestart({ reason, canRelaunch }: WorkbenchRestart): Promise<void> {
+  const state =
+    reason === "different"
+      ? "This window is not using the installed Custom Patch."
+      : "Could not confirm that this window is using the installed Custom Patch.";
+  if (!canRelaunch) {
+    void vscode.window.showInformationMessage(`${state} ${QUIT_AND_REOPEN}`);
+    return;
+  }
+
+  const action = await vscode.window.showInformationMessage(
+    `${state} Relaunch VS Code to apply it.`,
+    RELAUNCH_VSCODE,
+  );
+  if (action !== RELAUNCH_VSCODE) return;
+
+  try {
+    await vscode.commands.executeCommand(RELAUNCH_COMMAND);
+  } catch (error) {
+    console.warn("Custom Patch could not relaunch VS Code.", error);
+    void vscode.window.showWarningMessage(`Could not relaunch VS Code. ${QUIT_AND_REOPEN}`);
   }
 }
 

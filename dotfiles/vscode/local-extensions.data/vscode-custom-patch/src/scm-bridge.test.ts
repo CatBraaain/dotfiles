@@ -6,11 +6,21 @@ import { dirname, join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { afterEach, beforeAll, beforeEach, it } from "bun:test";
 import { buildProject, buildScmSelection } from "../scripts/build.ts";
-import { SCM_BRIDGE_REVISION_COMMAND } from "./scm-bridge.ts";
-import { ensureWorkbenchBundle, readInstalledScmBridgeRevision } from "./workbench-bundle.ts";
+import { ensureWorkbenchBundle, readInstalledWorkbenchRevision } from "./workbench-bundle.ts";
+import { RELAUNCH_COMMAND, WORKBENCH_STATE_COMMAND } from "./workbench-state.ts";
 
 const command = "agentKit.scm.selectRepositories";
 const source = `
+var $sorter = class {
+  constructor(explorerService, contextService) {
+    this.explorerService = explorerService;
+    this.contextService = contextService;
+  }
+  compare(left, right) {
+    if (left.isRoot) return -1;
+    return left.name.localeCompare(right.name);
+  }
+};
 const $registry = {
   handlers: new Map(),
   getCommand(id) { return this.handlers.get(id); },
@@ -28,11 +38,13 @@ class View {
 }
 function createOption() { return { get: () => mode }; }
 function createService(id) { return Object.assign(() => {}, { toString: () => id }); }
+const $nativeHostService = createService("nativeHostService");
+$registry.registerCommand("_executeCodeActionProvider", () => undefined);
 const $viewService = createService("scmView");
 $registry.registerCommand("scm.setActiveProvider", async accessor => {
   const view = accessor.get($viewService);
 });
-globalThis.fixture = { registry: $registry, View, viewService: $viewService };
+globalThis.fixture = { registry: $registry, View, viewService: $viewService, nativeHostService: $nativeHostService };
 //# sourceMappingURL=workbench.js.map`;
 const project = join(import.meta.dir, "..");
 const htmlRelativePath = join("vs", "code", "electron-browser", "workbench.html");
@@ -68,10 +80,17 @@ it("installs once and restores the original bytes without a backup", () => {
   assert.deepEqual(readFileSync(bundle), original);
 });
 
-const reopenNotice =
-  "Could not confirm that this window is using the installed Agent Kit SCM patch. Close and reopen this VS Code window.";
+const unconfirmedNotice =
+  "Could not confirm that this window is using the installed Custom Patch. Quit VS Code completely, then reopen it.";
+const restartNotice =
+  "This window is not using the installed Custom Patch. Relaunch VS Code to apply it.";
+const restartButton = "Relaunch VS Code";
 
-it("asks to reopen when the renderer has the selection command but cannot report a revision", async () => {
+function defaultOptions() {
+  return { scmSelectionSource, sortExplorer: true };
+}
+
+it("shows instructions without a button when the renderer predates workbench state reporting", async () => {
   const artifacts = await buildActivationFixture();
   const applied = execFileSync(
     process.execPath,
@@ -82,87 +101,142 @@ it("asks to reopen when the renderer has the selection command but cannot report
   const patched = readFileSync(bundle);
   const legacyRenderer = `${source}\n$registry.registerCommand(${JSON.stringify(command)}, () => "applied");`;
 
-  assert.deepEqual(activationMessages(artifacts, legacyRenderer), [[reopenNotice]]);
+  assert.deepEqual(activationMessages(artifacts, legacyRenderer), [[unconfirmedNotice]]);
   assert.deepEqual(readFileSync(bundle), patched);
 });
 
-it("asks to reopen when startup installs the bridge and the running renderer has none", async () => {
+it("offers restart instructions when startup patches an unpatched workbench", async () => {
   const artifacts = await buildActivationFixture();
 
-  assert.deepEqual(activationMessages(artifacts), [[reopenNotice]]);
-  assert.match(readInstalledScmBridgeRevision(appOut) ?? "", /^[a-f0-9]{64}$/);
+  assert.deepEqual(activationMessages(artifacts), [[unconfirmedNotice]]);
+  assert.ok(readInstalledWorkbenchRevision(appOut));
 });
 
-it("asks to reopen when the running bridge reports a different revision", async () => {
+it("offers restart when Explorer sorting differs but the SCM bridge is unchanged", async () => {
   const artifacts = await buildActivationFixture();
-  const olderSelection = `${scmSelectionSource}\nvoid 0;`;
-  assert.equal(ensureWorkbenchBundle(appOut, { scmSelectionSource: olderSelection }), "patched");
+  assert.equal(ensureWorkbenchBundle(appOut, { scmSelectionSource }), "patched");
   const runningBundle = readFileSync(bundle, "utf8");
-  assert.equal(ensureWorkbenchBundle(appOut, { scmSelectionSource }), "patched");
-  const installedBundle = readFileSync(bundle, "utf8");
+  assert.equal(ensureWorkbenchBundle(appOut, defaultOptions()), "patched");
+  const installed = readFileSync(bundle, "utf8");
 
-  assert.deepEqual(activationMessages(artifacts, runningBundle), [[reopenNotice]]);
-  assert.equal(readFileSync(bundle, "utf8"), installedBundle);
+  assert.deepEqual(activationMessages(artifacts, runningBundle), [[restartNotice, restartButton]]);
+  assert.equal(readFileSync(bundle, "utf8"), installed);
 });
 
-it("does not ask to reopen when the running bridge reports the installed revision", async () => {
+it("relaunches through the native VS Code service only after the restart button is pressed", async () => {
   const artifacts = await buildActivationFixture();
   assert.equal(ensureWorkbenchBundle(appOut, { scmSelectionSource }), "patched");
+  const runningBundle = readFileSync(bundle, "utf8");
+
+  assert.deepEqual(activationMessages(artifacts, runningBundle, restartButton), [
+    [restartNotice, restartButton],
+    ["relaunch"],
+  ]);
+});
+
+it("shows instructions without a button when a different runtime has no relaunch service", async () => {
+  const artifacts = await buildActivationFixture();
+  const unsupported = source.replace(
+    'createService("nativeHostService")',
+    'createService("otherService")',
+  );
+  writeFileSync(bundle, unsupported);
+  assert.equal(ensureWorkbenchBundle(appOut, { scmSelectionSource }), "patched");
+  const runningBundle = readFileSync(bundle, "utf8");
+
+  assert.deepEqual(activationMessages(artifacts, runningBundle), [
+    [
+      "This window is not using the installed Custom Patch. Quit VS Code completely, then reopen it.",
+    ],
+  ]);
+});
+
+it("does not ask to restart when the running workbench reports the installed revision", async () => {
+  const artifacts = await buildActivationFixture();
+  assert.equal(ensureWorkbenchBundle(appOut, defaultOptions()), "patched");
   const runningBundle = readFileSync(bundle, "utf8");
 
   assert.deepEqual(activationMessages(artifacts, runningBundle), []);
 });
 
-it("reports the installed bridge revision even when the SCM view service is unavailable", () => {
-  const noScmView = source.replace("toString: () => id", 'toString: () => "unavailable"');
+it("reports workbench state even when the SCM bridge cannot be patched", () => {
+  const noScmView = source.replace('createService("scmView")', 'createService("oldScmView")');
   writeFileSync(bundle, noScmView);
-  assert.equal(ensureWorkbenchBundle(appOut, { scmSelectionSource }), "patched");
+  assert.equal(ensureWorkbenchBundle(appOut, { sortExplorer: true }), "patched");
   const registry = loadRenderer().registry;
-  const readRevision = registry.getCommand(SCM_BRIDGE_REVISION_COMMAND);
-  assert.ok(readRevision);
-  assert.equal(readRevision(), readInstalledScmBridgeRevision(appOut));
+  const readState = registry.getCommand(WORKBENCH_STATE_COMMAND);
+  assert.ok(readState);
+  const running = readState({ get: () => ({ relaunch() {} }) }) as { revision: string };
+  assert.ok(running.revision);
+  assert.equal(running.revision, readInstalledWorkbenchRevision(appOut));
   assert.equal(registry.getCommand(command), undefined);
 });
 
-it("does not trust a revision whose bridge payload no longer matches it", () => {
+it("does not trust a workbench revision when other bundle bytes have changed", () => {
   assert.equal(ensureWorkbenchBundle(appOut, { scmSelectionSource }), "patched");
   const patched = readFileSync(bundle, "utf8");
-  writeFileSync(bundle, patched.replace("could not report its revision", "status error"));
+  writeFileSync(bundle, patched.replace("name.localeCompare", "name.includes"));
 
-  assert.equal(readInstalledScmBridgeRevision(appOut), undefined);
+  assert.equal(readInstalledWorkbenchRevision(appOut), undefined);
 });
 
-it("does not show a reopen notice when the bundle does not support the bridge", async () => {
+it("keeps the workbench working when the inferred command registry is out of scope", () => {
+  const scopedRegistry = source.replace(
+    '$registry.registerCommand("_executeCodeActionProvider", () => undefined);',
+    '{ const scoped = $registry; scoped.registerCommand("_executeCodeActionProvider", () => undefined); }',
+  );
+  writeFileSync(bundle, scopedRegistry);
+  assert.equal(ensureWorkbenchBundle(appOut, { scmSelectionSource }), "patched");
+
+  const registry = loadRenderer().registry;
+  assert.equal(registry.getCommand(WORKBENCH_STATE_COMMAND), undefined);
+  assert.equal(typeof registry.getCommand(command), "function");
+});
+
+it.each([
+  ["empty", ""],
+  ["noncanonical", `${"A".repeat(42)}B`],
+])("treats a %s running revision as unconfirmed", async (_, revision) => {
   const artifacts = await buildActivationFixture();
-  const unsupported = source.replace("scm.setActiveProvider", "scm.notTheActiveProvider");
+  assert.equal(ensureWorkbenchBundle(appOut, defaultOptions()), "patched");
+  const malformed = `${source}\n$registry.registerCommand(${JSON.stringify(WORKBENCH_STATE_COMMAND)}, () => ({ revision: ${JSON.stringify(revision)}, canRelaunch: true }));`;
+
+  assert.deepEqual(activationMessages(artifacts, malformed), [[unconfirmedNotice]]);
+});
+
+it("keeps the standard update notice when the bundle cannot report workbench state", async () => {
+  const artifacts = await buildActivationFixture();
+  const unsupported = source.replace("_executeCodeActionProvider", "_executeOldCodeActionProvider");
   writeFileSync(bundle, unsupported);
 
-  assert.deepEqual(activationMessages(artifacts), []);
-  assert.equal(readFileSync(bundle, "utf8"), unsupported);
+  assert.deepEqual(activationMessages(artifacts), [
+    ["Custom scripts patch updated. Restart to apply.", "Restart"],
+  ]);
+  assert.equal(readInstalledWorkbenchRevision(appOut), undefined);
 });
 
-it("still checks the running bridge revision when applying the patch throws", async () => {
+it("still checks the running workbench revision when applying the patch throws", async () => {
   const artifacts = await buildActivationFixture();
   assert.equal(ensureWorkbenchBundle(appOut, { scmSelectionSource }), "patched");
   const html = join(appOut, htmlRelativePath);
   rmSync(html);
   mkdirSync(html);
 
-  assert.deepEqual(activationMessages(artifacts), [[reopenNotice]]);
+  assert.deepEqual(activationMessages(artifacts), [[unconfirmedNotice]]);
 });
 
-it("keeps the patch warning and asks to reopen if the running bridge never replies", async () => {
+it("keeps the patch warning and asks to restart if the running workbench never replies", async () => {
   const artifacts = await buildActivationFixture();
   assert.equal(ensureWorkbenchBundle(appOut, { scmSelectionSource }), "patched");
   writeFileSync(
     join(appOut, htmlRelativePath),
     "<html><!-- !! VSCODE-CUSTOM-CSS-SESSION-ID aa-bb !! --></html>",
   );
-  const stalledRenderer = `${source}\n$registry.registerCommand(${JSON.stringify(SCM_BRIDGE_REVISION_COMMAND)}, () => new Promise(() => {}));`;
+  const stalledRenderer = `${source}\n$registry.registerCommand(${JSON.stringify(WORKBENCH_STATE_COMMAND)}, () => new Promise(() => {}));`;
 
   assert.deepEqual(activationMessages(artifacts, stalledRenderer), [
     ["Custom scripts: patch backup is missing; leaving the patch in place."],
-    [reopenNotice],
+    [unconfirmedNotice],
   ]);
 });
 
@@ -177,14 +251,23 @@ async function buildActivationFixture(): Promise<string> {
   return artifacts;
 }
 
-function activationMessages(artifacts: string, runningBundle = source): string[][] {
+function activationMessages(artifacts: string, runningBundle = source, action = ""): string[][] {
   const extension = join(artifacts, "extension.js");
   const rendererPath = join(root, "running-workbench.js");
   writeFileSync(rendererPath, runningBundle);
   return JSON.parse(
     execFileSync(
       "node",
-      ["-e", activateExtension, extension, root, rendererPath, SCM_BRIDGE_REVISION_COMMAND],
+      [
+        "-e",
+        activateExtension,
+        extension,
+        root,
+        rendererPath,
+        WORKBENCH_STATE_COMMAND,
+        RELAUNCH_COMMAND,
+        action,
+      ],
       { encoding: "utf8" },
     ),
   );
@@ -194,7 +277,7 @@ const activateExtension = `
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { runInNewContext } = require("node:vm");
-const [path, root, rendererPath, revisionCommand] = process.argv.slice(1);
+const [path, root, rendererPath, stateCommand, relaunchCommand, action] = process.argv.slice(1);
 const renderer = { mode: "multiple" };
 runInNewContext(readFileSync(rendererPath, "utf8"), renderer);
 const module = { exports: {} };
@@ -202,24 +285,29 @@ const messages = [];
 const vscode = {
   commands: {
     async executeCommand(id, ...args) {
-      if (id !== revisionCommand || args.length !== 0) messages.push(["unexpected command", id]);
+      if (![stateCommand, relaunchCommand].includes(id) || args.length !== 0) messages.push(["unexpected command", id]);
       const handler = renderer.fixture.registry.getCommand(id);
       if (!handler) throw new Error("Command not found: " + id);
-      return handler();
+      return handler({
+        get(service) {
+          if (service !== renderer.fixture.nativeHostService) throw new Error("Unexpected service");
+          return { relaunch() { messages.push(["relaunch"]); } };
+        },
+      });
     },
   },
   env: { appRoot: root },
   window: {
-    showInformationMessage(...args) { messages.push(args); return Promise.resolve(); },
+    showInformationMessage(...args) { messages.push(args); return Promise.resolve(action || undefined); },
     showWarningMessage(message) { messages.push([message]); },
   },
 };
 runInNewContext(readFileSync(path, "utf8"), {
-  module, exports: module.exports, AbortController, Buffer, console,
+  module, exports: module.exports, AbortController, Buffer, console: { ...console, info() {} },
   process: { ...process, execPath: join(root, "Code.exe") },
   require: (id) => id === "vscode" ? vscode : require(id),
 });
-module.exports.activate().then(() => console.log(JSON.stringify(messages)));
+module.exports.activate().then(() => setImmediate(() => console.log(JSON.stringify(messages))));
 `;
 
 it.each([
@@ -351,7 +439,9 @@ function loadRenderer(mode = "multiple") {
       registry: {
         getCommand(
           id: string,
-        ): ((accessor?: { get(service: unknown): View }, ...args: unknown[]) => string) | undefined;
+        ):
+          | ((accessor?: { get(service: unknown): unknown }, ...args: unknown[]) => unknown)
+          | undefined;
       };
       View: new (repositories: Repository[], selected: Repository[]) => View;
       viewService: unknown;

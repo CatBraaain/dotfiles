@@ -11,13 +11,14 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { prepareEditorPreview } from "./editor-preview.ts";
-import { appendIntegrityWarningPatch } from "./integrity-warning.ts";
-import {
-  prepareAgentWorktreeVisibility,
-  prepareScmBridge,
-  readScmBridgeRevision,
-} from "./scm-bridge.ts";
+import { prepareIntegrityWarning } from "./integrity-warning.ts";
+import { prepareAgentWorktreeVisibility, prepareScmBridge } from "./scm-bridge.ts";
 import { prepareExplorerSort } from "./sort-explorer.ts";
+import {
+  appendWorkbenchState,
+  prepareWorkbenchCommands,
+  readWorkbenchRevision,
+} from "./workbench-state.ts";
 
 type BundleResult = "patched" | "unpatched" | "fresh" | "bundle-unwritable" | "bundle-invalid";
 type BundleOptions = {
@@ -32,19 +33,16 @@ const explorerSort = sectionMarkers("sort-explorer");
 const editorPreview = sectionMarkers("editor preview");
 const agentWorktrees = sectionMarkers("agent worktree visibility");
 const integrityWarning = sectionMarkers("integrity warning");
+const workbenchState = sectionMarkers("workbench state");
 
-export function readInstalledScmBridgeRevision(appOut: string): string | undefined {
+export function readInstalledWorkbenchRevision(appOut: string): string | undefined {
   const bundlePath = join(appOut, bundleRelativePath);
   if (!lstatSync(bundlePath, { throwIfNoEntry: false })?.isFile()) return undefined;
-  const current = stripSection(readFileSync(bundlePath, "utf8"), integrityWarning);
-  if (current === null) return undefined;
-  const withoutBridge = stripSection(current, scmBridge);
-  if (withoutBridge === null || withoutBridge === current) return undefined;
-  const bridge = current.slice(
-    withoutBridge.length + scmBridge.start.length,
-    -scmBridge.end.length,
-  );
-  return readScmBridgeRevision(bridge);
+  const bytes = readFileSync(bundlePath);
+  const current = bytes.toString("utf8");
+  const withoutState = stripSection(current, workbenchState);
+  if (withoutState === null || withoutState === current) return undefined;
+  return readWorkbenchRevision(bytes, workbenchState.end);
 }
 
 export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {}): BundleResult {
@@ -56,6 +54,7 @@ export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {
     const current = bytes.toString("utf8");
     let original = current;
     for (const markers of [
+      workbenchState,
       integrityWarning,
       scmBridge,
       explorerSort,
@@ -81,7 +80,8 @@ export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {
       wrapSection(agentWorktrees, visibility) +
       wrapSection(explorerSort, sort) +
       wrapSection(scmBridge, bridge);
-    const updated = appendIntegrityWarningPatch(original, patched, integrityWarning);
+    const updated =
+      patched === original ? original : appendPatchedWorkbenchState(original, patched);
     if (updated === current) return "fresh";
     if (!bytes.equals(Buffer.from(current))) return "bundle-invalid";
 
@@ -91,6 +91,16 @@ export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {
     if (isWorkbenchWriteUnavailable(error)) return "bundle-unwritable";
     throw error;
   }
+}
+
+function appendPatchedWorkbenchState(original: string, patched: string): string {
+  const commands = prepareWorkbenchCommands(original);
+  const integrity = prepareIntegrityWarning(original);
+  if (commands) {
+    const rendererSource = integrity ? `${integrity}\n${commands}` : commands;
+    return appendWorkbenchState(patched, workbenchState, rendererSource);
+  }
+  return integrity ? appendWorkbenchState(patched, integrityWarning, integrity) : patched;
 }
 
 function sectionMarkers(name: string) {

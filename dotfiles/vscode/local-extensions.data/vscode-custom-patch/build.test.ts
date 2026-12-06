@@ -46,6 +46,7 @@ it("restores all outputs for unchanged build inputs and keeps two cache generati
         "src/scm-bridge.ts",
         "src/scm-selection.ts",
         "src/workbench-bundle.ts",
+        "src/workbench-state.ts",
         sorter,
       ]) {
         const output = join(project, file);

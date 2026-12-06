@@ -7,7 +7,7 @@ import { setImmediate } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, it } from "bun:test";
 import { buildProject } from "../scripts/build.ts";
-import { ensureWorkbenchBundle, readInstalledScmBridgeRevision } from "./workbench-bundle.ts";
+import { ensureWorkbenchBundle, readInstalledWorkbenchRevision } from "./workbench-bundle.ts";
 
 const integrityService = `
 function localize() { return 'integrity warning'; }
@@ -15,6 +15,7 @@ var $Integrity=class{constructor(){this.notificationService=notificationService;
 `;
 const scmSource = `
 const $registry = { registerCommand() {}, getCommand() {} };
+$registry.registerCommand("_executeCodeActionProvider", () => undefined);
 class View {
   selectionModeConfig = createOption("scm.repositories.selectionMode");
   set visibleRepositories(value) { this.selected = value; }
@@ -41,11 +42,11 @@ beforeEach(() => {
 
 afterEach(() => rmSync(appOut, { recursive: true, force: true }));
 
-it("updates, preserves the SCM revision, and restores the original bytes", () => {
+it("updates, reports the workbench revision, and restores the original bytes", () => {
   assert.equal(ensureWorkbenchBundle(appOut, options), "patched");
   const installed = readFileSync(bundlePath, "utf8");
-  assert.match(installed, /integrity warning start/);
-  assert.match(readInstalledScmBridgeRevision(appOut) ?? "", /^[a-f0-9]{64}$/);
+  assert.match(installed, /function watchIntegrityWarning\(/);
+  assert.ok(readInstalledWorkbenchRevision(appOut));
   assert.equal(ensureWorkbenchBundle(appOut, options), "fresh");
   assert.equal(readFileSync(bundlePath, "utf8"), installed);
   assert.equal(ensureWorkbenchBundle(appOut), "unpatched");
@@ -74,7 +75,7 @@ it.each([
 ])("does not hook this integrity service (%s)", (_, original) => {
   writeFileSync(bundlePath, original);
   assert.equal(ensureWorkbenchBundle(appOut, options), "patched");
-  assert.doesNotMatch(readFileSync(bundlePath, "utf8"), /integrity warning start/);
+  assert.doesNotMatch(readFileSync(bundlePath, "utf8"), /function watchIntegrityWarning\(/);
 });
 
 it.each([false, true])(
@@ -129,7 +130,7 @@ it.each([
     "an appended patch was changed",
     {
       modifyBundle: (bundle: string) =>
-        bundle.replace("integrity warning start\n;(", "integrity warning start\n ;("),
+        bundle.replace("function watchIntegrityWarning(", "function  watchIntegrityWarning("),
     },
   ],
   ["the bundle cannot be fetched", { fetchFailure: true }],
