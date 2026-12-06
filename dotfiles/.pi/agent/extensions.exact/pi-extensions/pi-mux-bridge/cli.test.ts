@@ -5010,11 +5010,13 @@ describe("pi-mux conditional close", () => {
       kind: "close",
       id: "complete-id",
       ifTemporary: true,
+      force: false,
     });
     assert.deepEqual(parseOperation(["close", "complete-id"]), {
       kind: "close",
       id: "complete-id",
       ifTemporary: false,
+      force: false,
     });
     for (const argv of [
       ["close", "complete-id", "--if-temporary"],
