@@ -90,7 +90,13 @@ async function listWorkspacesOnce(
       collectWorkspaceList(config, await livePanes(config, purpose), summaries, reload, "register"),
     );
   }
-  return await collectWorkspaceList(config, panes, summaries, reload);
+  return await collectWorkspaceList(
+    config,
+    panes,
+    summaries,
+    reload,
+    registration === "read" ? "read" : "registered-only",
+  );
 }
 
 async function collectWorkspaceList(
@@ -98,7 +104,7 @@ async function collectWorkspaceList(
   panes: Pane[],
   summaries: HistorySummaryCache,
   reload: "include-reload" | "omit-reload",
-  registration: WorkspaceRegistration = "read",
+  registration: WorkspaceRegistration | "registered-only",
 ): Promise<ListedWorkspace[]> {
   const reloadWaiting = reload === "include-reload" ? await readReloadWaiting(config) : undefined;
   const replacing = await liveReplacingTargets(config, reloadWaiting?.reloading ?? []);
@@ -177,7 +183,9 @@ async function collectWorkspaceList(
   });
   const paneCwds = panes.map(({ cwd }) => cwd);
   if (registration === "register") registerWorkspaces(config, paneCwds);
-  const listedCwds = new Set([...(readSnapshot(config)?.cwds ?? []), ...paneCwds]);
+  const registeredCwds = readSnapshot(config)?.cwds ?? [];
+  const listedCwds =
+    registration === "read" ? new Set([...registeredCwds, ...paneCwds]) : registeredCwds;
   const workspaces = new Map<string, ListedWorkspace>(
     Array.from(listedCwds, (cwd) => [cwd, { cwd, sessions: [], empty: [] }]),
   );
