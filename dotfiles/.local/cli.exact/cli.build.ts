@@ -19,7 +19,7 @@ async function main(): Promise<void> {
     throw new Error(
       `pi-mux dependency installation failed: exit code ${exitCode}`,
     );
-  await compileWithCache({ cliDir, buildPath });
+  await compileWithCache({ cliDir, buildPath, bytecode: true });
   await rm(cliDir, { recursive: true });
   await rename(buildPath, `${cliDir}${exeSuffix}.executable`);
 }

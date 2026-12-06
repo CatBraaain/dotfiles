@@ -13,6 +13,7 @@ type CompileRequest = {
   cliDir: string;
   entryPath: string;
   buildPath: string;
+  bytecode?: boolean;
 };
 
 // Compiles entryPath into buildPath, reusing a cached binary when the source
@@ -25,7 +26,9 @@ export async function compileWithCache(request: CompileRequest): Promise<void> {
     request.name,
     process.platform,
   );
-  const cachePath = join(cacheDir, await hashSource(request));
+  const compileFlags = ["--compile", "--compile-autoload-package-json"];
+  if (request.bytecode) compileFlags.push("--bytecode", "--format=esm");
+  const cachePath = join(cacheDir, await hashSource(request, compileFlags));
   await mkdir(dirname(request.buildPath), { recursive: true });
   try {
     await copyFile(cachePath, request.buildPath);
@@ -33,7 +36,7 @@ export async function compileWithCache(request: CompileRequest): Promise<void> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  await compile(request);
+  await compile(request, compileFlags);
   try {
     await mkdir(cacheDir, { recursive: true });
     await copyFile(request.buildPath, cachePath);
@@ -43,32 +46,28 @@ export async function compileWithCache(request: CompileRequest): Promise<void> {
   }
 }
 
-async function compile(request: CompileRequest): Promise<void> {
+async function compile(request: CompileRequest, compileFlags: string[]): Promise<void> {
   if (process.platform !== "win32" || request.buildPath.endsWith(".exe")) {
-    await compileTo(request, request.buildPath);
+    await compileTo(request, compileFlags, request.buildPath);
     return;
   }
   const stagingDir = await mkdtemp(join(dirname(request.buildPath), ".compile-"));
   const stagedExecutable = join(stagingDir, "output.exe");
   try {
-    await compileTo(request, stagedExecutable);
+    await compileTo(request, compileFlags, stagedExecutable);
     await rename(stagedExecutable, request.buildPath);
   } finally {
     await rm(stagingDir, { recursive: true, force: true });
   }
 }
 
-async function compileTo(request: CompileRequest, outputPath: string): Promise<void> {
+async function compileTo(
+  request: CompileRequest,
+  compileFlags: string[],
+  outputPath: string,
+): Promise<void> {
   const compiled = Bun.spawn(
-    [
-      process.execPath,
-      "build",
-      "--compile",
-      "--compile-autoload-package-json",
-      request.entryPath,
-      "--outfile",
-      outputPath,
-    ],
+    [process.execPath, "build", ...compileFlags, request.entryPath, "--outfile", outputPath],
     { stdout: "inherit", stderr: "inherit" },
   );
   const exitCode = await compiled.exited;
@@ -80,10 +79,10 @@ async function compileTo(request: CompileRequest, outputPath: string): Promise<v
 
 // Hashes the compile inputs: the Bun version, the compile flags, and every
 // file in the source tree keyed by its dist-relative path.
-async function hashSource(request: CompileRequest): Promise<string> {
+async function hashSource(request: CompileRequest, compileFlags: string[]): Promise<string> {
   const hasher = new Bun.CryptoHasher("sha256");
   hasher.update(`bun=${process.versions.bun}\n`);
-  hasher.update("flags=--compile --compile-autoload-package-json\n");
+  hasher.update(`flags=${compileFlags.join(" ")}\n`);
   const files: string[] = [];
   async function walk(directory: string, relative: string): Promise<void> {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
