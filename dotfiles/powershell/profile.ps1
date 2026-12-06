@@ -49,9 +49,44 @@ function prompt {
 }
 
 function restart-ime {
-    Get-CimInstance Win32_Process |
-    Where-Object { $_.Name -match 'IME|InputApp' } |
-    Select-Object ProcessId, Name, ExecutablePath
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+
+    $brokerPath = Join-Path ([Environment]::SystemDirectory) 'IME/SHARED/ImeBroker.exe'
+    if (-not (Test-Path -LiteralPath $brokerPath -PathType Leaf)) {
+        throw "Microsoft IME broker not found: $brokerPath"
+    }
+
+    $sessionId = (Get-Process -Id $PID -ErrorAction Stop).SessionId
+    if (-not $PSCmdlet.ShouldProcess("Microsoft IME broker in session $sessionId", 'Restart')) {
+        return
+    }
+
+    function Get-SessionImeBroker {
+        Get-Process -Name ImeBroker -ErrorAction SilentlyContinue |
+            ? { $_.SessionId -eq $sessionId -and $_.Path -eq $brokerPath }
+    }
+
+    $timeoutSeconds = 5
+    $brokers = @(Get-SessionImeBroker)
+    if ($brokers.Count -gt 0) {
+        Stop-Process -InputObject $brokers -ErrorAction Stop
+        Wait-Process -InputObject $brokers -Timeout $timeoutSeconds -ErrorAction Stop
+    }
+
+    if (Get-SessionImeBroker) {
+        return
+    }
+
+    Start-Process -FilePath $brokerPath -ArgumentList '-Embedding' -WorkingDirectory (Split-Path -Parent $brokerPath) -ErrorAction Stop
+    $startupTimer = [Diagnostics.Stopwatch]::StartNew()
+    $pollIntervalMilliseconds = 100
+    while (-not (Get-SessionImeBroker)) {
+        if ($startupTimer.Elapsed.TotalSeconds -ge $timeoutSeconds) {
+            throw "Microsoft IME broker did not start in session $sessionId."
+        }
+        Start-Sleep -Milliseconds $pollIntervalMilliseconds
+    }
 }
 
 function Optimize-WslStorage {
