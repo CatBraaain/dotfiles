@@ -2,7 +2,12 @@ import { existsSync } from "node:fs";
 import { prepareDirectory, type TmuxConfig } from "./configuration";
 import { type HistorySummaryCache, type LastRun, parseLastRun } from "./history-summary";
 import { withLock } from "./locks";
-import { livePanes, readTemporarySession, temporarySessionQuery } from "./pane-inventory";
+import {
+  livePanes,
+  readTemporarySession,
+  TEMPORARY_SESSION_VARIABLE,
+  temporarySessionQuery,
+} from "./pane-inventory";
 import {
   isSessionState,
   parsePublishPending,
@@ -25,6 +30,7 @@ import { serverIsAbsent, tmux, tmuxQueries } from "./mux";
 const STATE_OPTION = "@pi_session_state";
 const PUBLISH_PENDING_OPTION = "@pi_session_state_pending";
 const PANE_OPTIONS_COMPLETE = "pi-mux-pane-options-complete";
+const TEMPORARY_SESSION_COMPLETE = "pi-mux-temporary-session-complete";
 const MAX_ACTIVE_LIST_ATTEMPTS = 3;
 export const REPLACING_PANES_FORMAT =
   "#{session_id}\t#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{@pi-mux-launch}";
@@ -113,11 +119,8 @@ async function collectWorkspaceList(
   );
   const saved = published.filter((pane) => existsSync(pane.file));
   const unsaved = published.filter((pane) => !existsSync(pane.file));
-  const savedQueryCount = platform.windows ? 2 : 3;
-  const savedQueries = saved.flatMap(({ name, pane, session }) => [
-    ...paneOptionQueries(name, pane),
-    temporarySessionQuery(session),
-  ]);
+  const savedQueryCount = platform.windows ? 1 : 3;
+  const savedQueries = saved.flatMap(savedPaneQueries);
   const commands = [
     ...savedQueries,
     ...unsaved.map(({ session }) => temporarySessionQuery(session)),
@@ -131,26 +134,12 @@ async function collectWorkspaceList(
     return reloadWaiting?.waiting.has(waitingKey(pane)) ? { reloadStatus: "waiting-reload" } : {};
   }
   const sessions = saved.map((pane, index) => {
-    const { id, cwd, file, session, reloadedAt } = pane;
+    const { id, cwd, file, reloadedAt } = pane;
     const queryIndex = index * savedQueryCount;
-    const temporaryIndex = queryIndex + savedQueryCount - 1;
-    const [metadata, pending] = results.slice(queryIndex, temporaryIndex).map((result) => {
-      if (result.exitCode !== 0)
-        throw new Error(`tmux show-options failed: ${result.stderr.trim()}`);
-      if (platform.windows && !hasPaneOptionsCompletion(result.stdout))
-        throw new Error(`tmux show-options failed: incomplete pane option response for ${id}`);
-      return result.stdout;
-    });
-    const stateValue = platform.windows ? namedPaneOption(metadata!, STATE_OPTION) : metadata;
-    const pendingValue = platform.windows
-      ? namedPaneOption(metadata!, PUBLISH_PENDING_OPTION)
-      : pending;
-    const temporary = readTemporarySession(
+    const { stateValue, pendingValue, temporary } = readSavedPane(
       config,
-      session,
-      id,
-      results[temporaryIndex]!,
-      "allow-missing",
+      pane,
+      results.slice(queryIndex, queryIndex + savedQueryCount),
     );
     return {
       cwd,
@@ -279,40 +268,101 @@ function appendReloadingRow(
   });
 }
 
-function paneOptionQueries(name: string, pane: string): string[][] {
-  const target = platform.windows ? `=${name}:.${pane}` : pane;
-  const flags = platform.windows ? "-pq" : "-pqv";
-  const showOption = ["show-options", flags, "-t", target];
+function savedPaneQueries({ name, pane, session }: Pane): string[][] {
+  const owner = `=${name}:`;
+  const target = platform.windows ? `${owner}.${pane}` : pane;
+  const showOption = ["show-options", platform.windows ? "-pq" : "-pqv", "-t", target];
   const state = [...showOption, STATE_OPTION];
   const pending = [...showOption, PUBLISH_PENDING_OPTION];
-  return platform.windows
-    ? [
-        [
-          ...state,
-          ";",
-          ...pending,
-          ";",
-          "display-message",
-          "-p",
-          "-t",
-          target,
-          PANE_OPTIONS_COMPLETE,
-        ],
-      ]
-    : [state, pending];
+  if (!platform.windows) return [state, pending, temporarySessionQuery(session)];
+  return [
+    [
+      "-t",
+      owner,
+      ...state,
+      ";",
+      ...pending,
+      ";",
+      "display-message",
+      "-p",
+      "-t",
+      target,
+      `${PANE_OPTIONS_COMPLETE}:#{session_name}:#{session_id}:#{pane_id}`,
+      ";",
+      ...temporarySessionQuery(owner),
+      ";",
+      "display-message",
+      "-p",
+      "-t",
+      owner,
+      `${TEMPORARY_SESSION_COMPLETE}:#{session_name}:#{session_id}`,
+    ],
+  ];
 }
 
-function hasPaneOptionsCompletion(stdout: string): boolean {
-  const completionLine = `${PANE_OPTIONS_COMPLETE}\n`;
-  return stdout === completionLine || stdout.endsWith(`\n${completionLine}`);
+type MuxQueryResult = Awaited<ReturnType<typeof tmux>>;
+
+function readSavedPane(config: TmuxConfig, pane: Pane, results: MuxQueryResult[]) {
+  if (platform.windows) return readWindowsSavedPane(pane, results[0]!);
+  const [state, pending, environment] = results;
+  for (const result of [state!, pending!]) {
+    if (result.exitCode !== 0) throw new Error(`tmux show-options failed: ${result.stderr.trim()}`);
+  }
+  return {
+    stateValue: state!.stdout,
+    pendingValue: pending!.stdout,
+    temporary: readTemporarySession(config, pane.session, pane.id, environment!, "allow-missing"),
+  };
 }
 
-function namedPaneOption(stdout: string, option: string): string | undefined {
+function readWindowsSavedPane(pane: Pane, result: MuxQueryResult) {
+  const lines = result.stdout.split("\n");
+  const paneEnd = lines.indexOf(
+    `${PANE_OPTIONS_COMPLETE}:${pane.name}:${pane.session}:${pane.pane}`,
+  );
+  if (paneEnd === -1) {
+    if (result.exitCode !== 0) throw new Error(`tmux show-options failed: ${result.stderr.trim()}`);
+    throw new Error(`tmux show-options failed: incomplete pane option response for ${pane.id}`);
+  }
+  const options = lines.slice(0, paneEnd);
+  return {
+    stateValue: namedPaneOption(options, STATE_OPTION),
+    pendingValue: namedPaneOption(options, PUBLISH_PENDING_OPTION),
+    temporary: readWindowsTemporaryReply(pane, result, lines.slice(paneEnd + 1)),
+  };
+}
+
+function readWindowsTemporaryReply(pane: Pane, result: MuxQueryResult, lines: string[]): boolean {
+  const context = `Cannot inspect temporary session ${pane.session}`;
+  const stderr = result.stderr
+    .replace(/^\[route\] send_control(?:_with_response)? target=.*$/gm, "")
+    .trim();
+  if (result.exitCode !== 0) {
+    const diagnostic = stderr.replace(/^psmux: /, "");
+    const noEnvironmentOutput = lines.length === 1 && lines[0] === "";
+    const isUnset = diagnostic === `unknown variable: ${TEMPORARY_SESSION_VARIABLE}`;
+    const isGone = [pane.session, pane.name, `=${pane.name}:`].some(
+      (target) =>
+        diagnostic === `no such session: ${target}` ||
+        diagnostic === `can't find session: ${target}`,
+    );
+    if (result.exitCode === 1 && noEnvironmentOutput && (isUnset || isGone)) return false;
+    throw new Error(`${context}: ${stderr || "incomplete temporary session response"}`);
+  }
+  const completion = `${TEMPORARY_SESSION_COMPLETE}:${pane.name}:${pane.session}`;
+  if (stderr || lines.at(-2) !== completion || lines.at(-1) !== "")
+    throw new Error(`${context}: ${stderr || "incomplete temporary session response"}`);
+  const environment = lines.slice(0, -2).join("\n");
+  const folded = environment.toUpperCase();
+  if (!environment || folded === `-${TEMPORARY_SESSION_VARIABLE}`) return false;
+  if (!folded.startsWith(`${TEMPORARY_SESSION_VARIABLE}=`))
+    throw new Error(`${context}: invalid temporary session response`);
+  return environment.trim() === `${TEMPORARY_SESSION_VARIABLE}=${pane.id}`;
+}
+
+function namedPaneOption(lines: string[], option: string): string | undefined {
   const prefix = `${option} `;
-  return stdout
-    .split("\n")
-    .find((line) => line.startsWith(prefix))
-    ?.slice(prefix.length);
+  return lines.find((line) => line.startsWith(prefix))?.slice(prefix.length);
 }
 
 async function listTmuxQueries(config: TmuxConfig, commands: string[][]) {

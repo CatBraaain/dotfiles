@@ -33,8 +33,10 @@ type PaneInventoryPurpose =
   | "active-json-list"
   | { displayedIn: ReadonlySet<string> };
 
+export const TEMPORARY_SESSION_VARIABLE = "PI_TMUX_TEMPORARY";
+
 export function temporarySessionQuery(session: string): string[] {
-  return ["show-environment", "-t", session, "PI_TMUX_TEMPORARY"];
+  return ["show-environment", "-t", session, TEMPORARY_SESSION_VARIABLE];
 }
 
 export async function isTemporarySession(
@@ -54,7 +56,7 @@ export function readTemporarySession(
   mode: "strict" | "allow-missing",
 ): boolean {
   if (result.exitCode !== 0) {
-    if (result.stderr.includes("unknown variable: PI_TMUX_TEMPORARY")) return false;
+    if (result.stderr.includes(`unknown variable: ${TEMPORARY_SESSION_VARIABLE}`)) return false;
     if (
       mode === "allow-missing" &&
       (serverIsAbsent(config, result.stderr) ||
@@ -64,7 +66,7 @@ export function readTemporarySession(
       return false;
     throw new Error(`Cannot inspect temporary session ${session}: ${result.stderr.trim()}`);
   }
-  return result.stdout.trim() === `PI_TMUX_TEMPORARY=${id}`;
+  return result.stdout.trim() === `${TEMPORARY_SESSION_VARIABLE}=${id}`;
 }
 
 export async function promoteSession(

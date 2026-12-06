@@ -176,7 +176,7 @@ test.skipIf(!tmux)("list succeeds with no active or saved conversations", () =>
 );
 
 test.skipIf(!tmux)(
-  "list reads pane options from the owning psmux session",
+  "list reads pane options and visible temporary markers from the owning psmux session",
   () =>
     withPsmux(({ root, query, paneCommand, publishConversation, list }) => {
       query("new-session", "-d", "-s", "first", "-c", root, ...paneCommand);
@@ -184,6 +184,8 @@ test.skipIf(!tmux)(
       const first = publishConversation("=first:1", "First title");
       query("new-session", "-d", "-s", "second", "-c", root, ...paneCommand);
       const second = publishConversation("=second:0", "Second title");
+      query("set-environment", "-t", "=first:", "PI_TMUX_TEMPORARY", first.id);
+      query("set-environment", "-h", "-t", "=second:", "PI_TMUX_TEMPORARY", second.id);
       function firstActiveWindow() {
         return query("display-message", "-p", "-t", "=first", "#{window_index}");
       }
@@ -203,6 +205,7 @@ test.skipIf(!tmux)(
             publishPending,
             active: true,
             saved: true,
+            ...(id === first.id ? { temporary: true } : {}),
             btime: null,
             mtime: null,
             size: null,

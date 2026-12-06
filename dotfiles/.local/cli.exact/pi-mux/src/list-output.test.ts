@@ -14,11 +14,11 @@ import { listWorkspaces, type ListedWorkspace } from "./session-list";
 const cwd = "/workspace";
 
 describe("Windows active list", () => {
-  it("reads both pane-local options without changing the list in at most 21 launches for ten panes", async () => {
+  it("reads pane options and the temporary marker in one launch per saved pane", async () => {
     await withWindowsListFixture(async ({ config, sessions, launchCount }) => {
       const workspaces = await listWorkspaces(config, new HistorySummaryCache());
       assert.deepEqual(workspaces, [{ cwd: config.stateDirectory, sessions, empty: [] }]);
-      assert.ok(launchCount() <= 21, `psmux launches: ${launchCount()}`);
+      assert.equal(launchCount(), 1 + sessions.length);
     });
   });
 
@@ -34,26 +34,36 @@ describe("Windows active list", () => {
           empty: [],
         },
       ]);
-      assert.ok(launchCount() <= 21, `psmux launches: ${launchCount()}`);
+      assert.equal(launchCount(), 1 + sessions.length);
     });
   });
 
-  it("reports a failed pane option query instead of returning a partial list", async () => {
-    await withWindowsListFixture(async ({ config }) => {
-      await assert.rejects(
-        listWorkspaces(config, new HistorySummaryCache()),
-        /tmux show-options failed: can't find pane/,
-      );
-    }, "error");
-  });
+  it.each([
+    { failure: "pane-error", message: /tmux show-options failed: can't find pane/ },
+    { failure: "pane-truncated", message: /incomplete pane option response/ },
+    { failure: "wrong-owner", message: /incomplete pane option response/ },
+    { failure: "replaced-owner", message: /incomplete pane option response/ },
+    { failure: "environment-truncated", message: /incomplete temporary session response/ },
+    { failure: "environment-invalid", message: /invalid temporary session response/ },
+    { failure: "environment-error", message: /Cannot inspect temporary session.*connection lost/ },
+    {
+      failure: "other-session-gone",
+      message: /Cannot inspect temporary session.*can't find session: other/,
+    },
+  ] as const)(
+    "rejects $failure instead of returning a partial list",
+    async ({ failure, message }) => {
+      await withWindowsListFixture(async ({ config }) => {
+        await assert.rejects(listWorkspaces(config, new HistorySummaryCache()), message);
+      }, failure);
+    },
+  );
 
-  it("rejects a successful exit after only the first pane option reply", async () => {
-    await withWindowsListFixture(async ({ config }) => {
-      await assert.rejects(
-        listWorkspaces(config, new HistorySummaryCache()),
-        /tmux show-options failed: incomplete pane option response/,
-      );
-    }, "truncated");
+  it("keeps a completed pane reply if the session disappears during the temporary query", async () => {
+    await withWindowsListFixture(async ({ config, sessions }) => {
+      const workspaces = await listWorkspaces(config, new HistorySummaryCache());
+      assert.deepEqual(workspaces, [{ cwd: config.stateDirectory, sessions, empty: [] }]);
+    }, "session-gone");
   });
 });
 
@@ -63,7 +73,16 @@ async function withWindowsListFixture(
     sessions: ListedWorkspace["sessions"];
     launchCount: () => number;
   }) => Promise<void>,
-  queryFailure?: "error" | "truncated",
+  queryFailure?:
+    | "pane-error"
+    | "pane-truncated"
+    | "wrong-owner"
+    | "replaced-owner"
+    | "environment-truncated"
+    | "environment-invalid"
+    | "environment-error"
+    | "other-session-gone"
+    | "session-gone",
 ) {
   const root = mkdtempSync(join(tmpdir(), "pi-mux-windows-list-"));
   const psmuxRoot = process.platform === "win32" ? root : `C:${root}`;
@@ -132,7 +151,18 @@ async function withWindowsListFixture(
     });
     const listRow = [row, launch, ""].join("\t");
     const activeJsonRow = [listRow, completions[index]].join("\t");
-    return { session, sessionTarget, target: `=${name}:.${pane}`, listRow, activeJsonRow, values };
+    const owner = `=${name}:`;
+    return {
+      session,
+      name,
+      pane,
+      owner,
+      sessionTarget,
+      target: `${owner}.${pane}`,
+      listRow,
+      activeJsonRow,
+      values,
+    };
   });
   writeFileSync(
     join(root, "pi-mux-restore.json"),
@@ -142,40 +172,29 @@ async function withWindowsListFixture(
   platform.windows = true;
   const spawn = spyOn(Bun, "spawn").mockImplementation((argv) => {
     assert.ok(Array.isArray(argv));
-    const [command, flags, targetFlag, target, option, ...rest] = argv.slice(5);
-    if (command === "list-panes") {
-      assert.ok(target === LIST_PANE_FORMAT || target === ACTIVE_JSON_PANE_FORMAT);
-      assert.deepEqual(argv.slice(5), ["list-panes", "-a", "-F", target]);
+    const args = argv.slice(5);
+    if (args[0] === "list-panes") {
+      const format = args[3];
+      assert.ok(format === LIST_PANE_FORMAT || format === ACTIVE_JSON_PANE_FORMAT);
+      assert.deepEqual(args, ["list-panes", "-a", "-F", format]);
       const rows = panes.map(({ listRow, activeJsonRow }) =>
-        target === LIST_PANE_FORMAT ? listRow : activeJsonRow,
+        format === LIST_PANE_FORMAT ? listRow : activeJsonRow,
       );
       return windowsListReply(rows.join("\r\n") + "\r\n");
     }
-    if (command === "show-environment") {
-      const pane = panes.find(({ sessionTarget }) => sessionTarget === targetFlag);
-      assert.ok(pane);
-      assert.deepEqual(argv.slice(5), [
-        "show-environment",
-        "-t",
-        pane.sessionTarget,
-        "PI_TMUX_TEMPORARY",
-      ]);
-      return pane.session.temporary
-        ? windowsListReply(`PI_TMUX_TEMPORARY=${pane.session.id}\r\n`)
-        : windowsListReply("", "unknown variable: PI_TMUX_TEMPORARY", 1);
-    }
-    assert.equal(command, "show-options");
-    assert.equal(targetFlag, "-t");
-    const pane = panes.find((entry) => entry.target === target);
-    assert.ok(pane, `unexpected pane target: ${target}`);
-    if (flags === "-pqv") {
-      assert.equal(rest.length, 0);
-      const value = pane.values.get(option!);
-      return windowsListReply(value === undefined ? "" : value + "\r\n");
-    }
-    assert.equal(flags, "-pq");
-    assert.equal(option, metadataOption);
-    assert.deepEqual(rest, [
+    const owner = args[1];
+    const entry = panes.find((pane) => pane.owner === owner);
+    assert.ok(entry, `unexpected psmux query: ${JSON.stringify(args)}`);
+    const { name, pane, target, session, sessionTarget, values } = entry;
+    const environmentComplete = "pi-mux-temporary-session-complete";
+    assert.deepEqual(args, [
+      "-t",
+      owner,
+      "show-options",
+      "-pq",
+      "-t",
+      target,
+      metadataOption,
       ";",
       "show-options",
       "-pq",
@@ -187,14 +206,54 @@ async function withWindowsListFixture(
       "-p",
       "-t",
       target,
-      completionMarker,
+      `${completionMarker}:#{session_name}:#{session_id}:#{pane_id}`,
+      ";",
+      "show-environment",
+      "-t",
+      owner,
+      "PI_TMUX_TEMPORARY",
+      ";",
+      "display-message",
+      "-p",
+      "-t",
+      owner,
+      `${environmentComplete}:#{session_name}:#{session_id}`,
     ]);
-    const lines = [...pane.values].map(([key, value]) => `${key} ${value}\r\n`);
-    if (pane === panes[2]) {
-      if (queryFailure === "error") return windowsListReply(lines[0]!, "can't find pane: %3", 1);
-      if (queryFailure === "truncated") return windowsListReply(lines[0]!);
+    const options = [...values].map(([key, value]) => `${key} ${value}\r\n`).join("");
+    const paneReply = `${options}${completionMarker}:${name}:${sessionTarget}:${pane}\r\n`;
+    const environmentEnd = `${environmentComplete}:${name}:${sessionTarget}\r\n`;
+    if (entry === panes[2]) {
+      if (queryFailure === "pane-error") return windowsListReply(options, "can't find pane: %3", 1);
+      if (queryFailure === "pane-truncated") return windowsListReply(options);
+      if (queryFailure === "wrong-owner")
+        return windowsListReply(`${options}${completionMarker}:other:${sessionTarget}:${pane}\r\n`);
+      if (queryFailure === "replaced-owner")
+        return windowsListReply(`${options}${completionMarker}:${name}:$99:${pane}\r\n`);
+      if (queryFailure === "environment-truncated")
+        return windowsListReply(`${paneReply}PI_TMUX_TEMPORARY=${session.id}\r\n`);
+      if (queryFailure === "environment-invalid")
+        return windowsListReply(`${paneReply}wrong variable\r\n${environmentEnd}`);
+      if (queryFailure === "environment-error")
+        return windowsListReply(paneReply, "connection lost", 1);
+      if (queryFailure === "other-session-gone")
+        return windowsListReply(paneReply, "psmux: can't find session: other", 1);
     }
-    return windowsListReply(`${lines.join("")}${completionMarker}\r\n`);
+    if (entry === panes[3] && queryFailure === "session-gone")
+      return windowsListReply(paneReply, `psmux: can't find session: ${name}`, 1);
+    const routeLog = `[route] send_control_with_response target=${JSON.stringify(name)}\r\n`;
+    if (session.temporary)
+      return windowsListReply(
+        `${paneReply}PI_TMUX_TEMPORARY=${session.id}\r\n${environmentEnd}`,
+        routeLog,
+      );
+    if (entry === panes[4]) return windowsListReply(paneReply + environmentEnd);
+    if (entry === panes[5])
+      return windowsListReply(`${paneReply}-PI_TMUX_TEMPORARY\r\n${environmentEnd}`);
+    if (entry === panes[6])
+      return windowsListReply(`${paneReply}PI_TMUX_TEMPORARY=\r\n${environmentEnd}`);
+    if (entry === panes[7])
+      return windowsListReply(`${paneReply}PI_TMUX_TEMPORARY=wrong-id\r\n${environmentEnd}`);
+    return windowsListReply(paneReply, `${routeLog}psmux: unknown variable: PI_TMUX_TEMPORARY`, 1);
   });
   try {
     await check({
