@@ -49,9 +49,20 @@ function processHasExited(pid) {
     return true;
   }
 }
+const argv = process.argv.slice(2);
+const startupSeparator = argv.indexOf("--");
+let file;
+if (argv[0] === "--session") {
+  file = argv[1];
+} else if (previous.length === 0 && argv[0] === "--session-id") {
+  file = join(process.env.PI_CODING_AGENT_SESSION_DIR, id + ".jsonl");
+} else {
+  throw new Error("Expected --session when reopening a saved fixture session");
+}
 const record = {
   source: { socket, pane, serverPid, pid: process.pid, token },
-  panePid: pid, cwd: process.cwd(), file: process.argv[3],
+  panePid: pid, cwd: process.cwd(), file,
+  startupArgument: startupSeparator === -1 ? undefined : argv[startupSeparator + 1],
   oldProcessesExited: previous.flatMap(({ source, panePid }) => [source.pid, panePid]).map(processHasExited),
   replacement: process.env.RELOAD_NEW_ENV,
   fileOnly: process.env["RELOAD FILE ONLY"],
@@ -66,11 +77,8 @@ if (previous.length > 0 && process.env.RELOAD_DEFER_PUBLICATION) {
   while (!existsSync(permit) && Date.now() < deadline) await sleep(40);
   if (!existsSync(permit)) process.exit(3);
 }
-const reloadReadiness =
-  previous.length === 0 && process.env.RELOAD_WITH_PROOF === "1" ? "pending" : undefined;
 const metadata = Buffer.from(JSON.stringify({
-  id, cwd: record.cwd, file: record.file, pid, processPid: process.pid, startup: "ready",
-  token, reloadReadiness,
+  id, cwd: record.cwd, file: record.file, pid, processPid: process.pid, startup: "ready", token,
 })).toString("base64");
 tmux("set-option", "-p", "-t", pane, "@pi-tmux-session", metadata);
 setInterval(() => {}, 1_000);
@@ -84,6 +92,7 @@ type RecordFromPi = {
   empty?: string;
   stale?: string;
   hardwareCursor?: string;
+  startupArgument?: string;
   cwd: string;
   file: string;
 };
@@ -97,7 +106,7 @@ async function waitFor(condition: () => boolean | Promise<boolean>): Promise<voi
 }
 
 it.skipIf(!tmux || !node)(
-  "opens with legacy readiness and replaces only the selected Windows pi after its input drains",
+  "reloads only the selected Windows pi and requires proof when it received an initial request",
   async () => {
     assert.ok(tmux);
     const root = mkdtempSync(join(tmpdir(), "pi-mux-reload-"));
@@ -109,7 +118,6 @@ it.skipIf(!tmux || !node)(
     const sessions = join(root, "sessions");
     const socket = join(profile, ".local", "state", "pi-tmux", "server.sock");
     const mux = join(root, "pi-mux.exe");
-    const target = randomUUID();
     const sibling = randomUUID();
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -184,6 +192,21 @@ it.skipIf(!tmux || !node)(
         JSON.stringify(id),
       ]);
 
+    function seedSavedSession(id: string): string {
+      const file = join(sessions, id + ".jsonl");
+      writeFileSync(
+        file,
+        JSON.stringify({
+          type: "session",
+          version: 3,
+          id,
+          cwd: root,
+          timestamp: "2026-10-01T00:00:00Z",
+        }) + "\n",
+      );
+      return file;
+    }
+
     try {
       for (const path of [dirname(conf), extension, registry, sessions])
         mkdirSync(path, { recursive: true });
@@ -192,32 +215,28 @@ it.skipIf(!tmux || !node)(
       writeWindowsNpmPiFixture(root, fixturePi);
       await ok([process.execPath, "build", "--compile", main, "--outfile", mux]);
       await ok([mux, "restore"]);
-      for (const id of [target, sibling]) {
-        const file = join(sessions, id + ".jsonl");
-        writeFileSync(
-          file,
-          JSON.stringify({
-            type: "session",
-            version: 3,
-            id,
-            cwd: root,
-            timestamp: "2026-10-01T00:00:00Z",
-          }) + "\n",
-        );
-        await ok([mux, "open", "--detached", "--expect-file", file, id], {
-          RELOAD_OLD_ENV: "stale",
-          RELOAD_WITH_PROOF: id === target ? "1" : undefined,
-        });
-        await publish(id, "waiting-user");
-      }
+
+      const request = "Handle the initial request";
+      const created = await ok([mux, "new", "--detached", request], { RELOAD_OLD_ENV: "stale" });
+      const target = /^Pi session (\S+)/.exec(created)?.[1];
+      assert.ok(target, created);
+      seedSavedSession(target);
+      await waitFor(async () => (await activeSessions()).some(({ id }) => id === target));
+      await publish(target, "waiting-user");
+
+      const siblingFile = seedSavedSession(sibling);
+      await ok([mux, "open", "--detached", "--expect-file", siblingFile, sibling]);
+      await publish(sibling, "waiting-user");
 
       const original = log(target)[0]!;
+      assert.equal(original.startupArgument, request);
+      assert.equal(original.stale, "stale");
       const other = log(sibling)[0]!;
-      const legacyReload = await run([mux, "reload", sibling]);
-      assert.equal(legacyReload.code, 2, JSON.stringify(legacyReload));
-      assert.equal(legacyReload.stdout, "");
-      assert.ok(legacyReload.stderr.includes(`${sibling}: Missing or invalid proof`));
-      assert.deepEqual(log(sibling), [other]);
+      const missingProof = await run([mux, "reload", target]);
+      assert.equal(missingProof.code, 2, JSON.stringify(missingProof));
+      assert.equal(missingProof.stdout, "");
+      assert.ok(missingProof.stderr.includes(`${target}: Missing or invalid proof`));
+      assert.deepEqual(log(target), [original]);
       function identity(pid: number): WindowsProcessIdentity {
         const observation = inspectWindowsProcess(pid);
         assert.equal(observation.state, "live");
@@ -244,10 +263,23 @@ it.skipIf(!tmux || !node)(
       const scope = [tmux, "-S", socket, "-f", conf];
       const readMetadata = () =>
         ok([...scope, "show-options", "-pqv", "-t", tmuxTarget, "@pi-tmux-session"]);
-      const pendingMetadata = await readMetadata();
-      const originalMetadata = JSON.parse(Buffer.from(pendingMetadata, "base64").toString("utf8"));
+      const originalMetadata = JSON.parse(
+        Buffer.from(await readMetadata(), "base64").toString("utf8"),
+      );
       assert.equal(originalMetadata.startup, "ready");
-      assert.equal(originalMetadata.reloadReadiness, "pending");
+      assert.equal(originalMetadata.reloadReadiness, undefined);
+      const pendingMetadata = Buffer.from(
+        JSON.stringify({ ...originalMetadata, reloadReadiness: "pending" }),
+      ).toString("base64");
+      await ok([
+        ...scope,
+        "set-option",
+        "-p",
+        "-t",
+        tmuxTarget,
+        "@pi-tmux-session",
+        pendingMetadata,
+      ]);
       await ok([...scope, "set-environment", "-u", "-t", tmuxTarget, "PI_TMUX_SESSION_ID"]);
       assert.equal(
         await ok([...scope, "display-message", "-p", "-t", tmuxTarget, "#{PI_TMUX_SESSION_ID}"]),
@@ -327,6 +359,7 @@ it.skipIf(!tmux || !node)(
       assert.notEqual(replacement.source.token, original.source.token);
       assert.equal(replacement.file, original.file);
       assert.equal(replacement.cwd, original.cwd);
+      assert.notEqual(replacement.startupArgument, request);
       assert.equal(replacement.stale, undefined);
       assert.equal(replacement.hardwareCursor, "1");
       assert.equal(replacement.replacement, "'quoted' \\path; $literal");
@@ -377,6 +410,11 @@ it.skipIf(!tmux || !node)(
         pendingOption,
       ]);
       assert.equal(observedPending, pending);
+
+      const openReload = await run([mux, "reload", sibling]);
+      assert.deepEqual(openReload, { code: 0, stdout: `reloaded ${sibling}`, stderr: "" });
+      assert.equal(log(sibling).length, 2);
+      assert.notEqual(log(sibling)[1]?.source.token, other.source.token);
     } finally {
       registerWindowsNativeCleanup({
         root,
