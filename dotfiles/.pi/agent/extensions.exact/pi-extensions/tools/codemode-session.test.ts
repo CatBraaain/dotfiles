@@ -258,6 +258,11 @@ describe("codemode resource ownership through the standard loader", () => {
         const declarations = getCurrentTools(messages);
         const description = declarations.find((tool) => tool.name === "codemode")!.description;
         assert.ok(description.startsWith(builtin.description + "\n\n"));
+        assert.ok(
+          description.includes(
+            "結果を加工せずツールを1回呼ぶだけで足りる場合、そのツールを直接呼び出せるなら直接使う。",
+          ),
+        );
         assert.match(
           description.slice(builtin.description.length),
           /\u30b9\u30af\u30ea\u30d7\u30c8\u5185\u3067\u7d5e\u308a\u8fbc\u307f/,

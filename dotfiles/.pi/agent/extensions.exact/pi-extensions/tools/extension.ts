@@ -22,7 +22,8 @@ import { createGuardedDescriptionHook } from "../system-prompt/tool-descriptions
 
 const WORKER_ENTRYPOINT = fileURLToPath(new URL("./run-tools.ts", import.meta.url));
 
-const CODEMODE_OUTPUT_GUIDANCE =
+const CODEMODE_GUIDANCE =
+  "結果を加工せずツールを1回呼ぶだけで足りる場合、そのツールを直接呼び出せるなら直接使う。" +
   "条件に合う行・件数・最大値・最小値だけが必要なら、スクリプト内で絞り込みや集計を行い、結果だけを返す。" +
   "形式の確認には見出しを使い、中間の行一覧は出力しない。";
 
@@ -44,8 +45,8 @@ export default function toolsExtension(pi: ExtensionAPI, configPath?: string): v
           ? {
               ...message,
               toolsAdded: message.toolsAdded.map((tool) =>
-                tool.name === "codemode" && !tool.description.endsWith(CODEMODE_OUTPUT_GUIDANCE)
-                  ? { ...tool, description: tool.description + "\n\n" + CODEMODE_OUTPUT_GUIDANCE }
+                tool.name === "codemode" && !tool.description.endsWith(CODEMODE_GUIDANCE)
+                  ? { ...tool, description: tool.description + "\n\n" + CODEMODE_GUIDANCE }
                   : tool,
               ),
             }
