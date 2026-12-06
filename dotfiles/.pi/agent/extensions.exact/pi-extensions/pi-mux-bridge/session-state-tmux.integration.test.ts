@@ -583,6 +583,7 @@ async function runScenario(
     PI_TEST_ORDER: order,
     PI_TEST_RACE: race ? "1" : "0",
     PI_TMUX_LAUNCH_TOKEN: randomUUID(),
+    PI_TMUX_SOCKET: socketPath,
   };
   const bin = join(directory, "bin");
   mkdirSync(bin);
