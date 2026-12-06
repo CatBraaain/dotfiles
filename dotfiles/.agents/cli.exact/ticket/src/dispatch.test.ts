@@ -1,4 +1,5 @@
 import { afterEach, describe, it } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -11,6 +12,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import assert from "node:assert/strict";
+import { Database } from "bun:sqlite";
 import {
   buildPrompt,
   dispatcherName,
@@ -84,7 +86,7 @@ describe("dispatch inventory", () => {
           `#!/bin/sh
 set -eu
 case "$2" in
-  --paths) echo '${JSON.stringify({ socket, config: join(home, "pi.conf") })}' ;;
+  --dispatch-target) echo '${JSON.stringify({ socket, lockRoot: null, lockKey: createHash("sha256").update(socket).digest("hex") })}' ;;
   --dispatch-inventory)
     tick=$(($(cat "$HOME/tick")+1))
     echo "$tick" > "$HOME/tick"
@@ -1132,21 +1134,21 @@ afterEach(() => {
 
 describe("dispatch execution", () => {
   it.skipIf(process.platform !== "linux")(
-    "uses one Linux dispatcher lock across socket aliases before and after creation",
+    "uses one Linux dispatcher lock across socket aliases and server restarts",
     async () => {
       const { home, socket } = fixture();
       const directLink = join(home, "socket-link");
       const parentLink = join(home, "parent-link");
       symlinkSync(socket, directLink);
       symlinkSync(dirname(socket), parentLink);
-      const events: string[] = [];
-      const others: Promise<unknown>[] = [];
-      const observe = (path: string) =>
-        others.push(withDispatcherLock(path, async () => events.push("alias")));
-      await withDispatcherLock(directLink, async () => {
-        assert.equal(existsSync(socket), false);
-        const alias = parentLink + "/./" + basename(socket);
-        observe(alias);
+      function resolveTarget(path: string) {
+        const result = Bun.spawnSync([process.execPath, MUX, "inspect", "--dispatch-target"], {
+          env: { ...process.env, HOME: home, PI_TMUX_SOCKET: path },
+        });
+        assert.equal(result.exitCode, 0, result.stderr.toString());
+        return JSON.parse(result.stdout.toString());
+      }
+      function startServer() {
         const server = Bun.spawnSync([
           "tmux",
           "-S",
@@ -1158,13 +1160,92 @@ describe("dispatch execution", () => {
           "sleep 60",
         ]);
         assert.equal(server.exitCode, 0, server.stderr.toString());
+      }
+      const events: string[] = [];
+      const others: Promise<unknown>[] = [];
+      function observe(path: string) {
+        others.push(withDispatcherLock(resolveTarget(path), async () => events.push("alias")));
+      }
+      const target = resolveTarget(directLink);
+      assert.equal(target.lockRoot, null);
+      assert.equal(target.lockKey, createHash("sha256").update(socket).digest("hex"));
+      await withDispatcherLock(target, async () => {
+        assert.equal(existsSync(socket), false);
+        const alias = parentLink + "/./" + basename(socket);
         observe(alias);
+        const separate = resolveTarget(join(dirname(socket), "other.sock"));
+        await withDispatcherLock(separate, async () => events.push("separate"));
+        startServer();
+        observe(alias);
+        const stopped = Bun.spawnSync(["tmux", "-S", socket, "kill-server"]);
+        assert.equal(stopped.exitCode, 0, stopped.stderr.toString());
+        const serverAfterStop = Bun.spawnSync(["tmux", "-S", socket, "list-sessions"]);
+        assert.notEqual(serverAfterStop.exitCode, 0, serverAfterStop.stdout.toString());
+        observe(directLink);
+        startServer();
         observe(socket);
         events.push("release");
       });
       await Promise.all(others);
-      assert.deepEqual(events, ["release", "alias", "alias", "alias"]);
+      assert.deepEqual(events, ["separate", "release", "alias", "alias", "alias", "alias"]);
     },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "serializes Linux start, stop and worker tick across aliases of an uncreated socket",
+    async () => {
+      const { home, socket } = fixture();
+      const alias = join(home, "socket-link");
+      const other = join(dirname(socket), "other.sock");
+      symlinkSync(socket, alias);
+      function call(path: string, ...args: string[]) {
+        const command = process.env.TICKET_DISPATCH_BIN
+          ? [process.env.TICKET_DISPATCH_BIN]
+          : [process.execPath, CLI];
+        const child = Bun.spawn([...command, ...args], {
+          cwd: home,
+          env: {
+            ...process.env,
+            HOME: home,
+            PI_TMUX_SOCKET: path,
+            PATH: `${home}:${process.env.PATH}`,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 8_000,
+        });
+        return Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+      }
+      const lockKey = createHash("sha256").update(socket).digest("hex");
+      const path = `/tmp/ticket-dispatch-${lockKey}.sqlite`;
+      const held = new Database(path);
+      try {
+        held.exec("BEGIN IMMEDIATE");
+        const [start, stop, tick, separate] = await Promise.all([
+          call(alias, "dispatch", "start"),
+          call(alias, "dispatch", "stop"),
+          call(socket, "__ticket_dispatch_worker", "", "--max", "1"),
+          call(other, "dispatch", "stop"),
+        ]);
+        for (const [code, stdout, stderr] of [start, stop, tick]) {
+          assert.equal(code, 1, stdout + stderr);
+          assert.match(stdout + stderr, /timed out waiting for dispatcher lock/);
+        }
+        assert.equal(separate[0], 0, separate[2]);
+        assert.match(separate[1], /dispatcher already stopped/);
+        assert.equal(existsSync(socket), false);
+      } finally {
+        held.close();
+        rmSync(path, { force: true });
+        const otherKey = createHash("sha256").update(other).digest("hex");
+        rmSync(`/tmp/ticket-dispatch-${otherKey}.sqlite`, { force: true });
+      }
+    },
+    10_000,
   );
 
   it.each(["closed", "blocked"])(
@@ -1344,19 +1425,21 @@ esac
   );
 
   it.each([
-    '{"socket":"relative","config":"/pi.conf"}',
-    '{"socket":"/isolated","config":"relative"}',
-    '{"socket":"/isolated","config":"/pi.conf"}\\n{}',
-  ])("rejects malformed management paths before a mux operation: %s", (response) => {
+    `{"socket":"relative","lockRoot":null,"lockKey":"${"a".repeat(64)}"}`,
+    '{"socket":"/isolated","lockRoot":"relative","lockKey":"aa"}',
+    '{"socket":"/isolated","lockRoot":"/scope","lockKey":"../outside"}',
+    '{"socket":"/isolated","lockRoot":null,"lockKey":"aa"}',
+    `{"socket":"/isolated","lockRoot":null,"lockKey":"${"a".repeat(64)}"}\\n{}`,
+  ])("rejects malformed management targets before a mux operation: %s", (response) => {
     const { home } = fixture();
     writeFileSync(
       join(home, "pi-mux"),
-      `#!/bin/sh\n[ "$*" = "inspect --paths" ] || exit 99\nprintf '%b\\n' ${Bun.$.escape(response)}\n`,
+      `#!/bin/sh\n[ "$*" = "inspect --dispatch-target" ] || exit 99\nprintf '%b\\n' ${Bun.$.escape(response)}\n`,
       { mode: 0o700 },
     );
     const result = invoke(home, ["status", "--json"]);
     assert.equal(result.code, 1);
-    assert.match(JSON.parse(result.stdout).error, /dispatch paths/);
+    assert.match(JSON.parse(result.stdout).error, /dispatch target/);
   });
 
   it("prints dispatch help without a ticket store or tmux", () => {

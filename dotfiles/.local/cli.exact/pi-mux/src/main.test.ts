@@ -22,6 +22,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { INITIAL_REQUEST_DIRECTORY } from "./initial-request-files";
+import { canonicalSocketPath } from "./locks";
 import { parseOperation, type StateSource } from "./main";
 import { PANE_FORMAT, RELOAD_COMPLETION_OPTION, sessionName } from "./pane-inventory";
 import { ACCEPTED_MESSAGE_OPTION, SEND_DELAY_OPTION } from "./pane-state";
@@ -4350,6 +4351,61 @@ describe("inspect --paths", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+describe("inspect --dispatch-target", () => {
+  it("takes no arguments", () => {
+    assert.deepEqual(parseOperation(["inspect", "--dispatch-target"]), {
+      kind: "inspect-dispatch-target",
+    });
+    assert.throws(() => parseOperation(["inspect", "--dispatch-target", "extra"]), /usage:/);
+  });
+
+  it.skipIf(process.platform !== "linux")(
+    "keeps a Linux socket identity stable when a dangling link traverses a parent link",
+    () => {
+      mkdirSync(temporaryRoot, { recursive: true });
+      const root = mkdtempSync(join(temporaryRoot, "dispatch-target-"));
+      const entry = join(root, "entry");
+      const physical = join(root, "physical");
+      const socket = join(physical, "server.sock");
+      const alias = join(entry, "server-link");
+      try {
+        mkdirSync(entry);
+        mkdirSync(join(physical, "child"), { recursive: true });
+        symlinkSync("../physical/child", join(entry, "parent-link"));
+        symlinkSync("parent-link/../server.sock", alias);
+        const env = {
+          PATH: join(root, "empty-bin"),
+          PI_TMUX_SOCKET: alias,
+          PI_CODING_AGENT_DIR: join(root, "agent"),
+        };
+        function inspectDispatchTarget() {
+          const result = spawnSync(process.execPath, [source, "inspect", "--dispatch-target"], {
+            env,
+            encoding: "utf8",
+            timeout: 10_000,
+          });
+          assert.equal(result.status, 0, result.stderr);
+          assert.equal(result.stderr, "");
+          return JSON.parse(result.stdout);
+        }
+        const target = {
+          socket: alias,
+          lockRoot: null,
+          lockKey: createHash("sha256").update(socket).digest("hex"),
+        };
+        assert.equal(canonicalSocketPath(alias), socket);
+        assert.deepEqual(inspectDispatchTarget(), target);
+        assert.equal(existsSync(socket), false);
+        assert.equal(existsSync(env.PI_CODING_AGENT_DIR), false);
+        writeFileSync(socket, "");
+        assert.deepEqual(inspectDispatchTarget(), target);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("PI_TMUX_SOCKET", () => {

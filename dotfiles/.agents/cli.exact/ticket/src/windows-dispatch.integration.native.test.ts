@@ -170,9 +170,9 @@ function commands(
     npm_config_prefix: root,
   };
 
-  async function run(...argv: string[]) {
+  async function runWithSocket(target: string, ...argv: string[]) {
     const child = Bun.spawn(argv, {
-      env,
+      env: { ...env, PI_TMUX_SOCKET: target },
       cwd: root,
       stdout: "pipe",
       stderr: "pipe",
@@ -185,6 +185,9 @@ function commands(
       new Response(child.stderr).text(),
     ]);
     return { code, stdout: stdout.trim(), stderr: stderr.trim() };
+  }
+  function run(...argv: string[]) {
+    return runWithSocket(socket, ...argv);
   }
   async function ok(...argv: string[]) {
     const result = await run(...argv);
@@ -225,6 +228,22 @@ function commands(
   }
   function runDispatch(...args: string[]) {
     return run(ticketExe, "dispatch", ...args);
+  }
+  async function assertDispatcherLockScope() {
+    const alias = socket.toUpperCase();
+    assert.notEqual(alias, socket);
+    const different = join(dirname(socket), "other.sock");
+    const [start, stop, separate] = await Promise.all([
+      runWithSocket(alias, ticketExe, "dispatch", "start", "--max", "1"),
+      runWithSocket(alias, ticketExe, "dispatch", "stop"),
+      runWithSocket(different, ticketExe, "dispatch", "stop"),
+    ]);
+    for (const operation of [start, stop]) {
+      assert.equal(operation.code, 1, JSON.stringify(operation));
+      assert.match(operation.stderr, /timed out waiting for dispatcher lock/);
+    }
+    assert.equal(separate.code, 0, JSON.stringify(separate));
+    assert.match(separate.stdout, /dispatcher already stopped/);
   }
   async function rejectsDispatch(code: number, reason: RegExp, ...args: string[]) {
     const result = await runDispatch(...args);
@@ -401,6 +420,7 @@ function commands(
     keep,
     peerRegistryFiles,
     holdDispatchLock,
+    assertDispatcherLockScope,
     removePiBinary,
     assertStillRunning,
   };
@@ -523,9 +543,12 @@ windowsTest(
         "unused project",
       );
       await fixture.assertNoNewLaunches(3);
-      await fixture.holdDispatchLock(() =>
-        fixture.waitForWorkerLog("ticket_dispatch_all", /timed out waiting for dispatcher lock/),
-      );
+      await fixture.holdDispatchLock(async () => {
+        await Promise.all([
+          fixture.waitForWorkerLog("ticket_dispatch_all", /timed out waiting for dispatcher lock/),
+          fixture.assertDispatcherLockScope(),
+        ]);
+      });
       assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, true);
       await fixture.close(project, secondId);
       const pending = await fixture.waitForLaunch(

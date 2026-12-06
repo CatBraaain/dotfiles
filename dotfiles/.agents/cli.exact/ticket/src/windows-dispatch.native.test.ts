@@ -134,9 +134,9 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 const [inspect, action, socket, ...args] = process.argv.slice(2);
 assert.equal(inspect, "inspect");
-if (action === "--paths") {
+if (action === "--dispatch-target") {
   assert.equal(socket, undefined);
-  console.log(JSON.stringify({ socket: process.env.PI_TMUX_SOCKET, config: process.env.PSMUX_CONFIG_FILE }));
+  console.log(JSON.stringify({ socket: process.env.PI_TMUX_SOCKET, lockRoot: process.env.PSMUX_DATA_DIR, lockKey: "616c706861" }));
   process.exit(0);
 }
 assert.equal(socket, ${JSON.stringify(socket)});

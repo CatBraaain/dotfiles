@@ -160,7 +160,9 @@ include・exclude の値は「ストアと安全境界」のproject名の制約�
 | dispatcher が起動中で stop | dispatcher用セッションだけを終了し、停止した旨を stdout へ出して終了コード0。起動済みpi は作業を続ける |
 | dispatcher が未起動で stop | 停止済みである旨を stdout へ出して終了コード0 |
 
-同じ socket の start は事前確認から起動確定までを直列化する。事前確認を通った時点で start を受理し、後から受理されて起動に成功した設定を有効にする。呼出元でコマンドを実行した時刻では順序を決めない。以前のバージョンの dispatcher が残っている場合も、start はこの CLI の dispatcher であると照合したものをすべて停止してから起動する。stop は起動先ディレクトリへの移動を行わず、ticket store と起動先ディレクトリに依存しない。
+dispatcher の start・stop・status・one と定期処理（tick）は、pi-mux の `inspect --dispatch-target` が返す値で SQLite ロック先を選ぶ。`lockRoot` が `null` なら `/tmp/ticket-dispatch-<lockKey>.sqlite`、絶対パスなら `<lockRoot>/ticket-dispatch/<lockKey>/lifecycle.sqlite` を使う。同じ管理先を指す別表記は同じロックを使い、別の管理先とは互いに待たない。管理先の照会に失敗した操作は、ロック先を推測して続行しない。ロックは本節で定める start の直列化区間、stop の停止確認まで、status の状態・設定の読取、one のチケット再確認から起動結果まで、および下記の tick の排他区間（チケット・在庫の再確認から枠の更新・起動・終了の判定まで）を保護する。
+
+同じ管理先の start は事前確認から起動確定までを直列化する。事前確認を通った時点で start を受理し、後から受理されて起動に成功した設定を有効にする。呼出元でコマンドを実行した時刻では順序を決めない。以前のバージョンの dispatcher が残っている場合も、start はこの CLI の dispatcher であると照合したものをすべて停止してから起動する。stop は起動先ディレクトリへの移動を行わず、ticket store と起動先ディレクトリに依存しない。
 
 Linux と Windows のどちらでも、dispatcher の操作、稼働中の ticket の在庫取得、pi の起動は pi-mux に委ねる。在庫照会が非0で終了した場合など、在庫を確認できない tick では、稼働枠の解放、新規起動、終了のいずれも判定せず、次の tick を待つ。dispatcher用セッションの所有をセッション名の一致だけでは認定しない。セッション環境の `TICKET_DISPATCH_ROLE`・`TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_WORKER_TOKEN` から、この CLI が起動した dispatcher であり、セッション名に対応するproject の dispatcher であることを pi-mux が確認する。確認できないセッションは所有せず、停止も置き換えもしない。稼働中は、所有を認定した `ticket_dispatch_all` に生存中の pane があることとし、pane の process だけが終了した場合と、dispatcher の終了などで pane が1つも残っていない場合を停止中として扱う。照合の途中でそのセッションが一覧から消えた場合は、そのセッションを対象から外す。
 

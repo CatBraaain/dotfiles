@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import type { DispatchWorkerOperation } from "./cli-arguments";
 import { prepareDirectory, type TmuxConfig } from "./configuration";
+import { canonicalSocketPath } from "./locks";
 import {
   createNamedSession,
   initializeLinuxServer,
@@ -15,6 +17,7 @@ import { platform } from "./platform";
 import { POLL_INTERVAL_MS, STARTUP_TIMEOUT_MS, UUID } from "./session-model";
 import { auditWindowsDispatchInventory } from "./windows/windows-launch";
 import { stopWindowsPeerSession, waitForWindowsExit } from "./windows/windows-lifecycle";
+import { windowsManagementScope } from "./windows/windows-management";
 
 const ROLE_ENV = "TICKET_DISPATCH_ROLE";
 const PROJECT_ENV = "TICKET_DISPATCH_PROJECT";
@@ -55,6 +58,17 @@ type SessionEnvironment =
   | { state: "failed"; detail: string };
 
 class SessionUnavailable extends Error {}
+
+export function resolveDispatchTarget(config: TmuxConfig) {
+  const { socket } = config;
+  if (platform.windows) {
+    const { registryDirectory, namespace } = windowsManagementScope(config);
+    const lockKey = Buffer.from(namespace.toLowerCase()).toString("hex");
+    return { socket, lockRoot: registryDirectory, lockKey };
+  }
+  const lockKey = createHash("sha256").update(canonicalSocketPath(socket)).digest("hex");
+  return { socket, lockRoot: null, lockKey };
+}
 
 export async function readDispatchInventory(config: TmuxConfig): Promise<DispatchInventory> {
   if (platform.windows) {

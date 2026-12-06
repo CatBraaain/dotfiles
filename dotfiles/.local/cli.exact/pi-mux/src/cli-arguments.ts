@@ -33,6 +33,7 @@ export type Operation =
   | { kind: "open-exact"; id: string; file: string }
   | { kind: "inspect"; id: string }
   | { kind: "inspect-paths" }
+  | { kind: "inspect-dispatch-target" }
   | { kind: "inspect-management"; socket: string }
   | { kind: "inspect-dispatch-inventory"; socket: string }
   | DispatchWorkerOperation
@@ -221,6 +222,7 @@ export function parseOperation(argv: string[]): Operation {
     const id = argv[1];
     if (argv.length === 2 && id && SESSION_ID_PATTERN.test(id)) return { kind: "inspect", id };
     if (argv.length === 2 && id === "--paths") return { kind: "inspect-paths" };
+    if (argv.length === 2 && id === "--dispatch-target") return { kind: "inspect-dispatch-target" };
     if (id === "--dispatch-ticket" || id === "--dispatch-open-ticket")
       return parseDispatchTicketOperation(id, argv.slice(2));
     if (

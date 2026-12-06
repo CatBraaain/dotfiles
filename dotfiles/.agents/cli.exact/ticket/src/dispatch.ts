@@ -1,15 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { constants, mkdirSync, readlinkSync, realpathSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { constants, mkdirSync } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { Database, SQLiteError } from "bun:sqlite";
 import dispatchPromptPath from "../dispatch-prompt.md" with { type: "file" };
 import lockedPromptPath from "../dispatch-locked-prompt.md" with { type: "file" };
 import { LockHistory, type LockHistoryOwner, type LockHistoryTarget } from "./lock-history";
 import { storeRoot } from "./store";
-import { runPiMuxInspection, windowsDispatchDirectory } from "./pi-mux";
+import { runPiMuxInspection } from "./pi-mux";
 
 const START_OPTIONS = ["--max", "--status", "--include", "--exclude"];
 const DEFAULT_MAX = 5;
@@ -319,24 +319,35 @@ function parseInspectionObject(stdout: string): Record<string, unknown> | undefi
   }
 }
 
-export async function dispatchSocket(): Promise<string> {
-  const result = await runPiMuxInspection(["--paths"], INSPECT_TIMEOUT_MS);
+interface DispatchTarget {
+  socket: string;
+  lockRoot: string | null;
+  lockKey: string;
+}
+
+async function dispatchTarget(): Promise<DispatchTarget> {
+  const result = await runPiMuxInspection(["--dispatch-target"], INSPECT_TIMEOUT_MS);
   if (result.exitCode !== 0 || result.stderr.trim())
     throw new Error(
-      `cannot resolve dispatch socket: ${result.stderr.trim() || "pi-mux rejected paths request"}`,
+      `cannot resolve dispatch target: ${result.stderr.trim() || "pi-mux rejected target request"}`,
     );
-  const paths = parseInspectionObject(result.stdout);
+  const target = parseInspectionObject(result.stdout);
   function validPath(path: unknown): path is string {
     return typeof path === "string" && isAbsolute(path) && !path.includes("\0");
   }
+  if (!target || Object.keys(target).length !== 3)
+    throw new Error("Malformed pi-mux dispatch target");
+
+  const { socket, lockRoot, lockKey } = target;
   if (
-    !paths ||
-    Object.keys(paths).length !== 2 ||
-    !validPath(paths.socket) ||
-    !validPath(paths.config)
+    !validPath(socket) ||
+    (lockRoot !== null && !validPath(lockRoot)) ||
+    typeof lockKey !== "string" ||
+    !/^(?:[0-9a-f]{2})+$/.test(lockKey) ||
+    (lockRoot === null && lockKey.length !== 64)
   )
-    throw new Error("Malformed pi-mux dispatch paths");
-  return paths.socket;
+    throw new Error("Malformed pi-mux dispatch target");
+  return { socket, lockRoot, lockKey };
 }
 
 export function dispatcherName(project: string | null): string {
@@ -368,36 +379,17 @@ const DISPATCH_LOCK_RETRY_MS = 10;
 
 class DispatchLockBusy extends Error {}
 
-function physicalSocketPath(path: string): string {
-  try {
-    return realpathSync.native(path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  const parent = physicalSocketPath(dirname(path));
-  let link: string;
-  try {
-    link = readlinkSync(path);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT" && code !== "EINVAL") throw error;
-    return join(parent, basename(path));
-  }
-  return physicalSocketPath(isAbsolute(link) ? link : `${parent}/${link}`);
-}
-
 export async function withDispatcherLock<T>(
-  socket: string,
+  { socket, lockRoot, lockKey }: DispatchTarget,
   operation: () => Promise<T>,
 ): Promise<T> {
   let path: string;
-  if (process.platform === "win32") {
-    const directory = windowsDispatchDirectory(socket);
+  if (lockRoot === null) {
+    path = `/tmp/ticket-dispatch-${lockKey}.sqlite`;
+  } else {
+    const directory = join(lockRoot, "ticket-dispatch", lockKey);
     mkdirSync(directory, { recursive: true });
     path = join(directory, "lifecycle.sqlite");
-  } else {
-    const key = createHash("sha256").update(physicalSocketPath(socket)).digest("hex");
-    path = `/tmp/ticket-dispatch-${key}.sqlite`;
   }
   const database = new Database(path);
   const deadline = Date.now() + DISPATCH_LOCK_TIMEOUT_MS;
@@ -548,10 +540,10 @@ async function createDispatchWorker(
     throw new Error(`dispatcher start failed for ${launch.name}: ${result.stderr.trim()}`);
 }
 
-export async function readDispatcherSettings(
-  socket: string,
-): Promise<DispatcherSettings | undefined> {
-  return await withDispatcherLock(socket, async () => {
+export async function readDispatcherSettings(): Promise<DispatcherSettings | undefined> {
+  const target = await dispatchTarget();
+  return await withDispatcherLock(target, async () => {
+    const { socket } = target;
     const live = (await readDispatchWorkers(socket)).filter(({ live }) => live);
     const [worker] = live;
     if (worker === undefined) return undefined;
@@ -569,10 +561,11 @@ interface StartDispatcherInput {
 }
 
 export async function startDispatcher(input: StartDispatcherInput): Promise<void> {
-  const socket = await dispatchSocket();
+  const target = await dispatchTarget();
+  const { socket } = target;
   const name = dispatcherName(null);
   const options = input.options ?? { max: DEFAULT_MAX };
-  await withDispatcherLock(socket, async () => {
+  await withDispatcherLock(target, async () => {
     const openEnabled = includesStatus(options, "open");
     const lockedEnabled = includesStatus(options, "locked");
     if (openEnabled) await Bun.file(dispatchPromptPath).text();
@@ -608,8 +601,9 @@ export async function startDispatcher(input: StartDispatcherInput): Promise<void
 }
 
 export async function stopDispatcher(): Promise<void> {
-  const socket = await dispatchSocket();
-  await withDispatcherLock(socket, async () => {
+  const target = await dispatchTarget();
+  const { socket } = target;
+  await withDispatcherLock(target, async () => {
     const stopped = (await stopDispatchers(socket)).length > 0;
     console.log(`dispatcher ${stopped ? "stopped" : "already stopped"}: ${dispatcherName(null)}`);
   });
@@ -1170,9 +1164,10 @@ export async function dispatchOne(input: {
   validate: () => Promise<void>;
 }): Promise<void> {
   const { project, id } = input;
-  const socket = await dispatchSocket();
+  const target = await dispatchTarget();
+  const { socket } = target;
   const template = await Bun.file(dispatchPromptPath).text();
-  await withDispatcherLock(socket, async () => {
+  await withDispatcherLock(target, async () => {
     await input.validate();
     const name = sessionName(SESSION_NAME_PREFIX, `${project}/${id}`, true);
     const launch = {
@@ -1197,13 +1192,16 @@ export async function dispatchWorker(
   loadSnapshot: LoadSnapshot,
   loadExcludedRunning: LoadExcludedRunning,
 ): Promise<void> {
-  let resolvedSocket: string | undefined;
-  async function getSocket(): Promise<string> {
+  async function resolveTarget(): Promise<DispatchTarget> {
     try {
-      return (resolvedSocket ??= await dispatchSocket());
+      return await dispatchTarget();
     } catch (error) {
       throw new DispatchInventoryUnavailable((error as Error).message);
     }
+  }
+  let resolvedSocket: string | undefined;
+  async function getSocket(): Promise<string> {
+    return (resolvedSocket ??= (await resolveTarget()).socket);
   }
   const sessions = dispatchSessions(getSocket);
   function log(line: string): void {
@@ -1252,7 +1250,11 @@ export async function dispatchWorker(
       loadSnapshot,
       loadExcludedRunning,
       log,
-      withTickLock: async (tick) => withDispatcherLock(await getSocket(), tick),
+      withTickLock: async (tick) => {
+        const target = await resolveTarget();
+        resolvedSocket = target.socket;
+        return withDispatcherLock(target, tick);
+      },
       readPiSessions: sessions.read,
       locked: history
         ? {

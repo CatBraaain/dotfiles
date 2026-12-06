@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readlinkSync, realpathSync } from "node:fs";
 import { createServer } from "node:net";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { TmuxConfig } from "./configuration";
 import { platform } from "./platform";
 import { POLL_INTERVAL_MS, STARTUP_TIMEOUT_MS } from "./session-model";
@@ -39,7 +39,7 @@ export async function tryAcquireLock(address: string): Promise<ReleaseLock | und
 
 export function canonicalSocketPath(path: string): string {
   try {
-    return realpathSync(path);
+    return platform.windows ? realpathSync(path) : realpathSync.native(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
@@ -52,7 +52,13 @@ export function canonicalSocketPath(path: string): string {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === path) throw error;
     return join(canonicalSocketPath(parent), basename(path));
   }
-  return canonicalSocketPath(resolve(canonicalSocketPath(parent), link));
+  const physicalParent = canonicalSocketPath(parent);
+  const target = platform.windows
+    ? resolve(physicalParent, link)
+    : isAbsolute(link)
+      ? link
+      : `${physicalParent}/${link}`;
+  return canonicalSocketPath(target);
 }
 
 export async function withLock<T>(

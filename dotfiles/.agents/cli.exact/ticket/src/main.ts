@@ -22,7 +22,6 @@ import { basename, delimiter, isAbsolute, join, relative } from "node:path";
 import {
   dispatchOne,
   DISPATCH_USAGE,
-  dispatchSocket,
   dispatchWorker,
   includesProject,
   readDispatcherSettings,
@@ -1116,7 +1115,7 @@ status --json shows whether the dispatcher is running, its settings, and which p
     switch (parsed.action) {
       case "status": {
         const [settings, projects] = await Promise.all([
-          dispatchSocket().then(readDispatcherSettings),
+          readDispatcherSettings(),
           allProjects({ allowMissing: true }),
         ]);
         output({

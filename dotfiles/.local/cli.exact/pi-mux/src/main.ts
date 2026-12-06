@@ -43,6 +43,7 @@ import {
   createDispatchWorker,
   readDispatchInventory,
   readDispatchStatus,
+  resolveDispatchTarget,
   stopDispatchWorkers,
 } from "./dispatch-lifecycle";
 import { displayedSessions, SwitchResolutionError, switchSession } from "./tmux-clients";
@@ -94,6 +95,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     if (operation.kind === "inspect-paths") {
       const { socket, tmuxConfig } = tmuxConfiguration();
       console.log(JSON.stringify({ socket, config: tmuxConfig }));
+      return 0;
+    }
+    if (operation.kind === "inspect-dispatch-target") {
+      console.log(JSON.stringify(resolveDispatchTarget(tmuxConfiguration())));
       return 0;
     }
     if (operation.kind === "inspect") {

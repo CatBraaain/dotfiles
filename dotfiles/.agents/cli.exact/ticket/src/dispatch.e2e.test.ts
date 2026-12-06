@@ -197,7 +197,7 @@ const answer = (value) => console.log(JSON.stringify(value));
 assert.equal(command, "inspect");
 assert.equal(process.env.XDG_RUNTIME_DIR, ${JSON.stringify(fixture.env.XDG_RUNTIME_DIR)});
 assert.equal(process.env.PI_CODING_AGENT_DIR, ${JSON.stringify(fixture.env.PI_CODING_AGENT_DIR)});
-const lifecycle = ["--paths", "--dispatch-open-ticket", "--dispatch-inventory", "--dispatch-status", "--create-dispatch-worker", "--stop-dispatch-worker"];
+const lifecycle = ["--dispatch-target", "--dispatch-open-ticket", "--dispatch-inventory", "--dispatch-status", "--create-dispatch-worker", "--stop-dispatch-worker"];
 if (lifecycle.includes(mode)) {
   const delegated = spawnSync(${JSON.stringify(process.execPath)}, [${JSON.stringify(join(import.meta.dir, "../../../../.local/cli.exact/pi-mux/src/main.ts"))}, command, mode, ...args], { stdio: "inherit" });
   process.exit(delegated.status ?? 1);
