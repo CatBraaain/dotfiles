@@ -20,6 +20,7 @@ import { WorkerPool } from "./worker-pool.ts";
 type GuardrailsOptions = {
   configPath?: string;
   approval?: GuardrailsApproval;
+  isolateWorkers?: boolean;
 };
 
 export function createGuardrailsAPI(
@@ -28,15 +29,18 @@ export function createGuardrailsAPI(
 ): GuardrailsAPI & { shutdown(): void } {
   if (!options || typeof options !== "object" || Array.isArray(options))
     throw new TypeError("Expected a Guardrails options object");
-  const { configPath, approval = "interactive" } = options;
+  const { configPath, approval = "interactive", isolateWorkers = false } = options;
   if (configPath !== undefined && typeof configPath !== "string")
     throw new TypeError("Guardrails configPath must be a string");
   if (approval !== "interactive" && approval !== "disabled")
     throw new TypeError("Invalid Guardrails approval mode");
+  if (typeof isolateWorkers !== "boolean" || (isolateWorkers && process.platform !== "linux"))
+    throw new TypeError("Guardrails worker isolation requires Linux");
   const cwd = process.cwd();
   const { api, shutdown } = bindGuardrailsAPI(pi, cwd, {
     initialGuardrail: new Guardrail(cwd, configPath),
     approval,
+    isolateWorkers,
   });
   return { ...api, shutdown };
 }
@@ -70,6 +74,7 @@ function bindGuardrailsAPI(
     initialGuardrail,
     configPath,
     approval = "interactive",
+    isolateWorkers = false,
   }: GuardrailsOptions & {
     initialGuardrail?: Guardrail;
   },
@@ -91,8 +96,22 @@ function bindGuardrailsAPI(
   }
 
   function createReadyState(guardrail: Guardrail): ReadyGuardrails {
-    const buildArgs = guardrail.buildArgs.bind(guardrail);
-    const pool = new WorkerPool(cwd, buildArgs);
+    const buildArgs: Guardrail["buildArgs"] = (...args) => {
+      const sandbox = guardrail.buildArgs(...args);
+      return isolateWorkers
+        ? [
+            "--unshare-pid",
+            ...sandbox,
+            "--tmpfs",
+            "/run",
+            "--remount-ro",
+            "/run",
+            "--remount-ro",
+            "/",
+          ]
+        : sandbox;
+    };
+    const pool = new WorkerPool(cwd, buildArgs, undefined, isolateWorkers);
     return { status: "ready", guardrail, pool, runner: new SandboxRunner(cwd, buildArgs, pool) };
   }
 

@@ -103,6 +103,7 @@ export class WorkerPool {
     private readonly cwd: string,
     readonly buildArgs: (mode: SandboxMode, commandCwd?: string) => string[],
     readonly sandboxed: () => boolean = platformSandboxes,
+    private readonly useLocalPiTools = false,
   ) {}
 
   async runTool(
@@ -195,7 +196,7 @@ export class WorkerPool {
       cwd: this.cwd,
       env: {
         ...process.env,
-        GUARDRAIL_PI_PACKAGE_DIR: getPackageDir(),
+        GUARDRAIL_PI_PACKAGE_DIR: this.useLocalPiTools ? "" : getPackageDir(),
       },
       stdio: ["pipe", "pipe", "pipe"],
     });

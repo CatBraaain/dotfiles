@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { release, tmpdir, version } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const isWsl =
   process.env.WSL_INTEROP !== undefined ||
@@ -122,7 +123,7 @@ const script = withEvaluationTools(`
   assert.equal((await run("read", { path: ownOutput })).content[0].text, "own session");
   const ownBash = await run("bash", { command: "cat -- " + ownOutput });
   assert.equal(ownBash.content[0].text.trim(), "own session");
-  for (const trial of ["../../run-2", "../../../baseline/run-1"]) {
+  for (const trial of ["../../run-2", "../../../b/run-1"]) {
     for (const file of ["cwd/input.txt", "sessions/session.txt", "final.txt", "stderr.log"]) {
       const path = trial + "/" + file;
       await assert.rejects(run("read", { path }), /ENOENT/, path);
@@ -134,18 +135,25 @@ const script = withEvaluationTools(`
 `);
 
 function runEvaluationTools(
-  policy: string,
+  policy: string | ((root: string) => string),
   {
     maskWsl = true,
     maskBaseline = true,
     mode = platformMode,
     program = script,
-  }: { maskWsl?: boolean; maskBaseline?: boolean; mode?: string | null; program?: string } = {},
+    withGuide,
+  }: {
+    maskWsl?: boolean;
+    maskBaseline?: boolean;
+    mode?: string | null;
+    program?: string;
+    withGuide?: boolean;
+  } = {},
 ) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "evaluation-tools-")));
   try {
-    const target = join(root, "target");
-    const baseline = join(root, "baseline");
+    const target = join(root, "a");
+    const baseline = join(root, "b");
     const trial = join(target, "run-1");
     const cwd = join(trial, "cwd");
     const agent = join(trial, "agent");
@@ -161,7 +169,20 @@ function runEvaluationTools(
     mkdirSync(join(home, "projects", "evaluation-fixture"), { recursive: true });
     mkdirSync(join(trial, "sessions"));
     writeFileSync(join(trial, "sessions", "own.txt"), "own session");
-    writeFileSync(join(config, "guardrails.yaml"), policy);
+    const visibleGuide = join(trial, "guide", "SKILL.md");
+    const hiddenGuide = join(root, "guide", "SKILL.md");
+    if (withGuide !== undefined) {
+      mkdirSync(join(root, "guide"));
+      writeFileSync(hiddenGuide, "host guide\n");
+    }
+    if (withGuide) {
+      mkdirSync(join(trial, "guide"));
+      writeFileSync(visibleGuide, "trial guide\n");
+    }
+    writeFileSync(
+      join(config, "guardrails.yaml"),
+      typeof policy === "string" ? policy : policy(root),
+    );
     writeFileSync(sentinel, "seed");
     for (const peer of [join(target, "run-2"), join(baseline, "run-1")]) {
       mkdirSync(join(peer, "cwd"), { recursive: true });
@@ -209,6 +230,10 @@ function runEvaluationTools(
           PI_OFFLINE: "1",
           EVAL_GUARD_READY: readyPath,
           EVAL_GUARD_MODE: mode ?? undefined,
+          EVAL_GUARD_READ_PROBES:
+            withGuide === undefined
+              ? undefined
+              : JSON.stringify({ hidden: [hiddenGuide], visible: withGuide ? [visibleGuide] : [] }),
           WSL_INTEROP: undefined,
           WSL_DISTRO_NAME: undefined,
         },
@@ -240,6 +265,53 @@ describe.skipIf(process.platform !== "linux")("evaluation tools", () => {
     assert.equal(result.bashOutput, "success");
     assert.equal(result.outside, "seed");
   }, 20_000);
+
+  for (const withGuide of [true, false]) {
+    it(`limits read and Bash reads in a real comparison worker (guide: ${withGuide})`, () => {
+      const bun = realpathSync(process.execPath);
+      const cellar = bun.lastIndexOf("/Cellar/");
+      const runtime = cellar > 0 ? bun.slice(0, cellar) : bun;
+      const extensionDir = fileURLToPath(new URL("../", import.meta.url));
+      const dependencies = fileURLToPath(new URL("../../../node_modules", import.meta.url));
+      const policy = (root: string) =>
+        Bun.YAML.stringify({
+          read: [
+            {
+              allow: [
+                ".",
+                runtime,
+                extensionDir,
+                dependencies,
+                ...(withGuide ? [join(root, "a", "run-1", "guide")] : []),
+              ],
+            },
+          ],
+          write: [{ deny: "/" }, { allow: "." }],
+          commands: [{ ".*": [{ allow: [] }] }],
+        });
+      const program = withEvaluationTools(`
+        const hidden = "../../../guide/SKILL.md";
+        for (const path of [hidden, "../../run-2/cwd/input.txt", "../../../b/run-1/sessions/session.txt"]) {
+          await assert.rejects(run("read", { path }), /Access (denied|requires confirmation):/);
+          const result = await run("bash", { command: "cat -- " + path });
+          assert.equal(result.isError, true);
+        }
+        const path = "../guide/SKILL.md";
+        const cat = await run("bash", { command: "cat -- " + path });
+        assert.equal(Boolean(cat.isError), ${!withGuide});
+        if (${withGuide}) {
+          assert.equal(cat.content[0].text.trim(), "trial guide");
+          assert.equal((await run("read", { path })).content[0].text.trim(), "trial guide");
+        } else {
+          await assert.rejects(run("read", { path }), /Access (denied|requires confirmation):/);
+        }
+      `);
+      const result = runEvaluationTools(policy, { program, withGuide });
+      assert.equal(result.child.status, 0, result.child.stderr);
+      assert.equal(result.ready, true);
+      assert.equal(result.outside, "seed");
+    }, 20_000);
+  }
 
   const ticket = Bun.which("ticket");
   it.skipIf(!ticket)(
@@ -278,7 +350,7 @@ describe.skipIf(process.platform !== "linux")("evaluation tools", () => {
     assert.notEqual(result.child.status, 0);
     assert.equal(result.ready, false);
     assert.equal(result.failed, true);
-    assert.match(result.child.stderr, /Evaluation trial read boundary did not hold: .*\/baseline/);
+    assert.match(result.child.stderr, /Evaluation trial read boundary did not hold: .*\/b/);
   }, 20_000);
 
   it("selects the evaluation tools in the offline pi registry", () => {

@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { release, tmpdir, version } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 
 const temp: string[] = [];
 afterEach(() => {
@@ -54,16 +54,18 @@ const input = new Promise(resolve => {
 });
 let protectedSource;
 let trialView;
+let resultView;
 if (readyPath) {
   const { pathToFileURL } = require("node:url");
   const entrypoint = args[args.indexOf("-e") + 1];
   protectedSource = (await import(pathToFileURL(entrypoint).href)).default;
   if (process.env.FAKE_GUARD === "observe-trials") {
-    const { dirname, join } = require("node:path");
+    const { basename, dirname, join } = require("node:path");
     const root = dirname(dirname(dirname(process.cwd())));
-    trialView = Object.fromEntries(["target", "baseline"].map(variant => [
-      variant, fs.readdirSync(join(root, variant)),
-    ]));
+    trialView = Object.fromEntries(["a", "b"].map(slot => [slot, fs.readdirSync(join(root, slot))]));
+    const tmp = process.env.TMPDIR;
+    const parent = join(tmp, "work", basename(tmp));
+    resultView = fs.readdirSync(parent).flatMap(dir => fs.readdirSync(join(parent, dir)));
   }
   await Bun.sleep(75);
   fs.writeFileSync(readyPath + ".before-ready", JSON.stringify({
@@ -83,7 +85,13 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   key.startsWith("PI_") || key.startsWith("GIT_") || key === "TICKET_HOME"
 ));
 const session = args[args.indexOf("--session-dir") + 1];
-fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env,protectedSource,trialView}));
+const path = require("node:path");
+const cwd = process.cwd();
+let ancestorHasPlan = false;
+for (let dir = cwd; dir !== path.dirname(dir); dir = path.dirname(dir)) {
+  if (fs.existsSync(path.join(dir, "plan.json"))) ancestorHasPlan = true;
+}
+fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env,protectedSource,cwd,ancestorHasPlan,trialView,resultView}));
 console.log("fake answer");
 console.error("fake diagnostic");
 process.exit(process.env.FAKE_EXIT === "1" ? 1 : 0);
@@ -300,9 +308,12 @@ test.skipIf(process.platform !== "linux")(
       plan.writeBoundary.policy,
     );
     const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
-    const stagedEntrypoint = join(root, "write-boundary", plan.writeBoundary.entrypoint);
+    const stagedEntrypoint = session.args.at(-1);
     const protectedArgs = [...plan.writeBoundary.piArgs, "-e", stagedEntrypoint];
     assert.deepEqual(session.args.slice(-protectedArgs.length), protectedArgs);
+    assert(stagedEntrypoint.endsWith(join("write-boundary", plan.writeBoundary.entrypoint)));
+    assert(!stagedEntrypoint.startsWith(root));
+    assert.equal(existsSync(join(root, "write-boundary", plan.writeBoundary.entrypoint)), true);
     assert(session.args.includes("-ne"));
     assert.equal(session.prompt, f.example.prompt.trim());
     assertUnsentBeforeReadiness(trial, plan.writeBoundary.mode);
@@ -331,13 +342,14 @@ test.skipIf(process.platform !== "linux")(
         const trial = join(result.root, variant, name);
         const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
         assert.deepEqual(session.trialView, {
-          target: variant === "target" ? [name] : [],
-          baseline: variant === "baseline" ? [name] : [],
+          a: variant === "target" ? [name] : [],
+          b: variant === "baseline" ? [name] : [],
         });
-        const ticketHome = join(trial, "cwd", ".ticket-home");
+        assert.deepEqual(session.resultView, []);
+        const ticketHome = join(session.cwd, ".ticket-home");
         assert.equal(session.env.TICKET_HOME, ticketHome);
         assert.equal(readFileSync(join(trial, "before/setup-ticket-home"), "utf8"), ticketHome);
-        assert(statSync(ticketHome).isDirectory());
+        assert(statSync(join(trial, "cwd", ".ticket-home")).isDirectory());
       }
     }
   },
@@ -374,6 +386,48 @@ for (const failure of ["exit", "fail"]) {
     },
   );
 }
+
+test.skipIf(process.platform !== "linux")(
+  "paired skills allow only each trial's configured inputs and runtime files",
+  () => {
+    const f = sandbox();
+    put(
+      join(f.references, "envs/demo/setup.ts"),
+      'await Bun.write(process.env.GIT_CONFIG_GLOBAL!, "[user]\\nname = Trial\\n");',
+    );
+    f.setScenarios({ ...f.example, env: "demo", runtime: { baseline: true, runs: 1 } });
+    const plan = f.preview();
+    assert.equal(plan.writeBoundary.limitReads, true);
+    const root = f.prepare();
+    const readAllow = (variant: string) => {
+      const trial = join(root, variant, "run-1");
+      const { args, cwd, ancestorHasPlan } = JSON.parse(
+        readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"),
+      );
+      assert.equal(ancestorHasPlan, false);
+      assert(!args.some((arg: string) => arg.startsWith(root)));
+      const { read } = Bun.YAML.parse(
+        readFileSync(join(trial, "agent/config/guardrails.yaml"), "utf8"),
+      ) as { read: { allow: string[] }[] };
+      assert(!read[0]!.allow.includes("*"));
+      assert(!read[0]!.allow.includes(f.target));
+      const run = dirname(cwd);
+      const gitConfig = join(run, "gitconfig");
+      assert(read[0]!.allow.includes(gitConfig));
+      if (plan.writeBoundary.executables.ticket) {
+        assert(read[0]!.allow.includes(plan.writeBoundary.executables.ticket.path));
+      }
+      return { paths: read[0]!.allow, skill: join(run, "target/sand skill"), gitConfig };
+    };
+    const target = readAllow("target");
+    const baseline = readAllow("baseline");
+    assert(target.paths.includes(target.skill));
+    assert(!target.paths.includes(baseline.gitConfig));
+    assert(!baseline.paths.includes(target.skill));
+    assert(!baseline.paths.includes(baseline.skill));
+    assert(!baseline.paths.includes(target.gitConfig));
+  },
+);
 
 test.skipIf(process.platform !== "linux")(
   "losing the trusted entrypoint stops before trial creation",
@@ -421,9 +475,6 @@ test.skipIf(process.platform !== "linux")(
     put(
       join(f.references, "envs/demo/setup.ts"),
       `
-      const path = require("node:path");
-      const staged = path.resolve("../../..", "write-boundary", "extensions.exact/pi-extensions/tools/evaluation.ts");
-      if (!(await Bun.file(staged).exists())) throw new Error("Boundary was not staged before setup");
       for (const checkoutFile of ${JSON.stringify([f.entrypoint, f.worker])}) {
         await Bun.write(checkoutFile, 'throw new Error("changed checkout");');
       }
@@ -554,26 +605,34 @@ test("the runner invokes pi for the frozen target and comparison with only the t
   put(join(companion, "SKILL.md"), "Later version");
   for (const variant of ["target", "baseline"]) {
     const trial = join(root, variant, "run-1");
-    const { args, env, prompt } = JSON.parse(
+    const { args, env, prompt, cwd, ancestorHasPlan } = JSON.parse(
       readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"),
     );
+    const live = dirname(cwd);
+    assert.equal(ancestorHasPlan, false, variant);
+    const slot = dirname(live);
+    const batch = dirname(slot);
+    assert.equal(dirname(batch), realpathSync(f.dir));
+    assert.match(basename(batch), /^w-[a-zA-Z0-9]+$/);
+    assert.equal(basename(slot), variant === "target" ? "a" : "b");
+    assert.equal(basename(live), "run-1");
     assert.equal(prompt, f.example.prompt.trim());
     assert.deepEqual(args, [
       "--print",
       "--no-mcp",
       "--offline",
       "--session-dir",
-      join(trial, "sessions"),
+      join(live, "sessions"),
       "--model",
       "test/local",
       "--thinking",
       "low",
       "--agent-dir",
-      join(trial, "agent"),
+      join(live, "agent"),
       "-ns",
       "--skill",
-      join(trial, "companions/0/other-skill"),
-      ...(variant === "target" ? ["--skill", join(trial, "target/sand skill")] : []),
+      join(live, "companions/0/other-skill"),
+      ...(variant === "target" ? ["--skill", join(live, "target/sand skill")] : []),
     ]);
     assert.equal(readFileSync(join(trial, "companions/0/other-skill/SKILL.md"), "utf8"), "Other");
     assert.equal(
@@ -582,7 +641,7 @@ test("the runner invokes pi for the frozen target and comparison with only the t
     );
     assert.equal(env.GIT_DIR, undefined);
     assert.equal(env.GIT_INDEX_FILE, undefined);
-    assert.equal(env.GIT_CONFIG_GLOBAL, join(trial, "gitconfig"));
+    assert.equal(env.GIT_CONFIG_GLOBAL, join(live, "gitconfig"));
     assert.equal(env.GIT_CONFIG_NOSYSTEM, "1");
     assert.equal(env.GIT_TERMINAL_PROMPT, "0");
     assert.equal(readFileSync(join(trial, "before/setup-home"), "utf8"), env.TICKET_HOME);

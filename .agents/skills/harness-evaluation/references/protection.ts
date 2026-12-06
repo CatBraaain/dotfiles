@@ -33,6 +33,12 @@ export function absoluteSearchPath(): string {
 }
 
 export function resolveExecutable(name: string, searchPath: string) {
+  const executable = findExecutable(name, searchPath);
+  assert(executable, `Could not find ${name} in an absolute directory on PATH`);
+  return executable;
+}
+
+function findExecutable(name: string, searchPath: string) {
   for (const directory of searchPath.split(delimiter).filter(isAbsolute)) {
     const candidate = join(directory, name);
     try {
@@ -44,12 +50,12 @@ export function resolveExecutable(name: string, searchPath: string) {
     const stat = statSync(path);
     if (stat.isFile()) return { path, size: stat.size, modified: stat.mtimeMs };
   }
-  throw new Error(`Could not find ${name} in an absolute directory on PATH`);
 }
 
 export function selectWriteBoundary(
   runtime: { agentDir: string; extensions: unknown },
   searchPath: string,
+  limitReads = false,
 ) {
   if (
     process.platform !== "linux" ||
@@ -62,6 +68,7 @@ export function selectWriteBoundary(
     bwrap: resolveExecutable("bwrap", searchPath),
     bun: resolveExecutable("bun", searchPath),
     unshare: resolveExecutable("unshare", searchPath),
+    ticket: limitReads ? findExecutable("ticket", searchPath) : undefined,
   };
   const isWsl =
     process.env.WSL_INTEROP !== undefined ||
@@ -124,7 +131,8 @@ export function selectWriteBoundary(
       entrypoint,
       launchPrefix,
       piArgs: ["--no-tools", "--tools", "read,bash,edit,write"],
-      policy,
+      policy: limitReads ? null : policy,
+      limitReads,
       executables,
       searchPath,
     },
@@ -153,7 +161,7 @@ function captureEvaluationSources() {
 
 type WriteBoundary = NonNullable<ReturnType<typeof selectWriteBoundary>>;
 
-export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary): string {
+export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary) {
   const stage = join(runRoot, "write-boundary");
   mkdirSync(stage, { mode: 0o700 });
   for (const { relative, bytes } of boundary.sourceFiles) {
@@ -162,13 +170,53 @@ export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary): st
     writeFileSync(path, bytes, { flag: "wx", mode: 0o400 });
   }
   symlinkSync(join(boundary.plan.sourceRoot, "node_modules"), join(stage, "node_modules"), "dir");
-  return join(stage, boundary.plan.entrypoint);
+  const bin = join(stage, "bin");
+  if (boundary.plan.limitReads) {
+    mkdirSync(bin);
+    symlinkSync(boundary.plan.executables.bun.path, join(bin, "bun"), "file");
+    const ticket = boundary.plan.executables.ticket;
+    if (ticket) symlinkSync(ticket.path, join(bin, "ticket"), "file");
+  }
+  return { root: stage, entrypoint: join(stage, boundary.plan.entrypoint), bin };
 }
 
-export function prepareWriteBoundary(agentDir: string, boundary: WriteBoundary["plan"]): string {
+function restrictedReadPolicy(boundary: WriteBoundary["plan"], stage: string, inputs: string[]) {
+  const bun = boundary.executables.bun.path;
+  const brewCellar = bun.lastIndexOf("/Cellar/");
+  const runtime =
+    brewCellar > 0
+      ? ["Cellar", "lib", "opt"].map((name) => join(bun.slice(0, brewCellar), name))
+      : [bun];
+  const allowed = [
+    stage,
+    realpathSync(join(boundary.sourceRoot, "node_modules")),
+    ...runtime,
+    ...(boundary.executables.ticket ? [boundary.executables.ticket.path] : []),
+    ...inputs,
+  ];
+  for (const path of allowed) {
+    assert(!/[[\]*?{}]/.test(path), `Evaluation read allowlist needs literal paths: ${path}`);
+  }
+  return Bun.YAML.stringify({
+    read: [{ allow: [".", ...new Set(allowed)] }],
+    write: [{ deny: "/" }, { allow: "." }],
+    commands: [{ ".*": [{ allow: [] }] }],
+  });
+}
+
+export function prepareWriteBoundary(
+  agentDir: string,
+  boundary: WriteBoundary["plan"],
+  stage: string,
+  inputs: string[],
+): string {
   const config = join(agentDir, "config");
   mkdirSync(config, { mode: 0o700 });
-  writeFileSync(join(config, "guardrails.yaml"), boundary.policy, { flag: "wx", mode: 0o600 });
+  const policy = boundary.limitReads
+    ? restrictedReadPolicy(boundary, stage, inputs)
+    : boundary.policy;
+  assert(policy, "Missing evaluation Guardrails policy");
+  writeFileSync(join(config, "guardrails.yaml"), policy, { flag: "wx", mode: 0o600 });
   return join(agentDir, `guardrails-ready-${randomUUID()}`);
 }
 
@@ -190,13 +238,20 @@ export async function runGuardedTrial(trial: {
   stderr: number;
   readyPath: string;
   mode: WriteBoundaryMode;
+  readProbes?: { hidden: string[]; visible: string[] };
   prompt: string;
 }) {
   const [executable, ...args] = trial.command;
   assert(executable, "Missing evaluation executable");
   const child = spawn(executable, args, {
     cwd: trial.cwd,
-    env: { ...trial.env, EVAL_GUARD_READY: trial.readyPath, EVAL_GUARD_MODE: trial.mode },
+    env: {
+      ...trial.env,
+      EVAL_GUARD_READY: trial.readyPath,
+      EVAL_GUARD_MODE: trial.mode,
+      EVAL_GUARD_READ_PROBES:
+        trial.readProbes === undefined ? undefined : JSON.stringify(trial.readProbes),
+    },
     stdio: ["pipe", trial.stdout, trial.stderr],
   });
   const exited = new Promise<{ status: number | null; signal: NodeJS.Signals | null }>(

@@ -40,6 +40,7 @@ function importPiTools(): Promise<PiTools> {
 
 async function loadPiTools(): Promise<PiTools> {
   const packageDir = process.env.GUARDRAIL_PI_PACKAGE_DIR;
+  if (packageDir === "") return import("@earendil-works/pi-coding-agent");
   if (!packageDir) throw new Error("GUARDRAIL_PI_PACKAGE_DIR is not set");
   const manifest = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")) as {
     main?: string;

@@ -8,14 +8,17 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { parseScenario, readRegular, selectScenario, stringList } from "./scenario-schema.ts";
 import {
   absoluteSearchPath,
@@ -130,7 +133,11 @@ function select(file: string, name: string) {
     : createHash("sha256").update(target.bytes).digest("hex");
   const searchPath = absoluteSearchPath();
   const pi = resolveExecutable(process.platform === "win32" ? "pi.exe" : "pi", searchPath);
-  const writeBoundary = selectWriteBoundary(run, searchPath);
+  const compareSkill = run.baseline === true && target.entries !== undefined;
+  const writeBoundary = selectWriteBoundary(run, searchPath, compareSkill);
+  if (writeBoundary?.plan.limitReads) {
+    assert(!run.discoverSkills, "Protected skill comparisons require skill_discovery: false");
+  }
   const plan = {
     scenarioPath,
     name,
@@ -155,123 +162,207 @@ function select(file: string, name: string) {
   return { plan, target, companions, fixture, searchPath, writeBoundary };
 }
 
+function archivePath(source: string, destination: string) {
+  if (!existsSync(source)) return;
+  mkdirSync(dirname(destination), { recursive: true });
+  try {
+    renameSync(source, destination);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+    cpSync(source, destination, { recursive: true, verbatimSymlinks: true });
+    rmSync(source, { recursive: true });
+  }
+}
+
+function archiveTrial(run: string, result: string) {
+  if (!existsSync(run)) return;
+  for (const name of readdirSync(run)) archivePath(join(run, name), join(result, name));
+}
+
 async function execute(
   { plan, target, companions, fixture, searchPath, writeBoundary }: ReturnType<typeof select>,
   digest: string,
 ) {
-  const runDirectory = makeRunDirectory("iteration-");
-  const root = writeBoundary ? realpathSync(runDirectory) : runDirectory;
-  writeFileSync(join(root, "plan.json"), JSON.stringify({ digest, ...plan }, null, 2));
-  writeFileSync(join(root, "prompt.txt"), plan.prompt);
-  const entrypoint = writeBoundary ? stageWriteBoundary(root, writeBoundary) : undefined;
-  const setup = saveFixtureSetup(fixture, root);
+  const root = realpathSync(makeRunDirectory("iteration-"));
+  const temp = realpathSync(tmpdir());
+  const staging = mkdtempSync(join(temp, "w-"));
+  const batch = mkdtempSync(join(temp, "w-"));
   console.log(root);
-  const trials: { run: string; args: string[]; env: NodeJS.ProcessEnv; readyPath?: string }[] = [];
-  const targetSkill = join("target", basename(plan.targetPath));
-  const variants = plan.baseline ? ["target", "baseline"] : ["target"];
-  for (const variant of variants) {
-    const withTarget = variant === "target";
-    for (let i = 1; i <= plan.runs; i++) {
-      const run = join(root, variant, `run-${i}`);
-      const cwd = join(run, "cwd");
-      mkdirSync(cwd, { recursive: true });
-      mkdirSync(join(run, "sessions"));
-      restoreFixture(fixture, cwd);
-      const ticketHome = join(run, plan.writeBoundary?.ticketHome ?? "home");
-      mkdirSync(ticketHome);
-      const env = trialEnvironment(run, ticketHome);
-      runFixtureSetup(setup, cwd, env);
-      if (withTarget && target.bytes) writeFileSync(join(cwd, "AGENTS.md"), target.bytes);
-      if (withTarget && target.entries) restoreTree(target.entries, join(run, targetSkill));
-      for (const { path, entries } of companions) restoreTree(entries, join(run, path));
-      if (plan.settings) {
-        const agent = join(run, "agent");
-        mkdirSync(agent);
-        writeFileSync(join(agent, "settings.json"), JSON.stringify(plan.settings));
-        for (const file of plan.links)
-          symlinkSync(join(plan.agentPath, file), join(agent, file), "file");
+  const variants = [{ name: "target", slot: "a" }];
+  if (plan.baseline) variants.push({ name: "baseline", slot: "b" });
+  const variantDirectories = variants.map(({ slot }) => join(batch, slot));
+  const trialResults = new Map<string, string>();
+  const trials: {
+    run: string;
+    result: string;
+    args: string[];
+    env: NodeJS.ProcessEnv;
+    readyPath?: string;
+    skills: string[];
+  }[] = [];
+  try {
+    const boundaryStage = writeBoundary ? stageWriteBoundary(staging, writeBoundary) : undefined;
+    const setup = saveFixtureSetup(fixture, staging);
+    const targetSkill = join("target", basename(plan.targetPath));
+    for (const { name, slot } of variants) {
+      const withTarget = name === "target";
+      for (let i = 1; i <= plan.runs; i++) {
+        const result = join(root, name, `run-${i}`);
+        const run = join(batch, slot, `run-${i}`);
+        trialResults.set(run, result);
+        const cwd = join(run, "cwd");
+        const ticketHome = join(run, plan.writeBoundary?.ticketHome ?? "home");
+        mkdirSync(cwd, { recursive: true });
+        mkdirSync(join(run, "sessions"));
+        restoreFixture(fixture, cwd);
+        mkdirSync(ticketHome);
+        const env = trialEnvironment(run, ticketHome);
+        runFixtureSetup(setup, cwd, env);
+        if (withTarget && target.bytes) writeFileSync(join(cwd, "AGENTS.md"), target.bytes);
+        if (withTarget && target.entries) restoreTree(target.entries, join(run, targetSkill));
+        for (const { path, entries } of companions) restoreTree(entries, join(run, path));
+        if (plan.settings) {
+          const agent = join(run, "agent");
+          mkdirSync(agent);
+          writeFileSync(join(agent, "settings.json"), JSON.stringify(plan.settings));
+          for (const file of plan.links)
+            symlinkSync(join(plan.agentPath, file), join(agent, file), "file");
+        }
+        mkdirSync(result, { recursive: true });
+        cpSync(cwd, join(result, "before"), { recursive: true, verbatimSymlinks: true });
+        const args = [
+          "--print",
+          "--no-mcp",
+          "--offline",
+          "--session-dir",
+          join(run, "sessions"),
+          "--model",
+          plan.model,
+          "--thinking",
+          plan.thinking,
+          "--agent-dir",
+          plan.agentDir === "isolated" ? join(run, "agent") : plan.agentPath,
+        ];
+        if (!plan.discoverSkills) args.push("-ns");
+        if (!plan.extensions) args.push("-ne");
+        const skillPaths = companions.map(({ path }) => join(run, path));
+        if (withTarget && target.entries) skillPaths.push(join(run, targetSkill));
+        for (const path of skillPaths) args.push("--skill", path);
+        const gitConfig = env.GIT_CONFIG_GLOBAL;
+        const inputs = lstatSync(gitConfig, { throwIfNoEntry: false })?.isFile()
+          ? [...skillPaths, gitConfig]
+          : skillPaths;
+        const readyPath =
+          plan.writeBoundary && boundaryStage
+            ? prepareWriteBoundary(
+                join(run, "agent"),
+                plan.writeBoundary,
+                boundaryStage.root,
+                inputs,
+              )
+            : undefined;
+        trials.push({ run, result, args, env, readyPath, skills: skillPaths });
       }
-      cpSync(cwd, join(run, "before"), { recursive: true, verbatimSymlinks: true });
-      const args = [
-        "--print",
-        "--no-mcp",
-        "--offline",
-        "--session-dir",
-        join(run, "sessions"),
-        "--model",
-        plan.model,
-        "--thinking",
-        plan.thinking,
-        "--agent-dir",
-        plan.agentDir === "isolated" ? join(run, "agent") : plan.agentPath,
-      ];
-      if (!plan.discoverSkills) args.push("-ns");
-      if (!plan.extensions) args.push("-ne");
-      for (const { path } of companions) args.push("--skill", join(run, path));
-      if (withTarget && target.entries) args.push("--skill", join(run, targetSkill));
-      const readyPath = plan.writeBoundary
-        ? prepareWriteBoundary(join(run, "agent"), plan.writeBoundary)
-        : undefined;
-      trials.push({ run, args, env, readyPath });
     }
-  }
-  const variantDirectories = variants.map((variant) => join(root, variant));
-  const preparedTrials = trials.map((trial) => ({
-    ...trial,
-    readMounts: plan.writeBoundary ? trialReadMounts(trial.run, variantDirectories) : [],
-  }));
-  for (const { run, args, env, readyPath, readMounts } of preparedTrials) {
-    const logs: number[] = [];
-    const stderrPath = join(run, "stderr.log");
+    for (const { run, result, args, env, readyPath, skills } of trials) {
+      const logs: number[] = [];
+      const stderrPath = join(result, "stderr.log");
+      try {
+        const stdout = openSync(join(result, "final.txt"), "w");
+        logs.push(stdout);
+        const stderr = openSync(stderrPath, "w");
+        logs.push(stderr);
+        const childEnv = Object.fromEntries(
+          Object.entries(env).filter(([key]) => key.toUpperCase() !== "PATH"),
+        );
+        const options = { cwd: join(run, "cwd"), env: { ...childEnv, PATH: searchPath } };
+        let exit: { status: number | null; signal: string | null };
+        let failure: unknown;
+        if (plan.writeBoundary) {
+          assert(
+            boundaryStage && readyPath,
+            "Missing staged evaluation entrypoint or readiness path",
+          );
+          const { launchPrefix, piArgs, mode, limitReads } = plan.writeBoundary;
+          const skillName = basename(plan.targetPath);
+          const readProbes = limitReads
+            ? {
+                hidden: [
+                  plan.scenarioPath,
+                  join(plan.targetPath, "SKILL.md"),
+                  join(homedir(), ".agents", "skills", skillName, "SKILL.md"),
+                  join(plan.agentPath, "skills", skillName, "SKILL.md"),
+                  ...trials
+                    .filter((trial) => trial.run !== run)
+                    .map((trial) => join(trial.run, targetSkill, "SKILL.md")),
+                ].filter((path) => existsSync(path)),
+                visible: skills.map((path) => join(path, "SKILL.md")),
+              }
+            : undefined;
+          const child = await runGuardedTrial({
+            command: [
+              ...launchPrefix,
+              "--tmpfs",
+              root,
+              ...trialReadMounts(run, variantDirectories),
+              "--",
+              plan.pi.path,
+              ...args,
+              ...piArgs,
+              "-e",
+              boundaryStage.entrypoint,
+            ],
+            ...options,
+            env: limitReads
+              ? { ...options.env, PATH: [boundaryStage.bin, searchPath].join(delimiter) }
+              : options.env,
+            readProbes,
+            stdout,
+            stderr,
+            readyPath,
+            mode,
+            prompt: plan.prompt,
+          });
+          exit = child;
+          failure = child.failure;
+        } else {
+          const child = spawnSync(plan.pi.path, args, {
+            ...options,
+            input: plan.prompt,
+            stdio: ["pipe", stdout, stderr],
+          });
+          if (child.error) throw child.error;
+          exit = child;
+        }
+        writeFileSync(join(result, "exit-code"), String(exit.status ?? exit.signal) + "\n");
+        if (failure)
+          throw new Error(`${String(failure)}; see ${join(result, "stderr.log")}`, {
+            cause: failure,
+          });
+        assert(exit.status === 0, `Pi trial failed; see ${join(result, "stderr.log")}`);
+      } finally {
+        for (const fd of logs) closeSync(fd);
+        archiveTrial(run, result);
+        trialResults.delete(run);
+      }
+    }
+  } finally {
     try {
-      const stdout = openSync(join(run, "final.txt"), "w");
-      logs.push(stdout);
-      const stderr = openSync(stderrPath, "w");
-      logs.push(stderr);
-      const childEnv = Object.fromEntries(
-        Object.entries(env).filter(([key]) => key.toUpperCase() !== "PATH"),
-      );
-      const options = { cwd: join(run, "cwd"), env: { ...childEnv, PATH: searchPath } };
-      let exit: { status: number | null; signal: string | null };
-      let failure: unknown;
-      if (plan.writeBoundary) {
-        assert(entrypoint && readyPath, "Missing staged evaluation entrypoint or readiness path");
-        const { launchPrefix, piArgs, mode } = plan.writeBoundary;
-        const child = await runGuardedTrial({
-          command: [
-            ...launchPrefix,
-            ...readMounts,
-            "--",
-            plan.pi.path,
-            ...args,
-            ...piArgs,
-            "-e",
-            entrypoint,
-          ],
-          ...options,
-          stdout,
-          stderr,
-          readyPath,
-          mode,
-          prompt: plan.prompt,
-        });
-        exit = child;
-        failure = child.failure;
-      } else {
-        const child = spawnSync(plan.pi.path, args, {
-          ...options,
-          input: plan.prompt,
-          stdio: ["pipe", stdout, stderr],
-        });
-        if (child.error) throw child.error;
-        exit = child;
-      }
-      writeFileSync(join(run, "exit-code"), String(exit.status ?? exit.signal) + "\n");
-      if (failure) throw new Error(`${String(failure)}; see ${stderrPath}`, { cause: failure });
-      assert(exit.status === 0, `Pi trial failed; see ${stderrPath}`);
-    } finally {
-      for (const fd of logs) closeSync(fd);
+      for (const name of readdirSync(staging)) archivePath(join(staging, name), join(root, name));
+      rmSync(staging, { recursive: true });
+    } catch (error) {
+      console.error(`Could not archive evaluation setup from ${staging}: ${error}`);
+      process.exitCode = 1;
     }
+    try {
+      for (const [run, result] of trialResults) archiveTrial(run, result);
+      rmSync(batch, { recursive: true });
+    } catch (error) {
+      console.error(`Could not archive trial files from ${batch}: ${error}`);
+      process.exitCode = 1;
+    }
+    writeFileSync(join(root, "plan.json"), JSON.stringify({ digest, ...plan }, null, 2));
+    writeFileSync(join(root, "prompt.txt"), plan.prompt);
   }
 }
 

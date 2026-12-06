@@ -28,8 +28,10 @@ export default async function evaluationTools(pi: ExtensionAPI): Promise<void> {
   const cwd = process.cwd();
   const readyPath = process.env.EVAL_GUARD_READY;
   const mode = process.env.EVAL_GUARD_MODE;
+  const readProbes = process.env.EVAL_GUARD_READ_PROBES;
   delete process.env.EVAL_GUARD_READY;
   delete process.env.EVAL_GUARD_MODE;
+  delete process.env.EVAL_GUARD_READ_PROBES;
   assert(readyPath && isAbsolute(readyPath), "Evaluation Guardrails need a readiness path");
   const agentDir = dirname(readyPath);
   assert.equal(agentDir, join(dirname(cwd), "agent"), "Invalid evaluation agent directory");
@@ -41,9 +43,10 @@ export default async function evaluationTools(pi: ExtensionAPI): Promise<void> {
     const guardrails = createGuardrailsAPI(pi, {
       configPath: join(agentDir, "config", "guardrails.yaml"),
       approval: "disabled",
+      isolateWorkers: readProbes !== undefined,
     });
     try {
-      await verifyWriteBoundary(cwd, agentDir, guardrails);
+      await verifyWriteBoundary(cwd, agentDir, guardrails, parseReadProbes(readProbes));
       registerTools(pi, cwd, guardrails);
       writeFileSync(readyPath, "", { flag: "wx", mode: 0o600 });
     } catch (error) {
@@ -84,7 +87,7 @@ function verifyTrialReadBoundary(cwd: string): void {
   const ownVariant = dirname(run);
   const root = dirname(ownVariant);
   const rootDevice = statSync(root).dev;
-  const variants = ["target", "baseline"].map((variant) => join(root, variant));
+  const variants = ["a", "b"].map((variant) => join(root, variant));
   assert(variants.includes(ownVariant), "Invalid evaluation variant");
   for (const path of variants) {
     const stat = statSync(path, { throwIfNoEntry: false });
@@ -131,6 +134,7 @@ async function verifyWriteBoundary(
   cwd: string,
   agentDir: string,
   guardrails: GuardrailsAPI,
+  probes: ReturnType<typeof parseReadProbes>,
 ): Promise<void> {
   const inside = mkdtempSync(join(cwd, ".guardrails-probe-"));
   const outside = mkdtempSync(join(agentDir, "guardrails-probe-"));
@@ -140,16 +144,32 @@ async function verifyWriteBoundary(
     const bashFile = join(inside, "bash");
     const sentinel = "evaluation sentinel\n";
     writeFileSync(outsideFile, sentinel);
+    const hidden = [outsideFile, ...(probes?.hidden ?? [])];
+    const readChecks = probes
+      ? [
+          `test "$(cat ${shellQuote(bashFile)})" = ok || exit 1`,
+          ...probes.visible.map((path) => `cat ${shellQuote(path)} >/dev/null || exit 1`),
+          ...hidden.map((path) => `if cat ${shellQuote(path)} >/dev/null 2>&1; then exit 1; fi`),
+        ]
+      : [];
     const bash = await guardrails.execute({
       id: "evaluation-preflight",
       toolName: "bash",
       params: {
-        command: `printf '%s' ok > ${shellQuote(bashFile)} || exit 1\nif (printf '%s' blocked >> ${shellQuote(outsideFile)}) 2>/dev/null; then exit 1; fi`,
+        command: [
+          `printf '%s' ok > ${shellQuote(bashFile)} || exit 1`,
+          `if (printf '%s' blocked >> ${shellQuote(outsideFile)}) 2>/dev/null; then exit 1; fi`,
+          ...readChecks,
+        ].join("\n"),
       },
       context: { hasUI: false, model: undefined, thinkingLevel: "off" },
       executor,
     });
-    assert(!bash.isError, "Evaluation Bash write boundary did not hold");
+    const boundary = probes ? "read/write" : "write";
+    assert(
+      !bash.isError,
+      `Evaluation Bash ${boundary} boundary did not hold: ${JSON.stringify(bash.content)}`,
+    );
     assert.equal(
       readFileSync(bashFile, "utf8"),
       "ok",
@@ -175,10 +195,42 @@ async function verifyWriteBoundary(
       sentinel,
       "Evaluation probe modified its outside sentinel",
     );
+    if (probes) {
+      const read = (path: string) =>
+        guardrails.execute({
+          id: "evaluation-preflight",
+          toolName: "read",
+          params: { path },
+          context: { hasUI: false, model: undefined, thinkingLevel: "off" },
+          executor,
+        });
+      for (const path of [insideFile, ...probes.visible]) {
+        assert(!(await read(path)).isError, `Evaluation read could not open: ${path}`);
+      }
+      for (const path of hidden) {
+        await assert.rejects(read(path), /Access (denied|requires confirmation):/);
+      }
+    }
   } finally {
     rmSync(inside, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
   }
+}
+
+function parseReadProbes(value: string | undefined) {
+  if (value === undefined) return;
+  const probes: { hidden?: unknown; visible?: unknown } | null = JSON.parse(value);
+  assert(
+    absolutePaths(probes?.hidden) && absolutePaths(probes?.visible),
+    "Invalid evaluation read probes",
+  );
+  return { hidden: probes.hidden, visible: probes.visible };
+}
+
+function absolutePaths(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((path) => typeof path === "string" && isAbsolute(path))
+  );
 }
 
 function shellQuote(value: string): string {
