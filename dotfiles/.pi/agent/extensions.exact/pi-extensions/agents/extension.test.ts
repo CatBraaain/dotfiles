@@ -9818,6 +9818,7 @@ describe("shipped agents.yaml through the shared usage entry", () => {
     const commandcode = { provider: "commandcode", model: "z-ai/glm-<LATEST>-flash" };
     const flagship = { provider: "zai", model: "glm-<LATEST>" };
     const astra = { provider: "openai-codex", model: "gpt-<LATEST>-astra" };
+    const terra = { provider: "openai-codex", model: "gpt-<LATEST>-terra" };
     assert.equal(shipped.defaultMode, "standard");
     assert.deepEqual(shipped.fallbackModel, luna);
     assert.deepEqual(shipped.modes.standard, {
@@ -9828,7 +9829,7 @@ describe("shipped agents.yaml through the shared usage entry", () => {
     assert.deepEqual(shipped.modes.max, {
       high: [astra, flagship],
       middle: [astra, flagship],
-      low: [sol, flagship],
+      low: [terra, flagship],
     });
     assert.deepEqual(
       Object.fromEntries(
@@ -9848,7 +9849,7 @@ describe("shipped agents.yaml through the shared usage entry", () => {
   it.each([
     { agent: "main", model: "gpt-6.2-astra" },
     { agent: "senior", model: "gpt-6.2-astra" },
-    { agent: "junior", model: "gpt-6.2-sol" },
+    { agent: "junior", model: "gpt-6.2-terra" },
     { agent: "chat", model: "gpt-6.2-astra" },
   ])("routes shipped max $agent to $model with unknown usage", async ({ agent, model }) => {
     const result = parseAgentConfig(
@@ -9863,7 +9864,7 @@ describe("shipped agents.yaml through the shared usage entry", () => {
       { config: result.config },
       {
         flags: { agent, max: true },
-        models: ["gpt-6.1-astra", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.2-sol"].map((id) => ({
+        models: ["gpt-6.1-astra", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.2-terra"].map((id) => ({
           provider: "openai-codex",
           id,
         })),
