@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { describe, it } from "bun:test";
+import { afterEach, beforeEach, describe, it, spyOn, type Mock } from "bun:test";
 import type { ExecResult } from "@earendil-works/pi-coding-agent";
 import { parse } from "shell-quote";
+import * as executable from "./executable.ts";
 import {
   attachCommand,
   inspectManagedPane,
@@ -29,6 +30,16 @@ function completedResult(stdout: string, code = 0, stderr = ""): ExecResult {
 }
 
 describe("dedicated tmux paths from pi-mux", () => {
+  let resolver: Mock<typeof executable.resolvePiMuxExecutable>;
+
+  beforeEach(() => {
+    resolver = spyOn(executable, "resolvePiMuxExecutable").mockReturnValue("pi-mux");
+  });
+
+  afterEach(() => {
+    resolver.mockRestore();
+  });
+
   it("passes the socket and config reported by pi-mux inspect --paths to every tmux call", async () => {
     const calls: unknown[][] = [];
     const resolution = await inspectTmuxPaths(async (file, args, options) => {

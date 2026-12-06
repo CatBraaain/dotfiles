@@ -10,6 +10,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { subagentSessionDir } from "../agents/session-path.ts";
 import { SEND_DELAY_STATUS_EVENT } from "../send-delay/status.ts";
+import { resolvePiMuxExecutable } from "./executable.ts";
 import { resolveTmuxPaths, resolvedTmuxPaths } from "./shared.ts";
 import {
   detectManagedPane,
@@ -106,7 +107,7 @@ export function registerSessionState(pi: ExtensionAPI): void {
           "--send-delay",
           JSON.stringify(deadlineMs),
         ]);
-        await pi.exec("pi-mux", args, { timeout: TMUX_COMMAND_TIMEOUT_MS });
+        await pi.exec(resolvePiMuxExecutable(), args, { timeout: TMUX_COMMAND_TIMEOUT_MS });
       })
       .catch(() => {});
   }
@@ -423,7 +424,8 @@ function makeProcessRunner(pi: Pick<ExtensionAPI, "exec">): {
     publicationProcess.execution = execution;
     failure = undefined;
     try {
-      const result = await pi.exec(file, args, { timeout: TMUX_COMMAND_TIMEOUT_MS });
+      const executable = file === "pi-mux" ? resolvePiMuxExecutable() : file;
+      const result = await pi.exec(executable, args, { timeout: TMUX_COMMAND_TIMEOUT_MS });
       if (result.killed || ("truncated" in result && result.truncated === true))
         failure = new Error(
           result.killed ? "Process interrupted or timed out" : "Process output truncated",

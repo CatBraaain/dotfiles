@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
-import { describe, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, it, spyOn, type Mock } from "bun:test";
 import {
   createEventBus,
   InteractiveMode,
@@ -24,6 +24,7 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { parse } from "shell-quote";
+import * as executable from "./executable.ts";
 import { resolveTmuxPaths, resolvedTmuxPaths } from "./shared.ts";
 import extension, {
   drainAgentMessages,
@@ -41,8 +42,24 @@ function pathsOutput(socket = UNIT_SOCKET, config = UNIT_CONFIG): string {
   return `${JSON.stringify({ socket, config })}\n`;
 }
 
+const WINDOWS_PI_MUX = "C:\\Fixture Tools\\pi-mux.exe";
+let piMuxCommand = "pi-mux";
+let resolver: Mock<typeof executable.resolvePiMuxExecutable>;
+
+beforeEach(() => {
+  resolver = spyOn(executable, "resolvePiMuxExecutable").mockImplementation(() => piMuxCommand);
+});
+
+afterEach(() => {
+  resolver.mockRestore();
+});
+
+function isPiMuxCommand(command: string): boolean {
+  return command === piMuxCommand;
+}
+
 function isPathsInspection(command: string, args: string[]): boolean {
-  return command === "pi-mux" && args[0] === "inspect";
+  return isPiMuxCommand(command) && args[0] === "inspect";
 }
 
 function withPathsInspection(execute: ExtensionAPI["exec"]): ExtensionAPI["exec"] {
@@ -176,6 +193,7 @@ async function withStartupTransport(
   await withManagedEnvironment(async () => {
     const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { ...originalPlatform, value: platform });
+    piMuxCommand = platform === "win32" ? WINDOWS_PI_MUX : "pi-mux";
     try {
       const socket =
         platform === "win32"
@@ -184,6 +202,7 @@ async function withStartupTransport(
       process.env.TMUX = `${socket},123,0`;
       await test(socket);
     } finally {
+      piMuxCommand = "pi-mux";
       Object.defineProperty(process, "platform", originalPlatform);
     }
   });
@@ -219,7 +238,7 @@ function startupPaneFixture({
   const proofCalls: string[][] = [];
   const execute: ExtensionAPI["exec"] = async (command, args) => {
     if (isPathsInspection(command, args)) return execResult(pathsOutput(socket));
-    if (command === "pi-mux") {
+    if (isPiMuxCommand(command)) {
       proofCalls.push(args);
       function commit(): ReturnType<typeof execResult> {
         if (metadata.reloadReadiness === "pending")
@@ -745,7 +764,7 @@ describe("reload input proof", () => {
           });
           const { ctx } = context();
           let handlers = captureHandlers(async (command, args, options) => {
-            if (command === "pi-mux" && !isPathsInspection(command, args)) {
+            if (isPiMuxCommand(command) && !isPathsInspection(command, args)) {
               oldAttempts++;
               firstAttempt.resolve(options);
             }

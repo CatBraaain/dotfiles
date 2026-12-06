@@ -7,6 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { quote } from "shell-quote";
+import { resolvePiMuxExecutable } from "./executable.ts";
 import { partitionMessageOptions, messageOptions, type AgentMessage } from "./messages.ts";
 import { registerLegacyDraftRecovery } from "./first-input-handoff.ts";
 import { recordDispatchTicket, recordViewReceipt, viewOptions } from "./session-metadata.ts";
@@ -830,7 +831,7 @@ function attachReloadPublisher(proof: ReloadProof, pi: Pick<ExtensionAPI, "exec"
       // Windows must finish transport cleanup; SDK cancellation kills the CLI: https://github.com/earendil-works/pi/blob/v1.4.0/packages/coding-agent/src/core/exec.ts
       const options =
         process.platform === "win32" ? undefined : { timeout: TMUX_TIMEOUT_MS, signal };
-      const result = await pi.exec("pi-mux", args, options);
+      const result = await pi.exec(resolvePiMuxExecutable(), args, options);
       return (
         !result.killed &&
         !("truncated" in result && result.truncated) &&

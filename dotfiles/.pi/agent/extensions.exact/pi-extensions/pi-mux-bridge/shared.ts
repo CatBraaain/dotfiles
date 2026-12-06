@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isAbsolute, win32 } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { quote } from "shell-quote";
+import { resolvePiMuxExecutable } from "./executable.ts";
 
 export interface TmuxPaths {
   socketPath: string;
@@ -36,7 +37,9 @@ export async function inspectTmuxPaths(execute: Execute): Promise<TmuxPathsResol
   const command = INSPECT_PATHS_COMMAND;
   let result: Awaited<ReturnType<Execute>>;
   try {
-    result = await execute("pi-mux", ["inspect", "--paths"], { timeout: TMUX_TIMEOUT_MS });
+    result = await execute(resolvePiMuxExecutable(), ["inspect", "--paths"], {
+      timeout: TMUX_TIMEOUT_MS,
+    });
   } catch (error) {
     return {
       failure: `${command} could not run: ${error instanceof Error ? error.message : String(error)}`,

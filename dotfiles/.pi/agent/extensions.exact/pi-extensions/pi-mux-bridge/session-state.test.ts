@@ -19,10 +19,21 @@ import {
 import { childInvocationArgs, subagentSessionDir } from "../agents/extension.ts";
 import type { ExecResult } from "@earendil-works/pi-coding-agent";
 import { SEND_DELAY_STATUS_EVENT } from "../send-delay/status.ts";
+import * as executable from "./executable.ts";
 import { registerSessionState } from "./session-state.ts";
 import { stateOptionValue } from "./session-state-tmux.ts";
 
 const INSPECT_PATHS_ARGS = ["inspect", "--paths"];
+const WINDOWS_PI_MUX = "C:\\Fixture Tools\\pi-mux.exe";
+let resolver: Mock<typeof executable.resolvePiMuxExecutable>;
+
+beforeEach(() => {
+  resolver = spyOn(executable, "resolvePiMuxExecutable").mockReturnValue("pi-mux");
+});
+
+afterEach(() => {
+  resolver.mockRestore();
+});
 
 type EventHandler = (event: ExtensionEvent, ctx: ExtensionContext) => unknown;
 type KeywordResponse = (
@@ -36,7 +47,7 @@ interface CommandCall {
 }
 
 function isStateCall(call: CommandCall): boolean {
-  return call.file === "pi-mux" && call.args[0] === "state";
+  return (call.file === "pi-mux" || call.file === WINDOWS_PI_MUX) && call.args[0] === "state";
 }
 
 function isSendDelayCall(call: CommandCall): boolean {
@@ -73,7 +84,7 @@ class FakeTmuxServer {
     try {
       this.commands.push({ file, args });
       if (isSendDelayCall({ file, args })) this.sendDelays.push(JSON.parse(args[3]!));
-      const keyword = file === "pi-mux" ? "state" : args[2]!;
+      const keyword = isStateCall({ file, args }) ? "state" : args[2]!;
       const custom = this.responses[keyword]?.(file, args);
       if (custom) return await custom;
       if (keyword === "display-message") return completedResult(this.verifiedFieldsLine());
@@ -246,8 +257,10 @@ async function createExtensionHarness(
     registerCommand(name: string, command: Parameters<ExtensionAPI["registerCommand"]>[1]) {
       commands.set(name, command);
     },
-    exec(command: string, args: string[], options: { timeout?: number; signal?: AbortSignal }) {
-      if (command === "pi-mux" && args[0] === INSPECT_PATHS_ARGS[0]) {
+    exec(command: string, args: string[], execOptions: { timeout?: number; signal?: AbortSignal }) {
+      const piMuxCommand = options.platform === "win32" ? WINDOWS_PI_MUX : "pi-mux";
+      if (args[0] === INSPECT_PATHS_ARGS[0]) {
+        assert.equal(command, piMuxCommand);
         assert.deepEqual(args, INSPECT_PATHS_ARGS);
         return Promise.resolve(
           completedResult(
@@ -255,8 +268,11 @@ async function createExtensionHarness(
           ),
         );
       }
-      assert.deepEqual(options, { timeout: 1_000 });
-      if (isStateCall({ file: command, args })) entryCountsAtStateCalls.push(entries.length);
+      assert.deepEqual(execOptions, { timeout: 1_000 });
+      if (args[0] === "state") {
+        assert.equal(command, piMuxCommand);
+        entryCountsAtStateCalls.push(entries.length);
+      }
       return server.run(command, args);
     },
   } as unknown as ExtensionAPI;
@@ -1516,6 +1532,7 @@ async function withRecoveryHarness(
   const h = await createExtensionHarness({ platform });
   const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
   Object.defineProperty(process, "platform", { value: platform });
+  if (platform === "win32") resolver.mockReturnValue(WINDOWS_PI_MUX);
   const waits: RecoveryWait[] = [];
   const mockedDelay = spyOn(timers, "setTimeout").mockImplementation(async function mockDelay<T>(
     delayMs?: number,
@@ -1543,6 +1560,7 @@ async function withRecoveryHarness(
       await h.close();
     } finally {
       mockedDelay.mockRestore();
+      resolver.mockReturnValue("pi-mux");
       Object.defineProperty(process, "platform", originalPlatform);
     }
   }
@@ -1556,6 +1574,20 @@ async function elapseRecovery(wait: RecoveryWait | undefined, expectedMs: number
 }
 
 describe("session-state recovery timing", () => {
+  it("publishes send-delay with the resolved Windows executable", async () => {
+    await withRecoveryHarness("win32", async (h) => {
+      await h.emit("session_start");
+      await finishEventLoopTurn();
+      const deadlineMs = Date.now() + WAIT_TIMEOUT_MS;
+      h.events.emit(SEND_DELAY_STATUS_EVENT, { sessionId: h.sessionId, deadlineMs });
+      await finishEventLoopTurn();
+      assert.deepEqual(
+        h.server.commands.filter(isSendDelayCall).map(({ file }) => file),
+        [WINDOWS_PI_MUX],
+      );
+    });
+  });
+
   const windowsIntervalsMs = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
   for (const platform of ["win32", "linux"] as const) {
     it(`applies the ${platform} publication schedule until success, then restarts at one second`, async () => {
