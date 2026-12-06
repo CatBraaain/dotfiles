@@ -14,16 +14,35 @@ import type {
 import { Type } from "typebox";
 import { showCommandApproval } from "./command-approval-dialog.ts";
 import { pathCovers } from "./config.ts";
-import { Guardrail, writeApprovalNote } from "./guardrail.ts";
+import { Guardrail, writeApprovalNote, type GuardrailsApproval } from "./guardrail.ts";
 import { WorkerPool } from "./worker-pool.ts";
 
-export function createGuardrailsAPI(pi: ExtensionAPI, configPath?: string): GuardrailsAPI {
+type GuardrailsOptions = {
+  configPath?: string;
+  approval?: GuardrailsApproval;
+};
+
+export function createGuardrailsAPI(
+  pi: ExtensionAPI,
+  options: GuardrailsOptions = {},
+): GuardrailsAPI & { shutdown(): void } {
+  if (!options || typeof options !== "object" || Array.isArray(options))
+    throw new TypeError("Expected a Guardrails options object");
+  const { configPath, approval = "interactive" } = options;
+  if (configPath !== undefined && typeof configPath !== "string")
+    throw new TypeError("Guardrails configPath must be a string");
+  if (approval !== "interactive" && approval !== "disabled")
+    throw new TypeError("Invalid Guardrails approval mode");
   const cwd = process.cwd();
-  return bindGuardrailsAPI(pi, cwd, new Guardrail(cwd, configPath)).api;
+  const { api, shutdown } = bindGuardrailsAPI(pi, cwd, {
+    initialGuardrail: new Guardrail(cwd, configPath),
+    approval,
+  });
+  return { ...api, shutdown };
 }
 
 export function installGuardrailsAPI(pi: ExtensionAPI, cwd: string, configPath?: string) {
-  const { api, requireReady } = bindGuardrailsAPI(pi, cwd, undefined, configPath);
+  const { api, requireReady } = bindGuardrailsAPI(pi, cwd, { configPath });
   return {
     requireReady(): GuardrailsAPI {
       requireReady();
@@ -47,8 +66,13 @@ type GuardrailsStartup =
 function bindGuardrailsAPI(
   pi: ExtensionAPI,
   cwd: string,
-  initialGuardrail?: Guardrail,
-  configPath?: string,
+  {
+    initialGuardrail,
+    configPath,
+    approval = "interactive",
+  }: GuardrailsOptions & {
+    initialGuardrail?: Guardrail;
+  },
 ) {
   let active = true;
   let startup: GuardrailsStartup = initialGuardrail
@@ -80,7 +104,7 @@ function bindGuardrailsAPI(
   }
 
   function askPermissionGuidelines(): string[] {
-    if (startup.status !== "ready") return [];
+    if (approval === "disabled" || startup.status !== "ready") return [];
     return [
       writePermissionGuideline(startup.guardrail.startupWritePaths),
       'When bash rejects a command with "Command requires a reason", call ask_permission with that exact command and a reason instead of rewriting the command.',
@@ -88,6 +112,7 @@ function bindGuardrailsAPI(
   }
 
   function registerAskPermission(): void {
+    if (approval === "disabled") return;
     pi.registerTool({
       name: "ask_permission",
       label: "ask_permission",
@@ -255,15 +280,17 @@ function bindGuardrailsAPI(
     if (event.message.role === "user" && startup.status === "ready")
       startup.guardrail.expireTurnCommandApprovals();
   });
-  pi.on("session_shutdown", () => {
+  function shutdown(): void {
+    if (!active) return;
     active = false;
-    startupController.abort();
+    startupController.abort(new Error("guardrails API is no longer active"));
     if (startup.status !== "ready") return;
     const { guardrail, pool } = startup;
     pool.shutdown();
     guardrail.clearDirectoryGrants();
     guardrail.expireTurnCommandApprovals();
-  });
+  }
+  pi.on("session_shutdown", shutdown);
   pi.on("session_start", async (event, ctx) => {
     if (startup.status === "pending") {
       const warmStartup =
@@ -286,11 +313,13 @@ function bindGuardrailsAPI(
     async execute(request) {
       const { guardrail, pool, runner } = requireReady();
       const scope = request.toolName === "bash" ? getScopedExecutionState(request.id) : undefined;
-      if (!scope) return executeGuardedTool(guardrail, pool, cwd, request);
+      const signal = AbortSignal.any([
+        ...(scope ? [scope.signal] : []),
+        ...(request.signal ? [request.signal] : []),
+        startupController.signal,
+      ]);
+      if (!scope) return executeGuardedTool(guardrail, pool, cwd, { ...request, signal }, approval);
       const { call, command, sessionId } = scope;
-      const signal = request.signal
-        ? AbortSignal.any([scope.signal, request.signal])
-        : scope.signal;
       if (scope.closed) throw new Error("Scoped execution grant has been revoked");
       if (
         scope.used ||
@@ -365,7 +394,7 @@ function bindGuardrailsAPI(
       active && startup.status === "ready" && requestedId === sessionId ? api : undefined,
     );
   }
-  return { api, requireReady };
+  return { api, requireReady, shutdown };
 }
 
 function validateScopedExecution(call: ScopedExecution, sandboxed: boolean): ScopedExecution {

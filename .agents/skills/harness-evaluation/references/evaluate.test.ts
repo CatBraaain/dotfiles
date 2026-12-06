@@ -17,7 +17,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { release, tmpdir, version } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 
 const temp: string[] = [];
@@ -30,6 +30,11 @@ function put(path: string, content: string) {
 }
 
 const executableName = process.platform === "win32" ? "pi.exe" : "pi";
+const isWsl =
+  process.platform === "linux" &&
+  (process.env.WSL_INTEROP !== undefined ||
+    process.env.WSL_DISTRO_NAME !== undefined ||
+    /microsoft|wsl/i.test(`${release()} ${version()}`));
 let bin: string;
 
 beforeAll(() => {
@@ -37,12 +42,40 @@ beforeAll(() => {
   const executable = join(bin, executableName);
   const stub = `const fs = require("node:fs");
 const args = process.argv.slice(2);
-const prompt = fs.readFileSync(0, "utf8");
+const readyPath = process.env.EVAL_GUARD_READY;
+const chunks = [];
+let stdinEnded = false;
+const input = new Promise(resolve => {
+  process.stdin.on("data", chunk => chunks.push(chunk));
+  process.stdin.on("end", () => {
+    stdinEnded = true;
+    resolve(Buffer.concat(chunks).toString("utf8"));
+  });
+});
+let protectedSource;
+if (readyPath) {
+  const { pathToFileURL } = require("node:url");
+  const entrypoint = args[args.indexOf("-e") + 1];
+  protectedSource = (await import(pathToFileURL(entrypoint).href)).default;
+  await Bun.sleep(75);
+  fs.writeFileSync(readyPath + ".before-ready", JSON.stringify({
+    receivedBytes: Buffer.concat(chunks).length,
+    stdinEnded,
+    mode: process.env.EVAL_GUARD_MODE,
+  }));
+  if (process.env.FAKE_GUARD === "exit") process.exit(0);
+  if (process.env.FAKE_GUARD === "fail") {
+    fs.writeFileSync(readyPath + ".failed", "");
+  } else {
+    fs.writeFileSync(readyPath, "");
+  }
+}
+const prompt = await input;
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   key.startsWith("PI_") || key.startsWith("GIT_") || key === "TICKET_HOME"
 ));
 const session = args[args.indexOf("--session-dir") + 1];
-fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env}));
+fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env,protectedSource}));
 console.log("fake answer");
 console.error("fake diagnostic");
 process.exit(process.env.FAKE_EXIT === "1" ? 1 : 0);
@@ -62,6 +95,12 @@ process.exit(process.env.FAKE_EXIT === "1" ? 1 : 0);
   } else {
     put(executable, "#!/usr/bin/env bun\n" + stub);
     chmodSync(executable, 0o755);
+    const bwrap = join(bin, "bwrap");
+    put(bwrap, '#!/bin/sh\nwhile [ "$1" != -- ]; do shift || exit 1; done\nshift\nexec "$@"\n');
+    chmodSync(bwrap, 0o755);
+    const unshare = join(bin, "unshare");
+    put(unshare, "#!/bin/sh\nexit 1\n");
+    chmodSync(unshare, 0o755);
   }
 });
 
@@ -73,7 +112,25 @@ function sandbox() {
   const dir = mkdtempSync(join(tmpdir(), "eval-test-"));
   temp.push(dir);
   mkdirSync(join(dir, ".git"));
-  const runner = join(dir, "references", "evaluate.ts");
+  const references = join(dir, ".agents", "skills", "harness-evaluation", "references");
+  const runner = join(references, "evaluate.ts");
+  const piSource = join(dir, "dotfiles", ".pi", "agent");
+  const extensions = join(piSource, "extensions.exact", "pi-extensions");
+  const entrypoint = join(extensions, "tools", "evaluation.ts");
+  const worker = join(extensions, "tools", "run-tools.ts");
+  put(
+    entrypoint,
+    'import worker from "./run-tools.ts"; export default ["frozen entrypoint", worker];\n',
+  );
+  put(
+    worker,
+    'import guardrails from "../guardrails/api.ts"; export default ["frozen worker", guardrails];\n',
+  );
+  put(join(extensions, "tools", "read.ts"), "export {};\n");
+  put(join(extensions, "guardrails", "api.ts"), 'export default "frozen Guardrails";\n');
+  put(join(piSource, "package.json"), "{}");
+  put(join(piSource, "bun.lock"), "{}");
+  mkdirSync(join(piSource, "node_modules"));
   const target = join(dir, "sand skill");
   const yaml = join(target, "evals.ignore", "case.yaml");
   const agent = join(dir, "agent-source");
@@ -93,8 +150,8 @@ function sandbox() {
     PI_CODING_AGENT_DIR: agent,
     PATH: [bin, dirname(process.execPath), process.env.PATH].join(delimiter),
   };
-  mkdirSync(dirname(runner));
-  for (const name of ["evaluate.ts", "scenario-schema.ts", "fixture.ts"]) {
+  mkdirSync(references, { recursive: true });
+  for (const name of ["evaluate.ts", "scenario-schema.ts", "fixture.ts", "protection.ts"]) {
     copyFileSync(join(import.meta.dir, name), join(dirname(runner), name));
   }
   put(join(target, "SKILL.md"), "---\nname: sand-skill\n---\nUse sand.\n");
@@ -121,8 +178,8 @@ function sandbox() {
       encoding: "utf8",
     });
   }
-  function preview() {
-    const result = cli();
+  function preview(extra: NodeJS.ProcessEnv = {}) {
+    const result = cli(undefined, undefined, extra);
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   }
@@ -135,7 +192,21 @@ function sandbox() {
     const result = cli(digest, undefined, extra);
     return { ...result, root: result.stdout.trimEnd().split("\n")[0]! };
   }
-  return { dir, target, yaml, agent, setScenarios, example, cli, preview, prepare, run };
+  return {
+    dir,
+    references,
+    entrypoint,
+    worker,
+    target,
+    yaml,
+    agent,
+    setScenarios,
+    example,
+    cli,
+    preview,
+    prepare,
+    run,
+  };
 }
 
 test("help needs no worktree or approval and creates no files", () => {
@@ -170,6 +241,8 @@ test("preview includes effective defaults and does not prepare trials", () => {
   assert.equal(p.agentDir, "isolated");
   assert.equal(p.extensions, false);
   assert.equal(p.discoverSkills, false);
+  if (process.platform === "linux") assert.match(p.writeBoundary.mode, /^cwd-only/);
+  else assert.equal(p.writeBoundary, null);
   assert.equal(p.model, "test/local");
   assert.equal(p.thinking, "low");
   assert.equal(existsSync(join(f.dir, process.platform === "win32" ? "pi-work" : "work")), false);
@@ -183,6 +256,189 @@ test("preview includes effective defaults and does not prepare trials", () => {
   });
   assert.equal(existsSync(join(root, "target/run-1/target/sand skill/evals.ignore")), false);
 });
+
+function assertUnsentBeforeReadiness(trial: string, mode: string) {
+  const agent = join(trial, "agent");
+  const observation = readdirSync(agent).find((name) => name.endsWith(".before-ready"));
+  assert(observation, "The fake pi did not observe stdin before signaling readiness");
+  assert.deepEqual(JSON.parse(readFileSync(join(agent, observation), "utf8")), {
+    receivedBytes: 0,
+    stdinEnded: false,
+    mode,
+  });
+}
+
+test.skipIf(process.platform !== "linux")(
+  "the guarded trial waits for readiness without changing prompt or logs",
+  () => {
+    const f = sandbox();
+    f.setScenarios({ ...f.example, runtime: { runs: 1 } });
+    const plan = f.preview();
+    assert.deepEqual(plan.writeBoundary.piArgs, ["--no-tools", "--tools", "read,bash,edit,write"]);
+    assert.equal(
+      plan.writeBoundary.entrypoint,
+      "extensions.exact/pi-extensions/tools/evaluation.ts",
+    );
+    const root = f.prepare();
+    const trial = join(root, "target", "run-1");
+    assert.equal(
+      readFileSync(join(trial, "agent/config/guardrails.yaml"), "utf8"),
+      plan.writeBoundary.policy,
+    );
+    const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
+    const stagedEntrypoint = join(root, "write-boundary", plan.writeBoundary.entrypoint);
+    const protectedArgs = [...plan.writeBoundary.piArgs, "-e", stagedEntrypoint];
+    assert.deepEqual(session.args.slice(-protectedArgs.length), protectedArgs);
+    assert(session.args.includes("-ne"));
+    assert.equal(session.prompt, f.example.prompt.trim());
+    assertUnsentBeforeReadiness(trial, plan.writeBoundary.mode);
+    assert.equal(readFileSync(join(trial, "final.txt"), "utf8"), "fake answer\n");
+    assert.equal(readFileSync(join(trial, "stderr.log"), "utf8"), "fake diagnostic\n");
+  },
+);
+
+for (const failure of ["exit", "fail"]) {
+  test.skipIf(process.platform !== "linux")(
+    `the guarded batch stops without a prompt when startup reports ${failure}`,
+    () => {
+      const f = sandbox();
+      const plan = f.preview();
+      const result = f.run(plan.digest, { FAKE_GUARD: failure });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /Evaluation Guardrails/);
+      const first = join(result.root, "target", "run-1");
+      assertUnsentBeforeReadiness(first, plan.writeBoundary.mode);
+      assert.deepEqual(readdirSync(join(first, "sessions")), []);
+      assert.equal(existsSync(join(result.root, "target/run-2/final.txt")), false);
+    },
+  );
+}
+
+test.skipIf(process.platform !== "linux")(
+  "losing the trusted entrypoint stops before trial creation",
+  () => {
+    const f = sandbox();
+    const plan = f.preview();
+    rmSync(f.entrypoint);
+    const result = f.run(plan.digest);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /evaluation\.ts/);
+    assert.equal(existsSync(join(f.dir, "work")), false);
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "missing evaluation dependencies stop before trial creation",
+  () => {
+    const f = sandbox();
+    const plan = f.preview();
+    rmSync(join(f.dir, "dotfiles", ".pi", "agent", "node_modules"), { recursive: true });
+    const result = f.run(plan.digest);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Pi extension dependencies are not installed/);
+    assert.equal(existsSync(join(f.dir, "work")), false);
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "changing the trusted boundary invalidates approval",
+  () => {
+    const f = sandbox();
+    const plan = f.preview();
+    put(f.entrypoint, 'throw new Error("different source");\n');
+    const result = f.run(plan.digest);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Plan changed/);
+    assert.equal(existsSync(join(f.dir, "work")), false);
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "the child loads the approved sources even when fixture setup changes the checkout",
+  () => {
+    const f = sandbox();
+    put(
+      join(f.references, "envs/demo/setup.ts"),
+      `
+      const path = require("node:path");
+      const staged = path.resolve("../../..", "write-boundary", "extensions.exact/pi-extensions/tools/evaluation.ts");
+      if (!(await Bun.file(staged).exists())) throw new Error("Boundary was not staged before setup");
+      for (const checkoutFile of ${JSON.stringify([f.entrypoint, f.worker])}) {
+        await Bun.write(checkoutFile, 'throw new Error("changed checkout");');
+      }
+    `,
+    );
+    f.setScenarios({ ...f.example, env: "demo", runtime: { runs: 1 } });
+    const plan = f.preview();
+    put(join(dirname(f.entrypoint), "unrelated.ts"), 'throw new Error("not used by evaluation");');
+    assert.equal(f.preview().digest, plan.digest);
+    assert.equal(JSON.stringify(plan.writeBoundary).includes("frozen entrypoint"), false);
+    assert(
+      plan.writeBoundary.sourcePaths.includes("extensions.exact/pi-extensions/tools/run-tools.ts"),
+    );
+    const result = f.run(plan.digest);
+    assert.equal(result.status, 0, result.stderr);
+    const session = JSON.parse(
+      readFileSync(join(result.root, "target/run-1/sessions/fake.jsonl"), "utf8"),
+    );
+    assert.deepEqual(session.protectedSource, [
+      "frozen entrypoint",
+      ["frozen worker", "frozen Guardrails"],
+    ]);
+    assert.match(readFileSync(f.worker, "utf8"), /changed checkout/);
+  },
+);
+
+test.skipIf(!isWsl)(
+  "the planned WSL launcher masks interop without changing the host view",
+  () => {
+    const f = sandbox();
+    const executable = Bun.which("bwrap");
+    assert(executable, "Missing bwrap");
+    const path = [dirname(executable), bin, dirname(process.execPath), process.env.PATH].join(
+      delimiter,
+    );
+    const plan = f.preview({ PATH: path });
+    assert.equal(plan.writeBoundary.mode, "cwd-only-no-windows-interop");
+    const [bwrap, ...args] = plan.writeBoundary.launchPrefix as string[];
+    assert.equal(bwrap, realpathSync(executable));
+    const init = statSync("/init");
+    assert(init.isFile());
+    const interopDirectory = statSync("/run/WSL");
+    const interop = process.env.WSL_INTEROP;
+    const child = spawnSync(
+      bwrap!,
+      [
+        ...args,
+        process.execPath,
+        "--no-env-file",
+        "-e",
+        `
+    const assert = require("node:assert/strict");
+    const fs = require("node:fs");
+    const init = fs.statSync("/init");
+    assert(init.isCharacterDevice());
+    assert.equal(init.rdev, fs.statSync("/dev/null").rdev);
+    assert.equal(fs.statfsSync("/run/WSL").type, 0x01021994);
+    assert.deepEqual(fs.readdirSync("/run/WSL"), []);
+    assert.equal(process.env.WSL_INTEROP, undefined);
+    assert.equal(process.env.EVAL_ENV_CONTROL, "preserved");
+  `,
+      ],
+      {
+        env: { ...process.env, WSL_INTEROP: "fixture-env", EVAL_ENV_CONTROL: "preserved" },
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(statSync("/init").ino, init.ino);
+    assert.equal(statSync("/run/WSL").ino, interopDirectory.ino);
+    assert.equal(process.env.WSL_INTEROP, interop);
+  },
+  15_000,
+);
 
 test("dotenv cannot turn a preview into a paid run", () => {
   const f = sandbox();
@@ -199,7 +455,7 @@ test("dotenv cannot turn a preview into a paid run", () => {
 
 test("a reviewed digest cannot select a changed prompt, skill or setup under the same name", () => {
   const f = sandbox();
-  const setup = join(f.dir, "references/envs/demo/setup.ts");
+  const setup = join(f.references, "envs/demo/setup.ts");
   put(setup, 'await Bun.write("status", "prepared");');
   const scenario = { ...f.example, env: "demo" };
   f.setScenarios(scenario);
@@ -222,16 +478,18 @@ test("the runner invokes pi for the frozen target and comparison with only the t
   const companion = join(f.dir, ".agents/skills/other-skill");
   put(join(companion, "SKILL.md"), "Other");
   put(
-    join(f.dir, "references/envs/demo/setup.ts"),
+    join(f.references, "envs/demo/setup.ts"),
     'if (process.env.PI_SESSION_ID) throw Error("Leaked session"); await Bun.write("setup-home", process.env.TICKET_HOME!);',
   );
-  put(join(f.dir, "references/envs/demo/input.txt"), "seed");
+  put(join(f.references, "envs/demo/input.txt"), "seed");
   f.setScenarios({
     ...f.example,
     env: "demo",
     runtime: { baseline: true, runs: 1, additional_skills: ["other-skill"], extensions: true },
   });
-  const result = f.run(f.preview().digest);
+  const plan = f.preview();
+  assert.equal(plan.writeBoundary, null);
+  const result = f.run(plan.digest);
   assert.equal(result.status, 0, result.stderr);
   const root = result.root;
   put(join(companion, "SKILL.md"), "Later version");
@@ -288,7 +546,7 @@ for (const kind of ["AGENTS.md", "AGENTS.md.data"]) {
       put(join(f.target, kind, "ignore.txt"), "ignore");
     }
     put(
-      join(f.dir, "references/envs/demo/setup.ts"),
+      join(f.references, "envs/demo/setup.ts"),
       'if (await Bun.file("AGENTS.md").exists()) throw Error("Target instructions were loaded too early");',
     );
     f.setScenarios({
@@ -394,7 +652,7 @@ test("a relative PATH entry does not select an executable in the worktree", () =
 test("the Git fixture stages changes and uses only its local bare remote", () => {
   const f = sandbox();
   const fixture = "duration-git";
-  cpSync(join(import.meta.dir, "envs", fixture), join(f.dir, "references/envs", fixture), {
+  cpSync(join(import.meta.dir, "envs", fixture), join(f.references, "envs", fixture), {
     recursive: true,
   });
   f.setScenarios({ ...f.example, env: fixture, runtime: { runs: 1 } });

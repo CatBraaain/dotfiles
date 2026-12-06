@@ -23,6 +23,100 @@ import { createGuardrailsAPI } from "./api.ts";
 import { Guardrail } from "./guardrail.ts";
 
 describe("guardrails API lifetime", () => {
+  it("rejects the old string argument before registering tools", () => {
+    const { extension, tools, handlers } = extensionFixture();
+    assert.throws(
+      () => Reflect.apply(createGuardrailsAPI, undefined, [extension, "legacy.yaml"]),
+      /Expected a Guardrails options object/,
+    );
+    assert.equal(tools.size, 0);
+    assert.equal(handlers.size, 0);
+  });
+
+  it(
+    "does not register or request approvals when approval is disabled",
+    withDirectory(async (directory) => {
+      const path = join(directory, "approval.txt");
+      const configPath = join(directory, "config.yaml");
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          read: [{ ask: path }],
+          write: [{ ask: path }],
+          commands: [{ echo: [{ ask: [] }] }, { printf: [{ ask_with_reason: [] }] }],
+        }),
+      );
+      const { extension, tools } = extensionFixture();
+      const api = createGuardrailsAPI(extension, { configPath, approval: "disabled" });
+      const unexpectedApproval = async () => {
+        assert.fail("Approval UI must not be called");
+      };
+      const context = {
+        hasUI: true,
+        ui: { select: unexpectedApproval, confirm: unexpectedApproval },
+        model: undefined,
+        thinkingLevel: "off",
+      } as const;
+      try {
+        assert.equal(tools.has("ask_permission"), false);
+        for (const toolName of ["read", "write"]) {
+          await assert.rejects(
+            api.execute({ id: toolName, executor: EXECUTOR, toolName, params: { path }, context }),
+            /Access requires confirmation/,
+          );
+        }
+        for (const command of ["echo approved", "printf approved"]) {
+          await assert.rejects(
+            api.execute({
+              id: "bash",
+              executor: EXECUTOR,
+              toolName: "bash",
+              params: { command },
+              context,
+            }),
+            { message: `Command requires confirmation, but approvals are disabled: ${command}` },
+          );
+        }
+      } finally {
+        api.shutdown();
+      }
+    }),
+  );
+
+  realBwrapTest(
+    "uses the selected config and rejects requests after explicit shutdown",
+    withDirectory(async (directory) => {
+      const configPath = join(directory, "selected.yaml");
+      const allowed = join(directory, "allowed.txt");
+      const denied = join(directory, "denied.txt");
+      const config = JSON.stringify({ read: [{ allow: "*" }, { deny: denied }] });
+      writeFileSync(configPath, config);
+      writeFileSync(allowed, "allowed by selected config");
+      writeFileSync(denied, "denied by selected config");
+      const { extension } = extensionFixture();
+      const api = createGuardrailsAPI(extension, { configPath, approval: "disabled" });
+      function read(path: string) {
+        return api.execute({
+          id: "read",
+          executor: EXECUTOR,
+          toolName: "read",
+          params: { path },
+          context: { hasUI: false, model: undefined, thinkingLevel: "off" },
+        });
+      }
+      try {
+        const result = await read(allowed);
+        assert.deepEqual(result.content, [{ type: "text", text: "allowed by selected config" }]);
+        await assert.rejects(read(denied), /Access denied/);
+        assert.equal(readFileSync(configPath, "utf8"), config);
+      } finally {
+        api.shutdown();
+      }
+      api.shutdown();
+      await assert.rejects(read(allowed), /guardrails API is no longer active/);
+    }),
+  );
+
   it(
     "preflights management paths without granting directory or metadata writes",
     withDirectory(async (directory) => {
@@ -689,6 +783,11 @@ function fixture(directory: string, protection = "", commands = "") {
     config,
     `read:\n  - allow: "*"\nwrite:\n  - ask: "${directory}/requested"\n${protection}commands:\n  - echo:\n      - ask_with_reason: []\n  - file|bwrap:\n      - allow: []\n${commands}`,
   );
+  const { extension, tools, handlers } = extensionFixture();
+  return { api: createGuardrailsAPI(extension, { configPath: config }), tools, handlers };
+}
+
+function extensionFixture() {
   const tools = new Map<string, ToolDefinition>();
   const handlers = new Map<string, (event: unknown) => unknown>();
   const extension = {
@@ -699,7 +798,7 @@ function fixture(directory: string, protection = "", commands = "") {
       handlers.set(event, handler);
     },
   } as unknown as ExtensionAPI;
-  return { api: createGuardrailsAPI(extension, config), tools, handlers };
+  return { extension, tools, handlers };
 }
 
 function withDirectory(test: (directory: string) => Promise<void>): () => Promise<void> {

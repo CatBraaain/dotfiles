@@ -1,5 +1,7 @@
 # スキル評価 CLI
 
+この文書は、シナリオの作成・検証と評価ランナーの入出力および実行条件を定める。明記した起動条件以外の実現方法は実装に委ねる。
+
 ## [`scenario.ts`](references/scenario.ts)
 
 ```text
@@ -50,7 +52,7 @@ Usage:
 
   worktree ルートでスキル・AGENTS.md の評価計画を表示する。
   承認後は同じ引数で実行する。
-  PATH 上の pi（Windows は pi.exe）を、ランナーが試行ごとに直接起動する。
+  PATH 上の pi（Windows は pi.exe）を、ランナーが試行ごとに起動する。
   呼び出し元が pi のコマンドを組み立てる必要はない。
   シナリオに env があれば、試行前に fixture を準備する。
 
@@ -87,5 +89,17 @@ Example (計画表示):
   bun --no-env-file .agents/skills/harness-evaluation/references/evaluate.ts \
     dotfiles/.agents/evals.ignore/abbreviations.yaml '略語は展開して応答する'
 ```
+
+### 評価対象の書き込み制限
+
+Linux（WSL を含む）で `runtime.agent_dir` が `isolated`、`runtime.extensions` が `false` の試行では、既存の Guardrails で評価対象のツールの書き込みを試行の作業ディレクトリ内に制限する。評価対象はこの制限を解除できない。ランナーによる試行の準備と結果の保存にはこの制限を適用しない。ランナーは通常の pi の設定を変更しない。
+
+WSL では、同じ試行の評価プロセスから Windows へのプロセス起動も無効にする。ランナー以外の WSL プロセスや、Windows ネイティブ版の評価には適用しない。
+
+計画表示には適用する制限を示し、承認対象に含める。以下の起動条件は、書き込み制限の対象となる試行に適用する。
+
+- 適用する制限を準備してから起動する。準備に失敗すると起動せずエラーで終了する。
+- 起動後に制限が有効と確認できなければ、プロンプトを送らずエラーで終了する。
+- 制限なしで再試行しない。
 
 [実行条件の一覧](references/evals.md#実行条件) · [承認後の実行](SKILL.md#承認後の実行)

@@ -62,7 +62,7 @@ function fixture(directory: string, layout: "ask ancestor" | "ask files") {
       },
       on() {},
     } as unknown as ExtensionAPI,
-    configPath,
+    { configPath },
   );
   const context = { hasUI: false } as ExtensionToolContext;
   function execute(toolName: string, params: Record<string, unknown>, ctx = context) {

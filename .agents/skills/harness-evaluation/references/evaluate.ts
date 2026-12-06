@@ -2,9 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  accessSync,
   closeSync,
-  constants,
   cpSync,
   openSync,
   existsSync,
@@ -13,13 +11,20 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { parseScenario, readRegular, selectScenario, stringList } from "./scenario-schema.ts";
+import {
+  absoluteSearchPath,
+  prepareWriteBoundary,
+  resolveExecutable,
+  runGuardedTrial,
+  selectWriteBoundary,
+  stageWriteBoundary,
+} from "./protection.ts";
 
 import {
   captureFixture,
@@ -79,28 +84,6 @@ function agentSettings(agentPath: string) {
     : { enabledModels: stringList(enabledModels, "enabledModels") };
 }
 
-function resolvePi() {
-  const name = process.platform === "win32" ? "pi.exe" : "pi";
-  const directories = (process.env.PATH ?? "").split(delimiter).filter(isAbsolute);
-  for (const directory of directories) {
-    const candidate = join(directory, name);
-    try {
-      accessSync(candidate, constants.X_OK);
-    } catch {
-      continue;
-    }
-    const path = realpathSync(candidate);
-    const stat = statSync(path);
-    if (stat.isFile()) {
-      return {
-        pi: { path, size: stat.size, modified: stat.mtimeMs },
-        searchPath: directories.join(delimiter),
-      };
-    }
-  }
-  throw new Error(`Could not find ${name} in an absolute directory on PATH`);
-}
-
 function select(file: string, name: string) {
   const { root: project, path: scenarioPath, scenario } = selectScenario(file, name);
   const { env, prompt, expect, runtime } = parseScenario(scenario, {
@@ -144,7 +127,9 @@ function select(file: string, name: string) {
   const targetHash = target.entries
     ? fingerprint(target.entries)
     : createHash("sha256").update(target.bytes).digest("hex");
-  const { pi, searchPath } = resolvePi();
+  const searchPath = absoluteSearchPath();
+  const pi = resolveExecutable(process.platform === "win32" ? "pi.exe" : "pi", searchPath);
+  const writeBoundary = selectWriteBoundary(run, searchPath);
   const plan = {
     scenarioPath,
     name,
@@ -158,6 +143,7 @@ function select(file: string, name: string) {
     prompt,
     expect,
     ...run,
+    writeBoundary: writeBoundary?.plan ?? null,
     skills,
     skillHashes: companions.map(({ entries }) => fingerprint(entries)),
     agentPath,
@@ -165,19 +151,21 @@ function select(file: string, name: string) {
     links,
     totalRuns: run.runs * (run.baseline ? 2 : 1),
   };
-  return { plan, target, companions, fixture, searchPath };
+  return { plan, target, companions, fixture, searchPath, writeBoundary };
 }
 
-function execute(
-  { plan, target, companions, fixture, searchPath }: ReturnType<typeof select>,
+async function execute(
+  { plan, target, companions, fixture, searchPath, writeBoundary }: ReturnType<typeof select>,
   digest: string,
 ) {
-  const root = makeRunDirectory("iteration-");
+  const runDirectory = makeRunDirectory("iteration-");
+  const root = writeBoundary ? realpathSync(runDirectory) : runDirectory;
   writeFileSync(join(root, "plan.json"), JSON.stringify({ digest, ...plan }, null, 2));
   writeFileSync(join(root, "prompt.txt"), plan.prompt);
+  const entrypoint = writeBoundary ? stageWriteBoundary(root, writeBoundary) : undefined;
   const setup = saveFixtureSetup(fixture, root);
   console.log(root);
-  const trials: { run: string; args: string[]; env: NodeJS.ProcessEnv }[] = [];
+  const trials: { run: string; args: string[]; env: NodeJS.ProcessEnv; readyPath?: string }[] = [];
   const targetSkill = join("target", basename(plan.targetPath));
   for (const variant of plan.baseline ? ["target", "baseline"] : ["target"]) {
     const withTarget = variant === "target";
@@ -217,28 +205,54 @@ function execute(
       if (!plan.extensions) args.push("-ne");
       for (const { path } of companions) args.push("--skill", join(run, path));
       if (withTarget && target.entries) args.push("--skill", join(run, targetSkill));
-      trials.push({ run, args, env });
+      const readyPath = plan.writeBoundary
+        ? prepareWriteBoundary(join(run, "agent"), plan.writeBoundary)
+        : undefined;
+      trials.push({ run, args, env, readyPath });
     }
   }
-  for (const { run, args, env } of trials) {
-    const streams: ("pipe" | number)[] = ["pipe"];
+  for (const { run, args, env, readyPath } of trials) {
+    const logs: number[] = [];
+    const stderrPath = join(run, "stderr.log");
     try {
-      streams.push(openSync(join(run, "final.txt"), "w"));
-      streams.push(openSync(join(run, "stderr.log"), "w"));
+      const stdout = openSync(join(run, "final.txt"), "w");
+      logs.push(stdout);
+      const stderr = openSync(stderrPath, "w");
+      logs.push(stderr);
       const childEnv = Object.fromEntries(
         Object.entries(env).filter(([key]) => key.toUpperCase() !== "PATH"),
       );
-      const child = spawnSync(plan.pi.path, args, {
-        cwd: join(run, "cwd"),
-        env: { ...childEnv, PATH: searchPath },
-        input: plan.prompt,
-        stdio: streams,
-      });
-      if (child.error) throw child.error;
-      writeFileSync(join(run, "exit-code"), String(child.status ?? child.signal) + "\n");
-      assert(child.status === 0, `Pi trial failed; see ${join(run, "stderr.log")}`);
+      const options = { cwd: join(run, "cwd"), env: { ...childEnv, PATH: searchPath } };
+      let exit: { status: number | null; signal: string | null };
+      let failure: unknown;
+      if (plan.writeBoundary) {
+        assert(entrypoint && readyPath, "Missing staged evaluation entrypoint or readiness path");
+        const { launchPrefix, piArgs, mode } = plan.writeBoundary;
+        const child = await runGuardedTrial({
+          command: [...launchPrefix, plan.pi.path, ...args, ...piArgs, "-e", entrypoint],
+          ...options,
+          stdout,
+          stderr,
+          readyPath,
+          mode,
+          prompt: plan.prompt,
+        });
+        exit = child;
+        failure = child.failure;
+      } else {
+        const child = spawnSync(plan.pi.path, args, {
+          ...options,
+          input: plan.prompt,
+          stdio: ["pipe", stdout, stderr],
+        });
+        if (child.error) throw child.error;
+        exit = child;
+      }
+      writeFileSync(join(run, "exit-code"), String(exit.status ?? exit.signal) + "\n");
+      if (failure) throw new Error(`${String(failure)}; see ${stderrPath}`, { cause: failure });
+      assert(exit.status === 0, `Pi trial failed; see ${stderrPath}`);
     } finally {
-      for (const fd of streams) if (typeof fd === "number") closeSync(fd);
+      for (const fd of logs) closeSync(fd);
     }
   }
 }
@@ -261,9 +275,9 @@ Environment:
   EVAL_APPROVED_PLAN  Omit to print the plan. Set to the approved digest to run.
 
 Run from the worktree root. Set evaluation conditions in the YAML runtime field.
-Approved runs launch pi directly (pi.exe on Windows).`;
+Approved runs launch pi (pi.exe on Windows) with the conditions in the plan.`;
 
-function main(args: string[]) {
+async function main(args: string[]) {
   const [file, name, ...rest] = args;
   if ((file === "-h" || file === "--help") && args.length === 1) {
     console.log(help);
@@ -284,12 +298,12 @@ function main(args: string[]) {
       approved === digest,
       "Plan changed or digest invalid. Request approval for a new preview.",
     );
-    execute(selected, digest);
+    await execute(selected, digest);
   }
 }
 
 try {
-  main(process.argv.slice(2));
+  await main(process.argv.slice(2));
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = 1;

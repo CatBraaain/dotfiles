@@ -97,6 +97,8 @@ export type ToolUI = {
   theme?: { getFgAnsi(color: "accent"): string };
 };
 
+export type GuardrailsApproval = "interactive" | "disabled";
+
 export type ToolContext = {
   cwd?: string;
   hasUI?: boolean;
@@ -998,12 +1000,18 @@ export class Guardrail {
     return undefined;
   }
 
-  authorizeCommand(command: string, context: ToolContext): Promise<boolean> {
+  authorizeCommand(
+    command: string,
+    context: ToolContext,
+    approvalMode: GuardrailsApproval = "interactive",
+  ): Promise<boolean> {
     const match = resolveCommandActionMatch(this.commandEntries, command);
     const { action, matchSpan, ordered } = match;
-    const approvalKey = commandPatternApprovalKey(match);
     if (action === "allow") return Promise.resolve(false);
     if (action === "deny") throw commandDeniedError(match, command);
+    if (approvalMode === "disabled")
+      throw new Error(`Command requires confirmation, but approvals are disabled: ${command}`);
+    const approvalKey = commandPatternApprovalKey(match);
     const generation = this.turnApprovalGeneration;
     if (this.commandPatternApproval(command, approvalKey, generation)) return Promise.resolve(true);
     if (action === "ask_with_reason") {

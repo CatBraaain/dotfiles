@@ -392,7 +392,10 @@ bashコマンドの sandbox ではこのマスクを行わない。`credentials`
 
 ## 7. worker によるツール実行
 
-公開APIは `createGuardrailsAPI(pi, configPath?)` で取得する。取得時に登録される `ask_permission` と `execute(request)` は同じ認可・承認状態を使う。
+公開APIは `createGuardrailsAPI(pi, options?)` で取得する。
+
+- `configPath` を指定すると、そのインスタンスは指定先の設定だけを使う。省略時は既定の設定を使う。設定ファイルの書き換えや設定のマージは行わない。
+- `approval` の既定値は `interactive`。取得時に登録される `ask_permission` と `execute(request)` は同じ認可・承認状態を使う。`disabled` を指定すると `ask_permission` を登録せず、対話承認が必要な操作を確認せずに拒否する。
 
 信頼された拡張コードは、同じ API で、実在するディレクトリの絶対パスに確認ダイアログなしでセッション内の書き込み許可を追加できる。許可は指定先とその配下だけに適用し、既存のパス認可と sandbox の共通状態を使う。明示 `deny` と credentials の保護は維持する。存在しないパスは作成せずエラーを返す。この API はエージェントツールとして公開しない。
 
@@ -409,7 +412,7 @@ executor descriptor は絶対ファイルパスの `entrypoint` と任意の JSO
 | entrypoint不在・sandbox内で不可視・worker の起動失敗・異常終了・不正な応答 | 呼び出しを失敗させる。host実行への fallback や bind 拡大は行わない |
 | `ask_permission` | 許可要求（§3・§4） |
 
-bash のツール結果（stdout/stderr）に `Read-only file system` が含まれるとき、結果の末尾にヒント文を追記する。ヒント文はコマンドを書き換えて再試行しないことを伝え、対象の最終アクションが `ask` または未設定で credentials に遮断されない場合にだけ `ask_permission` で許可要求できることを示す。明示 `deny` は許可できない。承認は Guardrails の共通書込許可を更新し、その許可を利用するすべてのツールに適用されることと、明示 `deny` と credentials の保護が維持されることを伝える。
+bash のツール結果（stdout/stderr）に `Read-only file system` が含まれるとき、コマンドを書き換えて再試行しないよう結果の末尾に伝える。対話承認が有効な場合は、対象の最終アクションが `ask` または未設定で credentials に遮断されないときにだけ `ask_permission` で許可要求できると案内する。承認は Guardrails の共通書込許可を更新し、その許可を利用するすべてのツールに適用される。明示 `deny` と credentials の保護は維持する。
 
 - **入力**: 要求の `request` に、`toolCallId`・正規化後の `params`・必要な `session` 情報・descriptor の `data` を JSON で渡す（形式は下記「worker」）。セッションの cwd と異なる作業ディレクトリで実行する要求は `cwd` も渡す。entrypointは descriptor から選び、paramsから採用しない。
 - **出力**: 応答は、要求ごとに JSON envelope（`{ id, ok: true, result }` または `{ id, ok: false, error }`）を1行で返す。Guardrails は envelope を検査して結果またはエラーを伝達し、worker の成功結果を組み立てない。
@@ -419,7 +422,7 @@ bash のツール結果（stdout/stderr）に `Read-only file system` が含ま�
 
 通常のSDK経路で拒否された呼び出しはエラー結果となり、pi の `tool_result` イベントでも観測できる。承認・拒否の理由と結果は呼び出し元へ返り、別要求の結果と混ざらない。進捗は `onUpdate`、最終結果はツールの戻り値で返す。開始前・確認待ち後にキャンセル済みなら、worker へ要求を送らない。実行中のキャンセルは下記「実行中のキャンセルと timeout」に従う。
 
-`session_shutdown` 後は、取得済みAPIの `execute` と登録済み `ask_permission` の新規呼び出しを `guardrails API is no longer active` で拒否する。再読み込み時は公開APIを新しく取得し、前の動的許可・コマンド承認を持ち越さない。保持する worker は終了する。`ask_permission` と各ツールの実行は同じ有効期間を持つ。
+`session_shutdown` または `shutdown()` で、保持する worker を終了する。終了後は、取得済みAPIの `execute` と登録済み `ask_permission` の新規呼び出しを `guardrails API is no longer active` で拒否する。再読み込み時は公開APIを新しく取得し、前の動的許可・コマンド承認を持ち越さない。`ask_permission` と各ツールの実行は同じ有効期間を持つ。
 
 Linux では、7ツールの実行は隔離した worker で行い、隔離を利用できない場合は実行しない。認可と実行準備が完了した要求は、実行中の他の要求の終了を待たずに worker へ渡す。
 
@@ -434,7 +437,7 @@ worker は、呼び出しをまたいで起動し続けるプロセスである�
 - bash worker は要求ごとに pi の bash 定義により shell を新規に起動し、前の要求の shell とその状態を引き継がない。Linux では、要求ごとの nested user namespace と PID namespace の中で shell を起動し、bash 要求の中では `/proc` とプロセス一覧はその要求のプロセスだけを示す。`unshare`（util-linux 2.38 以降）を利用できない Linux 環境では bash を実行しない。
 - 認可は拡張プロセス内で行う。worker は認可しない。
 - 応答を返す前に worker が終了した要求は失敗として返し、同じ要求を自動的に再送しない。終了した worker は次の呼び出しで起動し直す。
-- 維持と終了: 一致する worker はセッションの間維持する。`session_shutdown`、上記の構成の不一致、拡張との接続の切断（stdin の EOF）で終了する。
+- 維持と終了: 一致する worker はセッションの間維持する。上記の API の停止、構成の不一致、拡張との接続の切断（stdin の EOF）で終了する。
 
 拡張と worker は、stdin と stdout の JSON Lines（1行に1メッセージ）で通信する。`id` は拡張が要求ごとに割り当て、同じ worker インスタンスの中では再利用しない。
 

@@ -26,7 +26,7 @@ description: スキル・AGENTS.md・ツール説明がエージェントの行�
 
 [シナリオの書式](references/evals.md) に従い、対象のそばの YAML とシナリオ名を選ぶ。[作成と検証](references/evals.md#作成と検証) に従い、新規 YAML は `init` でひな形を作り、シナリオの記入後は `validate` で書式を確認する。新規シナリオも、実行前に内容をユーザーに示す。
 
-登録 Bash で [evaluate.ts](references/evaluate.ts) を使う。`worktree` は評価対象を含む worktree のルートの絶対パス。スキルを読んだ場所やセッションの開始 cwd とは別に決め、計画表示・実行の各 Bash コマンドで先にそこへ移動する。`runner` はスクリプトの絶対パス、`file` は YAML のパス、`name` はシナリオ名。各 Bash 呼び出しでこれらの変数を設定する。値は単一引用符で囲み、値中の `'` は `'\''` とする。シナリオの文字列をシェルの構文として展開しない。Windows と Linux（WSL を含む）で Bun とインストール済みの `pi` が必要。Windows の登録 Bash は Git Bash を使う。
+登録 Bash で [evaluate.ts](references/evaluate.ts) を使う。`worktree` は評価対象を含む worktree のルートの絶対パス。スキルを読んだ場所やセッションの開始 cwd とは別に決め、計画表示・実行の各 Bash コマンドで先にそこへ移動する。`runner` はスクリプトの絶対パス、`file` は YAML のパス、`name` はシナリオ名。各 Bash 呼び出しでこれらの変数を設定する。値は単一引用符で囲み、値中の `'` は `'\''` とする。シナリオの文字列をシェルの構文として展開しない。Windows と Linux（WSL を含む）で Bun とインストール済みの `pi` が必要。Windows の登録 Bash は Git Bash を使う。Linux・WSL の書き込み制限には `bwrap`、`unshare`、カーネルの user namespace サポート、ランナーがある checkout の pi 拡張依存が必要。拡張依存は checkout のルートから `cd dotfiles/.pi/agent && bun install --frozen-lockfile` で準備できる。
 
 ```bash
 cd "$worktree" || exit 1
@@ -36,7 +36,7 @@ bun --no-env-file "$runner" "$file" "$name"
 
 `--no-env-file` は Bun による `.env` の自動読み込みを止める。引数を確認するだけなら `bun "$runner" --help` を使う。
 
-出力の `pi` の起動先・対象と版・fixture と setup・prompt と期待条件・モデルと thinking・agent dir・明示スキル・自動発見・拡張・baseline の有無・各回数と合計・digest を提示し、この計画を実行してよいか確認する。setup があれば信頼できる同梱ファイルであることと、その操作を確認する。git の push は fixture 内の bare remote に閉じる。`--offline` で起動時の構成更新を止める。評価時のモデル利用には通常の認証・通信・課金が発生し得る。
+出力の `pi` の起動先・対象と版・fixture と setup・prompt と期待条件・モデルと thinking・agent dir・明示スキル・自動発見・拡張・書き込み制限 (`writeBoundary`)・baseline の有無・各回数と合計・digest を提示し、この計画を実行してよいか確認する。setup があれば信頼できる同梱ファイルであることと、その操作を確認する。git の push は fixture 内の bare remote に閉じる。`--offline` で起動時の構成更新を止める。評価時のモデル利用には通常の認証・通信・課金が発生し得る。
 
 ### 承認後の実行
 
@@ -55,7 +55,9 @@ EVAL_APPROVED_PLAN="$digest" bun --no-env-file "$runner" "$file" "$name"
 
 スクリプトが表示する保存先を記録する。digest が一致しなければ新しい計画を提示し、再計算した値を承認扱いしない。途中で失敗した場合は停止し、残りを含む全試行を勝手にやり直さない。
 
-各試行は独立した cwd・セッション・git 設定・ticket home を持つ。これは敵対的なコードを閉じ込める sandbox ではない。隔離 agent dir は既存の認証・モデル定義へのファイルリンクと `enabledModels` だけを使う。認証内容を読み出したり、リンク作成や認証の失敗をコピーで回避したりしない。Windows でファイルリンク作成が許可されていない場合は、隔離条件を変えずに停止する。
+各試行は独立した cwd・セッション・git 設定・ticket home を持つ。Linux・WSL の一時 agent dir で拡張の自動読み込みを無効にした試行では、`read`・`bash`・`edit`・`write` に Guardrails を適用し、ツールによるファイル変更を試行の cwd 内に制限する。WSL では評価プロセスからの Windows プロセス起動も無効にする。境界を確認できなければプロンプトを送らずに終了する。
+
+この制限は敵対的なコードの実行や、機密情報の読み取り・通信を隔離するものではない。隔離 agent dir は通常の agent dir から既存の認証・モデル定義へのファイルリンクと `enabledModels` だけを引き継ぐ。認証内容を読み出したり、リンク作成や認証の失敗をコピーで回避したりしない。Windows でファイルリンク作成が許可されていない場合は、隔離条件を変えずに停止する。
 
 ### ツール説明の評価
 

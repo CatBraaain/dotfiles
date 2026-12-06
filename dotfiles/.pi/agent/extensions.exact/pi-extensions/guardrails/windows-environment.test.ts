@@ -304,7 +304,7 @@ describe("Guardrails Windows path acquisition", () => {
         delete process.env[${JSON.stringify(primary)}];
         const { createGuardrailsAPI } = await import(${JSON.stringify(apiPath)});
         let askPermission;
-        createGuardrailsAPI({ registerTool: (tool) => { askPermission = tool; }, on() {} }, ${JSON.stringify(config)});
+        createGuardrailsAPI({ registerTool: (tool) => { askPermission = tool; }, on() {} }, { configPath: ${JSON.stringify(config)} });
         const allowed = await askPermission.execute("request", { path: ${JSON.stringify(`@${primaryRef}/allowed`)}, reason: "test" }, undefined, undefined, { hasUI: false });
         assert.equal(allowed.details.status, "already granted");
         assert.equal(allowed.details.grantedPath, ${JSON.stringify(join(root, "allowed"))});

@@ -283,7 +283,7 @@ const runSessionStart = (configYaml: string): { message: string; level: string }
         on: (event: string, handler: (event: unknown, ctx: unknown) => void) =>
           handlers.set(event, handler),
       } as any,
-      configPath,
+      { configPath },
     );
     const notifications: { message: string; level: string }[] = [];
     handlers.get("session_start")?.(
@@ -6601,7 +6601,7 @@ describe("§7 concurrent sandbox execution", () => {
       writeFileSync(config, "commands:\n  - echo:\n      - allow: []\n");
       const api = createGuardrailsAPI(
         { events: createEventBus(), registerTool() {}, on() {} } as unknown as ExtensionAPI,
-        config,
+        { configPath: config },
       );
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
@@ -6640,6 +6640,63 @@ describe("§7 concurrent sandbox execution", () => {
     }),
   );
 
+  for (const toolName of ["bash", "write"]) {
+    it(
+      `does not start ${toolName} after shutdown during approval`,
+      withTempDirectory(async (directory) => {
+        const target = join(directory, "late.txt");
+        const configPath = join(directory, "config.yaml");
+        writeFileSync(
+          configPath,
+          JSON.stringify({
+            write: [{ ask: target }],
+            commands: [{ echo: [{ ask: [] }] }],
+          }),
+        );
+        const api = createGuardrailsAPI({ registerTool() {}, on() {} } as unknown as ExtensionAPI, {
+          configPath,
+        });
+        const entered = Promise.withResolvers<void>();
+        const decision = Promise.withResolvers<boolean>();
+        let launches = 0;
+        const restore = stubWorkerLaunch(() => {
+          launches++;
+          throw new Error("Unexpected worker launch after shutdown");
+        });
+        try {
+          const request = api.execute({
+            id: "late-approval",
+            toolName,
+            params:
+              toolName === "bash" ? { command: "echo late" } : { path: target, content: "late" },
+            executor,
+            context: {
+              hasUI: true,
+              model: undefined,
+              thinkingLevel: "off",
+              ui: {
+                async confirm() {
+                  entered.resolve();
+                  return decision.promise;
+                },
+              },
+            },
+          });
+          await Promise.race([entered.promise, request]);
+          api.shutdown();
+          decision.resolve(true);
+          await assert.rejects(request, /guardrails API is no longer active/);
+          assert.equal(launches, 0);
+          assert.equal(existsSync(target), false);
+        } finally {
+          api.shutdown();
+          decision.resolve(false);
+          restore();
+        }
+      }),
+    );
+  }
+
   it(
     "hands all API requests to the worker before any of them finishes",
     withTempDirectory(async (directory) => {
@@ -6651,7 +6708,7 @@ describe("§7 concurrent sandbox execution", () => {
           registerTool() {},
           on() {},
         } as unknown as ExtensionAPI,
-        config,
+        { configPath: config },
       );
       const log = join(directory, "arrivals.log");
       const releasePath = join(directory, "release");
