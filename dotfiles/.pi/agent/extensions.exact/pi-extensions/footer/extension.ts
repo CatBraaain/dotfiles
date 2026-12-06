@@ -12,9 +12,11 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { STARTUP_MODEL_EVENT, type StartupModelUpdate } from "../agents/startup-model";
+import { AGENT_STATUS_EVENT, type AgentStatusUpdate } from "../agents/agent-status.ts";
 import { cliExecutableName } from "../tools/cli.ts";
 
 const MIN_LINE_PADDING = 2;
+const MODEL_LABEL = "🧬 model: ";
 const ASSIGNMENT_POLL_INTERVAL_MS = 5000;
 const ASSIGNMENT_QUERY_TIMEOUT_MS = 5000;
 const SESSION_ID_PATTERN = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/i;
@@ -47,6 +49,10 @@ const StartupModelUpdateSchema = Type.Object({
   sessionId: Type.String({ minLength: 1 }),
   model: Type.Optional(Type.Object({ provider: ModelIdentityText, id: ModelIdentityText })),
 });
+const AgentStatusUpdateSchema = Type.Object({
+  sessionId: Type.String({ minLength: 1 }),
+  text: Type.String({ minLength: 1 }),
+});
 
 type TicketReference = Static<typeof TicketReferenceSchema>;
 type TicketStatus = Static<typeof TicketStatusResponseSchema>["status"];
@@ -72,6 +78,7 @@ export interface FooterRenderData {
   sessionCostUsd: number;
   model: FooterModel | undefined;
   startupModel?: ModelIdentity;
+  agentStatus?: string;
   thinkingLevel: string | undefined;
   availableProviderCount: number;
   extensionStatuses: ReadonlyMap<string, string>;
@@ -157,20 +164,20 @@ function modelDisplay(
   model: ModelIdentity | undefined,
   thinkingLevel: string | undefined,
   availableProviderCount: number,
-  leftWidth: number,
-  width: number,
+  availableWidth: number,
 ): string {
-  if (!model) return "no-model";
+  if (!model) return `${MODEL_LABEL}no-model`;
 
   const modelName = thinkingLevel
     ? `${model.id} • ${thinkingLevel === "off" ? "thinking off" : thinkingLevel}`
     : model.id;
-  const providerName = `(${model.provider}) ${modelName}`;
-  const providerFits = leftWidth + MIN_LINE_PADDING + visibleWidth(providerName) <= width;
-  return availableProviderCount > 1 && providerFits ? providerName : modelName;
+  const withProvider = `${MODEL_LABEL}${model.provider}/${modelName}`;
+  return availableProviderCount > 1 && visibleWidth(withProvider) <= availableWidth
+    ? withProvider
+    : MODEL_LABEL + modelName;
 }
 
-function buildModelLine(width: number, data: FooterRenderData, theme: FooterTheme): string {
+function buildModelLines(width: number, data: FooterRenderData, theme: FooterTheme): string[] {
   const context = contextDisplay(data.contextUsage, data.model);
   const contextAndCost = `${context} · Session $${data.sessionCostUsd.toFixed(3)}`;
   const left = theme.fg("dim", visibleWidth(contextAndCost) <= width ? contextAndCost : context);
@@ -178,11 +185,19 @@ function buildModelLine(width: number, data: FooterRenderData, theme: FooterThem
   const isCurrentModel = model?.provider === data.model?.provider && model?.id === data.model?.id;
   const thinkingLevel =
     isCurrentModel && data.model?.reasoning ? data.thinkingLevel || "off" : undefined;
-  const right = theme.fg(
-    "dim",
-    modelDisplay(model, thinkingLevel, data.availableProviderCount, visibleWidth(left), width),
-  );
-  return rightAlignedLine(left, right, width);
+  const availableWidth = width - visibleWidth(left) - MIN_LINE_PADDING;
+  const modelText = modelDisplay(model, thinkingLevel, data.availableProviderCount, availableWidth);
+  const agentText = data.agentStatus ? escapeFooterText(data.agentStatus) : "";
+  const combined = agentText ? `${agentText} │ ${modelText}` : modelText;
+  if (visibleWidth(combined) <= availableWidth) {
+    return [rightAlignedLine(left, theme.fg("dim", combined), width)];
+  }
+
+  const modelLine = rightAlignedLine(left, theme.fg("dim", modelText), width);
+  if (!agentText) return [modelLine];
+  const agentLine = truncateToWidth(agentText, width, "...");
+  const padding = " ".repeat(width - visibleWidth(agentLine));
+  return [modelLine, padding + theme.fg("dim", agentLine)];
 }
 
 export function buildFooterLines(
@@ -191,7 +206,7 @@ export function buildFooterLines(
   theme: FooterTheme,
 ): string[] {
   const lines = buildSessionLines(width, data, theme);
-  lines.push(buildModelLine(width, data, theme));
+  lines.push(...buildModelLines(width, data, theme));
   const statuses = [...data.extensionStatuses.entries()]
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([, text]) => sanitizeStatusText(text))
@@ -233,7 +248,7 @@ function buildSessionLines(width: number, data: FooterRenderData, theme: FooterT
   return lines;
 }
 
-function escapeAssignmentText(text: string): string {
+function escapeFooterText(text: string): string {
   return text.replace(/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/gu, (char) => {
     return `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`;
   });
@@ -245,11 +260,11 @@ function formatAssignmentFields(assignments: Assignments | undefined): string[] 
   const { worktrees, ticket } = assignments;
   const groups: string[] = [];
   if (worktrees.length > 0) {
-    const names = worktrees.map((path) => escapeAssignmentText(basename(path) || path));
+    const names = worktrees.map((path) => escapeFooterText(basename(path) || path));
     groups.push(`worktree: ${names.join(", ")}`);
   }
   if (ticket) {
-    const reference = escapeAssignmentText(`${ticket.project}/${ticket.id}`);
+    const reference = escapeFooterText(`${ticket.project}/${ticket.id}`);
     const status = ticket.status ? ` (${ticket.status})` : "";
     groups.push(`ticket: ${reference}${status}`);
   }
@@ -347,7 +362,13 @@ function getFooterRenderData(
 
 export default function footerExtension(pi: ExtensionAPI): void {
   let beforeFirstStart: { update?: StartupModelUpdate } | undefined = {};
+  let pendingAgentStatus: AgentStatusUpdate | undefined;
   let footer: ReturnType<typeof installFooter> | undefined;
+
+  pi.events.on(AGENT_STATUS_EVENT, (status) => {
+    if (!Value.Check(AgentStatusUpdateSchema, status)) return;
+    if (!footer?.updateAgentStatus(status)) pendingAgentStatus = status;
+  });
 
   pi.events.on(STARTUP_MODEL_EVENT, (update) => {
     if (!Value.Check(StartupModelUpdateSchema, update)) return;
@@ -359,15 +380,19 @@ export default function footerExtension(pi: ExtensionAPI): void {
     footer?.stop();
     const pending = beforeFirstStart?.update;
     beforeFirstStart = undefined;
-    const model =
-      pending?.sessionId === ctx.sessionManager.getSessionId() ? pending?.model : undefined;
-    footer = ctx.mode === "tui" ? installFooter(pi, ctx, model) : undefined;
+    const sessionId = ctx.sessionManager.getSessionId();
+    const model = pending?.sessionId === sessionId ? pending?.model : undefined;
+    const agentStatus =
+      pendingAgentStatus?.sessionId === sessionId ? pendingAgentStatus.text : undefined;
+    pendingAgentStatus = undefined;
+    footer = ctx.mode === "tui" ? installFooter(pi, ctx, model, agentStatus) : undefined;
   });
 
   pi.on("session_shutdown", () => {
     footer?.stop();
     footer = undefined;
     beforeFirstStart = undefined;
+    pendingAgentStatus = undefined;
   });
 }
 
@@ -375,11 +400,13 @@ function installFooter(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   initialStartupModel: ModelIdentity | undefined,
+  initialAgentStatus: string | undefined,
 ) {
   const sessionId = ctx.sessionManager.getSessionId();
   const controller = new AbortController();
   let assignments: Assignments | undefined;
   let startupModel = initialStartupModel;
+  let agentStatus = initialAgentStatus;
   let requestRender: (() => void) | undefined;
   let assignmentsInFlight = false;
   let ticketStatusInFlight = false;
@@ -414,6 +441,7 @@ function installFooter(
         if (footer.sessionId === sessionId) {
           footer.assignments = assignments;
           footer.startupModel = startupModel;
+          footer.agentStatus = agentStatus;
         }
         return buildFooterLines(width, footer, theme);
       },
@@ -424,7 +452,14 @@ function installFooter(
     void refresh();
     pollTimer = setInterval(() => void refresh(), ASSIGNMENT_POLL_INTERVAL_MS);
   }
-  return { stop, updateStartupModel };
+  return { stop, updateStartupModel, updateAgentStatus };
+
+  function updateAgentStatus(status: AgentStatusUpdate): boolean {
+    if (status.sessionId !== sessionId || !isCurrentSession()) return false;
+    agentStatus = status.text;
+    requestRender?.();
+    return true;
+  }
 
   function stop(): void {
     if (pollTimer !== undefined) clearInterval(pollTimer);

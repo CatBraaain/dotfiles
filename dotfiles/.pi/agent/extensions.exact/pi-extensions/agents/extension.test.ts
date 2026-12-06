@@ -44,6 +44,7 @@ import { ERROR_OUTPUT_PREVIEW_LIMIT } from "../shared/tool-text.ts";
 import { renderersOf } from "../chat-renderer/extension.ts";
 import { CLASS_CHANGE_EVENT, requestClassChange } from "./class-change.ts";
 import { requestMaxHandoff } from "./max-handoff.ts";
+import { AGENT_STATUS_EVENT, type AgentStatusUpdate } from "./agent-status.ts";
 import { STARTUP_MODEL_EVENT, type StartupModelUpdate } from "./startup-model.ts";
 import { parseCronExpression } from "./cron.ts";
 import { runUsage, scoreCandidates } from "./usage.ts";
@@ -375,12 +376,11 @@ function captureAgentsExtension(
   const appendedEntries: Array<{ customType: string; data: Record<string, unknown> }> = [];
   const children: FakeChild[] = [];
   let spawnResponder: (child: FakeChild) => void = () => {};
-  let agentWidget: any;
-  let requestedRenderCount = 0;
   let registeredTool: CapturedTool | undefined;
   const registeredTools: CapturedTool[] = [];
   const eventBusHandlers = new Map<string, Array<(data: unknown) => void>>();
   const classChangeRequests: unknown[] = [];
+  const agentStatusUpdates: AgentStatusUpdate[] = [];
   const titleManager = SessionManager.inMemory("/parent");
   const titleModels: Array<{ provider: string; id: string }> = [];
   const statuses: Array<[key: string, text: string | undefined]> = [];
@@ -479,6 +479,7 @@ function captureAgentsExtension(
         events: {
           emit(channel: string, data: unknown) {
             if (channel === CLASS_CHANGE_EVENT) classChangeRequests.push(data);
+            if (channel === AGENT_STATUS_EVENT) agentStatusUpdates.push(data as AgentStatusUpdate);
             for (const handler of eventBusHandlers.get(channel) ?? []) handler(data);
           },
           on(channel: string, handler: (data: unknown) => void) {
@@ -504,9 +505,6 @@ function captureAgentsExtension(
   }
 
   const ui = {
-    setWidget(_key: string, widget: unknown) {
-      agentWidget = widget;
-    },
     notify(message: string, level: string) {
       notifications.push(message);
       notificationEvents.push({ message, level });
@@ -586,6 +584,7 @@ function captureAgentsExtension(
     spawnCalls,
     appendedEntries,
     classChangeRequests,
+    agentStatusUpdates,
     events: {
       emit(channel: string, data: unknown) {
         for (const handler of eventBusHandlers.get(channel) ?? []) handler(data);
@@ -747,14 +746,8 @@ function captureAgentsExtension(
       }
       return result;
     },
-    agentWidget() {
-      return agentWidget?.(
-        { requestRender: () => requestedRenderCount++ },
-        { fg: (_color: string, text: string) => text },
-      )?.render();
-    },
-    requestedRenderCount() {
-      return requestedRenderCount;
+    agentStatus() {
+      return agentStatusUpdates.at(-1)?.text;
     },
     async toolCall(toolName: string) {
       for (const handler of handlers.get("tool_call") ?? []) {
@@ -2311,7 +2304,7 @@ describe("拡張の接続", () => {
       assert.deepEqual(extension.selectedModels, [expectedModel]);
       assert.deepEqual(extension.context.model, expectedModel);
       assert.deepEqual(extension.notificationEvents, [expectedNotification]);
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: middle (auto)");
       assert.deepEqual(extension.activeTools.at(-1), ["read", "bash", "subagent"]);
 
       assert.deepEqual(await extension.input("hello"), { action: "continue" });
@@ -2385,7 +2378,7 @@ describe("拡張の接続", () => {
     try {
       assert.deepEqual(extension.registeredFlags, ["agent", "class", "max"]);
       await extension.sessionStart();
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: chat", "💎 class: low (auto)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: chat · 💎 class: low (auto)");
       await extension.input("hello");
       assert.deepEqual(extension.selectedModels, [{ provider: "commandcode", id: "gpt-5.6-luna" }]);
     } finally {
@@ -2403,7 +2396,7 @@ describe("拡張の接続", () => {
         provider: "commandcode",
         id: "gpt-5.6-luna",
       });
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: chat", "💎 class: low (manual)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: chat · 💎 class: low (manual)");
       assert.ok(extension.notifications.includes("agent model → commandcode/gpt-5.6-luna"));
     } finally {
       extension.restore();
@@ -2870,10 +2863,10 @@ describe("final conversation model fallback", () => {
           message: "agent model → zai/backup",
           level: "info",
         });
-        assert.deepEqual(extension.agentWidget(), [
-          "🤖 agent: manager",
-          `💎 class: ${className} (manual)`,
-        ]);
+        assert.equal(
+          extension.agentStatus(),
+          `🤖 agent: manager · 💎 class: ${className} (manual)`,
+        );
         assert.deepEqual(extension.sentMessages, []);
       } finally {
         extension.restore();
@@ -3801,10 +3794,7 @@ describe("configured slash commands", () => {
       extension.context.model = { provider: "external", id: "manual" };
       await extension.commands.get(`class:${name}`)!("", extension.context);
       assert.deepEqual(extension.context.model, model);
-      assert.deepEqual(extension.agentWidget(), [
-        "🤖 agent: worker (max)",
-        `💎 class: ${name} (manual)`,
-      ]);
+      assert.equal(extension.agentStatus(), `🤖 agent: worker (max) · 💎 class: ${name} (manual)`);
       assert.deepEqual(extension.activeTools, tools);
       assert.deepEqual(await extension.beforeAgentStart("base"), prompt);
       assert.deepEqual(extension.sentMessages, []);
@@ -3837,7 +3827,7 @@ describe("configured slash commands", () => {
       await extension.commands.get(`mode:${name}`)!("", extension.context);
       assert.deepEqual(extension.context.model, model);
       const agentLine = name === "standard" ? "🤖 agent: worker" : `🤖 agent: worker (${name})`;
-      assert.deepEqual(extension.agentWidget(), [agentLine, "💎 class: high (manual)"]);
+      assert.equal(extension.agentStatus(), `${agentLine} · 💎 class: high (manual)`);
       assert.deepEqual(extension.activeTools, tools);
       assert.deepEqual(await extension.beforeAgentStart("base"), prompt);
       assert.deepEqual(extension.sentMessages, []);
@@ -3918,7 +3908,7 @@ describe("configured slash commands", () => {
       await extension.commands.get(name)!("", extension.context);
       assert.deepEqual(extension.selectedModels, selectedModels);
       assert.deepEqual(extension.notifications, notifications);
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: middle (auto)");
     } finally {
       extension.restore();
     }
@@ -4008,11 +3998,11 @@ describe("mode selection", () => {
       });
       try {
         await extension.sessionStart("startup");
-        assert.equal(extension.agentWidget()[0], "🤖 agent: manager");
+        assert.equal(extension.agentStatus()?.split(" · ")[0], "🤖 agent: manager");
         await extension.runModeCommand("max");
-        assert.equal(extension.agentWidget()[0], "🤖 agent: manager (max)");
+        assert.equal(extension.agentStatus()?.split(" · ")[0], "🤖 agent: manager (max)");
         await extension.runModeCommand(defaultMode);
-        assert.equal(extension.agentWidget()[0], "🤖 agent: manager");
+        assert.equal(extension.agentStatus()?.split(" · ")[0], "🤖 agent: manager");
       } finally {
         extension.restore();
       }
@@ -4053,10 +4043,7 @@ describe("mode selection", () => {
       await extension.sessionStart("startup");
       await extension.input("run");
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "astra" });
-      assert.deepEqual(extension.agentWidget(), [
-        "🤖 agent: worker (max)",
-        "💎 class: high (auto)",
-      ]);
+      assert.equal(extension.agentStatus(), "🤖 agent: worker (max) · 💎 class: high (auto)");
       assert.deepEqual(extension.activeTools.at(-1), ["bash", "subagent"]);
     } finally {
       extension.restore();
@@ -4072,10 +4059,7 @@ describe("mode selection", () => {
       const prompt = await extension.beforeAgentStart("base");
       await extension.runModeCommand("max");
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "sol" });
-      assert.deepEqual(extension.agentWidget(), [
-        "🤖 agent: manager (max)",
-        "💎 class: low (manual)",
-      ]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager (max) · 💎 class: low (manual)");
       assert.deepEqual(extension.activeTools, tools);
       assert.deepEqual(await extension.beforeAgentStart("base"), prompt);
       assert.equal(extension.notifications.at(-1), "agent mode → max");
@@ -4113,7 +4097,7 @@ describe("mode selection", () => {
       await extension.runModeCommand(name);
       assert.deepEqual(extension.context.model, model);
       const agentLine = name === "standard" ? "🤖 agent: manager" : `🤖 agent: manager (${name})`;
-      assert.deepEqual(extension.agentWidget(), [agentLine, "💎 class: middle (manual)"]);
+      assert.equal(extension.agentStatus(), `${agentLine} · 💎 class: middle (manual)`);
       assert.deepEqual(extension.notifications, []);
     } finally {
       extension.restore();
@@ -4134,7 +4118,7 @@ describe("mode selection", () => {
       await extension.runModeCommand("max");
       assert.equal(extension.selectedModels.length, count);
       assert.equal(extension.notifications.at(-1), "agent mode → max");
-      assert.equal(extension.agentWidget().length, 2);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager (max) · 💎 class: middle (manual)");
     } finally {
       extension.restore();
     }
@@ -4225,7 +4209,7 @@ describe("mode selection", () => {
       await extension.sessionStart("startup");
       assert.equal(await extension.requestClassChange("low"), "applied");
       assert.deepEqual(extension.context.model, { provider: "openai-codex", id: "sol" });
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: main (max)", "💎 class: low (agent)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: main (max) · 💎 class: low (agent)");
     } finally {
       extension.restore();
     }
@@ -4259,7 +4243,7 @@ describe("mode lifecycle", () => {
           await after.sessionStart(reason);
           assert.deepEqual(after.selectedModels, [expected]);
           assert.deepEqual(after.context.model, expected);
-          assert.deepEqual(after.agentWidget(), [agentLine, "💎 class: middle (auto)"]);
+          assert.equal(after.agentStatus(), `${agentLine} · 💎 class: middle (auto)`);
 
           after.context.model = { provider: "external", id: "other" };
           await after.input("automatic routing is active");
@@ -4293,7 +4277,7 @@ describe("mode lifecycle", () => {
       after.context.model = { provider: "external", id: "manual" };
       await after.sessionStart("reload");
       assert.deepEqual(after.selectedModels, []);
-      assert.deepEqual(after.agentWidget(), ["🤖 agent: manager (max)", "💎 class: low (manual)"]);
+      assert.equal(after.agentStatus(), "🤖 agent: manager (max) · 💎 class: low (manual)");
       await after.input("keep the manual model");
       assert.deepEqual(after.context.model, { provider: "external", id: "manual" });
       await after.runModeCommand("max");
@@ -4608,10 +4592,7 @@ describe("mode inheritance", () => {
           await child.sessionStart("startup");
           await child.input("work");
           assert.deepEqual(child.context.model, { provider: "batch", id: "low" });
-          assert.deepEqual(child.agentWidget(), [
-            "🤖 agent: worker (batch)",
-            "💎 class: low (auto)",
-          ]);
+          assert.equal(child.agentStatus(), "🤖 agent: worker (batch) · 💎 class: low (auto)");
         } finally {
           child.restore();
         }
@@ -4694,7 +4675,7 @@ describe("class 選択", () => {
     try {
       await extension.sessionStart();
       await extension.runClassCommand("low");
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (manual)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: low (manual)");
       assert.deepEqual(extension.selectedModels.at(-1), {
         provider: "commandcode",
         id: "gpt-5.6-luna",
@@ -4747,7 +4728,7 @@ describe("class 選択", () => {
       await extension.sessionStart();
       await extension.runClassCommand("low");
       assert.deepEqual(extension.context.model, { provider: "commandcode", id: "gpt-5.6-luna" });
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (manual)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: low (manual)");
       assert.deepEqual(extension.notifications, []);
     } finally {
       extension.restore();
@@ -4758,7 +4739,7 @@ describe("class 選択", () => {
     const extension = captureAgentsExtension({ config }, { flags: { class: "low" } });
     try {
       await extension.sessionStart();
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (auto)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: low (auto)");
       await extension.input("hello");
       assert.deepEqual(extension.selectedModels, [{ provider: "commandcode", id: "gpt-5.6-luna" }]);
     } finally {
@@ -4773,7 +4754,7 @@ describe("class 選択", () => {
     );
     try {
       await extension.sessionStart();
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: chat", "💎 class: middle (auto)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: chat · 💎 class: middle (auto)");
       await extension.input("hello");
       assert.deepEqual(extension.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
     } finally {
@@ -4785,7 +4766,7 @@ describe("class 選択", () => {
     const extension = captureAgentsExtension({ config }, { flags: { class: "nope" } });
     try {
       await extension.sessionStart();
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: middle (auto)");
       await extension.input("hello");
       assert.deepEqual(extension.notificationEvents.at(-2), {
         message: "unknown class flag: nope",
@@ -4807,7 +4788,7 @@ describe("class 選択", () => {
         message: `no available model for agent manager: class low; ${fallbackNotRegistered}`,
         level: "warning",
       });
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (manual)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: low (manual)");
       assert.deepEqual(extension.context.model, { provider: "external", id: "kept" });
     } finally {
       extension.restore();
@@ -4819,11 +4800,11 @@ describe("class 選択", () => {
     try {
       await extension.sessionStart();
       await extension.runClassCommand("low");
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (manual)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: low (manual)");
       await extension.runCommand("chat");
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: chat", "💎 class: low (manual)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: chat · 💎 class: low (manual)");
       await extension.runCommand("manager");
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (manual)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: middle (manual)");
       assert.deepEqual(extension.selectedModels.at(-1), { provider: "zai", id: "glm-5.2" });
     } finally {
       extension.restore();
@@ -4835,9 +4816,9 @@ describe("class 選択", () => {
     try {
       await extension.sessionStart("startup");
       await extension.runClassCommand("middle");
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (manual)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: middle (manual)");
       await extension.sessionStart("new");
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (auto)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: low (auto)");
       await extension.input("hello");
       assert.deepEqual(extension.selectedModels.at(-1), {
         provider: "commandcode",
@@ -4854,7 +4835,7 @@ describe("class 選択", () => {
       await extension.sessionStart("startup");
       await extension.runClassCommand("middle");
       await extension.sessionStart("resume");
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (auto)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: low (auto)");
     } finally {
       extension.restore();
     }
@@ -4870,7 +4851,7 @@ describe("class 選択", () => {
 
       after = captureAgentsExtension({ config }, { flags: { class: "low" } });
       await after.sessionStart("reload");
-      assert.deepEqual(after.agentWidget(), ["🤖 agent: manager", "💎 class: middle (manual)"]);
+      assert.equal(after.agentStatus(), "🤖 agent: manager · 💎 class: middle (manual)");
       assert.equal(after.selectedModels.length, 0);
     } finally {
       after?.restore();
@@ -4900,7 +4881,7 @@ describe("class 選択", () => {
       };
       after = captureAgentsExtension({ config: reducedConfig });
       await after.sessionStart("reload");
-      assert.deepEqual(after.agentWidget(), ["🤖 agent: manager", "💎 class: middle (manual)"]);
+      assert.equal(after.agentStatus(), "🤖 agent: manager · 💎 class: middle (manual)");
     } finally {
       after?.restore();
       before.restore();
@@ -4916,7 +4897,7 @@ describe("class 選択", () => {
         provider: "commandcode",
         id: "gpt-5.6-luna",
       });
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: low (auto)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: low (auto)");
     } finally {
       extension.restore();
     }
@@ -4988,7 +4969,7 @@ describe("手動モデル選択", () => {
     try {
       await extension.sessionStart();
       await extension.modelSelect("set");
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (manual)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: middle (manual)");
     } finally {
       extension.restore();
     }
@@ -5013,7 +4994,7 @@ describe("手動モデル選択", () => {
     try {
       await extension.sessionStart();
       await extension.modelSelect("restore");
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: middle (auto)");
     } finally {
       extension.restore();
     }
@@ -5051,7 +5032,7 @@ describe("手動モデル選択", () => {
         id: "glm-5.3-flash",
         input: ["text", "image"],
       });
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: main", "💎 class: middle (manual)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: main · 💎 class: middle (manual)");
       assert.ok(!extension.notifications.some((message) => message.includes("not allowed")));
     } finally {
       extension.restore();
@@ -5086,7 +5067,7 @@ describe("手動モデル選択", () => {
       await extension.sessionStart();
       await extension.modelSelect("set");
       await extension.runCommand("chat");
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: chat", "💎 class: low (manual)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: chat · 💎 class: low (manual)");
     } finally {
       extension.restore();
     }
@@ -5541,7 +5522,7 @@ describe("利用枠切れによる切り替え", () => {
         errorMessage: quotaError,
       });
       assert.deepEqual(extension.context.model, { provider: "zai", id: "glm-5.2" });
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (manual)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: middle (manual)");
     } finally {
       extension.restore();
     }
@@ -5612,7 +5593,7 @@ describe("セッションライフサイクル", () => {
 
       after = captureAgentsExtension();
       await after.sessionStart("reload");
-      assert.deepEqual(after.agentWidget(), ["🤖 agent: chat", "💎 class: low (manual)"]);
+      assert.equal(after.agentStatus(), "🤖 agent: chat · 💎 class: low (manual)");
       assert.equal(after.selectedModels.length, 0);
     } finally {
       after?.restore();
@@ -5638,7 +5619,7 @@ describe("セッションライフサイクル", () => {
 
       after = captureAgentsExtension({ config: changedConfig });
       await after.sessionStart("reload");
-      assert.deepEqual(after.agentWidget(), ["🤖 agent: manager", "💎 class: middle (manual)"]);
+      assert.equal(after.agentStatus(), "🤖 agent: manager · 💎 class: middle (manual)");
       assert.equal(after.selectedModels.length, 0);
     } finally {
       after?.restore();
@@ -5657,7 +5638,7 @@ describe("セッションライフサイクル", () => {
 
       after = captureAgentsExtension();
       await after.sessionStart("fork");
-      assert.deepEqual(after.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
+      assert.equal(after.agentStatus(), "🤖 agent: manager · 💎 class: middle (auto)");
       await after.input("hello");
       assert.deepEqual(after.selectedModels, [{ provider: "zai", id: "glm-5.2" }]);
     } finally {
@@ -5712,7 +5693,7 @@ describe("セッションライフサイクル", () => {
       await extension.modelSelect("set");
       await extension.sessionShutdown();
       await extension.sessionStart("new");
-      assert.deepEqual(extension.agentWidget(), ["🤖 agent: manager", "💎 class: middle (auto)"]);
+      assert.equal(extension.agentStatus(), "🤖 agent: manager · 💎 class: middle (auto)");
     } finally {
       extension.restore();
     }
@@ -5994,14 +5975,18 @@ describe("subagent", () => {
     __spinnerTimers.clear = () => {};
     try {
       await extension.sessionStart();
-      extension.agentWidget();
       const execution = extension.executeSubagent({ agent: "worker", task: "work" });
+      const statusCount = extension.agentStatusUpdates.length;
       spinnerCallback?.();
 
-      assert.deepEqual(
-        { spinnerIntervalMs, requestedRenderCount: extension.requestedRenderCount() },
-        { spinnerIntervalMs: 80, requestedRenderCount: 1 },
-      );
+      assert.equal(spinnerIntervalMs, 80);
+      assert.deepEqual(extension.agentStatusUpdates.slice(statusCount), [
+        {
+          sessionId: extension.context.sessionManager.getSessionId(),
+          text: "🤖 agent: manager · 💎 class: middle (auto)",
+        },
+      ]);
+      assert.deepEqual(extension.statuses, []);
 
       extension.children[0]?.emit("close", 0);
       await execution;
@@ -7745,14 +7730,14 @@ describe("recontext によるクラス指定", () => {
     );
     try {
       await extension.sessionStart();
-      assert.match(extension.agentWidget()!.join("\n"), /class: middle \(auto\)/);
+      assert.match(extension.agentStatus()!, /class: middle \(auto\)/);
       await extension.runClassCommand("high");
-      assert.match(extension.agentWidget()!.join("\n"), /class: high \(manual\)/);
+      assert.match(extension.agentStatus()!, /class: high \(manual\)/);
       await extension.input("continue");
       assert.equal(extension.context.model!.id, "gpt-5.6-luna");
-      assert.match(extension.agentWidget()!.join("\n"), /class: high \(manual\)/);
+      assert.match(extension.agentStatus()!, /class: high \(manual\)/);
       await extension.runCommand("worker");
-      assert.match(extension.agentWidget()!.join("\n"), /class: low \(manual\)/);
+      assert.match(extension.agentStatus()!, /class: low \(manual\)/);
     } finally {
       extension.restore();
     }
@@ -7780,7 +7765,7 @@ describe("recontext によるクラス指定", () => {
     try {
       await extension.sessionStart();
       await extension.requestClassChange("high");
-      assert.match(extension.agentWidget()!.join("\n"), /class: high \(agent\)/);
+      assert.match(extension.agentStatus()!, /class: high \(agent\)/);
       await extension.input("continue");
       await extension.messageEnd({
         role: "assistant",
@@ -7790,7 +7775,7 @@ describe("recontext によるクラス指定", () => {
         errorMessage: "insufficient_quota",
       });
       assert.equal(extension.context.model!.id, "glm-5.2");
-      assert.match(extension.agentWidget()!.join("\n"), /class: high \(agent\)/);
+      assert.match(extension.agentStatus()!, /class: high \(agent\)/);
     } finally {
       extension.restore();
     }
@@ -7806,10 +7791,10 @@ describe("recontext によるクラス指定", () => {
       await extension.runClassCommand("high");
       assert.equal(await extension.requestClassChange("high"), "unchanged");
       assert.equal(await extension.requestClassChange("unknown"), "ignored");
-      assert.match(extension.agentWidget()!.join("\n"), /class: high \(manual\)/);
+      assert.match(extension.agentStatus()!, /class: high \(manual\)/);
       await extension.modelSelect("set");
       assert.equal(await extension.requestClassChange("low"), "ignored");
-      assert.match(extension.agentWidget()!.join("\n"), /class: high \(manual\)/);
+      assert.match(extension.agentStatus()!, /class: high \(manual\)/);
     } finally {
       extension.restore();
     }
@@ -7829,7 +7814,7 @@ describe("recontext によるクラス指定", () => {
         await before.sessionShutdown();
         after = captureAgentsExtension({ config: configWithMain }, { flags: { agent: "main" } });
         await after.sessionStart("reload");
-        assert.ok(after.agentWidget()!.at(-1)!.endsWith(`(${source})`));
+        assert.ok(after.agentStatus()!.endsWith(`(${source})`));
         assert.equal(after.selectedModels.length, 0);
       } finally {
         after?.restore();
@@ -7848,7 +7833,7 @@ describe("recontext によるクラス指定", () => {
         await extension.sessionStart("startup");
         await extension.requestClassChange("high");
         await extension.sessionStart(reason);
-        assert.match(extension.agentWidget()!.join("\n"), /class: middle \(auto\)/);
+        assert.match(extension.agentStatus()!, /class: middle \(auto\)/);
       } finally {
         extension.restore();
       }
@@ -7868,7 +7853,7 @@ describe("recontext によるクラス指定", () => {
         extension.classChangeRequests.map((request: any) => request.class),
         ["low", undefined],
       );
-      assert.match(extension.agentWidget()!.join("\n"), /class: low/);
+      assert.match(extension.agentStatus()!, /class: low/);
     } finally {
       extension.restore();
     }
@@ -7933,7 +7918,7 @@ describe("recontext によるクラス指定", () => {
       await assert.rejects(extension.runClassCommand("low"), /model registry failed/);
       failLookup = false;
       await extension.runClassCommand("high");
-      assert.match(extension.agentWidget()!.join("\n"), /class: high/);
+      assert.match(extension.agentStatus()!, /class: high/);
     } finally {
       extension.restore();
     }

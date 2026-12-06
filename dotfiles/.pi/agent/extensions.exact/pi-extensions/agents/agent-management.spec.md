@@ -132,14 +132,7 @@ agents:
 
 ## Agent表示
 
-セッション開始時と agent・class・mode の切り替え時に、現在の agent、mode、実効class を表示する。
-
-```text
-🤖 agent: <currentAgent> (<mode>)
-💎 class: <class-name> (<source>)
-```
-
-agent行の ` (<mode>)` は、mode が `defaultMode` と異なるときだけ表示する。class が未選択のときは agent行のみを表示する。class行の末尾には、最後に mode・class・モデルを選んだ主体を必ず表示する。表示のテキスト色はグレーとする。
+セッション開始時と agent・class・mode の切り替え時に、現在の agent、mode、実効class を [TUIフッター](../footer/SPEC.md#コンテキスト使用率セッション累計コストagentclassモデル) に表示する。class には、最後に mode・class・モデルを選んだ主体を添える。
 
 | 表示 | 設定するタイミング |
 | --- | --- |

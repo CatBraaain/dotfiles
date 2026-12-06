@@ -12,6 +12,7 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { STARTUP_MODEL_EVENT } from "../agents/startup-model";
+import { AGENT_STATUS_EVENT } from "../agents/agent-status.ts";
 import footerExtension, {
   buildFooterLines,
   formatCwdForFooter,
@@ -241,7 +242,7 @@ function createFooterHarness(
     poll: () => timers.forEach((callback) => callback()),
     timerCount: () => timers.size,
     emit: (event: string, payload: unknown = {}) => handlers.get(event)!(payload, ctx),
-    render: () => footer?.render(120),
+    render: (width = 120) => footer?.render(width),
     renderRequests: () => renderRequests,
     setSessionId: (id: string) => {
       sessionId = id;
@@ -570,7 +571,7 @@ describe("startup model", () => {
 
   afterEach(() => mock.restore());
 
-  it("updates the existing right-aligned model field without adding a label or changing context", () => {
+  it("updates the right-aligned model field without changing context", () => {
     const harness = createFooterHarness("tui", null, CURRENT_MODEL);
     harness.emit("session_start");
     harness.events.emit(STARTUP_MODEL_EVENT, startupUpdate);
@@ -579,7 +580,7 @@ describe("startup model", () => {
     assert.equal(lines.length, 2);
     assert.match(
       lines[1]!,
-      /^Context \? \/ 272k · Session \$0\.000 {2,}\(prepared\) prepared-model$/,
+      /^Context \? \/ 272k · Session \$0\.000 {2,}🧬 model: prepared\/prepared-model$/,
     );
     assert.equal(visibleWidth(lines[1]!), 120);
     assert.equal(harness.renderRequests(), 1);
@@ -587,8 +588,8 @@ describe("startup model", () => {
 
   it.each([
     { provider: CURRENT_MODEL.provider, id: CURRENT_MODEL.id, expected: /gpt-5\.6-luna • high$/ },
-    { provider: "other", id: CURRENT_MODEL.id, expected: /\(other\) gpt-5\.6-luna$/ },
-    { provider: CURRENT_MODEL.provider, id: "other", expected: /\(openai-codex\) other$/ },
+    { provider: "other", id: CURRENT_MODEL.id, expected: /🧬 model: other\/gpt-5\.6-luna$/ },
+    { provider: CURRENT_MODEL.provider, id: "other", expected: /🧬 model: openai-codex\/other$/ },
   ])("only shows thinking for the current model ($provider/$id)", ({ provider, id, expected }) => {
     const harness = createFooterHarness("tui", null, CURRENT_MODEL);
     harness.emit("session_start");
@@ -605,7 +606,7 @@ describe("startup model", () => {
       harness.emit("session_start");
 
       const model =
-        sessionId === SESSION_ID ? /\(prepared\) prepared-model$/ : /gpt-5\.6-luna • high$/;
+        sessionId === SESSION_ID ? /🧬 model: prepared\/prepared-model$/ : /gpt-5\.6-luna • high$/;
       assert.match(harness.render()!.at(-1)!, model);
     },
   );
@@ -616,11 +617,11 @@ describe("startup model", () => {
     harness.events.emit(STARTUP_MODEL_EVENT, startupUpdate);
     harness.events.emit(STARTUP_MODEL_EVENT, { sessionId: "other", model: CURRENT_MODEL });
     harness.events.emit(STARTUP_MODEL_EVENT, { sessionId: "other" });
-    assert.match(harness.render()!.at(-1)!, /\(prepared\) prepared-model$/);
+    assert.match(harness.render()!.at(-1)!, /🧬 model: prepared\/prepared-model$/);
     assert.equal(harness.renderRequests(), 1);
 
     harness.events.emit(STARTUP_MODEL_EVENT, { sessionId: SESSION_ID });
-    assert.match(harness.render()!.at(-1)!, /\(openai-codex\) gpt-5\.6-luna • high$/);
+    assert.match(harness.render()!.at(-1)!, /🧬 model: openai-codex\/gpt-5\.6-luna • high$/);
     assert.equal(harness.renderRequests(), 2);
   });
 
@@ -636,7 +637,7 @@ describe("startup model", () => {
       harness.events.emit(STARTUP_MODEL_EVENT, { sessionId: SESSION_ID, model });
     }
 
-    assert.match(harness.render()!.at(-1)!, /\(prepared\) prepared-model$/);
+    assert.match(harness.render()!.at(-1)!, /🧬 model: prepared\/prepared-model$/);
     assert.equal(harness.renderRequests(), 1);
   });
 
@@ -652,8 +653,45 @@ describe("startup model", () => {
     harness.setSessionId(sessionId);
     harness.emit("session_start", { reason });
 
-    assert.match(harness.render()!.at(-1)!, /no-model$/);
+    assert.match(harness.render()!.at(-1)!, /🧬 model: no-model$/);
     assert.equal(harness.renderRequests(), 1);
+  });
+});
+
+describe("agent footer status", () => {
+  afterEach(() => mock.restore());
+
+  it("shows agent status published before installation and redraws on changes", () => {
+    const harness = createFooterHarness("tui", null, CURRENT_MODEL);
+    const initial = { sessionId: SESSION_ID, text: "🤖 agent: main · 💎 class: middle (auto)" };
+    harness.events.emit(AGENT_STATUS_EVENT, initial);
+    assert.equal(harness.render(), undefined);
+
+    harness.emit("session_start");
+    assert.ok(harness.render(140)![1]!.includes(initial.text + " │ 🧬 model: "));
+
+    const changed = { ...initial, text: "🤖 agent: main (max) · 💎 class: high (manual)" };
+    harness.events.emit(AGENT_STATUS_EVENT, changed);
+    assert.ok(harness.render(140)![1]!.includes(changed.text + " │ 🧬 model: "));
+    assert.equal(harness.renderRequests(), 1);
+
+    harness.events.emit(AGENT_STATUS_EVENT, changed);
+    assert.equal(harness.renderRequests(), 2);
+  });
+
+  it("keeps each session's own agent status during a session switch", () => {
+    const harness = createFooterHarness("tui", null, CURRENT_MODEL);
+    const first = { sessionId: SESSION_ID, text: "🤖 agent: main" };
+    const second = { sessionId: "next-session", text: "🤖 agent: chat" };
+    harness.events.emit(AGENT_STATUS_EVENT, first);
+    harness.emit("session_start");
+    harness.events.emit(AGENT_STATUS_EVENT, second);
+    assert.ok(harness.render()![1]!.includes(first.text + " │ 🧬 model: "));
+    assert.equal(harness.renderRequests(), 0);
+
+    harness.setSessionId(second.sessionId);
+    harness.emit("session_start", { reason: "new" });
+    assert.ok(harness.render()![1]!.includes(second.text + " │ 🧬 model: "));
   });
 });
 
@@ -667,10 +705,57 @@ describe("footer", () => {
     assert.doesNotMatch(lines[0]!, /title:/);
     assert.match(
       lines[1]!,
-      /^Context 22\.7% \/ 500k · Session \$0\.731 {2,}\(openai-codex\) gpt-5\.6-luna • high$/,
+      /^Context 22\.7% \/ 500k · Session \$0\.731 {2,}🧬 model: openai-codex\/gpt-5\.6-luna • high$/,
     );
     assert.equal(visibleWidth(lines[0]!), 140);
     assert.equal(visibleWidth(lines[1]!), 140);
+  });
+
+  it("puts agent and class before the labeled model without duplicating the status", () => {
+    const width = 140;
+    const agentStatus = "🤖 agent: main · 💎 class: middle (auto)";
+    const model = { ...CURRENT_MODEL, id: "gpt-6.2-sol" };
+    const data = renderData({ model, agentStatus });
+
+    const lines = buildFooterLines(width, data, plainTheme);
+
+    assert.equal(lines.length, 2);
+    assert.ok(lines[1]!.endsWith(`${agentStatus} │ 🧬 model: openai-codex/gpt-6.2-sol • high`));
+    assert.equal(visibleWidth(lines[1]!), width);
+  });
+
+  it("wraps agent and class below the model without changing its provider or thinking level", () => {
+    const width = 90;
+    const agentStatus = "🤖 agent: main (max) · 💎 class: middle (manual)";
+    const data = renderData({
+      agentStatus,
+      extensionStatuses: new Map([["alpha", "alpha status"]]),
+    });
+
+    const lines = buildFooterLines(width, data, plainTheme);
+
+    assert.equal(lines[1], buildFooterLines(width, renderData(), plainTheme)[1]);
+    assert.equal(lines[2]!.trimStart(), agentStatus);
+    assert.equal(visibleWidth(lines[2]!), width);
+    assert.equal(lines[3], "alpha status");
+  });
+
+  it("omits the provider when it cannot fit or there is only one provider", () => {
+    const widthForProvider =
+      visibleWidth("Context 22.7% / 500k · Session $0.731") +
+      2 +
+      visibleWidth("🧬 model: openai-codex/gpt-5.6-luna • high");
+    const exact = buildFooterLines(widthForProvider, renderData(), plainTheme);
+    const narrow = buildFooterLines(widthForProvider - 1, renderData(), plainTheme);
+    const singleProvider = buildFooterLines(
+      widthForProvider,
+      renderData({ availableProviderCount: 1 }),
+      plainTheme,
+    );
+
+    assert.ok(exact[1]!.endsWith("🧬 model: openai-codex/gpt-5.6-luna • high"));
+    assert.ok(narrow[1]!.endsWith("🧬 model: gpt-5.6-luna • high"));
+    assert.ok(singleProvider[1]!.endsWith("🧬 model: gpt-5.6-luna • high"));
   });
 
   it("extension status をキーのアルファベット順に3行目へ表示する", () => {
@@ -790,7 +875,7 @@ describe("footer", () => {
     const width = 36;
     const lines = buildFooterLines(width, renderData(), plainTheme);
 
-    assert.match(lines.at(-1)!, /^Context 22\.7% \/ 500k  gpt-5\.6-luna/);
+    assert.match(lines.at(-1)!, /^Context 22\.7% \/ 500k {2,}🧬 model: gpt-/);
     assert.ok(lines.every((line) => visibleWidth(line) <= width));
   });
 

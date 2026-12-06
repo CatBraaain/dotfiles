@@ -40,6 +40,7 @@ import {
 } from "./class-change.ts";
 import { MAX_HANDOFF_EVENT, type MaxHandoffRequest } from "./max-handoff.ts";
 import { STARTUP_MODEL_EVENT, type StartupModelUpdate } from "./startup-model.ts";
+import { AGENT_STATUS_EVENT, type AgentStatusUpdate } from "./agent-status.ts";
 import { truncateErrorOutput } from "../shared/tool-text.ts";
 import { isQuotaExhaustedError } from "../shared/quota-exhaustion.ts";
 import { isZaiProvider } from "../shared/zai-concurrency.ts";
@@ -551,7 +552,6 @@ export function createThrottledEmitter(emit: () => void): {
   };
 }
 
-let tuiHandle: { requestRender: () => void } | undefined;
 let spinnerTimer: ReturnType<typeof setInterval> | undefined;
 let pendingChildren = 0;
 
@@ -597,9 +597,9 @@ function releaseChildSlot(): void {
   childWaiters.shift()?.();
 }
 
-function startSpinnerTimer(): void {
+function startSpinnerTimer(requestRender: () => void): void {
   if (spinnerTimer !== undefined) return;
-  spinnerTimer = __spinnerTimers.set(() => tuiHandle?.requestRender(), SPINNER_INTERVAL_MS);
+  spinnerTimer = __spinnerTimers.set(requestRender, SPINNER_INTERVAL_MS);
 }
 
 function stopSpinnerTimerIfIdle(): void {
@@ -1140,36 +1140,6 @@ async function runChild(
   return childResult;
 }
 
-function registerAgentWidget(
-  ctx: ExtensionContext,
-  currentAgent: () => Agent,
-  currentClass: () => string | undefined,
-  selectionSource: () => SelectionSource,
-  currentMode: () => string,
-  defaultMode: string,
-): void {
-  ctx.ui.setWidget(
-    "agent",
-    (ui, theme) => {
-      tuiHandle = ui;
-      return {
-        render: () => {
-          const mode = currentMode();
-          const modeSuffix = mode === defaultMode ? "" : ` (${mode})`;
-          const lines = [theme.fg("dim", `🤖 agent: ${currentAgent()}${modeSuffix}`)];
-          const currentClassName = currentClass();
-          if (currentClassName) {
-            lines.push(theme.fg("dim", `💎 class: ${currentClassName} (${selectionSource()})`));
-          }
-          return lines;
-        },
-        invalidate: () => {},
-      };
-    },
-    { placement: "aboveEditor" },
-  );
-}
-
 function listChatModelIds(ctx: ExtensionContext): (provider: string) => readonly string[] {
   return (provider) => ctx.modelRegistry.getModelsOfType("chat", provider).map((model) => model.id);
 }
@@ -1264,7 +1234,7 @@ export default function agentsExtension(
       }
 
       pendingChildren++;
-      startSpinnerTimer();
+      if (ctx.mode === "tui") startSpinnerTimer(() => publishAgentStatus(ctx));
       let result: ChildRun;
       try {
         if (!tryAcquireChildSlot()) {
@@ -1623,14 +1593,19 @@ export default function agentsExtension(
           .filter((tool) => !excluded.has(tool))
       : [...new Set([...included, "subagent"])].filter((tool) => !excluded.has(tool));
     pi.setActiveTools(activeTools);
-    registerAgentWidget(
-      ctx,
-      () => currentAgent,
-      () => effectiveClass(currentAgent),
-      () => selectionSource,
-      () => currentMode,
-      config.defaultMode,
-    );
+    publishAgentStatus(ctx);
+  }
+
+  function publishAgentStatus(ctx: ExtensionContext): void {
+    if (ctx.mode !== "tui") return;
+    const modeSuffix = currentMode === config.defaultMode ? "" : ` (${currentMode})`;
+    const agent = `🤖 agent: ${currentAgent}${modeSuffix}`;
+    const className = effectiveClass(currentAgent);
+    const status = className ? `${agent} · 💎 class: ${className} (${selectionSource})` : agent;
+    pi.events.emit(AGENT_STATUS_EVENT, {
+      sessionId: ctx.sessionManager.getSessionId(),
+      text: status,
+    } satisfies AgentStatusUpdate);
   }
 
   // ── session lifecycle ───────────────────────────────────────────────
@@ -1856,7 +1831,7 @@ export default function agentsExtension(
 
   // 手動選択はモデルを問わず受け入れる。class はデフォルトフォールバックの候補
   // 順序であり、モデル制限ではない。
-  pi.on("model_select", async (event) => {
+  pi.on("model_select", async (event, ctx) => {
     const isOwnSwitch =
       event.source === "set" &&
       pendingModelSwitch !== undefined &&
@@ -1868,7 +1843,7 @@ export default function agentsExtension(
     lastAutoSelection = undefined;
     selectionSource = "manual";
     clearStartupModel();
-    tuiHandle?.requestRender();
+    publishAgentStatus(ctx);
   });
 
   // ── quota exhaustion fallback ───────────────────────────────────────
@@ -2063,7 +2038,7 @@ export default function agentsExtension(
     currentClass = className;
     manual = false;
     selectionSource = request.source ?? "agent";
-    tuiHandle?.requestRender();
+    publishAgentStatus(ctx);
     if (!handoff) await applyCurrentClass(ctx);
     return "applied";
   }
@@ -2101,7 +2076,7 @@ export default function agentsExtension(
     currentMode = mode;
     manual = false;
     selectionSource = handoff ? "agent" : "manual";
-    tuiHandle?.requestRender();
+    publishAgentStatus(ctx);
     if (!handoff) await applyCurrentClass(ctx);
     if (ctx.hasUI) ctx.ui.notify(`agent mode → ${currentMode}`, "info");
     return true;
