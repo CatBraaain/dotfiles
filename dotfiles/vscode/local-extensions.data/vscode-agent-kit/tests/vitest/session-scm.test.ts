@@ -126,6 +126,23 @@ it("only rereads a known custom-named session file when the matching file change
   expect(selectRepositories.mock.calls).toEqual([[[MAIN]], [[MAIN, OWNED]]]);
 });
 
+it("tracks custom files after a selection change without another file list notification", async () => {
+  const { selection, sessionWorktrees, selectRepositories } = setup();
+  const file = { id: "s2", file: "/sessions/history.jsonl", isSaved: true };
+  selection.track({ sessionId: "s1", cwd: MAIN });
+  selection.updateSessionFiles([file]);
+  await selection.refresh();
+  selection.track({ sessionId: file.id, cwd: MAIN });
+  await selection.refresh();
+  sessionWorktrees.mockClear().mockResolvedValue([OWNED]);
+
+  selection.onSessionFileChanged(file.file);
+  await selection.refresh();
+
+  expect(sessionWorktrees).toHaveBeenCalledExactlyOnceWith(file.id, MAIN);
+  expect(selectRepositories.mock.lastCall).toEqual([[MAIN, OWNED]]);
+});
+
 it("excludes an owned worktree removed since the last detection", async () => {
   const { selection, sessionWorktrees, worktrees, selectRepositories } = setup();
   sessionWorktrees.mockResolvedValue([OWNED]);

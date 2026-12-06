@@ -105,6 +105,13 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
   private latestWorkspaces: PiMuxWorkspace[] = [];
   private listFailed = false;
   private historySnapshot: PiMuxHistoryEntry[] | undefined;
+  private publishedSessionFiles:
+    | {
+        history: PiMuxHistoryEntry[] | undefined;
+        registeredCwds: ReadonlySet<string>;
+        liveFileKeys: ReadonlySet<string>;
+      }
+    | undefined;
   private historyRequested = true;
   private historyFailed = false;
   private historyGeneration = 0;
@@ -382,7 +389,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     this.acknowledgeAnsweredSessions(previousWorkspaces, workspaces);
     this.registeredCwds = registered;
     if (registered.size === 0) {
-      this.historySnapshot = [];
+      if (this.historySnapshot?.length !== 0) this.historySnapshot = [];
       this.historyRequested = false;
       this.historyFailed = false;
       clearTimeout(this.historyRetryTimer);
@@ -536,15 +543,32 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
   }
 
   private publishSessionFiles(): void {
-    this.deps.onSessionFiles?.([
-      ...(this.historySnapshot ?? [])
-        .filter(({ cwd, source }) => source === "normal" && this.registeredCwds.has(cwd))
-        .map(({ id, file }) => ({ id, file, isSaved: true })),
-      ...this.latestWorkspaces.flatMap(({ sessions, empty }) => [
-        ...sessions.map(({ id, file }) => ({ id, file, isSaved: true })),
-        ...empty.map(({ id, file }) => ({ id, file, isSaved: false })),
-      ]),
+    if (this.deps.onSessionFiles === undefined) return;
+    const history = this.historySnapshot;
+    const registeredCwds = this.registeredCwds;
+    const liveFiles = this.latestWorkspaces.flatMap(({ sessions, empty }) => [
+      ...sessions.map(({ id, file }) => ({ id, file, isSaved: true })),
+      ...empty.map(({ id, file }) => ({ id, file, isSaved: false })),
     ]);
+    const liveFileKeys = new Set(
+      liveFiles.map(({ id, file, isSaved }) => JSON.stringify([id, file, isSaved])),
+    );
+    const published = this.publishedSessionFiles;
+    if (
+      published !== undefined &&
+      history === published.history &&
+      isDeepStrictEqual(registeredCwds, published.registeredCwds) &&
+      isDeepStrictEqual(liveFileKeys, published.liveFileKeys)
+    )
+      return;
+
+    this.deps.onSessionFiles([
+      ...(history ?? [])
+        .filter(({ cwd, source }) => source === "normal" && registeredCwds.has(cwd))
+        .map(({ id, file }) => ({ id, file, isSaved: true })),
+      ...liveFiles,
+    ]);
+    this.publishedSessionFiles = { history, registeredCwds, liveFileKeys };
   }
 
   private async publishSessions(target: "visible" | "retained" = "visible"): Promise<void> {

@@ -20,6 +20,12 @@ interface SessionScmDeps {
 
 type SelectionResult = "applied" | "pending" | "unavailable";
 
+interface SessionFile {
+  id: string;
+  file: string;
+  isSaved: boolean;
+}
+
 interface TrackedScmSession extends DisplayedScmSession {
   files: Map<string, boolean>;
   worktrees?: string[];
@@ -33,6 +39,7 @@ interface RefreshRun {
 
 export class SessionScmSelection {
   private session: TrackedScmSession | undefined;
+  private sessionFiles: readonly SessionFile[] = [];
   private isEnabled = true;
   private version = 0;
   private refreshRun: RefreshRun | undefined;
@@ -45,20 +52,22 @@ export class SessionScmSelection {
   track(session: DisplayedScmSession | undefined): void {
     const previous = this.session;
     if (previous?.sessionId === session?.sessionId && previous?.cwd === session?.cwd) return;
-    this.session = session && { ...session, files: new Map(), hasLoadedWorktrees: false };
+    this.session = session && {
+      ...session,
+      files: this.filesForSession(session.sessionId),
+      hasLoadedWorktrees: false,
+    };
     this.version += 1;
     this.lastAttempt = undefined;
     this.lastProblem = undefined;
     void this.refresh();
   }
 
-  updateSessionFiles(entries: readonly { id: string; file: string; isSaved: boolean }[]): void {
+  updateSessionFiles(entries: readonly SessionFile[]): void {
+    this.sessionFiles = entries;
     const session = this.session;
     if (!session) return;
-    const files = new Map<string, boolean>();
-    for (const { id, file, isSaved } of entries) {
-      if (id === session.sessionId && (isSaved || !files.has(file))) files.set(file, isSaved);
-    }
+    const files = this.filesForSession(session.sessionId);
     if (
       files.size === session.files.size &&
       [...files].every(([file, isSaved]) => session.files.get(file) === isSaved)
@@ -66,6 +75,14 @@ export class SessionScmSelection {
       return;
     session.files = files;
     this.invalidateWorktrees(session);
+  }
+
+  private filesForSession(sessionId: string): Map<string, boolean> {
+    const files = new Map<string, boolean>();
+    for (const { id, file, isSaved } of this.sessionFiles) {
+      if (id === sessionId && (isSaved || !files.has(file))) files.set(file, isSaved);
+    }
+    return files;
   }
 
   onSessionFileChanged(filePath: string): void {

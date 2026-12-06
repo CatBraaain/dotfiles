@@ -620,6 +620,65 @@ describe("SessionWebviewProvider", () => {
       expect(webview.postMessage).not.toHaveBeenCalled();
     });
 
+    it.each`
+      visibility           | intervalMs
+      ${"visible"}         | ${LIST_REFRESH_INTERVAL_MS}
+      ${"retained hidden"} | ${1_000}
+    `("skips unchanged file tracking on $visibility polls", async ({ visibility, intervalMs }) => {
+      const runtime = providerRuntimes();
+      for (const sessionId of [activeSessionId, inactiveSessionId]) {
+        await seedSavedSession(sessionId, root, { runtimes: runtime });
+        runtime.live.set(sessionId, { sessionId, cwd: root, target: `pi-${sessionId}` });
+      }
+      const historySize = 1_500;
+      const saved = runtime.history.get(activeSessionId)!;
+      const savedHistory: PiMuxHistoryEntry[] = [...runtime.history.values()];
+      for (let index = savedHistory.length; index < historySize; index++) {
+        const id = `saved-${index}`;
+        savedHistory.push({ ...saved, id, file: join(root, `${id}.jsonl`) });
+      }
+      runtime.mocks.history.mockResolvedValue(savedHistory);
+      const filterSavedHistory = vi.spyOn(savedHistory, "filter");
+      const onSessionFiles = vi.fn();
+      const { provider } = createProvider({
+        registry: new TerminalRegistry(editorTerminals(), runtime.mux),
+        onSessionFiles,
+      });
+      const webview = createView();
+      provider.resolveWebviewView(webview.view as never);
+      await webview.receive({ type: "ready" });
+      expect(webview.postMessage.mock.lastCall?.[0].state.groups[0].sessions).toHaveLength(
+        historySize,
+      );
+      if (visibility === "retained hidden") webview.setVisible(false);
+
+      filterSavedHistory.mockClear();
+      onSessionFiles.mockClear();
+      runtime.mocks.list.mockClear();
+      runtime.mocks.history.mockClear();
+      webview.postMessage.mockClear();
+
+      await tick(provider, intervalMs);
+      expect(webview.postMessage).not.toHaveBeenCalled();
+      const firstRuntime = runtime.live.get(activeSessionId)!;
+      runtime.live.delete(activeSessionId);
+      runtime.live.set(activeSessionId, firstRuntime);
+      await tick(provider, intervalMs);
+      const updatedTitle = "Live title changed";
+      runtime.titles.set(activeSessionId, updatedTitle);
+      await tick(provider, intervalMs);
+
+      expect(runtime.mocks.list).toHaveBeenCalledTimes(3);
+      expect(runtime.mocks.history).not.toHaveBeenCalled();
+      expect(webview.postMessage.mock.lastCall?.[0].state.groups[0].sessions).toContainEqual(
+        expect.objectContaining({ sessionId: activeSessionId, displayName: updatedTitle }),
+      );
+      expect({
+        savedHistoryFilterCalls: filterSavedHistory.mock.calls.length,
+        fileNotifications: onSessionFiles.mock.calls.length,
+      }).toEqual({ savedHistoryFilterCalls: 0, fileNotifications: 0 });
+    });
+
     it("reprojects phase and unread changes once and then skips unchanged polls", async () => {
       const { provider, phases, markCompletion, row } = await unreadFixture();
       const project = vi.spyOn(sessionStore, "listSessionSnapshot");
@@ -1859,9 +1918,74 @@ describe("SessionWebviewProvider", () => {
       runtime.emptyIds.delete(planned.id);
       await tick(provider);
       expect(observe.mock.lastCall?.[0]).toEqual([{ ...planned, isSaved: true }]);
+      const replacement = { ...planned, id: "replacement", isSaved: true };
+      runtime.live.delete(planned.id);
+      runtime.live.set(replacement.id, {
+        sessionId: replacement.id,
+        cwd: root,
+        target: "pi-replacement",
+      });
+      runtime.files.set(replacement.id, replacement.file);
+      await tick(provider);
+      expect(observe.mock.lastCall?.[0]).toEqual([replacement]);
       runtime.live.clear();
       await tick(provider);
       expect(observe.mock.lastCall?.[0]).toEqual([]);
+    });
+
+    it("tracks cached files when their workspace is registered while hidden", async () => {
+      const runtime = providerRuntimes();
+      const addedCwd = join(root, "added");
+      const file = await seedSavedSession(inactiveSessionId, addedCwd, { runtimes: runtime });
+      runtime.mocks.history.mockResolvedValue([...runtime.history.values()]);
+      const onSessionFiles = vi.fn();
+      const { provider } = createProvider({
+        registry: new TerminalRegistry(editorTerminals(), runtime.mux),
+        onSessionFiles,
+      });
+      const webview = createView();
+      provider.resolveWebviewView(webview.view as never);
+      await webview.receive({ type: "ready" });
+      expect(onSessionFiles.mock.lastCall?.[0]).toEqual([]);
+      webview.setVisible(false);
+      runtime.mocks.history.mockClear();
+      onSessionFiles.mockClear();
+
+      runtime.workspaces.add(addedCwd);
+      await tick(provider, 1_000);
+
+      expect(runtime.mocks.history).not.toHaveBeenCalled();
+      expect(onSessionFiles).toHaveBeenCalledExactlyOnceWith([
+        { id: inactiveSessionId, file, isSaved: true },
+      ]);
+    });
+
+    it("drops saved files when their workspace is no longer registered", async () => {
+      const runtime = providerRuntimes();
+      const removedCwd = join(root, "removed");
+      runtime.workspaces.add(removedCwd);
+      const retainedFile = await seedSavedSession(activeSessionId, root, { runtimes: runtime });
+      const removedFile = await seedSavedSession(inactiveSessionId, removedCwd, {
+        runtimes: runtime,
+      });
+      const onSessionFiles = vi.fn();
+      const { provider } = createProvider({
+        registry: new TerminalRegistry(editorTerminals(), runtime.mux),
+        onSessionFiles,
+      });
+      const webview = createView();
+      provider.resolveWebviewView(webview.view as never);
+      await webview.receive({ type: "ready" });
+      const retained = { id: activeSessionId, file: retainedFile, isSaved: true };
+      expect(onSessionFiles.mock.lastCall?.[0]).toEqual([
+        retained,
+        { id: inactiveSessionId, file: removedFile, isSaved: true },
+      ]);
+
+      runtime.workspaces.delete(removedCwd);
+      await tick(provider);
+
+      expect(onSessionFiles.mock.lastCall?.[0]).toEqual([retained]);
     });
 
     it("skips posting while the list state is unchanged", async () => {
