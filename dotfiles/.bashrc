@@ -56,7 +56,7 @@ alias j="just"
 alias ksorted="keep-sorted"
 alias runp="bun run --parallel"
 alias uv-python-update="uv python install --reinstall 3.11 3.12 3.13"
-alias win="powershell.exe"
+alias win="pwsh.exe"
 alias wt="wt.exe"
 # keep-sorted end
 
