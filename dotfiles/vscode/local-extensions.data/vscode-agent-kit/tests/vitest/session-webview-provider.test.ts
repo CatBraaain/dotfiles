@@ -3444,8 +3444,10 @@ describe("SessionWebviewProvider", () => {
   });
 
   it("sends the activate finish message when the open fails", async () => {
-    const { webview, mocks } = await deactivateFixture();
-    mocks.list.mockRejectedValueOnce(new Error("list failed"));
+    const { webview } = await deactivateFixture();
+    vscodeMocks.createTerminal.mockImplementationOnce(() => {
+      throw new Error("creation denied");
+    });
     await webview.receive({
       type: "activateSession",
       sessionId: activeSessionId,
@@ -3618,7 +3620,7 @@ describe("SessionWebviewProvider", () => {
     },
   );
 
-  it("activates a requested inactive session, opens it, and refreshes the list", async () => {
+  it("shows a saved inactive session on Activate before refreshing the active list", async () => {
     const runtimes = providerRuntimes();
     await seedSavedSession(activeSessionId, root, { runtimes });
     const terminal = { processId: Promise.resolve(123), show: vi.fn() };
@@ -3632,9 +3634,11 @@ describe("SessionWebviewProvider", () => {
     expect(webview.postMessage.mock.calls.at(-1)?.[0].state.groups[0].sessions[0].isInactive).toBe(
       true,
     );
+    runtimes.mocks.list.mockClear();
 
     await webview.receive({ type: "activateSession", sessionId: activeSessionId });
 
+    expect(terminal.show).toHaveBeenCalledBefore(runtimes.mocks.list);
     expect(webview.postMessage.mock.calls.at(-1)?.[0].state.groups[0].sessions[0]).toMatchObject({
       sessionId: activeSessionId,
       isInactive: false,
@@ -3744,12 +3748,16 @@ describe("SessionWebviewProvider", () => {
     },
   );
 
-  it("does not change deactivate display or close the previous Pi when explicit Activate fails", async () => {
+  it("keeps the target inactive and the previous Pi displayed when Activate fails", async () => {
     const { runtimes, webview, registry } = await inactiveDisplayFixture();
     await webview.receive({ type: "openSession", sessionId: activeSessionId });
-    runtimes.mocks.list.mockRejectedValueOnce(new Error("lookup failed"));
+    vscodeMocks.createTerminal.mockImplementationOnce(() => {
+      throw new Error("creation denied");
+    });
     await webview.receive({ type: "activateSession", sessionId: inactiveSessionId });
     expect(registry.displayedSessionId).toBe(activeSessionId);
+    const restored = await registry.displayForSession(activeSessionId);
+    expect(restored?.show).toHaveBeenLastCalledWith(true);
     expect(runtimes.temporary.has(inactiveSessionId)).toBe(true);
     expect(runtimes.mocks.closeTemporarySession).not.toHaveBeenCalled();
     expect(

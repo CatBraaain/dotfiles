@@ -831,14 +831,15 @@ describe("TerminalRegistry", () => {
       const pending = new Promise<typeof snapshot>((resolve) => {
         release = () => resolve(snapshot);
       });
+      const recoveryCheck = vi.fn(() => pending);
       displays.create.mockImplementationOnce(() => {
-        mocks.list.mockReturnValueOnce(pending);
+        mocks.list.mockImplementationOnce(recoveryCheck);
         throw new Error("creation failed");
       });
       const opening = registry
         .open(session("B", "/other"), "activate", controller.signal)
         .catch((error: unknown) => error);
-      await vi.waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(3));
+      await vi.waitFor(() => expect(recoveryCheck).toHaveBeenCalledOnce());
       if (cancellation === "request") controller.abort(new Error("request cancelled"));
       if (cancellation === "dispose") registry.dispose();
       if (cancellation === "old workspace") registry.cancelDisplayRecovery("/project");
@@ -851,15 +852,8 @@ describe("TerminalRegistry", () => {
   );
 
   it("remembers workspace cancellation received before a replacement fails", async () => {
-    const { registry, displays, mocks } = setup();
+    const { registry, displays } = setup();
     await registry.open(session("A"));
-    const snapshot = await mocks.list.getMockImplementation()!();
-    let release!: () => void;
-    mocks.list.mockReturnValueOnce(
-      new Promise<typeof snapshot>((resolve) => {
-        release = () => resolve(snapshot);
-      }),
-    );
     displays.create.mockImplementationOnce(() => {
       throw new Error("creation failed");
     });
@@ -867,7 +861,6 @@ describe("TerminalRegistry", () => {
       .open(session("B", "/other"), "activate")
       .catch((error: unknown) => error);
     registry.cancelDisplayRecovery("/project");
-    release();
     expect(await opening).toBeInstanceOf(Error);
     expect(displays.create).toHaveBeenCalledTimes(2);
     expect(await registry.displayForSession("A")).toBeUndefined();

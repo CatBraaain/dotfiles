@@ -153,7 +153,8 @@ export class TerminalRegistry implements vscode.Disposable {
     if (recovery !== undefined) this.recoveries.add(recovery);
     try {
       signal?.throwIfAborted();
-      const workspaces = await this.mux.list();
+      const needsActiveList = intent === "select" || requiredLiveFile !== undefined;
+      const workspaces = needsActiveList ? await this.mux.list() : [];
       signal?.throwIfAborted();
       if (
         requiredLiveFile !== undefined &&
