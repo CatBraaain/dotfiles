@@ -13,6 +13,7 @@ export interface CoreLoadError {
 }
 
 export const CORE_MEMBERS: readonly CoreMember[] = [
+  { name: "send-delay", load: () => import("./send-delay/extension.ts") },
   { name: "agents", load: () => import("./agents/extension.ts") },
   { name: "chat-renderer", load: () => import("./chat-renderer/extension.ts") },
   { name: "custom-editor", load: () => import("./custom-editor/extension.ts") },
@@ -25,7 +26,6 @@ export const CORE_MEMBERS: readonly CoreMember[] = [
   { name: "provider-usage", load: () => import("./provider-usage/extension.ts") },
   { name: "recontext", load: () => import("./recontext/extension.ts") },
   { name: "run", load: () => import("./run/extension.ts") },
-  { name: "send-delay", load: () => import("./send-delay/extension.ts") },
   { name: "session-gc", load: () => import("./session-gc/extension.ts") },
   { name: "session-search", load: () => import("./session-search/extension.ts") },
   { name: "skill-shortcut", load: () => import("./skill-shortcut/extension.ts") },

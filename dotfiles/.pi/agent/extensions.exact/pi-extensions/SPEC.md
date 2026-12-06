@@ -11,10 +11,10 @@ agents, chat-renderer, custom-editor, downloads-guard, footer, model-sync, new-s
 ## 読み込み
 
 - pi は `extensions/pi-extensions/index.ts` を 1 つの拡張として読み込む。メンバーは同じモジュールグラフで評価され、module の状態を共有する。
-- メンバーを名前の昇順に並べ、先頭から順に entry を読み込み、その factory を呼ぶ。factory が Promise を返すときは完了を待ってから次のメンバーへ進む。
+- `send-delay` を先頭に置き、残りのメンバーを名前の昇順に並べる。この順で entry を読み込み、その factory を呼ぶ。factory が Promise を返すときは完了を待ってから次のメンバーへ進む。
 - entry の読み込みまたは factory の実行が失敗したメンバーは、失敗の時点までに登録した handler・tool・command を残したまま、残りのメンバーを読み込む。配置されないメンバーも同じ扱いである。失敗したメンバー名とエラーメッセージは標準エラー出力へ `[core] failed to load extension "<name>": <message>` の形式で出す。
 
 ## メンバーの条件
 
-- まとめて読み込む機能は `pi-extensions/<name>/extension.ts` を entry にし、`CORE_MEMBERS` に名前の昇順で加える。
+- まとめて読み込む機能は `pi-extensions/<name>/extension.ts` を entry にし、上記の順序に従って `CORE_MEMBERS` に加える。
 - 無効化中の自作拡張は、名前が `.ignore` で終わるディレクトリに置く。展開されないため、メンバーには含めない。

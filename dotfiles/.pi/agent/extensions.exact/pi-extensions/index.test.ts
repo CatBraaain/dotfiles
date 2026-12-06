@@ -4,6 +4,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import coreExtension, { CORE_MEMBERS, loadCoreMembers, type CoreMember } from "./index.ts";
 
 const MEMBER_NAMES = [
+  "send-delay",
   "agents",
   "chat-renderer",
   "custom-editor",
@@ -16,7 +17,6 @@ const MEMBER_NAMES = [
   "provider-usage",
   "recontext",
   "run",
-  "send-delay",
   "session-gc",
   "session-search",
   "skill-shortcut",
@@ -68,7 +68,7 @@ async function withSilencedConsoleError(run: () => Promise<void>): Promise<void>
 }
 
 describe("core extension", () => {
-  it("lists the members in name order", () => {
+  it("lists send-delay first and the remaining members in name order", () => {
     const names = CORE_MEMBERS.map((member) => member.name);
 
     assert.deepEqual(names, MEMBER_NAMES);
