@@ -66,7 +66,7 @@ export function saveFixtureSetup(fixture: ReturnType<typeof captureFixture>, roo
   return path;
 }
 
-export function trialEnvironment(run: string) {
+export function trialEnvironment(run: string, ticketHome: string) {
   const inherited = Object.fromEntries(
     Object.entries(process.env).filter(
       ([key]) => !/^(?:PI_|GIT_|BASH_FUNC_|BASH_ENV$|ENV$|EVAL_APPROVED_PLAN$)/i.test(key),
@@ -74,7 +74,7 @@ export function trialEnvironment(run: string) {
   );
   return {
     ...inherited,
-    TICKET_HOME: join(run, "home"),
+    TICKET_HOME: ticketHome,
     GIT_CONFIG_GLOBAL: join(run, "gitconfig"),
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",

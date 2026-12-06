@@ -67,19 +67,23 @@ export function selectWriteBoundary(
     process.env.WSL_INTEROP !== undefined ||
     process.env.WSL_DISTRO_NAME !== undefined ||
     /microsoft|wsl/i.test(`${release()} ${version()}`);
-  const launchPrefix: string[] = [];
+  const launchPrefix = [
+    executables.bwrap.path,
+    "--die-with-parent",
+    "--unshare-pid",
+    "--bind",
+    "/",
+    "/",
+    "--dev-bind",
+    "/dev",
+    "/dev",
+    "--proc",
+    "/proc",
+  ];
   if (isWsl) {
     assert(statSync("/init").isFile(), "WSL /init is not a regular file");
     assert(statSync("/run/WSL").isDirectory(), "WSL /run/WSL is not a directory");
     launchPrefix.push(
-      executables.bwrap.path,
-      "--die-with-parent",
-      "--bind",
-      "/",
-      "/",
-      "--dev-bind",
-      "/dev",
-      "/dev",
       "--ro-bind",
       "/dev/null",
       "/init",
@@ -87,7 +91,6 @@ export function selectWriteBoundary(
       "/run/WSL",
       "--unsetenv",
       "WSL_INTEROP",
-      "--",
     );
   }
 
@@ -98,7 +101,10 @@ export function selectWriteBoundary(
     `Pi extension dependencies are not installed: ${dependencies}`,
   );
   const sources = createHash("sha256");
-  for (const path of [import.meta.path, join(import.meta.dir, "evaluate.ts")]) {
+  for (const path of [
+    import.meta.path,
+    ...["evaluate.ts", "fixture.ts"].map((name) => join(import.meta.dir, name)),
+  ]) {
     const bytes = readRegular(path);
     sources.update(JSON.stringify([path, bytes.length])).update(bytes);
   }
@@ -110,6 +116,8 @@ export function selectWriteBoundary(
     sourceFiles,
     plan: {
       mode,
+      readBoundary: "other-trials",
+      ticketHome: "cwd/.ticket-home",
       sourceRoot: agentSource,
       sourcePaths: sourceFiles.map(({ relative }) => relative),
       sources: sources.digest("hex"),
@@ -162,6 +170,16 @@ export function prepareWriteBoundary(agentDir: string, boundary: WriteBoundary["
   mkdirSync(config, { mode: 0o700 });
   writeFileSync(join(config, "guardrails.yaml"), boundary.policy, { flag: "wx", mode: 0o600 });
   return join(agentDir, `guardrails-ready-${randomUUID()}`);
+}
+
+export function trialReadMounts(run: string, variantDirectories: string[]): string[] {
+  for (const path of [run, join(run, "cwd"), ...variantDirectories]) {
+    assert(
+      statSync(path).isDirectory() && realpathSync(path) === path,
+      `Invalid trial directory: ${path}`,
+    );
+  }
+  return [...variantDirectories.flatMap((path) => ["--tmpfs", path]), "--bind", run, run];
 }
 
 export async function runGuardedTrial(trial: {

@@ -24,6 +24,7 @@ import {
   runGuardedTrial,
   selectWriteBoundary,
   stageWriteBoundary,
+  trialReadMounts,
 } from "./protection.ts";
 
 import {
@@ -167,15 +168,18 @@ async function execute(
   console.log(root);
   const trials: { run: string; args: string[]; env: NodeJS.ProcessEnv; readyPath?: string }[] = [];
   const targetSkill = join("target", basename(plan.targetPath));
-  for (const variant of plan.baseline ? ["target", "baseline"] : ["target"]) {
+  const variants = plan.baseline ? ["target", "baseline"] : ["target"];
+  for (const variant of variants) {
     const withTarget = variant === "target";
     for (let i = 1; i <= plan.runs; i++) {
       const run = join(root, variant, `run-${i}`);
       const cwd = join(run, "cwd");
       mkdirSync(cwd, { recursive: true });
-      for (const name of ["home", "sessions"]) mkdirSync(join(run, name));
+      mkdirSync(join(run, "sessions"));
       restoreFixture(fixture, cwd);
-      const env = trialEnvironment(run);
+      const ticketHome = join(run, plan.writeBoundary?.ticketHome ?? "home");
+      mkdirSync(ticketHome);
+      const env = trialEnvironment(run, ticketHome);
       runFixtureSetup(setup, cwd, env);
       if (withTarget && target.bytes) writeFileSync(join(cwd, "AGENTS.md"), target.bytes);
       if (withTarget && target.entries) restoreTree(target.entries, join(run, targetSkill));
@@ -211,7 +215,12 @@ async function execute(
       trials.push({ run, args, env, readyPath });
     }
   }
-  for (const { run, args, env, readyPath } of trials) {
+  const variantDirectories = variants.map((variant) => join(root, variant));
+  const preparedTrials = trials.map((trial) => ({
+    ...trial,
+    readMounts: plan.writeBoundary ? trialReadMounts(trial.run, variantDirectories) : [],
+  }));
+  for (const { run, args, env, readyPath, readMounts } of preparedTrials) {
     const logs: number[] = [];
     const stderrPath = join(run, "stderr.log");
     try {
@@ -229,7 +238,16 @@ async function execute(
         assert(entrypoint && readyPath, "Missing staged evaluation entrypoint or readiness path");
         const { launchPrefix, piArgs, mode } = plan.writeBoundary;
         const child = await runGuardedTrial({
-          command: [...launchPrefix, plan.pi.path, ...args, ...piArgs, "-e", entrypoint],
+          command: [
+            ...launchPrefix,
+            ...readMounts,
+            "--",
+            plan.pi.path,
+            ...args,
+            ...piArgs,
+            "-e",
+            entrypoint,
+          ],
           ...options,
           stdout,
           stderr,

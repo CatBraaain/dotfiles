@@ -37,6 +37,7 @@ export default async function evaluationTools(pi: ExtensionAPI): Promise<void> {
 
   try {
     verifyPlatformBoundary(mode);
+    verifyTrialReadBoundary(cwd);
     const guardrails = createGuardrailsAPI(pi, {
       configPath: join(agentDir, "config", "guardrails.yaml"),
       approval: "disabled",
@@ -76,6 +77,23 @@ function verifyPlatformBoundary(mode: string | undefined): void {
       process.env.WSL_INTEROP === undefined,
     "Windows interop is not masked for the evaluation process",
   );
+}
+
+function verifyTrialReadBoundary(cwd: string): void {
+  const run = dirname(cwd);
+  const ownVariant = dirname(run);
+  const root = dirname(ownVariant);
+  const rootDevice = statSync(root).dev;
+  const variants = ["target", "baseline"].map((variant) => join(root, variant));
+  assert(variants.includes(ownVariant), "Invalid evaluation variant");
+  for (const path of variants) {
+    const stat = statSync(path, { throwIfNoEntry: false });
+    if (path !== ownVariant && !stat) continue;
+    const message = `Evaluation trial read boundary did not hold: ${path}`;
+    assert(stat?.isDirectory() && stat.dev !== rootDevice, message);
+    assert.equal(statfsSync(path).type, TMPFS_MAGIC, message);
+    assert.deepEqual(readdirSync(path), path === ownVariant ? [basename(run)] : [], message);
+  }
 }
 
 function registerTools(pi: ExtensionAPI, cwd: string, guardrails: GuardrailsAPI): void {

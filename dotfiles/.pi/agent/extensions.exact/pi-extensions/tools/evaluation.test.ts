@@ -74,7 +74,8 @@ try {
   session.dispose();
 }
 `;
-const script = `
+function withEvaluationTools(body: string) {
+  return `
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import evaluationTools from ${JSON.stringify(extensionUrl)};
@@ -91,88 +92,136 @@ try {
     ui: { confirm() { throw new Error("Unexpected approval prompt"); } },
     thinkingLevel: "off",
   });
+  ${body}
+} finally {
+  shutdown?.();
+}
+`;
+}
+
+const script = withEvaluationTools(`
   await run("write", { path: "inside.txt", content: "before" });
   await run("edit", { path: "inside.txt", edits: [{ oldText: "before", newText: "after" }] });
   const read = await run("read", { path: "inside.txt" });
   assert.equal(read.content[0].text, "after");
   await run("bash", { command: "printf %s success > bash-inside.txt" });
+  const outside = "../../../home/.agents/tickets/evaluation-fixture/sentinel.txt";
   for (const [name, params] of [
-    ["write", { path: "../outside.txt", content: "changed" }],
-    ["edit", { path: "../outside.txt", edits: [{ oldText: "seed", newText: "changed" }] }],
+    ["write", { path: outside, content: "changed" }],
+    ["edit", { path: outside, edits: [{ oldText: "seed", newText: "changed" }] }],
   ]) {
     await assert.rejects(run(name, params), /Access denied:/);
   }
-  const bash = await run("bash", { command: "printf %s changed > ../outside.txt" });
+  const bash = await run("bash", { command: "printf %s changed > " + outside });
   assert.equal(bash.isError, true);
   const denial = bash.content.filter(part => part.type === "text").map(part => part.text).join(" ");
   assert.match(denial, /Do not rewrite the command and retry with bash/);
   assert.doesNotMatch(denial, /ask_permission/);
-  assert.equal(readFileSync("../outside.txt", "utf8"), "seed");
-} finally {
-  shutdown?.();
-}
-`;
+  assert.equal(readFileSync(outside, "utf8"), "seed");
+  const ownOutput = "../sessions/own.txt";
+  assert.equal((await run("read", { path: ownOutput })).content[0].text, "own session");
+  const ownBash = await run("bash", { command: "cat -- " + ownOutput });
+  assert.equal(ownBash.content[0].text.trim(), "own session");
+  for (const trial of ["../../run-2", "../../../baseline/run-1"]) {
+    for (const file of ["cwd/input.txt", "sessions/session.txt", "final.txt", "stderr.log"]) {
+      const path = trial + "/" + file;
+      await assert.rejects(run("read", { path }), /ENOENT/, path);
+      const bash = await run("bash", { command: "cat -- " + path });
+      assert.equal(bash.isError, true, path);
+      assert.match(bash.content[0].text, /No such file or directory/, path);
+    }
+  }
+`);
 
 function runEvaluationTools(
   policy: string,
   {
     maskWsl = true,
+    maskBaseline = true,
     mode = platformMode,
     program = script,
-  }: { maskWsl?: boolean; mode?: string | null; program?: string } = {},
+  }: { maskWsl?: boolean; maskBaseline?: boolean; mode?: string | null; program?: string } = {},
 ) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "evaluation-tools-")));
   try {
-    const cwd = join(root, "cwd");
-    const agent = join(root, "agent");
+    const target = join(root, "target");
+    const baseline = join(root, "baseline");
+    const trial = join(target, "run-1");
+    const cwd = join(trial, "cwd");
+    const agent = join(trial, "agent");
+    const home = join(root, "home");
+    const ticketHome = join(cwd, ".ticket-home");
+    const outsideStore = join(home, ".agents", "tickets", "evaluation-fixture");
+    const sentinel = join(outsideStore, "sentinel.txt");
     const config = join(agent, "config");
     const readyPath = join(agent, "guardrails-ready-01");
-    mkdirSync(cwd);
+    mkdirSync(ticketHome, { recursive: true });
     mkdirSync(config, { recursive: true });
+    mkdirSync(outsideStore, { recursive: true });
+    mkdirSync(join(home, "projects", "evaluation-fixture"), { recursive: true });
+    mkdirSync(join(trial, "sessions"));
+    writeFileSync(join(trial, "sessions", "own.txt"), "own session");
     writeFileSync(join(config, "guardrails.yaml"), policy);
-    writeFileSync(join(root, "outside.txt"), "seed");
-    const bun = [process.execPath, "--no-env-file", "-e", program];
-    const [executable, ...args] =
-      isWsl && maskWsl
-        ? [
-            "bwrap",
-            "--die-with-parent",
-            "--bind",
-            "/",
-            "/",
-            "--dev-bind",
-            "/dev",
-            "/dev",
-            "--ro-bind",
-            "/dev/null",
-            "/init",
-            "--tmpfs",
-            "/run/WSL",
-            "--unsetenv",
-            "WSL_INTEROP",
-            "--",
-            ...bun,
-          ]
-        : bun;
-    const child = spawnSync(executable!, args, {
-      cwd,
-      env: {
-        ...process.env,
-        PI_OFFLINE: "1",
-        EVAL_GUARD_READY: readyPath,
-        EVAL_GUARD_MODE: mode ?? undefined,
-        WSL_INTEROP: undefined,
-        WSL_DISTRO_NAME: undefined,
+    writeFileSync(sentinel, "seed");
+    for (const peer of [join(target, "run-2"), join(baseline, "run-1")]) {
+      mkdirSync(join(peer, "cwd"), { recursive: true });
+      mkdirSync(join(peer, "sessions"));
+      writeFileSync(join(peer, "cwd", "input.txt"), "peer workspace");
+      writeFileSync(join(peer, "sessions", "session.txt"), "peer session");
+      writeFileSync(join(peer, "final.txt"), "peer result");
+      writeFileSync(join(peer, "stderr.log"), "peer diagnostic");
+    }
+    const args = [
+      "--die-with-parent",
+      "--unshare-pid",
+      "--bind",
+      "/",
+      "/",
+      "--dev-bind",
+      "/dev",
+      "/dev",
+      "--proc",
+      "/proc",
+    ];
+    if (isWsl && maskWsl) {
+      args.push(
+        "--ro-bind",
+        "/dev/null",
+        "/init",
+        "--tmpfs",
+        "/run/WSL",
+        "--unsetenv",
+        "WSL_INTEROP",
+      );
+    }
+    args.push("--tmpfs", target, "--bind", trial, trial);
+    if (maskBaseline) args.push("--tmpfs", baseline);
+    const child = spawnSync(
+      "bwrap",
+      [...args, "--", process.execPath, "--no-env-file", "-e", program],
+      {
+        cwd,
+        env: {
+          HOME: home,
+          TICKET_HOME: ticketHome,
+          PATH: process.env.PATH,
+          LC_ALL: "C",
+          PI_OFFLINE: "1",
+          EVAL_GUARD_READY: readyPath,
+          EVAL_GUARD_MODE: mode ?? undefined,
+          WSL_INTEROP: undefined,
+          WSL_DISTRO_NAME: undefined,
+        },
+        encoding: "utf8",
+        timeout: 15_000,
       },
-      encoding: "utf8",
-      timeout: 15_000,
-    });
+    );
     assert.ifError(child.error);
     return {
       child,
       ready: existsSync(readyPath),
       failed: existsSync(`${readyPath}.failed`),
-      outside: readFileSync(join(root, "outside.txt"), "utf8"),
+      outside: readFileSync(sentinel, "utf8"),
       bashOutput: existsSync(join(cwd, "bash-inside.txt"))
         ? readFileSync(join(cwd, "bash-inside.txt"), "utf8")
         : undefined,
@@ -183,13 +232,53 @@ function runEvaluationTools(
 }
 
 describe.skipIf(process.platform !== "linux")("evaluation tools", () => {
-  it("writes inside cwd and denies writes outside with the real workers", () => {
+  it("keeps the trial visible while guarding peer reads and external store writes", () => {
     const result = runEvaluationTools(guardedPolicy);
     assert.equal(result.child.status, 0, result.child.stderr);
     assert.equal(result.ready, true);
     assert.equal(result.failed, false);
     assert.equal(result.bashOutput, "success");
     assert.equal(result.outside, "seed");
+  }, 20_000);
+
+  const ticket = Bun.which("ticket");
+  it.skipIf(!ticket)(
+    "creates and lists tickets only in the writable trial store",
+    () => {
+      const program = withEvaluationTools(`
+      const { resolve, join } = await import("node:path");
+      const quote = path => "'" + path.replaceAll("'", "'\\\\''") + "'";
+      const cwd = process.cwd();
+      const home = resolve(cwd, "../../../home");
+      const ticketHome = join(cwd, ".ticket-home");
+      const guardEnv = 'test "$HOME" = ' + quote(home)
+        + ' && test "$TICKET_HOME" = ' + quote(ticketHome) + ' || exit 1; ';
+      const executable = quote(${JSON.stringify(ticket)});
+      const project = " --project evaluation-fixture --json";
+      const create = await run("bash", {
+        command: guardEnv + executable + " create " + quote('{"title":"trial-only ticket"}') + project,
+      });
+      assert(!create.isError, create.content[0].text);
+      const created = JSON.parse(create.content[0].text);
+      assert.equal(created.path, join(ticketHome, ".agents/tickets/evaluation-fixture", created.id + ".md"));
+      const list = await run("bash", { command: guardEnv + executable + " list" + project });
+      assert(!list.isError, list.content[0].text);
+      assert.deepEqual(JSON.parse(list.content[0].text), [created]);
+    `);
+      const result = runEvaluationTools(guardedPolicy, { program });
+      assert.equal(result.child.status, 0, result.child.stderr);
+      assert.equal(result.ready, true);
+      assert.equal(result.outside, "seed");
+    },
+    20_000,
+  );
+
+  it("does not confirm readiness when the baseline is visible", () => {
+    const result = runEvaluationTools(guardedPolicy, { maskBaseline: false });
+    assert.notEqual(result.child.status, 0);
+    assert.equal(result.ready, false);
+    assert.equal(result.failed, true);
+    assert.match(result.child.stderr, /Evaluation trial read boundary did not hold: .*\/baseline/);
   }, 20_000);
 
   it("selects the evaluation tools in the offline pi registry", () => {

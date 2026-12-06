@@ -53,10 +53,18 @@ const input = new Promise(resolve => {
   });
 });
 let protectedSource;
+let trialView;
 if (readyPath) {
   const { pathToFileURL } = require("node:url");
   const entrypoint = args[args.indexOf("-e") + 1];
   protectedSource = (await import(pathToFileURL(entrypoint).href)).default;
+  if (process.env.FAKE_GUARD === "observe-trials") {
+    const { dirname, join } = require("node:path");
+    const root = dirname(dirname(dirname(process.cwd())));
+    trialView = Object.fromEntries(["target", "baseline"].map(variant => [
+      variant, fs.readdirSync(join(root, variant)),
+    ]));
+  }
   await Bun.sleep(75);
   fs.writeFileSync(readyPath + ".before-ready", JSON.stringify({
     receivedBytes: Buffer.concat(chunks).length,
@@ -75,7 +83,7 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   key.startsWith("PI_") || key.startsWith("GIT_") || key === "TICKET_HOME"
 ));
 const session = args[args.indexOf("--session-dir") + 1];
-fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env,protectedSource}));
+fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env,protectedSource,trialView}));
 console.log("fake answer");
 console.error("fake diagnostic");
 process.exit(process.env.FAKE_EXIT === "1" ? 1 : 0);
@@ -257,6 +265,12 @@ test("preview includes effective defaults and does not prepare trials", () => {
   assert.equal(existsSync(join(root, "target/run-1/target/sand skill/evals.ignore")), false);
 });
 
+function realBwrapPath() {
+  const executable = Bun.which("bwrap");
+  assert(executable, "Missing bwrap");
+  return [dirname(executable), bin, dirname(process.execPath), process.env.PATH].join(delimiter);
+}
+
 function assertUnsentBeforeReadiness(trial: string, mode: string) {
   const agent = join(trial, "agent");
   const observation = readdirSync(agent).find((name) => name.endsWith(".before-ready"));
@@ -296,6 +310,53 @@ test.skipIf(process.platform !== "linux")(
     assert.equal(readFileSync(join(trial, "stderr.log"), "utf8"), "fake diagnostic\n");
   },
 );
+
+test.skipIf(process.platform !== "linux")(
+  "the real launcher shows each target and baseline trial only its own files",
+  () => {
+    const f = sandbox();
+    put(
+      join(f.references, "envs/demo/setup.ts"),
+      'await Bun.write("setup-ticket-home", process.env.TICKET_HOME!);',
+    );
+    f.setScenarios({ ...f.example, env: "demo", runtime: { baseline: true, runs: 2 } });
+    const env = { PATH: realBwrapPath(), FAKE_GUARD: "observe-trials" };
+    const plan = f.preview(env);
+    assert.equal(plan.pi.path, realpathSync(join(bin, executableName)));
+    assert.equal(plan.writeBoundary.readBoundary, "other-trials");
+    const result = f.run(plan.digest, env);
+    assert.equal(result.status, 0, result.stderr);
+    for (const variant of ["target", "baseline"]) {
+      for (const name of ["run-1", "run-2"]) {
+        const trial = join(result.root, variant, name);
+        const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
+        assert.deepEqual(session.trialView, {
+          target: variant === "target" ? [name] : [],
+          baseline: variant === "baseline" ? [name] : [],
+        });
+        const ticketHome = join(trial, "cwd", ".ticket-home");
+        assert.equal(session.env.TICKET_HOME, ticketHome);
+        assert.equal(readFileSync(join(trial, "before/setup-ticket-home"), "utf8"), ticketHome);
+        assert(statSync(ticketHome).isDirectory());
+      }
+    }
+  },
+  15_000,
+);
+
+test.skipIf(process.platform !== "linux")("does not launch pi when trial setup fails", () => {
+  const f = sandbox();
+  put(
+    join(f.references, "envs/demo/setup.ts"),
+    'if (process.cwd().endsWith("/run-2/cwd")) throw new Error("second trial setup failed");',
+  );
+  f.setScenarios({ ...f.example, env: "demo", runtime: { runs: 2 } });
+  const result = f.run(f.preview().digest);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /second trial setup failed/);
+  assert.deepEqual(readdirSync(join(result.root, "target/run-1/sessions")), []);
+  assert.equal(existsSync(join(result.root, "target/run-1/final.txt")), false);
+});
 
 for (const failure of ["exit", "fail"]) {
   test.skipIf(process.platform !== "linux")(
@@ -395,10 +456,7 @@ test.skipIf(!isWsl)(
     const f = sandbox();
     const executable = Bun.which("bwrap");
     assert(executable, "Missing bwrap");
-    const path = [dirname(executable), bin, dirname(process.execPath), process.env.PATH].join(
-      delimiter,
-    );
-    const plan = f.preview({ PATH: path });
+    const plan = f.preview({ PATH: realBwrapPath() });
     assert.equal(plan.writeBoundary.mode, "cwd-only-no-windows-interop");
     const [bwrap, ...args] = plan.writeBoundary.launchPrefix as string[];
     assert.equal(bwrap, realpathSync(executable));
@@ -410,6 +468,7 @@ test.skipIf(!isWsl)(
       bwrap!,
       [
         ...args,
+        "--",
         process.execPath,
         "--no-env-file",
         "-e",
