@@ -70,10 +70,9 @@ function paneWaitReason(
     return { id: pane.id, state: "startup" };
   const phase = parseSessionState(encodedState, pane.id);
   if (phase === "waiting-user" && blocked === false) return;
-  return {
-    id: pane.id,
-    state: phase === "running" || phase === "waiting-approval" ? phase : "unpublished",
-  };
+  const publishedBusyPhase =
+    phase === "running" || phase === "compacting" || phase === "waiting-approval";
+  return { id: pane.id, state: publishedBusyPhase ? phase : "unpublished" };
 }
 
 const UNPUBLISHED_PANE_FORMAT =

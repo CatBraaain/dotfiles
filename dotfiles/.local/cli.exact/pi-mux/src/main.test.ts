@@ -6080,11 +6080,11 @@ describe("stop", () => {
           const value = JSON.stringify({ version: 1, sessionId: id, state });
           return `mux set-option -p -t target @pi_session_state '${value}'`;
         }
-        changePanesAtStopGuard(fixture, publish("waiting-approval"), publish("running"));
+        changePanesAtStopGuard(fixture, publish("compacting"), publish("running"));
         child = startLifecycleCommand(fixture, ["stop"]);
         const stderr = lifecycleStderr(child);
         await stderr.waitFor(
-          `pi-mux: stop: waiting for waiting-user: 1/1 busy: ${id} (waiting-approval)`,
+          `pi-mux: stop: waiting for waiting-user: 1/1 busy: ${id} (compacting)`,
         );
         assert.ok(existsSync(`/proc/${pid}`));
         restartState(fixture, "target", id, "waiting-user");

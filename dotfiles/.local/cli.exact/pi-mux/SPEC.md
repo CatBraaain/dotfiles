@@ -892,7 +892,7 @@ Windows で Pi とは別の pane プロセスや検証済みの起動ラッパ�
 | --- | --- |
 | `@pi-mux-pending-restart-blocker` が公開されている | `blocked` |
 | 管理piが起動途中 | `startup` |
-| 公開された実行フェーズが `running` または `waiting-approval` | その実行フェーズ |
+| 公開された実行フェーズが `running`・`compacting`・`waiting-approval` のいずれか | その実行フェーズ |
 | 実行フェーズが未公開・不正・不一致 | `unpublished` |
 
 待機の開始時に表示する。以後、stderrが端末のときは表示内容が変わったときと5秒ごとに同じ行を更新し、待機を停止へ進むことで終えるとき、または待機をエラーで終えるときに、その行を改行で確定する。端末でないときは、表示内容が変わったときに同じ形式の行を追記する。同じ行の更新には npm パッケージ `log-update` を使う。
