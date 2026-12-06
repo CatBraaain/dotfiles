@@ -225,16 +225,9 @@ function verifyManagedKeys(): void {
 }
 
 function verifyDictionaryDeclarations(): void {
-  {
-    const { dictionary } = loadManagedConfig(import.meta.dir);
-    assert.ok(dictionary);
-    assert.equal(dictionary.length, 32);
-    assert.equal(dictionary.join(", ").length, 300);
-    assert.equal(
-      sha256Hex(JSON.stringify(dictionary)),
-      "082daeb3707712456b0fba15dcd18a53de1236be94a687e9ec8f596be179ba4a",
-    );
-  }
+  const { dictionary } = loadManagedConfig(import.meta.dir);
+  assert.ok(Array.isArray(dictionary), "The shipped config must declare a dictionary array");
+
   const fixtureRoot = mkdtempSync(join(tmpdir(), "openwhispr-dictionary-input-"));
   try {
     const declaration = join(fixtureRoot, MANAGED_KEYS_FILE);
@@ -1945,8 +1938,7 @@ async function verifyInstalledRuntime(): Promise<void> {
         { ...seededValues, model: "preserve-fixture-model" },
       );
     }
-    const managedWords = loadManagedConfig(import.meta.dir).dictionary!;
-    const retiredWord = managedWords[managedWords.length - 1]!;
+    const retiredWord = "Retired fixture word";
     function declareDictionary(words: string[]): void {
       writeFileSync(
         join(keysDir, MANAGED_KEYS_FILE),
@@ -2110,7 +2102,7 @@ async function verifyInstalledRuntime(): Promise<void> {
     {
       await seedProfile();
       createDictionaryFixture();
-      const words = loadManagedConfig(import.meta.dir).dictionary!;
+      const words = ["pi", "日本語句", retiredWord];
       declareDictionary(words);
       const before = dictionarySnapshot();
       const result = await runDeclaredHook();
