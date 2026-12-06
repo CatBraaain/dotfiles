@@ -10,6 +10,7 @@ import {
   type TmuxConfig,
   tmuxConfiguration,
 } from "../configuration";
+import { dispatchInstanceId } from "../dispatch-instance";
 import { InitialRequestFiles } from "../initial-request-files";
 import { windowsClaimLock } from "../locks";
 import {
@@ -221,7 +222,7 @@ type WindowsLaunch = {
 export async function startWindowsLaunch(
   config: TmuxConfig,
   action: WindowsLaunch,
-): Promise<string> {
+): Promise<{ session: string; instanceId: string }> {
   const {
     basis,
     keys,
@@ -310,16 +311,27 @@ export async function startWindowsLaunch(
           { requireRestored },
         );
         const launched = audit.panes.find(({ peer }) => peer.name === name);
-        const target = launched?.rows
+        const targets = launched?.rows
           .map((row) => row.split("\t"))
           .filter(([, recorded, dead]) => recorded === token && dead === "0");
-        if (!target || target.length !== 1 || !/^\$\d+$/.test(target[0]?.[0] ?? ""))
+        const session = targets?.[0]?.[0];
+        if (!launched || targets?.length !== 1 || !session || !/^\$\d+$/.test(session))
           throw new Error("Cannot confirm the Windows pi launch pane");
+        if (!launchBasisStillLive(basis, audit.basis))
+          throw new Error("The dedicated psmux management generation changed during launch");
         await management.assertLive(basis);
         await rights.complete(token, status.receipt, ownerId);
         if (shell?.transportKey)
           await tmux(config, ["set-environment", "-u", "-t", `=${name}`, shell.transportKey]);
-        return target[0]![0]!;
+        return {
+          session,
+          instanceId: dispatchInstanceId(
+            "windows",
+            audit.basis.instance,
+            launched.peer.identity,
+            session,
+          ),
+        };
       }
       if (status.state === "missing" || status.state === "ended" || status.state === "unknown")
         throw new Error("The Windows pi launch did not remain active");
@@ -390,20 +402,28 @@ export async function auditWindowsDispatchInventory(config: TmuxConfig) {
   const rights = management.createLaunchRights(windowsClaimLock(management));
   const unaccounted = new Set(await rights.fenceForDispatchInventory());
   const audit = await management.audit(
-    `#{TICKET_DISPATCH_ROLE}\t#{TICKET_DISPATCH_PROJECT}\t#{TICKET_DISPATCH_ID}\t#{session_created}\t#{pane_dead}\t#{${WINDOWS_RIGHT_ENV}}\t#{${WINDOWS_RIGHT_OPTION}}`,
+    `#{TICKET_DISPATCH_ROLE}\t#{TICKET_DISPATCH_PROJECT}\t#{TICKET_DISPATCH_ID}\t#{session_created}\t#{pane_dead}\t#{${WINDOWS_RIGHT_ENV}}\t#{${WINDOWS_RIGHT_OPTION}}\t#{session_id}`,
   );
-  const sessions: { name: string; project: string; ticketId: string; created: number }[] = [];
+  const sessions: {
+    name: string;
+    project: string;
+    ticketId: string;
+    created: number;
+    instanceId: string;
+  }[] = [];
   for (const { peer, rows } of audit.panes) {
     const parsed = rows.flatMap((row) => {
       const parts = row.split("\t");
-      if (parts.length !== 7 || !["0", "1"].includes(parts[4]!))
+      if (parts.length !== 8 || !["0", "1"].includes(parts[4]!))
         throw new Error(`Invalid Windows ticket dispatch pane in ${peer.name}`);
-      const [role, project, ticketId, time, dead, token, paneToken] = parts;
-      return role === "pi" && dead === "0" ? [{ project, ticketId, time, token, paneToken }] : [];
+      const [role, project, ticketId, time, dead, token, paneToken, session] = parts;
+      return role === "pi" && dead === "0"
+        ? [{ project, ticketId, time, token, paneToken, session }]
+        : [];
     });
     let entry: (typeof sessions)[number] | undefined;
     for (const {
-      row: { project, ticketId, time, token },
+      row: { project, ticketId, time, token, session },
       status,
     } of await selectWindowsLaunchPanes(peer.name, parsed, rights)) {
       const created = Number(time);
@@ -415,7 +435,9 @@ export async function auditWindowsDispatchInventory(config: TmuxConfig) {
         ticketId.length > DISPATCH_TICKET_ID_MAX_LENGTH ||
         !DISPATCH_TICKET_ID_PATTERN.test(ticketId) ||
         !/^[1-9]\d*$/.test(time ?? "") ||
-        !Number.isSafeInteger(created)
+        !Number.isSafeInteger(created) ||
+        !session ||
+        !/^\$\d+$/.test(session)
       )
         throw new Error(`Invalid Windows ticket dispatch metadata in ${peer.name}`);
       if (token && status) {
@@ -428,7 +450,13 @@ export async function auditWindowsDispatchInventory(config: TmuxConfig) {
           ticketLaunchKey(project, ticketId),
         );
       }
-      const candidate = { name: peer.name, project, ticketId, created };
+      const instanceId = dispatchInstanceId(
+        "windows",
+        audit.basis.instance,
+        peer.identity,
+        session,
+      );
+      const candidate = { name: peer.name, project, ticketId, created, instanceId };
       if (entry && JSON.stringify(entry) !== JSON.stringify(candidate))
         throw new Error(`Ambiguous Windows ticket dispatch metadata in ${peer.name}`);
       entry = candidate;

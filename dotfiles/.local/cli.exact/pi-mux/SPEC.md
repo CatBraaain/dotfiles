@@ -246,8 +246,10 @@ warm会話の初回送信は、稼働中のpiプロセスで通常のpi入力と
 | --- | --- |
 | 所有者が稼働・起動・復元中、または `--dispatch-open-ticket` で同じチケットの起動済み pi が存在 | 標準出力に `{"state":"present"}`。workspace登録と起動は行わない |
 | `present` に該当せず、要求した名前と完全一致するセッションが存在する、または新規作成時に同名で競合した | 標準出力に `{"state":"collision"}`、終了コード0。管理外も含め既存セッションを維持する |
-| 不在を確認し、新規起動を確定した | Linux では tmux の作成成功時に `{"state":"launched","session":"$<数値>","generation":"<pid>:<start_time>"}` を標準出力に返す。Windows では起動権で開始した pi の実体と照合できたときに `{"state":"launched","session":"$<数値>"}` を返す |
-| 不正な引数、監査不能、workspace登録または起動の失敗 | 標準出力なし。非0終了し、理由を標準エラーに出す |
+| 不在を確認し、新規起動とそのセッションの `instanceId` を確定した | 終了コード0。標準出力に `{"state":"launched","instanceId":"<識別値>"}` を返す。Linux／WSL では作成した tmux セッションを同定し、Windows では起動権で開始した pi とセッションを照合する |
+| 不正な引数、監査不能、workspace登録または起動の失敗、作成したセッションを同定できない | 標準出力なし。非0終了し、理由を標準エラーに出す |
+
+`instanceId` は空でない文字列であり、管理先の同じ世代における同じセッションの生存期間を識別する。起動確定時と同じセッションの稼働一覧で値が一致する。管理世代の交代やセッションの再作成後は、同名・同一作成秒でも別の値となる。同じ管理先の別セッションに、終了したセッションの値を再利用しない。利用側は値の完全一致だけで照合する。
 
 Linux では監査したサーバーが停止または世代交代した場合は起動に失敗し、別サーバーに切り替えたりサーバーを新設したりしない。Windows では「管理先と起動権」の規則に従う。呼び出し元は `collision` を受けた場合、同じ名前で起動を再試行しない。Linux ではロックを tmux の起動コマンドが完了するまで保持する。Windows では不在の最終確認から起動の確定または起動権の失効まで、同じチケットを起動する操作を排他する。所有者を指定した場合は担当会話を開く操作も排他する。呼び出し元はこの内部起動にタイムアウトを設けず、実行中のプロセスを終了させない。
 
@@ -265,7 +267,7 @@ Linux では監査したサーバーが停止または世代交代した場合�
 | 引数 | 条件 |
 | --- | --- |
 | `socket` | pi-mux の設定済み専用socketと完全一致 |
-| `server` | `--dispatch-inventory` が返した値と同じ。Windows では管理先の世代、Linux では server の `pid:start_time` または空文字 |
+| `server` | `--dispatch-inventory` が返した `generation` を、その形式を解釈せずに渡す |
 | `name` | `ticket_dispatch_` に、`project` が空なら `all`、空でなければ `project` のUTF-8小文字16進表記を続けたもの |
 | `project` | 空、または `.`・`..` ではない1個のパス要素。`/`・`\`・NUL を含まない |
 | `token` | `^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$` に完全一致する値 |
@@ -280,7 +282,7 @@ Linux では監査したサーバーが停止または世代交代した場合�
 
 `--dispatch-inventory` は、Windows では「チケットディスパッチ用の内部起動」と同じ監査で起動済み pi を集め、管理先の世代を `generation` として返す。Linux では `TICKET_DISPATCH_ROLE=pi` のセッションを `TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_ID` とともに列挙し、server の `#{pid}:#{start_time}` を `generation` として返す。照合開始時に server が停止していれば `generation` を空文字、pi を空の一覧として返し、server を起動しない。
 
-Linux では所有判定に使う環境変数を対象セッションから読む。tmux の hidden 環境変数は未設定として扱い、global 環境変数や user option で補わない。識別に必要な環境変数が未設定のセッションは一覧から除く。環境を照会できない場合は、同じ server でそのセッションの消滅を確認できた場合だけ除く。それ以外の照会失敗、および照合中の server の停止・交代・識別失敗では、一覧を出力せず非0終了する。
+Linux では所有判定に使う環境変数を対象セッションから読む。tmux の hidden 環境変数は未設定として扱い、global 環境変数や user option で補わない。識別に必要な環境変数が未設定のセッションは一覧から除く。環境を照会できない場合は、同じ server でそのセッションの消滅を確認できた場合だけ除く。チケットの project または ID が空文字として設定されている場合、それ以外の照会失敗、および照合中の server の停止・交代・識別失敗では、一覧を出力せず非0終了する。
 
 `--dispatch-status` と `--stop-dispatch-worker` の所有の認定では、一覧した dispatcher用セッションの session ID と名前を照合し、`TICKET_DISPATCH_ROLE` が `dispatcher`、`TICKET_DISPATCH_PROJECT` から導いた名前がセッション名と一致することを確認する。Windows では `TICKET_DISPATCH_WORKER_TOKEN` が引数の表の形式であることも確認し、Linux では値があれば形式を確認する。認定したセッションの生存中の pane は `pane_dead` が `0` の pane の有無で判定する。`--dispatch-status` は生存中のセッションについてだけ `TICKET_DISPATCH_SETTINGS` を読み、未設定なら `settings` を `null` として返す。照合の途中で一覧から消えたセッションは結果に含めない。
 
@@ -290,7 +292,7 @@ Linux では所有判定に使う環境変数を対象セッションから読�
 
 | 結果 | 出力 |
 | --- | --- |
-| `--dispatch-inventory` が成功 | 終了コード0。標準出力に `{"generation":...,"sessions":[{"name":"<セッション名>","project":...,"ticketId":...,"created":<整数>}]}`。Linux では各要素に tmux のセッションID `session:"$<数値>"` も含む |
+| `--dispatch-inventory` が成功 | 終了コード0。標準出力に `{"generation":...,"sessions":[{"name":"<セッション名>","project":...,"ticketId":...,"created":<整数>,"instanceId":"<識別値>"}]}` を返す。いずれかの行を確定できず一覧全体を検証できない場合は、部分一覧を返さず非0終了する |
 | `--dispatch-status` が成功 | 終了コード0。標準出力に `{"dispatchers":[{"name":"<セッション名>","live":<真偽値>,"settings":<文字列またはnull>}]}` |
 | `--stop-dispatch-worker` が成功 | 終了コード0。標準出力に `{"stopped":["<セッション名>"]}`。認定したセッションがなければ空配列 |
 | `--create-dispatch-worker` が成功 | 終了コード0。標準出力なし |

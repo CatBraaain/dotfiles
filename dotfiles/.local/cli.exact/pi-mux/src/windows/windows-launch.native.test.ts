@@ -33,6 +33,17 @@ const uncCwd = dirname(import.meta.dir);
 const node = process.platform === "win32" && Bun.which("node.exe");
 const unpublishedRequest = "leave this Pi unpublished";
 
+type DispatchInventory = {
+  generation: string;
+  sessions: {
+    name: string;
+    project: string;
+    ticketId: string;
+    created: number;
+    instanceId: string;
+  }[];
+};
+
 const fixturePi = String.raw`
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, realpathSync, writeFileSync } from "node:fs";
@@ -234,7 +245,10 @@ test.skipIf(!tmux || !node)(
       mux("inspect", "--dispatch-ticket", owner, socket, "dotfiles", ticketId, name, root, prompt);
     assert.deepEqual(json(await dispatch(id)), { state: "present" });
     assert.equal(existsSync(received), false);
-    assert.equal(json<{ state: string }>(await dispatch("other-owner")).state, "launched");
+    const launch = json<{ state: string; instanceId: string }>(await dispatch("other-owner"));
+    assert.equal(typeof launch.instanceId, "string");
+    assert.ok(launch.instanceId.length > 0);
+    assert.deepEqual(launch, { state: "launched", instanceId: launch.instanceId });
     await poll(() => existsSync(received));
     assert.deepEqual(await Bun.file(received).json(), {
       argv: ["--", prompt],
@@ -281,13 +295,13 @@ test.skipIf(!tmux || !node)(
     await split(`=${managedName.split("\n").find((session) => session !== name)!}`);
     await split(`=${name}`);
     assert.deepEqual(json(await mux("inspect", id)), { state: "present" });
-    const inventory = json<{ sessions: { name: string; project: string; ticketId: string }[] }>(
-      await mux("inspect", "--dispatch-inventory", socket),
-    );
-    assert.deepEqual(
-      inventory.sessions.map(({ name, project, ticketId }) => ({ name, project, ticketId })),
-      [{ name, project: "dotfiles", ticketId }],
-    );
+    const inventory = json<DispatchInventory>(await mux("inspect", "--dispatch-inventory", socket));
+    assert.equal(inventory.sessions.length, 1);
+    const { created } = inventory.sessions[0]!;
+    assert.ok(Number.isSafeInteger(created));
+    assert.deepEqual(inventory.sessions, [
+      { name, project: "dotfiles", ticketId, created, instanceId: launch.instanceId },
+    ]);
     const scope = windowsManagementScope({ socket, directory: dirname(socket), env });
     const ledger = join(scope.storageDirectory, "launch-rights.json");
     const recorded = readFileSync(ledger);
@@ -468,6 +482,16 @@ test.skipIf(!tmux || !node)(
     assert.notEqual(await generation(), beforeNormal);
     assert.deepEqual(json(await mux("inspect", id)), { state: "present" });
     assert.notEqual((await paneFields()).split("\t")[2], panePid);
+
+    const relaunched = json<{ state: string; instanceId: string }>(await dispatch("other-owner"));
+    const newInventory = json<DispatchInventory>(
+      await mux("inspect", "--dispatch-inventory", socket),
+    );
+    assert.notEqual(newInventory.generation, inventory.generation);
+    const replacement = newInventory.sessions.find((session) => session.name === name);
+    assert.ok(replacement);
+    assert.deepEqual(relaunched, { state: "launched", instanceId: replacement.instanceId });
+    assert.notEqual(replacement.instanceId, launch.instanceId);
   },
   100_000,
 );
@@ -1204,7 +1228,7 @@ test.skipIf(!tmux || !node)(
 );
 
 test.skipIf(!tmux || !node)(
-  "returns present or collision for Windows ticket launches without replacing the occupant",
+  "distinguishes Windows ticket instances across same-name replacement and preserves occupants",
   async () => {
     await withWindowsPeers(async ({ root, socket, run, create }) => {
       const owner = await create();
@@ -1218,7 +1242,19 @@ test.skipIf(!tmux || !node)(
         assert.equal(result.exitCode, 0, result.stderr);
         return JSON.parse(result.stdout);
       }
-      assert.equal((await launch([exe, ...open])).state, "launched");
+      const previousLaunch = await launch([exe, ...open]);
+      const inventory = async () => {
+        const result = await run([exe, "inspect", "--dispatch-inventory", socket]);
+        assert.equal(result.exitCode, 0, result.stderr);
+        return json<DispatchInventory>(result.stdout);
+      };
+      const previous = await inventory();
+      const first = previous.sessions.find((session) => session.name === name);
+      assert.ok(first);
+      assert.equal(typeof first.instanceId, "string");
+      assert.ok(first.instanceId.length > 0);
+      assert.deepEqual(previousLaunch, { state: "launched", instanceId: first.instanceId });
+      assert.deepEqual(await inventory(), previous);
       assert.deepEqual(await launch([exe, ...open]), { state: "present" });
       assert.deepEqual(await launch([exe, ...locked(owner)]), { state: "present" });
       assert.deepEqual(await launch([exe, ...locked("absent-owner")]), { state: "collision" });
@@ -1266,6 +1302,24 @@ test.skipIf(!tmux || !node)(
         state: "collision",
       });
       assert.deepEqual(await launch([exe, ...raceArgs]), { state: "collision" });
+
+      assert.ok(tmux);
+      const control = [tmux, "-S", socket, "-f", join(root, ".config", "psmux", "pi.conf")];
+      const stopped = await run([...control, "kill-session", "-t", `=${name}`]);
+      assert.equal(stopped.exitCode, 0, stopped.stderr);
+      await poll(async () => {
+        const result = await run([exe, "inspect", "--dispatch-inventory", socket]);
+        return (
+          result.exitCode === 0 && json<DispatchInventory>(result.stdout).sessions.length === 0
+        );
+      });
+      const relaunched = await launch([exe, ...open]);
+      const current = await inventory();
+      const replacement = current.sessions.find((session) => session.name === name);
+      assert.ok(replacement);
+      assert.equal(current.generation, previous.generation);
+      assert.deepEqual(relaunched, { state: "launched", instanceId: replacement.instanceId });
+      assert.notEqual(replacement.instanceId, first.instanceId);
     });
   },
   90_000,

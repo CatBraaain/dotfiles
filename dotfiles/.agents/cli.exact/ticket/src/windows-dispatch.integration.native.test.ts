@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
 import { dispatcherName } from "./dispatch";
-import { writeWindowsNpmPiFixture } from "../../../../.local/cli.exact/pi-mux/src/windows/windows-npm-fixture";
+import { writeWindowsNpmPiFixture } from "../../../../.local/cli.exact/pi-mux/src/windows/test-support/windows-npm-fixture";
 
 const ticketMain = join(import.meta.dir, "main.ts");
 const muxMain = resolve(import.meta.dir, "../../../../.local/cli.exact/pi-mux/src/main.ts");
@@ -638,7 +638,7 @@ windowsTest(
       await fixture.dispatch("start");
       const log = await fixture.waitForWorkerLog("ticket_dispatch_all", /dispatcher finished/);
       assert.match(log, /new-session failed/i);
-      assert.doesNotMatch(log, /\blaunched\b/);
+      assert.doesNotMatch(log, /\b(?:launched|incomplete)\b/);
       assert.deepEqual(fixture.launches(), []);
     });
   },

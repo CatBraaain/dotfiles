@@ -1,9 +1,9 @@
 import { describe, it } from "bun:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { dispatcherName } from "./dispatch";
+import { dispatcherName, workerCommand } from "./dispatch";
 
 const psmux = process.platform === "win32" ? Bun.which("psmux.exe") : null;
 const main = join(import.meta.dir, "main.ts");
@@ -11,6 +11,7 @@ const ticketId = "20260626-123456";
 const token = "6ec4c4f8-3b28-4b3d-ab62-de7790d46e83";
 const role = ["-e", "TICKET_DISPATCH_ROLE=dispatcher"];
 const sleepSeconds = 180;
+const openLaunchTrace = "open-launch-trace";
 
 type Fixture = {
   env: NodeJS.ProcessEnv;
@@ -23,8 +24,15 @@ type Fixture = {
   paneDead(name: string): Promise<boolean>;
 };
 
-async function run(argv: string[], env: NodeJS.ProcessEnv, cwd: string) {
-  const child = Bun.spawn(argv, { env, cwd, stdout: "pipe", stderr: "pipe", windowsHide: true });
+async function run(argv: string[], env: NodeJS.ProcessEnv, cwd: string, timeoutMs?: number) {
+  const child = Bun.spawn(argv, {
+    env,
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: timeoutMs,
+    windowsHide: true,
+  });
   const [code, stdout, stderr] = await Promise.all([
     child.exited,
     new Response(child.stdout).text(),
@@ -40,7 +48,15 @@ function successful(out: Awaited<ReturnType<typeof run>>): string {
 
 async function nativeFixture(
   work: (fixture: Fixture) => Promise<void>,
-  { remainOnExit = false, sleepingWorker = false } = {},
+  {
+    remainOnExit = false,
+    sleepingWorker = false,
+    unconfirmedOpen,
+  }: {
+    remainOnExit?: boolean;
+    sleepingWorker?: boolean;
+    unconfirmedOpen?: { project: string; ticketId: string };
+  } = {},
 ) {
   assert.ok(psmux);
   const root = mkdtempSync(join(tmpdir(), "ticket-dispatch-native-"));
@@ -131,6 +147,7 @@ async function nativeFixture(
       mock,
       `
 import assert from "node:assert/strict";
+import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 const [inspect, action, socket, ...args] = process.argv.slice(2);
 assert.equal(inspect, "inspect");
@@ -140,6 +157,34 @@ if (action === "--dispatch-target") {
   process.exit(0);
 }
 assert.equal(socket, ${JSON.stringify(socket)});
+const unconfirmedOpen = ${JSON.stringify(unconfirmedOpen ?? null)};
+if (unconfirmedOpen) {
+  const trace = ${JSON.stringify(join(root, openLaunchTrace))};
+  if (action === "--dispatch-inventory") {
+    const previous = readFileSync(trace, "utf8").split("\\n");
+    const lookup = previous.filter((entry) => entry.startsWith("inventory ")).length + 1;
+    if (lookup === 2) {
+      appendFileSync(trace, "inventory unavailable\\n");
+      console.error("inventory reply unavailable");
+      process.exit(1);
+    }
+    const recovered = { ...unconfirmedOpen, name: "handle_recovered", created: 17, instanceId: "recovered" };
+    const sessions = lookup === 3 ? [recovered] : [];
+    appendFileSync(trace, sessions.length ? "inventory recovered\\n" : "inventory empty\\n");
+    console.log(JSON.stringify({ generation: "0123456789abcdef", sessions }));
+    process.exit(0);
+  }
+  if (action === "--dispatch-open-ticket") {
+    const [project, ticketId] = args;
+    appendFileSync(trace, "launch " + project + "/" + ticketId + "\\n");
+    if (project === unconfirmedOpen.project && ticketId === unconfirmedOpen.ticketId) {
+      console.error("launch reply unavailable");
+      process.exit(1);
+    }
+    console.log(JSON.stringify({ state: "launched", instanceId: "replacement" }));
+    process.exit(0);
+  }
+}
 function query(...args) {
   return Bun.spawnSync(["psmux.exe", "-S", socket, ...args], {windowsHide: true});
 }
@@ -192,8 +237,10 @@ if (action === "--management") {
   if (process.env.TICKET_TEST_INVALID_INVENTORY === "1") {
     console.error("incomplete peer inventory"); process.exit(1);
   }
+  const generation = managementGeneration();
   const pi = sessions().filter(({ name }) => environment(name, "TICKET_DISPATCH_ROLE") === "pi");
-  console.log(JSON.stringify({ generation: managementGeneration(), sessions: pi.map(({ name, created }) => ({ name, created,
+  console.log(JSON.stringify({ generation, sessions: pi.map(({ sessionId, name, created }) => ({
+    name, created, instanceId: JSON.stringify([generation, sessionId]),
     project: environment(name, "TICKET_DISPATCH_PROJECT"), ticketId: environment(name, "TICKET_DISPATCH_ID") })) }));
 } else if (action === "--dispatch-status") {
   const workers = dispatchers().map(({ name, live }) => ({ name, live,
@@ -245,11 +292,15 @@ if (action === "--management") {
   }
 }
 
-function seedProject(root: string, project: string): void {
+function seedProject(
+  root: string,
+  project: string,
+  { id = ticketId, status = "locked" }: { id?: string; status?: "open" | "locked" } = {},
+): void {
   const store = join(root, ".agents", "tickets", project);
   mkdirSync(store, { recursive: true });
   mkdirSync(join(root, "projects", project), { recursive: true });
-  writeFileSync(join(store, `${ticketId}.md`), "---\nstatus: locked\n---\n\n# Test ticket\n");
+  writeFileSync(join(store, `${id}.md`), `---\nstatus: ${status}\n---\n\n# Test ticket\n`);
 }
 
 async function waitUntil(condition: () => Promise<boolean>, message: string): Promise<void> {
@@ -261,6 +312,42 @@ async function waitUntil(condition: () => Promise<boolean>, message: string): Pr
 }
 
 describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namespace", () => {
+  it("keeps the slot after an unconfirmed launch until the recovered instance disappears", async () => {
+    const project = "recovery";
+    const nextId = "20260626-123457";
+    const firstTicket = `${project}/${ticketId}`;
+    const nextTicket = `${project}/${nextId}`;
+    await nativeFixture(
+      async ({ env, root }) => {
+        seedProject(root, project, { status: "open" });
+        seedProject(root, project, { id: nextId, status: "open" });
+        const trace = join(root, openLaunchTrace);
+        writeFileSync(trace, "");
+
+        const command = workerCommand(main, [], { max: 1, include: [project] });
+        const result = await run(command, { ...env, TICKET_HOME: root }, root, 30_000);
+        const log = successful(result);
+        assert.match(result.stderr, /tmux new-session failed.*launch reply unavailable/);
+        assert.match(log, /cannot verify dispatch inventory: inventory reply unavailable/);
+        assert.ok(
+          log.includes(`incomplete ${firstTicket} status=open session exited without close`),
+        );
+        assert.ok(!log.includes(`launched ${firstTicket} as `), log);
+        assert.ok(log.includes(`launched ${nextTicket} as `), log);
+        assert.deepEqual(readFileSync(trace, "utf8").trimEnd().split("\n"), [
+          "inventory empty",
+          `launch ${firstTicket}`,
+          "inventory unavailable",
+          "inventory recovered",
+          "inventory empty",
+          `launch ${nextTicket}`,
+          "inventory empty",
+        ]);
+      },
+      { unconfirmedOpen: { project, ticketId } },
+    );
+  }, 60_000);
+
   it("requires restored management even on an empty store and never stops an external worker name", async () => {
     await nativeFixture(async ({ env, root, ticket, tmux, keep, hasSession, sessionWindows }) => {
       const project = "empty";

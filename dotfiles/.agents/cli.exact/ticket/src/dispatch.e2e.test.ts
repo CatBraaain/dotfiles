@@ -197,11 +197,12 @@ const answer = (value) => console.log(JSON.stringify(value));
 assert.equal(command, "inspect");
 assert.equal(process.env.XDG_RUNTIME_DIR, ${JSON.stringify(fixture.env.XDG_RUNTIME_DIR)});
 assert.equal(process.env.PI_CODING_AGENT_DIR, ${JSON.stringify(fixture.env.PI_CODING_AGENT_DIR)});
-const lifecycle = ["--dispatch-target", "--dispatch-open-ticket", "--dispatch-inventory", "--dispatch-status", "--create-dispatch-worker", "--stop-dispatch-worker"];
-if (lifecycle.includes(mode)) {
+function delegate(mode, args) {
   const delegated = spawnSync(${JSON.stringify(process.execPath)}, [${JSON.stringify(join(import.meta.dir, "../../../../.local/cli.exact/pi-mux/src/main.ts"))}, command, mode, ...args], { stdio: "inherit" });
   process.exit(delegated.status ?? 1);
 }
+const lifecycle = ["--dispatch-target", "--dispatch-open-ticket", "--dispatch-inventory", "--dispatch-status", "--create-dispatch-worker", "--stop-dispatch-worker"];
+if (lifecycle.includes(mode)) delegate(mode, args);
 if (mode !== "--dispatch-ticket") {
   assert.equal(args.length, 0);
   const alreadyProbed = existsSync(log) && readFileSync(log, "utf8").includes("preflight " + mode + "\\n");
@@ -235,19 +236,7 @@ if (mode !== "--dispatch-ticket") {
     console.error("temporary mux failure");
     process.exitCode = 1;
   } else {
-    const result = spawnSync("tmux", ["-S", socket, "new-session", "-d", "-P", "-F", "#{session_id} #{pid}:#{start_time}", "-s", name, "-c", cwd,
-      "-e", "HOME=" + process.env.HOME, "-e", "PATH=" + process.env.PATH,
-      "-e", "TICKET_DISPATCH_ROLE=pi", "-e", "TICKET_DISPATCH_PROJECT=" + project, "-e", "TICKET_DISPATCH_ID=" + ticketId,
-      "exec pi -- " + Bun.$.escape(prompt)], { encoding: "utf8" });
-    if (result.status === 0) {
-      const [session, generation] = result.stdout.trim().split(" ");
-      answer({ state: "launched", session, generation });
-    }
-    else if (result.stderr.trim() === "duplicate session: " + name) answer({ state: "collision" });
-    else {
-      console.error(result.stderr.trim());
-      process.exitCode = 1;
-    }
+    delegate("--dispatch-open-ticket", [socket, project, ticketId, name, cwd, prompt]);
   }
 }
 `,

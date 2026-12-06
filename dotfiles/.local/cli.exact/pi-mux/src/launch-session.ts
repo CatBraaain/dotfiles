@@ -10,6 +10,7 @@ import {
   prepareDirectory,
   type TmuxConfig,
 } from "./configuration";
+import { dispatchInstanceId, linuxDispatchServerIncarnation } from "./dispatch-instance";
 import {
   dispatchSessionNameExists,
   ensureLinuxDispatchServer,
@@ -199,7 +200,7 @@ type SessionInspection = { state: "present" } | { state: "absent"; file: string 
 
 type DispatchTicketLaunch =
   | { state: "present" | "collision" }
-  | { state: "launched"; session: string; generation?: string };
+  | { state: "launched"; instanceId: string };
 
 async function withSessionAudit<T>(
   config: TmuxConfig,
@@ -300,7 +301,7 @@ export async function launchDispatchedTicket(
         prepareDirectory(config.stateDirectory);
         registerWorkspaces(config, [cwd]);
         try {
-          const session = await startWindowsLaunch(config, {
+          const { instanceId } = await startWindowsLaunch(config, {
             keys,
             basis,
             name: operation.sessionName,
@@ -309,7 +310,7 @@ export async function launchDispatchedTicket(
             environment: { ...config.env, ...dispatchTicketEnvironment(config, operation) },
             command: [...piCommand, "--", operation.prompt],
           });
-          return { state: "launched", session };
+          return { state: "launched", instanceId };
         } catch (error) {
           if (!(error instanceof DuplicateSessionError)) throw error;
           await management.assertLive(basis);
@@ -337,9 +338,16 @@ export async function launchDispatchedTicket(
       registerWorkspaces(config, [cwd]);
       try {
         const result = await createNamedSession(config, name, args, lifetime);
-        const identity = /^(\$\d+) (\d+:\d+)$/.exec(result.stdout.trimEnd());
-        if (!identity) throw new Error("Cannot identify the created ticket tmux session");
-        return { state: "launched", session: identity[1]!, generation: identity[2]! };
+        const [, sessionId, generation, pid] =
+          /^(\$\d+) (([1-9]\d*):\d+)$/.exec(result.stdout.trimEnd()) ?? [];
+        if (!sessionId || !generation || pid !== String(lifetime.pid))
+          throw new Error("Cannot identify the created ticket tmux session");
+        const incarnation = linuxDispatchServerIncarnation(pid);
+        await verifyServerLifetime(config, lifetime, "ticket dispatch launch");
+        return {
+          state: "launched",
+          instanceId: dispatchInstanceId("linux", generation, incarnation, sessionId),
+        };
       } catch (error) {
         if (!(error instanceof DuplicateSessionError)) throw error;
         await verifyServerLifetime(config, lifetime, "ticket dispatch launch");
@@ -594,7 +602,7 @@ async function createSession(
     const management = windowsManagement(config);
     const basis = windowsBasis ?? (await management.audit(PANE_FORMAT, { requireRestored })).basis;
     const peerName = `${name}-${launchToken.slice(0, 12)}`;
-    const target = await startWindowsLaunch(config, {
+    const { session: target } = await startWindowsLaunch(config, {
       keys: [conversationLaunchKey(session.id)],
       basis,
       name: peerName,

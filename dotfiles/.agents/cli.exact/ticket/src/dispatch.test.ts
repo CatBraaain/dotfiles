@@ -28,114 +28,143 @@ import {
 } from "./dispatch";
 
 describe("dispatch inventory", () => {
-  it("keeps the management generation and rejects a partial or duplicate result instead of reducing the tracked session count", () => {
-    const windows = process.platform === "win32";
-    const generation = windows ? "0123456789abcdef" : "123:456";
-    const name = windows ? "handle_old" : "prior 調査 session";
-    const fields = { name, project: "a", ticketId: "20260626-123456", created: 17 };
-    const session = windows ? fields : { ...fields, session: "$2" };
-    const inventory = (sessions: unknown[], server = generation) =>
-      JSON.stringify({ generation: server, sessions });
-    if (!windows) {
-      for (const invalid of [fields, { ...fields, session: "2" }, { ...fields, session: "$2x" }])
-        assert.throws(() => parseDispatchInventory(inventory([invalid])), /Malformed/);
-      for (const invalid of ["", "123", "abc:456"])
-        assert.throws(() => parseDispatchInventory(inventory([session], invalid)), /Malformed/);
-      assert.throws(
-        () => parseDispatchInventory(inventory([session, { ...session, name: "other" }])),
-        /duplicate/,
-      );
+  it("reads opaque generation and instance IDs and rejects malformed or duplicate rows", () => {
+    const generation = "opaque:generation";
+    const row = {
+      name: "prior 調査 session",
+      project: "a",
+      ticketId: "20260626-123456",
+      created: 17,
+    };
+    const session = { ...row, instanceId: "opaque:ID" };
+    function inventory(sessions: unknown[], server = generation): string {
+      return JSON.stringify({ generation: server, sessions });
     }
     assert.deepEqual(parseDispatchInventory(inventory([session])), {
       generation,
       sessions: [session],
     });
     assert.deepEqual(parseDispatchInventory(inventory([], "")), { generation: "", sessions: [] });
+    for (const invalid of [
+      row,
+      { ...row, session: "$2" },
+      { ...row, instanceId: "" },
+      { name: "other" },
+    ])
+      assert.throws(() => parseDispatchInventory(inventory([invalid])), /Malformed/);
     assert.throws(
-      () => parseDispatchInventory(inventory([session, { name: "handle_other" }])),
-      /Malformed/,
+      () => parseDispatchInventory(inventory([session, { ...session, name: "other" }])),
+      /duplicate/,
     );
-    assert.throws(() => parseDispatchInventory(inventory([session, session])), /duplicate/);
+    assert.throws(
+      () => parseDispatchInventory(inventory([session, { ...session, instanceId: "distinct" }])),
+      /duplicate/,
+    );
+    assert.throws(() => parseDispatchInventory(inventory([session], "")), /Malformed/);
     assert.throws(() => parseDispatchInventory(JSON.stringify({ sessions: [] })), /Malformed/);
   });
 
-  for (const changed of ["session", "generation"]) {
+  it.skipIf(process.platform !== "linux")(
+    "counts a same-name, same-created replacement with a different instance ID",
+    () => {
+      const { home, store, socket } = fixture();
+      const project = basename(home);
+      mkdirSync(join(home, "projects", project), { recursive: true });
+      const ids = ["20260101-000001", "20260101-000002", "20260101-000003"] as const;
+      const [firstId, nextId, lastId] = ids;
+      for (const id of ids)
+        writeFileSync(join(store, id + ".md"), "---\nstatus: open\n---\n\n# Ticket\n");
+      const first = {
+        name: sessionName("handle_", project + "/" + firstId, true),
+        project,
+        ticketId: firstId,
+        created: 17,
+        instanceId: "first",
+      };
+      const replacement = { ...first, instanceId: "replacement" };
+      function inventory(sessions: (typeof first)[]): string {
+        return JSON.stringify({ generation: "same-generation", sessions });
+      }
+      const result = runInventoryWorker(
+        home,
+        socket,
+        `2) echo '${inventory([first])}' ;;
+      3) echo '${inventory([replacement])}' ;;
+      4) echo '${inventory([])}'; exit 1 ;;
+      *) echo '${inventory([])}' ;;`,
+        `${firstId}) sed -i 's/status: open/status: closed/' '${store}/${firstId}.md'; echo '{"state":"launched","instanceId":"first"}' ;;
+      ${nextId}) sed -i 's/status: closed/status: open/' '${store}/${firstId}.md'; echo '{"state":"launched","instanceId":"next"}' ;;
+      ${lastId}) echo '{"state":"launched","instanceId":"last"}' ;;`,
+      );
+      assert.equal(result.exitCode, 0, result.stderr.toString());
+      assert.deepEqual(readFileSync(join(home, "attempts"), "utf8").trimEnd().split("\n"), [
+        `1 ${firstId}`,
+        `2 ${nextId}`,
+        `5 ${lastId}`,
+      ]);
+      const log = result.stdout.toString().split("\n");
+      assert.equal(
+        log.filter((line) => line.endsWith(`done ${project}/${firstId} status=closed`)).length,
+        1,
+      );
+      for (const id of ids) {
+        assert.ok(log.some((line) => line.includes(`launched ${project}/${id} `)));
+        assert.equal(log.filter((line) => line.includes(`incomplete ${project}/${id} `)).length, 1);
+      }
+    },
+  );
+
+  for (const isPresent of [false, true]) {
     it.skipIf(process.platform !== "linux")(
-      `counts a same-name replacement when only its Linux ${changed} changes`,
+      `reconciles an unconfirmed open launch when recovery shows the ticket is ${isPresent ? "present" : "absent"}`,
       () => {
         const { home, store, socket } = fixture();
         const project = basename(home);
         mkdirSync(join(home, "projects", project), { recursive: true });
-        const ids = ["20260101-000001", "20260101-000002", "20260101-000003"] as const;
-        for (const id of ids)
+        const firstId = "20260101-000001";
+        const nextId = "20260101-000002";
+        for (const id of [firstId, nextId])
           writeFileSync(join(store, id + ".md"), "---\nstatus: open\n---\n\n# Ticket\n");
         const first = {
-          name: sessionName("handle_", project + "/" + ids[0], true),
+          name: sessionName("handle_", `${project}/${firstId}`, true),
           project,
-          ticketId: ids[0],
+          ticketId: firstId,
           created: 17,
-          session: "$1",
+          instanceId: "observed-first",
         };
-        const next = { ...first, session: changed === "session" ? "$2" : "$1" };
-        const nextGeneration = changed === "generation" ? "123:99" : "123:45";
-        const row = (generation: string, sessions: (typeof first)[]) =>
-          JSON.stringify({ generation, sessions });
-        writeFileSync(join(home, "tick"), "0");
-        writeFileSync(
-          join(home, "pi-mux"),
-          `#!/bin/sh
-set -eu
-case "$2" in
-  --dispatch-target) echo '${JSON.stringify({ socket, lockRoot: null, lockKey: createHash("sha256").update(socket).digest("hex") })}' ;;
-  --dispatch-inventory)
-    tick=$(($(cat "$HOME/tick")+1))
-    echo "$tick" > "$HOME/tick"
-    case "$tick" in
-      2) echo '${row("123:45", [first])}' ;;
-      3) echo '${row(nextGeneration, [next])}' ;;
-      4) echo '${row(nextGeneration, [])}'; exit 1 ;;
-      *) echo '${row(nextGeneration, [])}' ;;
-    esac ;;
-  --dispatch-open-ticket)
-    echo "$(cat "$HOME/tick") $5" >> "$HOME/attempts"
-    case "$5" in
-      ${ids[0]}) sed -i 's/status: open/status: closed/' '${store}/${ids[0]}.md'; echo '{"state":"launched","session":"$1","generation":"123:45"}' ;;
-      ${ids[1]}) sed -i 's/status: closed/status: open/' '${store}/${ids[0]}.md'; exit 1 ;;
-      ${ids[2]}) echo '{"state":"launched","session":"$9","generation":"${nextGeneration}"}' ;;
-    esac ;;
-  *) exit 2 ;;
-esac
-`,
+        function inventory(sessions: (typeof first)[]): string {
+          return JSON.stringify({ generation: "123:45", sessions });
+        }
+        const result = runInventoryWorker(
+          home,
+          socket,
+          `2) echo "probe: inventory unavailable" >&2; exit 1 ;;
+      3) echo '${inventory([{ ...first, instanceId: "" }])}' ;;
+      4) echo '${inventory([first, { ...first, name: "duplicate-instance" }])}' ;;
+      5) echo '${inventory(isPresent ? [first] : [])}' ;;
+      *) echo '${inventory([])}' ;;`,
+          `${firstId}) echo "probe: launch reply unavailable" >&2; exit 1 ;;
+      ${nextId}) echo '{"state":"launched","instanceId":"confirmed-next"}' ;;`,
         );
-        const result = Bun.spawnSync(
-          [process.execPath, CLI, "__ticket_dispatch_worker", "", "--max", "1"],
-          {
-            cwd: home,
-            env: {
-              ...process.env,
-              HOME: home,
-              PATH: `${home}:${process.env.PATH}`,
-              TICKET_TEST_TICK_MS: "1",
-            },
-            timeout: 5000,
-          },
-        );
+        const log = result.stdout.toString();
+        assert.doesNotMatch(log, new RegExp(`launched ${project}/${firstId} `));
         assert.equal(result.exitCode, 0, result.stderr.toString());
-        assert.deepEqual(readFileSync(join(home, "attempts"), "utf8").trimEnd().split("\n"), [
-          "1 " + ids[0],
-          "2 " + ids[1],
-          "5 " + ids[2],
-        ]);
-        const log = result.stdout.toString().split("\n");
-        assert.equal(
-          log.filter((line) => line.endsWith(`done ${project}/${ids[0]} status=closed`)).length,
-          1,
+        assert.match(log, /tmux new-session failed.*probe: launch reply unavailable/);
+        assert.match(
+          result.stderr.toString(),
+          /tmux new-session failed.*probe: launch reply unavailable/,
         );
-        for (const id of ids)
-          assert.equal(
-            log.filter((line) => line.includes(`incomplete ${project}/${id} `)).length,
-            1,
-          );
+        assert.match(log, /cannot verify dispatch inventory: probe: inventory unavailable/);
+        assert.match(log, /cannot verify dispatch inventory: Malformed or duplicate/);
+        assert.deepEqual(readFileSync(join(home, "attempts"), "utf8").trimEnd().split("\n"), [
+          `1 ${firstId}`,
+          `${isPresent ? 6 : 5} ${nextId}`,
+        ]);
+        const exits = log
+          .split("\n")
+          .filter((line) => line.includes(`incomplete ${project}/${firstId} `));
+        assert.equal(exits.length, isPresent ? 1 : 0);
+        assert.ok(log.includes(`launched ${project}/${nextId} `));
       },
     );
   }
@@ -1050,6 +1079,46 @@ const TEMP_ROOT = "/tmp/work/dotfiles/remove-dispatch-artifacts";
 const CLI = join(import.meta.dir, "main.ts");
 const MUX = join(import.meta.dir, "../../../../.local/cli.exact/pi-mux/src/main.ts");
 const DEFAULT_SOCKET = "r/pi-tmux/server.sock";
+
+function runInventoryWorker(
+  home: string,
+  socket: string,
+  inventoryCases: string,
+  launchCases: string,
+) {
+  writeFileSync(join(home, "tick"), "0");
+  writeFileSync(
+    join(home, "pi-mux"),
+    `#!/bin/sh
+set -eu
+case "$2" in
+  --dispatch-target) echo '${JSON.stringify({ socket, lockRoot: null, lockKey: createHash("sha256").update(socket).digest("hex") })}' ;;
+  --dispatch-inventory)
+    tick=$(($(cat "$HOME/tick")+1))
+    echo "$tick" > "$HOME/tick"
+    case "$tick" in
+      ${inventoryCases}
+    esac ;;
+  --dispatch-open-ticket)
+    echo "$(cat "$HOME/tick") $5" >> "$HOME/attempts"
+    case "$5" in
+      ${launchCases}
+    esac ;;
+  *) exit 2 ;;
+esac
+`,
+  );
+  return Bun.spawnSync([process.execPath, CLI, "__ticket_dispatch_worker", "", "--max", "1"], {
+    cwd: home,
+    env: {
+      ...process.env,
+      HOME: home,
+      PATH: `${home}:${process.env.PATH}`,
+      TICKET_TEST_TICK_MS: "1",
+    },
+    timeout: 5000,
+  });
+}
 
 function fixture() {
   mkdirSync(TEMP_ROOT, { recursive: true });

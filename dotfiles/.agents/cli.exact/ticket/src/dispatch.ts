@@ -609,15 +609,17 @@ export async function stopDispatcher(): Promise<void> {
   });
 }
 
-const LINUX_GENERATION = /^\d+:\d+$/;
-
 type DispatchSession = {
   name: string;
   project: string;
   ticketId: string;
   created: number;
-  session?: string;
+  instanceId: string;
 };
+
+function isInstanceId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
 
 type DispatchInventory = { generation: string; sessions: DispatchSession[] };
 
@@ -633,21 +635,17 @@ export function parseDispatchInventory(stdout: string): DispatchInventory {
     !("generation" in data) ||
     typeof data.generation !== "string" ||
     /[\0\r\n]/.test(data.generation) ||
-    (process.platform !== "win32" &&
-      !(data.generation === "" && data.sessions.length === 0) &&
-      !LINUX_GENERATION.test(data.generation))
+    (data.generation === "" && data.sessions.length > 0)
   )
     throw new Error("Malformed pi-mux dispatch inventory");
-  const windows = process.platform === "win32";
   const names = new Set<string>();
-  const sessionIds = new Set<string>();
+  const instanceIds = new Set<string>();
   const sessions = data.sessions.map((value: Partial<DispatchSession> | null) => {
     if (
       !value ||
       typeof value.name !== "string" ||
-      (windows
-        ? !/^[A-Za-z0-9_-]+$/.test(value.name)
-        : !value.name || /[\0\r\n\t]/.test(value.name)) ||
+      !value.name ||
+      /[\0\r\n\t]/.test(value.name) ||
       typeof value.project !== "string" ||
       !value.project ||
       /[\\/\0]/.test(value.project) ||
@@ -658,19 +656,15 @@ export function parseDispatchInventory(stdout: string): DispatchInventory {
       typeof value.created !== "number" ||
       !Number.isSafeInteger(value.created) ||
       value.created <= 0 ||
-      names.has(value.name)
+      !isInstanceId(value.instanceId) ||
+      names.has(value.name) ||
+      instanceIds.has(value.instanceId)
     )
       throw new Error("Malformed or duplicate pi-mux dispatch inventory entry");
-    const { name, project, ticketId, created } = value;
+    const { name, project, ticketId, created, instanceId } = value;
     names.add(name);
-    if (!windows) {
-      const session = value.session;
-      if (typeof session !== "string" || !/^\$\d+$/.test(session) || sessionIds.has(session))
-        throw new Error("Malformed or duplicate pi-mux dispatch session ID");
-      sessionIds.add(session);
-      return { name, project, ticketId, created, session };
-    }
-    return { name, project, ticketId, created };
+    instanceIds.add(instanceId);
+    return { name, project, ticketId, created, instanceId };
   });
   return { generation: data.generation, sessions };
 }
@@ -688,43 +682,19 @@ async function readDispatchInventory(socket: string): Promise<DispatchInventory>
   }
 }
 
-function dispatchSessions(getSocket: () => Promise<string>) {
-  const accepted = new Map<string, { id: string; created?: number }>();
-  return {
-    launched(
-      name: string,
-      id: string,
-      launch: Extract<PiMuxLaunch, { state: "launched" }>,
-    ): string {
-      if (launch.generation !== undefined)
-        return JSON.stringify([launch.generation, launch.session]);
-      accepted.set(name, { id });
-      return name;
-    },
-    async read(snapshot: TicketSnapshot[]): Promise<ReadonlyMap<string, string>> {
-      const { sessions: rows, generation } = await readDispatchInventory(await getSocket());
-      const ticketIds =
-        process.platform === "win32"
-          ? new Map(snapshot.map(({ id }) => [id.toLowerCase(), id]))
-          : undefined;
-      const sessions = new Map<string, string>();
-      for (const { name, project: owner, ticketId, created, session } of rows) {
-        const observedId = `${owner}/${ticketId}`;
-        if (session !== undefined) {
-          sessions.set(JSON.stringify([generation, session]), observedId);
-          continue;
-        }
-        const id = ticketIds?.get(observedId.toLowerCase()) ?? observedId;
-        const launch = accepted.get(name);
-        if (launch?.id === id) launch.created ??= created;
-        const identity =
-          launch?.id === id && launch.created === created ? name : JSON.stringify([name, created]);
-        sessions.set(identity, id);
-      }
-      for (const name of accepted.keys()) if (!sessions.has(name)) accepted.delete(name);
-      return sessions;
-    },
-  };
+async function readDispatchSessions(socket: string, snapshot: TicketSnapshot[]) {
+  const { sessions } = await readDispatchInventory(socket);
+  const windowsStoreKeys =
+    process.platform === "win32"
+      ? new Map(snapshot.map(({ id }) => [id.toLowerCase(), id]))
+      : undefined;
+  return new Map(
+    sessions.map(({ project, ticketId, instanceId }) => {
+      const observedKey = `${project}/${ticketId}`;
+      const key = windowsStoreKeys?.get(observedKey.toLowerCase()) ?? observedKey;
+      return [instanceId, key];
+    }),
+  );
 }
 
 interface LockedAssignment {
@@ -792,7 +762,7 @@ type OwnerScan = {
   initial?: { lookup: InitialLookup; revisions: ReadonlyMap<string, CandidateRevision> };
 };
 
-type LaunchResult = string | false | { retry: string } | { unconfirmed: string };
+type LaunchResult = string | false | { retry: string } | { unconfirmed: true };
 
 export interface RunDeps {
   options: DispatchOptions;
@@ -825,6 +795,7 @@ export async function run(deps: RunDeps): Promise<void> {
       ? { ...deps.locked, template: await Bun.file(lockedPromptPath).text() }
       : undefined;
   const running = new Map<string, string>();
+  const unconfirmedOpen = new Set<string>();
   const started = new Set<string>();
   const seenSessions = new Set<string>();
   const lockedLaunchAttempts = new Map<string, number>();
@@ -843,6 +814,7 @@ export async function run(deps: RunDeps): Promise<void> {
       locked !== undefined &&
       ticket.status === "locked" &&
       !started.has(ticket.id) &&
+      !unconfirmedOpen.has(ticket.id) &&
       (lockedLaunchAttempts.get(ticket.id) ?? 0) < MAX_LOCKED_LAUNCH_ATTEMPTS
     );
   }
@@ -953,6 +925,8 @@ export async function run(deps: RunDeps): Promise<void> {
   async function tick(probes: ReadonlyMap<string, OwnerProbe>): Promise<boolean> {
     const snapshot = await deps.loadSnapshot();
     const liveSessions = await deps.readPiSessions(snapshot);
+    for (const id of unconfirmedOpen) started.add(id);
+    unconfirmedOpen.clear();
     for (const [session, id] of liveSessions) {
       if (seenSessions.has(session)) continue;
       seenSessions.add(session);
@@ -1064,16 +1038,16 @@ export async function run(deps: RunDeps): Promise<void> {
         prompt = buildPrompt(openTemplate!, promptId);
       }
       const result = await deps.launch(id, name, prompt, assignment);
-      if (typeof result === "object" && "retry" in result) {
-        retryLockedLaunch(id, result.retry);
+      if (typeof result === "object") {
+        if ("retry" in result) retryLockedLaunch(id, result.retry);
+        else unconfirmedOpen.add(id);
         continue;
       }
       started.add(id);
       if (result === false) continue;
-      const session = typeof result === "string" ? result : result.unconfirmed;
-      running.set(session, id);
-      seenSessions.add(session);
-      if (typeof result === "string") deps.log(`launched ${id} as ${name}`);
+      running.set(result, id);
+      seenSessions.add(result);
+      deps.log(`launched ${id} as ${name}`);
     }
     return plan.finished && !needsAnotherTick;
   }
@@ -1111,7 +1085,7 @@ export async function run(deps: RunDeps): Promise<void> {
 }
 
 type PiMuxLaunch =
-  | { state: "launched"; session: string; generation?: string }
+  | { state: "launched"; instanceId: string }
   | { state: "present" }
   | { state: "collision" }
   | { state: "unknown"; detail: string };
@@ -1137,21 +1111,8 @@ async function startPiMuxSession(input: {
     const fields = Object.keys(value).length;
     if (fields === 1 && (value.state === "present" || value.state === "collision"))
       return { state: value.state };
-    if (
-      value.state === "launched" &&
-      typeof value.session === "string" &&
-      /^\$\d+$/.test(value.session)
-    ) {
-      if (process.platform === "win32" && fields === 2)
-        return { state: "launched", session: value.session };
-      if (
-        process.platform !== "win32" &&
-        fields === 3 &&
-        typeof value.generation === "string" &&
-        LINUX_GENERATION.test(value.generation)
-      )
-        return { state: "launched", session: value.session, generation: value.generation };
-    }
+    if (fields === 2 && value.state === "launched" && isInstanceId(value.instanceId))
+      return { state: "launched", instanceId: value.instanceId };
   } catch (error) {
     return { state: "unknown", detail: String(error) };
   }
@@ -1203,7 +1164,6 @@ export async function dispatchWorker(
   async function getSocket(): Promise<string> {
     return (resolvedSocket ??= (await resolveTarget()).socket);
   }
-  const sessions = dispatchSessions(getSocket);
   function log(line: string): void {
     const stamped = `[${timestamp()}] ${line}`;
     console.log(stamped);
@@ -1229,7 +1189,7 @@ export async function dispatchWorker(
       prompt,
       ownerId: assignment?.ownerId,
     });
-    if (result.state === "launched") return sessions.launched(name, key, result);
+    if (result.state === "launched") return result.instanceId;
     if (result.state === "present") return assignment ? { retry: "lock owner present" } : false;
     if (result.state === "collision") {
       reportSessionFailure(name, `duplicate session: ${name}`);
@@ -1237,7 +1197,7 @@ export async function dispatchWorker(
     }
     if (!assignment) {
       reportSessionFailure(name, result.detail);
-      return process.platform === "win32" ? { unconfirmed: name } : name;
+      return { unconfirmed: true };
     }
     const detail = result.detail ? `: ${result.detail}` : "";
     return { retry: `locked launch unavailable${detail}` };
@@ -1255,7 +1215,7 @@ export async function dispatchWorker(
         resolvedSocket = target.socket;
         return withDispatcherLock(target, tick);
       },
-      readPiSessions: sessions.read,
+      readPiSessions: async (snapshot) => readDispatchSessions(await getSocket(), snapshot),
       locked: history
         ? {
             findOwners: (targets) => history.findOwners(targets),

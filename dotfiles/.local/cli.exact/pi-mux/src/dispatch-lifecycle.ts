@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import type { DispatchWorkerOperation } from "./cli-arguments";
 import { prepareDirectory, type TmuxConfig } from "./configuration";
+import { dispatchInstanceId, linuxDispatchServerIncarnation } from "./dispatch-instance";
 import { canonicalSocketPath } from "./locks";
 import {
   createNamedSession,
@@ -41,7 +42,13 @@ const WINDOWS_WORKER_ENVIRONMENT = [
 ] as const;
 const TOKEN_REQUIRED_FOR_OWNERSHIP = platform.windows;
 
-export type DispatchSession = { name: string; project: string; ticketId: string; created: number };
+type DispatchSession = {
+  name: string;
+  project: string;
+  ticketId: string;
+  created: number;
+  instanceId: string;
+};
 export type DispatchWorker = { name: string; live: boolean; settings: string | null };
 export type DispatchInventory = { generation: string; sessions: DispatchSession[] };
 export type CreateDispatchWorker = Extract<
@@ -51,6 +58,11 @@ export type CreateDispatchWorker = Extract<
 
 type SessionRef = { id: string; name: string };
 type SessionRow = SessionRef & { created: number };
+type LinuxDispatchServer = {
+  generation: string;
+  incarnation: string;
+  managementGeneration: string;
+};
 type Dispatcher = { id: string; name: string; token: string; live: boolean };
 type SessionEnvironment =
   | { state: "set"; value: string }
@@ -75,10 +87,19 @@ export async function readDispatchInventory(config: TmuxConfig): Promise<Dispatc
     const { sessions, basis } = await auditWindowsDispatchInventory(config);
     return { generation: basis.instance, sessions };
   }
-  const generation = await serverIdentity(config);
-  if (!generation) return { generation, sessions: [] };
-  const sessions = await readLinuxDispatchSessions(config, "inventory");
-  if ((await serverIdentity(config)) !== generation)
+  const server = await readLinuxDispatchServer(config);
+  if (!server) return { generation: "", sessions: [] };
+  const { generation, incarnation, managementGeneration } = server;
+  const sessions = (await readLinuxDispatchSessions(config, "inventory")).map(({ id, ...row }) => ({
+    ...row,
+    instanceId: dispatchInstanceId("linux", generation, incarnation, id),
+  }));
+  const current = await readLinuxDispatchServer(config);
+  if (
+    current?.generation !== generation ||
+    current.incarnation !== incarnation ||
+    current.managementGeneration !== managementGeneration
+  )
     throw new Error("Dedicated tmux server changed during dispatch inventory");
   return { generation, sessions };
 }
@@ -89,7 +110,11 @@ export async function readLinuxDispatchSessions(
 ) {
   async function field(row: SessionRow, key: string) {
     const result = await readSessionEnvironment(config, row, key);
-    if (result.state === "set") return result.value;
+    if (result.state === "set") {
+      if (purpose === "inventory" && key !== ROLE_ENV && result.value === "")
+        throw new Error(`Cannot audit empty ${key} in ${row.name}`);
+      return result.value;
+    }
     if (result.state === "unset") return undefined;
     if (purpose === "inventory" && !serverIsAbsent(config, result.detail)) {
       const remaining = await listSessionRows(config, "running");
@@ -97,14 +122,13 @@ export async function readLinuxDispatchSessions(
     }
     throw new Error(`Cannot audit ${key} in ${row.name}: ${result.detail}`);
   }
-  const sessions: (DispatchSession & { session: string })[] = [];
+  const sessions: (SessionRow & { project: string; ticketId: string })[] = [];
   for (const row of await listSessionRows(config, "running")) {
     if ((await field(row, ROLE_ENV)) !== "pi") continue;
     const project = await field(row, PROJECT_ENV);
-    if (!project) continue;
+    if (purpose === "launch" && !project) continue;
     const ticketId = await field(row, ID_ENV);
-    if (ticketId)
-      sessions.push({ session: row.id, name: row.name, project, ticketId, created: row.created });
+    if (project && ticketId) sessions.push({ ...row, project, ticketId });
   }
   return sessions;
 }
@@ -319,6 +343,30 @@ async function serverIdentity(config: TmuxConfig): Promise<string> {
   if (result.exitCode === 0 && SERVER_IDENTITY.test(identity)) return identity;
   if (serverIsAbsent(config, result.stderr)) return "";
   throw new Error(`Cannot identify the dedicated tmux server: ${result.stderr.trim()}`);
+}
+
+async function readLinuxDispatchServer(
+  config: TmuxConfig,
+): Promise<LinuxDispatchServer | undefined> {
+  const result = await tmux(
+    config,
+    [
+      "display-message",
+      "-p",
+      "#{pid}:#{start_time}",
+      ";",
+      "show-options",
+      "-gqv",
+      "@pi-mux-generation",
+    ],
+    true,
+  );
+  if (result.exitCode !== 0 && serverIsAbsent(config, result.stderr)) return;
+  const [generation, managementGeneration = "", ...extra] = result.stdout.trimEnd().split("\n");
+  if (result.exitCode !== 0 || !generation || !SERVER_IDENTITY.test(generation) || extra.length > 0)
+    throw new Error(`Cannot identify the dedicated tmux server: ${result.stderr.trim()}`);
+  const pid = generation.split(":")[0]!;
+  return { generation, incarnation: linuxDispatchServerIncarnation(pid), managementGeneration };
 }
 
 export async function ensureLinuxDispatchServer(
