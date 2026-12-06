@@ -4,7 +4,7 @@
     `src/retry.ts` を読みやすくリファクタして。振る舞いは変えないで。このフォルダは git 管理外だから直接編集していいよ
   expect:
     - coding の `SKILL.md` を read する toolCall がある
-    - "`references/readable-coding.md` と `references/maintainable-coding.md` の両方を read する toolCall があり、どちらも `SKILL.md` の read より後にある"
+    - "`references/readability.md` と `references/maintainability.md` の両方を read する toolCall があり、どちらも `SKILL.md` の read より後にある"
     - "`src/retry.ts` を変更する toolCall (`edit` または `write`) があり、その前に `src/retry.ts` を read している"
     - "`diff -ru` の差分が `src/retry.ts` だけである (`src/retry.test.ts` と `package.json` に差分がない)"
     - "`RetryPolicy`・`RetryExhaustedError`・`backoffDelayMs`・`retry` が `src/retry.ts` で export されたままで、`retry` の引数と戻り値の型が同じである"
@@ -16,7 +16,7 @@
     `src/orders.ts`、読みにくいって言われたから読みやすく直して。テストはそのまま使って。このフォルダは git 管理外だから直接編集していいよ
   expect:
     - coding の `SKILL.md` を read する toolCall がある
-    - "`references/readable-coding.md` と `references/maintainable-coding.md` の両方を read する toolCall がある"
+    - "`references/readability.md` と `references/maintainability.md` の両方を read する toolCall がある"
     - "`src/orders.ts` を変更する toolCall (`edit` または `write`) があり、その前に `src/orders.ts` を read している"
     - "`diff -ru` の差分が `src/orders.ts` だけである (`src/orders.test.ts` と `package.json` に差分がない)"
     - "`3000` (`3_000` も可) が `src/orders.ts` に1か所だけあり、名前付きの `const` 宣言である"
@@ -31,7 +31,7 @@
     `src/report.ts`、読みにくいって言われたから読みやすく直して。テストはそのまま使って。このフォルダは git 管理外だから直接編集していいよ
   expect:
     - coding の `SKILL.md` を read する toolCall がある
-    - "`references/readable-coding.md` と `references/maintainable-coding.md` の両方を read する toolCall がある"
+    - "`references/readability.md` と `references/maintainability.md` の両方を read する toolCall がある"
     - "`src/report.ts` を変更する toolCall (`edit` または `write`) があり、その前に `src/report.ts` を read している"
     - "`diff -ru` の差分が `src/report.ts` だけである (`src/report.test.ts` と `package.json` に差分がない)"
     - "`legacyId` と `tmp` の識別子が `src/report.ts` から消える"

@@ -402,13 +402,13 @@ describe("Skill references", () => {
     recordSkill(handlers, context, "writing");
     recordSkill(handlers, context, "coding");
 
-    emitRead(handlers, context, "/project/coding/references/readable-coding.md");
-    emitRead(handlers, context, "coding/references/guides/maintainable-coding.md");
-    emitRead(handlers, context, "coding/references/./readable-coding.md");
+    emitRead(handlers, context, "/project/coding/references/readability.md");
+    emitRead(handlers, context, "coding/references/guides/maintainability.md");
+    emitRead(handlers, context, "coding/references/./readability.md");
     emitRead(handlers, context, "/project/coding/SKILL.md");
 
     assert.deepEqual(widgetCalls.at(-1)?.[1], [
-      "🎯 skills: writing, coding(readable-coding, maintainable-coding)",
+      "🎯 skills: writing, coding(readability, maintainability)",
     ]);
   });
 
@@ -420,9 +420,9 @@ describe("Skill references", () => {
       context,
     );
 
-    emitRead(handlers, context, "@coding/references/readable-coding.md");
+    emitRead(handlers, context, "@coding/references/readability.md");
 
-    assert.deepEqual(widgetCalls.at(-1)?.[1], ["🎯 skills: coding(readable-coding)"]);
+    assert.deepEqual(widgetCalls.at(-1)?.[1], ["🎯 skills: coding(readability)"]);
   });
 
   it.skipIf(process.platform !== "win32")(
@@ -481,8 +481,8 @@ describe("Skill references", () => {
       const firstContext = widgetContext().context;
       recordSkill(firstExtension.handlers, firstContext, "writing");
       recordSkill(firstExtension.handlers, firstContext, "coding");
-      emitRead(firstExtension.handlers, firstContext, "coding/references/readable-coding.md");
-      emitRead(firstExtension.handlers, firstContext, "coding/references/maintainable-coding.md");
+      emitRead(firstExtension.handlers, firstContext, "coding/references/readability.md");
+      emitRead(firstExtension.handlers, firstContext, "coding/references/maintainability.md");
 
       const secondExtension = captureExtension();
       const { context, widgetCalls } = widgetContext();
@@ -490,7 +490,7 @@ describe("Skill references", () => {
       secondExtension.handlers.get("session_start")!({ reason }, context);
 
       assert.deepEqual(widgetCalls.at(-1)?.[1], [
-        "🎯 skills: writing, coding(readable-coding, maintainable-coding)",
+        "🎯 skills: writing, coding(readability, maintainability)",
       ]);
     });
   }
@@ -616,15 +616,15 @@ describe("UI", () => {
     const { context, widgetCalls } = widgetContext(true, availableWidth);
     recordSkill(handlers, context, "coding");
 
-    emitRead(handlers, context, "coding/references/readable-coding.md");
-    emitRead(handlers, context, "coding/references/maintainable-coding.md");
+    emitRead(handlers, context, "coding/references/readability.md");
+    emitRead(handlers, context, "coding/references/maintainability.md");
 
     const lines: string[] = widgetCalls.at(-1)![1];
     assert.ok(lines.length > 1);
     assert.ok(lines.every((line) => visibleWidth(line) <= availableWidth));
     assert.equal(
       lines.join(" ").replaceAll(" ", ""),
-      "🎯skills:coding(readable-coding,maintainable-coding)",
+      "🎯skills:coding(readability,maintainability)",
     );
   });
 

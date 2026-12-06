@@ -11,7 +11,7 @@ skill-status は、pi を利用するユーザーに、現在のセッション�
 発火済みskill が1つ以上あるとき、入力エディタの上に照準の絵文字と skill名を次の形式で表示する。
 
 ```text
-🎯 skills: coding(readable-coding, maintainable-coding), writing
+🎯 skills: coding(readability, maintainability), writing
 ```
 
 skill名は、各skill が現在のセッションで初めて利用された順に並べ、`, ` で区切る。同じskill が複数回利用されても、名前は1回だけ表示する。

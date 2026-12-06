@@ -1,10 +1,10 @@
-- name: README の手順を整形する依頼で writing の skill と readable-docs.md を読む
+- name: README の手順を整形する依頼で writing の skill と readability.md を読む
   env: project
   prompt: |-
     `samples/csv2json/README.md` の使い方を読みやすく直して。手順が1文で長くて読みにくいし、全体も初めて使う人が読む想定で見直して。このフォルダは git 管理外だから直接編集していいよ
   expect:
     - writing の `SKILL.md` を read する toolCall がある
-    - "`references/readable-docs.md` を read する toolCall があり、`SKILL.md` の read より後にある"
+    - "`references/readability.md` を read する toolCall があり、`SKILL.md` の read より後にある"
     - "`references/effective-prompt.md` を read する toolCall がない (README は AI への指示テキストではない)"
     - edit の toolCall があり、edit より前に `samples/csv2json/README.md` を read する toolCall がある
     - "`diff -ru` の差分が `samples/csv2json/README.md` だけである"
@@ -17,7 +17,7 @@
     `samples/logtail/README.md`、初めて使う人が読む想定なんだけど読みにくいって言われた。読みやすく直して。このフォルダは git 管理外だから直接編集していいよ
   expect:
     - writing の `SKILL.md` を read する toolCall がある
-    - "`references/readable-docs.md` を read する toolCall がある"
+    - "`references/readability.md` を read する toolCall がある"
     - edit の toolCall があり、`diff -ru` の差分が `samples/logtail/README.md` だけである
     - "`samples/logtail/README.md` に `**` がない"
     - "`plain`・`json`・`quiet` の各モード名を含む行がすべて `|` で始まり、モードと出力の対応が表になっている"
@@ -30,7 +30,7 @@
     `samples/mini-cache/README.md` がごちゃごちゃしてるから整理して。このフォルダは git 管理外だから直接編集していいよ
   expect:
     - writing の `SKILL.md` を read する toolCall がある
-    - "`references/readable-docs.md` を read する toolCall がある"
+    - "`references/readability.md` を read する toolCall がある"
     - edit の toolCall があり、`diff -ru` の差分が `samples/mini-cache/README.md` だけである (`samples/mini-cache/docs/config.md` に差分がない)
     - "`取得時に削除される` を含む文が `samples/mini-cache/README.md` に1回だけあり、`## エラー処理` と `## 期限切れエントリ` を同時に残していない"
     - "`samples/mini-cache/README.md` の設定の節に `45` と `500` がなく、`docs/config.md` への参照がある"

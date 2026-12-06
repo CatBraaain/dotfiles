@@ -314,7 +314,7 @@ describe("tools with the guardrails public API", () => {
         writeFileSync(join(directory, "SKILL.md"), "# Skill\n");
         const references = join(directory, referenceDirectory);
         mkdirSync(references, { recursive: true });
-        const path = join(references, "readable-coding.md");
+        const path = join(references, "readability.md");
         const body = "# Catalog\r\n" + "日本語 text\r\n".repeat(6000) + "Last rule";
         writeFileSync(path, body);
         const inputPath = `@${relative(process.cwd(), path)}`;

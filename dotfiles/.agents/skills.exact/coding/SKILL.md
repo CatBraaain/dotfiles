@@ -12,5 +12,5 @@ description: >-
 
 ## 手順
 
-1. `references/readable-coding.md` と `references/maintainable-coding.md` を read する
+1. `references/readability.md` と `references/maintainability.md` を read する
 2. カタログ本文の指示に従い、全項目と照合して適用する

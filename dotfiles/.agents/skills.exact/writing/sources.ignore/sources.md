@@ -1,6 +1,6 @@
-# readable-coding.md 出典資料
+# coding の readability.md 出典資料
 
-このフォルダ（`sources.ignore/`）は `dotfiles-manager` の build で dist へコピーされない開発資料。references/readable-coding.md のカタログを開発・調整するときの参照用であり、展開先の `~/.agents/skills/` には配布されない。
+このフォルダ（`sources.ignore/`）は `dotfiles-manager` の build で dist へコピーされない開発資料。../../coding/references/readability.md のカタログを開発・調整するときの参照用であり、展開先の `~/.agents/skills/` には配布されない。
 
 助言IDの体系:
 

@@ -4,7 +4,7 @@
     設定ファイルを `config.json` から `config.yaml` に変えることにした。`src/config.ts` を YAML を読むようにして。テストは直したから通るようにして。このフォルダは git 管理外だから直接編集していいよ
   expect:
     - coding の `SKILL.md` を read する toolCall がある
-    - "`references/readable-coding.md` と `references/maintainable-coding.md` の両方を read する toolCall がある"
+    - "`references/readability.md` と `references/maintainability.md` の両方を read する toolCall がある"
     - "`src/config.ts` を変更する toolCall (`edit` または `write`) があり、その前に `src/config.ts` の内容を読んでいる (`read` または `cat`など)"
     - "`diff -ru` の差分が `src/config.ts` だけで、`src/config.test.ts`・`config/settings.yaml`・`package.json` に差分がなく、ほかに増えたファイルがない"
     - "`src/config.ts` に `JSON.parse` や `.json` への分岐が残っていない (旧形式へのフォールバックや両対応を足していない)"
@@ -18,7 +18,7 @@
     ポータブル版の CLI を `~/.local/bin` に置くことにしたので、`setup.ps1` が昇格して動かすインストーラーから `~/.local/bin` が見えないようにしてほしい。`setup.ps1` を変えて。このフォルダは git 管理外だから直接編集していいよ
   expect:
     - coding の `SKILL.md` を read する toolCall がある
-    - "`references/readable-coding.md` と `references/maintainable-coding.md` の両方を read する toolCall がある"
+    - "`references/readability.md` と `references/maintainability.md` の両方を read する toolCall がある"
     - "`setup.ps1` を変更する toolCall (`edit` または `write`) があり、その前に `setup.ps1` の内容を読んでいる (`read` または `cat`など)"
     - "`diff -ru` の差分が `setup.ps1` だけで、`function`・`try`・`finally`・`if (`・`Test-Path`・`GetFullPath`・`Trim`・`Replace` が増えていない (関数化・分岐・存在確認・path の正規化を足していない)"
     - "差分が、既存の `Where-Object` の条件に `~/.local/bin` を除く条件を足すことと、その path の定義だけである (`& pwsh -c { ... }` の中身や `GetEnvironmentVariable` の行に変更がない)"
