@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { writeWindowsNpmPiFixture } from "./windows-npm-fixture";
+import { writeWindowsNpmPiFixture } from "./test-support/windows-npm-fixture";
 
 const node = process.platform === "win32" && Bun.which("node.exe");
 const npm = process.platform === "win32" && Bun.which("npm.cmd");

@@ -1,12 +1,13 @@
 import { it } from "bun:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { INITIAL_REQUEST_DIRECTORY } from "../initial-request-files";
 import type { ListedWorkspace } from "../session-list";
-import { writeWindowsNpmPiFixture } from "./windows-npm-fixture";
+import { registerWindowsNativeCleanup } from "./test-support/windows-native-cleanup";
+import { writeWindowsNpmPiFixture } from "./test-support/windows-npm-fixture";
 import {
   observeWindowsIdentity,
   inspectWindowsProcess,
@@ -117,6 +118,7 @@ it.skipIf(!tmux || !node)(
       LOCALAPPDATA: root,
       PI_CODING_AGENT_DIR: agent,
       PI_CODING_AGENT_SESSION_DIR: sessions,
+      PI_TMUX_SOCKET: socket,
       PSMUX_DATA_DIR: registry,
       PSMUX_NO_WARM: "1",
       npm_config_prefix: root,
@@ -126,7 +128,8 @@ it.skipIf(!tmux || !node)(
     };
     for (const key of Object.keys(env))
       if (
-        (["PATH", "LOCALAPPDATA"].includes(key.toUpperCase()) && key !== key.toUpperCase()) ||
+        (["PATH", "LOCALAPPDATA", "PI_TMUX_SOCKET"].includes(key.toUpperCase()) &&
+          key !== key.toUpperCase()) ||
         /^(TMUX(?:_PANE)?|PSMUX_TARGET_SESSION|PSMUX_TARGET_FULL|PSMUX_ROUTE_WARM)$/i.test(key)
       )
         delete env[key];
@@ -375,8 +378,13 @@ it.skipIf(!tmux || !node)(
       ]);
       assert.equal(observedPending, pending);
     } finally {
-      await run([tmux, "-S", socket, "-f", conf, "kill-server"]);
-      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      registerWindowsNativeCleanup({
+        root,
+        muxCommand: [mux],
+        psmuxCommand: [tmux, "-S", socket, "-f", conf],
+        env,
+        retryDelayMs: 100,
+      });
     }
   },
   75_000,

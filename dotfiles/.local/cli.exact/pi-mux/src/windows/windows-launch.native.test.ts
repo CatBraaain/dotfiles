@@ -1,4 +1,4 @@
-import { onTestFinished, test } from "bun:test";
+import { test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import {
@@ -17,7 +17,8 @@ import { INITIAL_REQUEST_DIRECTORY } from "../initial-request-files";
 import { metadataFileIdentity } from "../session-metadata";
 import { WindowsManagement, windowsManagementScope } from "./windows-management";
 import { runWindowsPeerPaneCommands } from "./windows-lifecycle";
-import { writeWindowsNpmPiFixture } from "./windows-npm-fixture";
+import { registerWindowsNativeCleanup } from "./test-support/windows-native-cleanup";
+import { writeWindowsNpmPiFixture } from "./test-support/windows-npm-fixture";
 import { isUncPath } from "./windows-pi-command";
 import { inspectWindowsProcess, readWindowsProcessGroup } from "./windows-process";
 
@@ -99,44 +100,6 @@ async function poll(condition: () => boolean | Promise<boolean>): Promise<void> 
   }
 }
 
-function registerWindowsRestartCleanup({
-  root,
-  muxExe,
-  stopMux,
-  killServer,
-}: {
-  root: string;
-  muxExe: string;
-  stopMux: () => Promise<unknown>;
-  killServer: () => Promise<unknown>;
-}): void {
-  onTestFinished(
-    async () => {
-      const failures: unknown[] = [];
-      if (existsSync(muxExe)) {
-        try {
-          await stopMux();
-        } catch (error) {
-          failures.push(error);
-          try {
-            await killServer();
-          } catch (error) {
-            failures.push(error);
-          }
-        }
-      }
-      try {
-        rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-      } catch (error) {
-        failures.push(error);
-      }
-      if (failures.length === 1) throw failures[0];
-      if (failures.length > 1) throw new AggregateError(failures, `Cannot clean up ${root}`);
-    },
-    { timeout: 45_000 },
-  );
-}
-
 test.skipIf(!tmux || !node)(
   "reopens the exact Windows session and gates locked dispatch on the same management generation",
   async () => {
@@ -198,11 +161,11 @@ test.skipIf(!tmux || !node)(
     const ticket = (...args: string[]) => ok([ticketExe, "dispatch", ...args]);
     const compile = (source: string, output: string) =>
       ok([process.execPath, "build", "--compile", source, "--outfile", output]);
-    registerWindowsRestartCleanup({
+    registerWindowsNativeCleanup({
       root,
-      muxExe,
-      stopMux: () => mux("stop", "--force"),
-      killServer: () => ok([tmux, "-S", socket, "-f", conf, "kill-server"], 5_000),
+      muxCommand: [muxExe],
+      psmuxCommand: [tmux, "-S", socket, "-f", conf],
+      env,
     });
 
     for (const dir of [
@@ -564,11 +527,11 @@ test
         "-F",
         "#{pid}\t#{pane_id}\t#{pane_pid}\t#{@pi-tmux-session}\t#{@pi-mux-windows-start-right}",
       );
-    registerWindowsRestartCleanup({
+    registerWindowsNativeCleanup({
       root,
-      muxExe,
-      stopMux: () => mux("stop", "--force"),
-      killServer: () => run([tmux, "-S", socket, "-f", conf, "kill-server"], 5_000),
+      muxCommand: [muxExe],
+      psmuxCommand: [tmux, "-S", socket, "-f", conf],
+      env,
     });
 
     for (const dir of [dirname(conf), extension, env.PSMUX_DATA_DIR])
@@ -899,7 +862,7 @@ test.skipIf(!tmux || !node)(
       ]);
       return { exitCode, stdout, stderr };
     }
-    const control = [tmux, "-S", socket, "-f", conf];
+    const control = [tmux, "-S", socket, "-f", conf] as const;
     const management = new WindowsManagement({
       socket,
       directory: dirname(socket),
@@ -1100,11 +1063,12 @@ test.skipIf(!tmux || !node)(
       assert.deepEqual(readdirSync(unverifiedStorage), []);
       assert.deepEqual(readdirSync(sessions), filesBefore);
     } finally {
-      const listed = await run([...control, "list-sessions", "-F", "#{session_name}"]);
-      for (const session of listed.stdout.trim().split(/\r?\n/).filter(Boolean))
-        await run([...control, "kill-session", "-t", `=${session}`]);
-      await run([...control, "kill-server"]);
-      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      registerWindowsNativeCleanup({
+        root,
+        muxCommand: [process.execPath, main],
+        psmuxCommand: control,
+        env,
+      });
     }
   },
   80_000,
@@ -1575,7 +1539,7 @@ for (const hasSavedMatch of [false, true]) {
         ]);
         return { exitCode, stdout, stderr };
       }
-      const control = [tmux, "-S", socket, "-f", conf];
+      const control = [tmux, "-S", socket, "-f", conf] as const;
       async function mux(...args: string[]) {
         return await run([process.execPath, main, ...args]);
       }
@@ -1623,11 +1587,12 @@ for (const hasSavedMatch of [false, true]) {
         assert.equal(listed.exitCode, 0, listed.stderr);
         assert.equal(listed.stdout.trim().split(/\r?\n/).filter(Boolean).length, 1);
       } finally {
-        const listed = await run([...control, "list-sessions", "-F", "#{session_name}"]);
-        for (const session of listed.stdout.trim().split(/\r?\n/).filter(Boolean))
-          await run([...control, "kill-session", "-t", `=${session}`]);
-        await run([...control, "kill-server"]);
-        rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+        registerWindowsNativeCleanup({
+          root,
+          muxCommand: [process.execPath, main],
+          psmuxCommand: control,
+          env,
+        });
       }
     },
     80_000,
