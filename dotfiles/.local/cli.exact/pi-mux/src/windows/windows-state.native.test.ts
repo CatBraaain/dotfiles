@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { SEND_DELAY_OPTION } from "../pane-state";
+import { ACCEPTED_MESSAGE_OPTION, SEND_DELAY_OPTION } from "../pane-state";
 import { platform } from "../platform";
 import { mutateWindowsPeerPane } from "./windows-lifecycle";
 import { WindowsManagement } from "./windows-management";
@@ -144,7 +144,7 @@ test.skipIf(!tmux)(
       await query("rename-window", "-t", "=one", "initial");
       const encoded = (overrides = {}) =>
         Buffer.from(
-          JSON.stringify({ id, pid, token, file, startup: "ready", ...overrides }),
+          JSON.stringify({ id, pid, token, file, cwd: root, startup: "ready", ...overrides }),
         ).toString("base64");
       await set(peerPane, "@pi-mux-launch", JSON.stringify({ id, pid, token }));
       await set(peerPane, "@pi-tmux-session", encoded());
@@ -182,6 +182,32 @@ test.skipIf(!tmux)(
       assert.equal(await get("=one", "#{pane_id}"), secondPane);
       assert.match(await query("list-keys", "-T", "root", "F11"), /display-message custom/);
       assert.equal(existsSync(snapshot), false);
+
+      const acceptedFormat = `#{${ACCEPTED_MESSAGE_OPTION}}`;
+      assert.deepEqual(await run([mux, "send", id, "first follow-up"]), success);
+      assert.equal(await original(), "");
+      const firstMessageId = await get(peerPane, acceptedFormat);
+      assert.match(firstMessageId, /^[0-9a-f-]{36}$/);
+      await query("set-option", "-pu", "-t", peerPane, `@pi-mux-msg-${firstMessageId}`);
+      assert.deepEqual(await notify("waiting-user"), success);
+      assert.equal(await original(), "");
+
+      assert.deepEqual(await notify("compacting"), success);
+      const compacting = await original();
+      assert.deepEqual(await run([mux, "send", id, "later follow-up"]), success);
+      assert.equal(await original(), compacting);
+      const latestMessageId = await get(peerPane, acceptedFormat);
+      assert.match(latestMessageId, /^[0-9a-f-]{36}$/);
+      assert.notEqual(latestMessageId, firstMessageId);
+      assert.deepEqual(await notify("waiting-user", { settledMessageId: firstMessageId }), success);
+      assert.equal(await original(), compacting);
+      await query("set-option", "-pu", "-t", peerPane, `@pi-mux-msg-${latestMessageId}`);
+      assert.deepEqual(
+        await notify("waiting-user", { settledMessageId: latestMessageId }),
+        success,
+      );
+      assert.deepEqual(JSON.parse(await original()), waiting);
+      assert.equal(await get(peerPane, acceptedFormat), "");
 
       const notifySendDelay = (deadlineMs: number | null, launchToken = token) =>
         run([

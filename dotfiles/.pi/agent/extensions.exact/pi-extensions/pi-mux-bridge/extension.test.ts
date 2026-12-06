@@ -135,6 +135,7 @@ function context(mode = "tui") {
     modelRegistry,
     mode,
     hasUI: true,
+    isIdle: () => true,
     cwd: "/original cwd",
     sessionManager: {
       getCwd: () => "/original cwd",
@@ -1422,12 +1423,14 @@ describe("fixed conversation identity", () => {
         "session_start",
         "resources_discover",
         "session_info_changed",
+        "before_agent_start",
         "agent_start",
         "session_before_compact",
         "session_compact",
         "session_compact_failed",
         "ui_prompt_start",
         "ui_prompt_end",
+        "message_end",
         "agent_settled",
         "session_shutdown",
       ]);
@@ -1587,6 +1590,135 @@ describe("agent message reception", () => {
 
   function isPaneOptionListing(args: string[]): boolean {
     return args.at(-1)?.includes(" ; show-options ") === true;
+  }
+
+  for (const { scenario, delayReceipt, abortCustomRun } of [
+    { scenario: "immediate receipt", delayReceipt: false, abortCustomRun: false },
+    { scenario: "receipt after settlement", delayReceipt: true, abortCustomRun: false },
+    {
+      scenario: "a custom run aborted before message_end",
+      delayReceipt: false,
+      abortCustomRun: true,
+    },
+  ]) {
+    it(`reports the drained batch only after its last message settles across reload with ${scenario}`, async () => {
+      await withStartupTransport("win32", async (socket) => {
+        const { ctx } = context();
+        const launchToken = randomUUID();
+        process.env.PI_TMUX_LAUNCH_TOKEN = launchToken;
+        const firstAccepted = randomUUID();
+        const lastAccepted = randomUUID();
+        const firstOption = `@pi-mux-msg-${firstAccepted}`;
+        let canRemoveFirst = !delayReceipt;
+        const options = new Map([
+          ["@pi-mux-accepted-message", lastAccepted],
+          [
+            firstOption,
+            messageOptionValue(firstAccepted, "2026-11-21T00:00:02.000Z", "first accepted"),
+          ],
+          [
+            `@pi-mux-msg-${lastAccepted}`,
+            messageOptionValue(lastAccepted, "2026-11-21T00:00:01.000Z", "last accepted"),
+          ],
+        ]);
+        const injected: Parameters<ExtensionAPI["sendMessage"]>[0][] = [];
+        const publications: { state: string; settledMessageId?: string }[] = [];
+        const execute: ExtensionAPI["exec"] = async (command, args) => {
+          if (isPathsInspection(command, args)) return execResult(pathsOutput(socket));
+          if (args[0] === "state") {
+            const { settledMessageId } = JSON.parse(args[args.indexOf("--source") + 1]!);
+            publications.push({ state: args[2]!, settledMessageId });
+            return execResult();
+          }
+          if (args.at(-1) === "#{@pi-tmux-session}") return execResult();
+          if (args.includes("display-message"))
+            return execResult(managedPaneOutput(socket).replace(UNIT_TOKEN, launchToken));
+          if (isPaneOptionListing(args))
+            return execResult(paneListing([...options].map(([name, value]) => ({ name, value }))));
+          if (args.includes("if-shell")) {
+            const option = parse(args.at(-1)!).at(-1);
+            assert.equal(typeof option, "string");
+            if (option === firstOption && !canRemoveFirst)
+              return { ...execResult(), code: 1, stderr: "Removal delayed" };
+            if (typeof option === "string") options.delete(option);
+          }
+          return execResult();
+        };
+        async function startRuntime() {
+          const handlers = captureHandlers(execute, (message) => {
+            injected.push(message);
+          });
+          await handlers.get("session_start")!({ reason: "reload" }, ctx);
+          await discoverResources(handlers, ctx, "reload");
+          await settleStartupPublication();
+          return handlers;
+        }
+        const interval = spyOn(globalThis, "setInterval").mockReturnValue(
+          {} as ReturnType<typeof setInterval>,
+        );
+        const clear = spyOn(globalThis, "clearInterval").mockImplementation(() => {});
+        try {
+          let runtime = await startRuntime();
+          await runtime.get("agent_start")!({}, ctx);
+          await Promise.resolve(interval.mock.calls[0]![0]());
+          assert.deepEqual(
+            [...options.keys()],
+            ["@pi-mux-accepted-message", ...(delayReceipt ? [firstOption] : [])],
+          );
+          assert.deepEqual(
+            injected.map((message) => (message.details as { optionName: string }).optionName),
+            [`@pi-mux-msg-${lastAccepted}`, firstOption],
+          );
+
+          await runtime.get("message_end")!({ message: { role: "custom", ...injected[0] } }, ctx);
+          await runtime.get("agent_settled")!({ aborted: abortCustomRun }, ctx);
+          await settleStartupPublication();
+          assert.deepEqual(publications.at(-1), {
+            state: "waiting-user",
+            settledMessageId: undefined,
+          });
+
+          await runtime.get("session_shutdown")!({ reason: "reload" }, ctx);
+          runtime = await startRuntime();
+          assert.deepEqual(publications.at(-1), {
+            state: "waiting-user",
+            settledMessageId: undefined,
+          });
+          if (abortCustomRun)
+            await runtime.get("before_agent_start")!(
+              { messageType: "custom", message: injected[1] },
+              ctx,
+            );
+          await runtime.get("agent_start")!({}, ctx);
+          if (!abortCustomRun)
+            await runtime.get("message_end")!({ message: { role: "custom", ...injected[1] } }, ctx);
+          await settleStartupPublication();
+          assert.deepEqual(publications.at(-1), { state: "running", settledMessageId: undefined });
+
+          await runtime.get("agent_settled")!({ aborted: abortCustomRun }, ctx);
+          await settleStartupPublication();
+          if (delayReceipt) {
+            assert.deepEqual(publications.at(-1), {
+              state: "waiting-user",
+              settledMessageId: undefined,
+            });
+            canRemoveFirst = true;
+            await Promise.resolve(interval.mock.calls[1]![0]());
+            await settleStartupPublication();
+            assert.equal(injected.length, 2);
+          }
+          assert.deepEqual(publications.at(-1), {
+            state: "waiting-user",
+            settledMessageId: lastAccepted,
+          });
+          await runtime.get("session_shutdown")!({}, ctx);
+        } finally {
+          stopMessageWatcher();
+          clear.mockRestore();
+          interval.mockRestore();
+        }
+      });
+    });
   }
 
   for (const { name, pending, restart, failure } of [

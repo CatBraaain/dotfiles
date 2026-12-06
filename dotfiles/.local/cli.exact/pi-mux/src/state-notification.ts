@@ -11,6 +11,7 @@ import {
   promoteSession,
 } from "./pane-inventory";
 import {
+  ACCEPTED_MESSAGE_OPTION,
   clearStateOptions,
   parseSendDelayDeadline,
   SEND_DELAY_OPTION,
@@ -26,6 +27,7 @@ import {
   serverLifetime,
   serverOption,
   tmux,
+  tmuxArguments,
   windowsManagement,
 } from "./mux";
 import { mutateWindowsPeerPane, readWindowsPeerPaneFields } from "./windows/windows-lifecycle";
@@ -297,7 +299,7 @@ async function notifyWindowsState(
   const mutate = (
     observed: WindowsStateTarget,
     mutations: Parameters<typeof mutateWindowsPeerPane>[4]["mutations"],
-    owner?: typeof ownState,
+    owner?: NonNullable<Parameters<typeof mutateWindowsPeerPane>[4]["owner"]>,
     expected: Parameters<typeof mutateWindowsPeerPane>[4]["expected"] = [],
   ) =>
     mutateWindowsPeerPane(management.scope, observed.audit, observed.peer, source.pane, {
@@ -330,6 +332,19 @@ async function notifyWindowsState(
     },
     { option: "@pi-mux-pending-restart-blocker" },
   ];
+  if (notification.state === "waiting-user") {
+    const { settledMessageId } = notification;
+    if (settledMessageId !== undefined) {
+      const outcome = await mutate(
+        target,
+        [...publication, { option: ACCEPTED_MESSAGE_OPTION }],
+        [ACCEPTED_MESSAGE_OPTION, settledMessageId],
+      );
+      if (outcome === "applied") return 0;
+    }
+    await mutate(target, publication, [ACCEPTED_MESSAGE_OPTION, ""]);
+    return 0;
+  }
   if (notification.state !== "running") {
     await mutate(target, publication);
     return 0;
@@ -626,10 +641,37 @@ async function runGuardedStateCommands(
     title: plan.notification.title,
     lastRun: verified.file === plan.file ? plan.lastRun : undefined,
   });
-  await writeGuardedState(config, pane, entity, [
+  const publication = [
     ["set-option", "-p", "-t", pane, "@pi-mux-state-source", plan.owner],
     ["set-option", "-p", "-t", pane, "@pi_session_state", stateValue],
     ["set-option", "-pu", "-t", pane, "@pi-mux-pending-restart-blocker"],
+  ];
+  if (plan.notification.state !== "waiting-user") {
+    await writeGuardedState(config, pane, entity, publication);
+    return;
+  }
+  const { settledMessageId } = plan.notification;
+  const noAcceptedMessage = formatEquals(ACCEPTED_MESSAGE_OPTION, "");
+  const mayWait = settledMessageId
+    ? `#{||:${noAcceptedMessage},${formatEquals(ACCEPTED_MESSAGE_OPTION, settledMessageId)}}`
+    : noAcceptedMessage;
+  const guard = [
+    entity,
+    "#{==:#{pane_dead},0}",
+    formatEquals("@pi-tmux-session", verified.encoded),
+    formatEquals("@pi-mux-launch", verified.launch),
+  ].reduce((left, right) => `#{&&:${left},${right}}`);
+  await writeGuardedState(config, pane, guard, [
+    [
+      "if-shell",
+      "-F",
+      "-t",
+      pane,
+      mayWait,
+      [...publication, ["set-option", "-pu", "-t", pane, ACCEPTED_MESSAGE_OPTION]]
+        .map(tmuxArguments)
+        .join(" ; "),
+    ],
   ]);
 }
 

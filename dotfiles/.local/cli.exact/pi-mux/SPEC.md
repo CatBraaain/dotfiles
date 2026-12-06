@@ -292,6 +292,8 @@ Linux では所有判定に使う環境変数を対象セッションから読�
 
 会話IDは `open` と同じ完全一致形式で指定する。`<state>` は `running`・`compacting`・`waiting-approval`・`waiting-user` のいずれかとする。`--source` と `--title` はそれぞれ1個のJSON引数で、順序は入れ替えられる。`--title` は文字列または `null` を受け付け、引用符・改行・tmux formatに見える文字列も文字通りの値として公開する。`--clear` にはstateとtitleを指定しない。引数の不足・過剰・重複、不正JSON、不正な型は、変更せずエラーにする。
 
+`waiting-user` は、現在の実行が確定終了し、`send` で受理したメッセージの処理予定が残っていないときに公開する。メッセージは対象paneへの書き込みが成立した時点で受理済みとなり、同時に既存の `waiting-user` の公開を取り下げる。Pi に引き渡したメッセージは、引き渡し先の実行が確定終了した時点で処理済みまたは取り消し済みとして扱う。
+
 `state <会話ID> --send-delay <JSON> --source <JSON>` は一覧表示用の送信待ちを同じ通知元のpaneに公開する。`--send-delay` は猶予の終了時刻（epoch msの正の安全な整数）または解除を示す `null` とする。実行フェーズ・タイトル・確定終了・昇格・復元記録は変えない。`reload` と `restart` は従来どおり公開された実行フェーズで判定する。
 
 sourceは通知元が捕捉した次の情報を持つJSON objectとする。会話IDだけから対象を選ばない。
@@ -303,6 +305,9 @@ sourceは通知元が捕捉した次の情報を持つJSON objectとする。会
 | `pane` | 通知元のpane IDの文字列 |
 | `pid` | 通知元piのPIDを表す正の整数 |
 | `token` | 通知元piの起動トークンを表すUUID文字列 |
+| `settledMessageId` | `waiting-user` 通知でのみ使う任意のUUID文字列。受理済みメッセージの処理予定がなくなった時点で、最後に受理したメッセージのIDを指定する |
+
+受理記録が残っている場合は、`settledMessageId` がその記録と一致したときだけ `waiting-user` を公開し、受理記録を除去する。
 
 起動トークンは、CLIがpiを起動する単位で新規に発行し、`PI_TMUX_LAUNCH_TOKEN` 環境変数でpiへ渡し、paneの `@pi-mux-launch` に記録する。CLIが起動したpiでは、拡張が公開するpaneメタデータ(`@pi-tmux-session`)も同じトークンを記録する。専用tmux内でCLIによらず起動したpiは、拡張が生成したトークンをpaneメタデータへ記録して使う。トークンは起動ごとに新しく、再利用しない。
 
@@ -312,6 +317,7 @@ sourceの全項目、会話ID、現在のpaneのpi実体を、稼働中の専用
 
 | 通知・状態 | 結果 |
 | --- | --- |
+| `waiting-user` の公開条件を満たさない | 公開済みの状態を変えず、終了コード0で完了する |
 | 一時再開中に `compacting`・`waiting-user`・`waiting-approval`、またはその状態のタイトル変更 | stateとtitleを公開し、一時状態を維持する |
 | 一時再開中に `running` | stateとtitleを公開し、既存piを再起動せず通常状態へ昇格させ、その操作で復元記録を更新する |
 | 通常状態に任意の有効なstate | stateとtitleを公開し、通常状態を維持する |
@@ -324,7 +330,7 @@ state の処理は、排他ロックを要しない「pane 公開」と、必要
 
 #### pane 公開（排他の外）
 
-実行フェーズの通知と `--clear` では、source検証と、ガード付きの pane 属性書込み（`@pi_session_state` と `@pi-mux-state-source` の公開、`@pi-mux-pending-restart-blocker` の除去）を行う。`compacting`・`waiting-user`・`waiting-approval`・`--clear` はここまでで完了する。`--send-delay` は同じsource検証を使い、送信待ちの表示用属性だけを更新または解除する。
+実行フェーズの通知と `--clear` では、source検証と、ガード付きの pane 属性書込み（`@pi_session_state` と `@pi-mux-state-source` の公開、`@pi-mux-pending-restart-blocker` の除去）を行う。`waiting-user` の公開条件は、この書込みのガードで確認する。`compacting`・`waiting-user`・`waiting-approval`・`--clear` はここまでで完了する。`--send-delay` は同じsource検証を使い、送信待ちの表示用属性だけを更新または解除する。
 
 #### 昇格・修復（排他の中）
 
@@ -419,9 +425,12 @@ optionの書き込みは、対象paneのserver PID・pane ID・pane PIDの一致
 
 | 受信側の状態 | 配信 |
 | --- | --- |
-| ストリーミング中(エージェントループ実行中) | 現在のassistantターンのtool実行後・次のLLM呼び出し前にsteerとして届く |
+| 現在のターンへ引き渡せるストリーミング中 | 現在のassistantターンのtool実行後・次のLLM呼び出し前にsteerとして届く |
 | アイドル | ただちにターンを開始して届く |
+| 実行の終了処理中など、引き渡すターンが未確定 | paneに保持し、引き渡せるようになった時点で届ける。ユーザー入力は待たない |
 | 承認・ユーザー回答待ち | メッセージは次のターン境界まで待機する。保留中の承認は自身のUIで先に解決する |
+
+Pi が現在の実行を中断しても、まだ Pi に引き渡していないメッセージは pane に保持し、次の実行で届ける。
 
 受信監視を継続する失敗は、時刻・失敗した処理・判別できる失敗種別を Pi の TUI に表示する。診断にはメッセージ本文・ペイン設定一覧・コマンドの生出力を含めない。ポーリング1回が最後まで成功するまでは、同じ処理・失敗種別の診断は1件にまとめる。成功後の再発は、別の診断として表示する。ペイン不在で受信監視を停止する場合は診断を表示しない。
 

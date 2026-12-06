@@ -14,7 +14,7 @@ import {
   PANE_FORMAT,
   parseLivePaneRows,
 } from "./pane-inventory";
-import { parseSessionState } from "./pane-state";
+import { parseSessionState, WAITING_USER_FORMAT } from "./pane-state";
 import { type BusyPi, type RestartReadiness, RestartWaitStatus } from "./restart-wait-status";
 import { platform } from "./platform";
 import { setRestoringSessions, snapshotSessions, startAndRestore } from "./restoration";
@@ -58,7 +58,6 @@ const GLOBAL_RESTART_VETO_FORMAT =
   "#{O/gs:#{?#{==:#{option_name},@pi-mux-restart-veto},#{option_value},}}";
 const SESSION_CONVERSATION_ID_FORMAT =
   "#{V/s:#{?#{==:#{environ_name},PI_TMUX_SESSION_ID},#{environ_value},}}";
-const WAITING_USER_FORMAT = '#{m:*"state":"waiting-user"*,#{@pi_session_state}}';
 
 function paneWaitReason(
   pane: Pane,

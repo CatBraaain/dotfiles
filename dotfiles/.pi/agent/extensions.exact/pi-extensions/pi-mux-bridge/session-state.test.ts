@@ -306,6 +306,7 @@ async function createExtensionHarness(
       const event = {
         type,
         ...(type === "agent_settled" ? { aborted: false } : {}),
+        ...(type === "message_end" ? { message: { role: "user", content: [], timestamp: 0 } } : {}),
         ...fields,
       } as ExtensionEvent;
       for (const handler of handlers.get(type) ?? []) {

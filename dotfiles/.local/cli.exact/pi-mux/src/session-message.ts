@@ -3,10 +3,18 @@ import { realpathSync } from "node:fs";
 import { VIEW_RECEIPT_MAX_ENCODED_LENGTH } from "./cli-arguments";
 import type { TmuxConfig } from "./configuration";
 import { livePanes, paneExists, PANE_FORMAT, parseLivePaneRows } from "./pane-inventory";
+import { ACCEPTED_MESSAGE_OPTION, parseSessionState, WAITING_USER_FORMAT } from "./pane-state";
 import { platform } from "./platform";
 import { metadataFileIdentity, type ViewReceipt } from "./session-metadata";
 import { errorMessage, type Pane } from "./session-model";
-import { guardedTmuxLine, paneEntityGuard, serverLifetime, tmux, windowsManagement } from "./mux";
+import {
+  guardedTmuxLine,
+  paneEntityGuard,
+  serverLifetime,
+  tmux,
+  tmuxArguments,
+  windowsManagement,
+} from "./mux";
 import { mutateWindowsPeerPane, readWindowsPeerPaneFields } from "./windows/windows-lifecycle";
 import type { WindowsManagement } from "./windows/windows-management";
 import type { PsmuxObservation, PsmuxPeer } from "./windows/windows-psmux";
@@ -47,7 +55,7 @@ export async function sendSessionMessage(
       JSON.stringify({ v: 1, id: messageId, from, at: new Date().toISOString(), text }),
       "utf8",
     ).toString("base64");
-    await queuePaneOption(config, target, optionName, envelope, "message");
+    await queuePaneOption(config, target, optionName, envelope, { messageId });
     if (waitSeconds === undefined) return 0;
     const outcome = await waitForMessageConsumption(config, target, optionName, waitSeconds);
     if (outcome === "consumed") {
@@ -137,20 +145,21 @@ async function queuePaneOption(
   { pane, windows }: DeliveryTarget,
   option: string,
   payload: string,
-  kind: "message" | "view",
+  delivery: { messageId: string } | "view",
 ): Promise<string | undefined> {
+  const message = delivery === "view" ? undefined : delivery;
   if (
-    (windows || kind === "view") &&
+    (windows || !message) &&
     (!/^%\d+$/.test(pane.pane) || !BASE64_OPTION_VALUE.test(pane.metadata))
   )
     throw new Error(`Invalid pane identity for session ${pane.id}`);
-  const failure =
-    kind === "view"
-      ? `Cannot queue view for session ${pane.id}`
-      : "Cannot confirm the message option write";
+  const failure = message
+    ? "Cannot confirm the message option write"
+    : `Cannot queue view for session ${pane.id}`;
   if (windows) {
     try {
-      await writeWindowsDeliveryOption(windows, pane, option, payload);
+      if (message) await acceptWindowsMessage(windows, pane, { option, payload, ...message });
+      else await writeWindowsDeliveryOption(windows, pane, option, payload);
     } catch (error) {
       throw new Error(`${failure}: ${errorMessage(error)}`);
     }
@@ -160,22 +169,62 @@ async function queuePaneOption(
   const server = await serverLifetime(config);
   if (!server) throw new Error("Dedicated server is not running");
   const paneGuard = paneEntityGuard(server.pid, pane.pane, pane.panePid);
-  const condition =
-    kind === "view" ? `#{&&:${paneGuard},#{==:#{@pi-tmux-session},${pane.metadata}}}` : paneGuard;
+  const condition = message
+    ? paneGuard
+    : `#{&&:${paneGuard},#{==:#{@pi-tmux-session},${pane.metadata}}}`;
+  const commands = [["set-option", "-p", "-t", pane.pane, option, payload]];
+  if (message) {
+    commands.push(
+      ["set-option", "-p", "-t", pane.pane, ACCEPTED_MESSAGE_OPTION, message.messageId],
+      [
+        "if-shell",
+        "-F",
+        "-t",
+        pane.pane,
+        WAITING_USER_FORMAT,
+        tmuxArguments(["set-option", "-pu", "-t", pane.pane, "@pi_session_state"]),
+      ],
+    );
+  }
+  commands.push(["show-options", "-pqv", "-t", pane.pane, option]);
   const writeAndReadBack = guardedTmuxLine(
     pane.pane,
     condition,
-    [
-      ["set-option", "-p", "-t", pane.pane, option, payload],
-      ["show-options", "-pqv", "-t", pane.pane, option],
-    ],
-    kind === "message" ? MESSAGE_TARGET_LOST : undefined,
+    commands,
+    message ? MESSAGE_TARGET_LOST : undefined,
   );
   const result = await tmux(config, ["source-file", "-"], false, `${writeAndReadBack}\n`);
-  if (kind === "message" && result.stdout.includes(MESSAGE_TARGET_LOST))
+  if (message && result.stdout.includes(MESSAGE_TARGET_LOST))
     throw new Error("Target pane no longer matches the conversation");
   if (result.stdout.trim() !== payload) throw new Error(failure);
   return paneGuard;
+}
+
+async function acceptWindowsMessage(
+  { scope, observation, peer }: WindowsDeliveryPeer,
+  pane: Pane,
+  { option, payload, messageId }: { option: string; payload: string; messageId: string },
+): Promise<void> {
+  const stateOption = "@pi_session_state";
+  while (true) {
+    const [state] = await readWindowsPeerPaneFields(scope, observation, peer, pane.pane, [
+      stateOption,
+    ]);
+    const outcome = await mutateWindowsPeerPane(scope, observation, peer, pane.pane, {
+      expected: [
+        ["pane_pid", String(pane.panePid)],
+        ["@pi-tmux-session", pane.metadata],
+      ],
+      owner: [stateOption, state ?? ""],
+      mutations: [
+        { option, value: payload },
+        { option: ACCEPTED_MESSAGE_OPTION, value: messageId },
+        ...(parseSessionState(state, pane.id) === "waiting-user" ? [{ option: stateOption }] : []),
+      ],
+      processes: [],
+    });
+    if (outcome === "applied") return;
+  }
 }
 
 async function writeWindowsDeliveryOption(

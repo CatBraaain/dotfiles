@@ -523,8 +523,11 @@ exec ${quote([realTmux])} "$@"
   };
 }
 
-async function waitFor<T>(check: () => T | undefined | Promise<T | undefined>): Promise<T> {
-  const deadline = Date.now() + TIMEOUT_MS;
+async function waitFor<T>(
+  check: () => T | undefined | Promise<T | undefined>,
+  timeoutMs = TIMEOUT_MS,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const result = await check();
     if (result !== undefined) return result;
@@ -5433,6 +5436,7 @@ describe("pi-mux session messaging", () => {
     "delivers a sent message into a running session and reports consumption",
     async () => {
       await fixture(async (f) => {
+        useRealStateCommand(f);
         const sender = randomUUID();
         const created = await f.run(
           ["new", "--detached", "fixture-initial message for messaging"],
@@ -5440,6 +5444,10 @@ describe("pi-mux session messaging", () => {
         );
         assert.equal(created.code, 0, created.err);
         const pane = await firstPane(f);
+        await waitFor(async () => {
+          const state = (await paneState(f, pane.pane)) as { state: string } | undefined;
+          return state?.state === "waiting-user" ? state : undefined;
+        });
         const result = await f.run(
           ["send", "--wait", "30", pane.id, "handover from another session"],
           f.cwdB,
@@ -5455,8 +5463,263 @@ describe("pi-mux session messaging", () => {
             : undefined;
         });
         assert.match(transcript, new RegExp(`Message from pi session ${sender} at `));
+        await waitFor(async () => {
+          const state = (await paneState(f, pane.pane)) as
+            | { state: string; lastRun?: unknown }
+            | undefined;
+          return state?.state === "waiting-user" && state.lastRun ? state : undefined;
+        });
         const remaining = await f.tmux(["show-options", "-p", "-t", pane.pane]);
         assert.equal(remaining.out.includes("@pi-mux-msg-"), false);
+        assert.equal(remaining.out.includes("@pi-mux-accepted-message"), false);
+      });
+    },
+    TIMEOUT_MS,
+  );
+
+  for (const { scenario, followUpArrival } of [
+    {
+      scenario: "returns to waiting-user after Escape discards an acknowledged steering message",
+      followUpArrival: "none",
+    },
+    {
+      scenario:
+        "keeps a follow-up accepted during aborted settlement pending until its own run settles",
+      followUpArrival: "settled",
+    },
+    {
+      scenario:
+        "keeps follow-ups accepted after the final turn through Escape and processes them once",
+      followUpArrival: "before-settle",
+    },
+  ]) {
+    const isFinalBoundary = followUpArrival === "before-settle";
+    it(
+      scenario,
+      async () => {
+        await fixture(async (f) => {
+          const providerStarted = join(f.root, "steering-provider-started");
+          const releaseProvider = join(f.root, "steering-release-provider");
+          const finalBoundary = join(f.root, "steering-final-boundary");
+          const releaseBoundary = join(f.root, "steering-release-boundary");
+          const abortedSettlement = join(f.root, "steering-aborted-settlement");
+          const releaseSettlement = join(f.root, "steering-release-settlement");
+          const deferredRunStarted = join(f.root, "steering-deferred-run-started");
+          const releaseDeferredRun = join(f.root, "steering-release-deferred-run");
+          const waitingWrites = join(f.root, "steering-waiting-writes");
+          writeFileSync(waitingWrites, "");
+          writeFileSync(
+            join(f.bin, "pi-mux"),
+            `#!/bin/sh
+if [ "$1" != state ] || [ "$3" != waiting-user ]; then exec ${quote(CLI_COMMAND)} "$@"; fi
+${quote(CLI_COMMAND)} "$@"
+result=$?
+printf '%s\\n' "$result" >> ${quote([waitingWrites])}
+exit "$result"
+`,
+            { mode: 0o700 },
+          );
+          writeFileSync(
+            join(f.agent, "extensions/pi-extensions/index.ts"),
+            `
+import { existsSync, writeFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import bridge from ${JSON.stringify(resolve(EXTENSION_DIR, "extension.ts"))};
+async function waitForRelease(path, signal) {
+  while (!existsSync(path) && !signal?.aborted) await delay(25);
+}
+export default function (pi) {
+  pi.on("before_provider_request", async (_event, ctx) => {
+    writeFileSync(${JSON.stringify(providerStarted)}, "");
+    await waitForRelease(${JSON.stringify(releaseProvider)}, ctx.signal);
+  });
+  if (${isFinalBoundary}) pi.on("agent_before_settle", async (_event, ctx) => {
+    writeFileSync(${JSON.stringify(finalBoundary)}, JSON.stringify({ idle: ctx.isIdle(), hasSignal: ctx.signal !== undefined }));
+    await waitForRelease(${JSON.stringify(releaseBoundary)});
+  });
+  pi.on("before_agent_start", async (event) => {
+    if (event.messageType !== "custom") return;
+    writeFileSync(${JSON.stringify(deferredRunStarted)}, "");
+    await waitForRelease(${JSON.stringify(releaseDeferredRun)});
+  });
+  pi.on("agent_settled", async (event) => {
+    if (!event.aborted) return;
+    writeFileSync(${JSON.stringify(abortedSettlement)}, "");
+    await waitForRelease(${JSON.stringify(releaseSettlement)});
+  });
+  bridge(pi);
+}
+`,
+          );
+          try {
+            const created = await f.run(["new", "--detached", "fixture-initial steering"], f.cwdA);
+            assert.equal(created.code, 0, created.err);
+            const pane = await firstPane(f);
+            const phase = async () =>
+              (await paneState(f, pane.pane)) as
+                | { state: string; lastRun?: { aborted: boolean } }
+                | undefined;
+            await waitFor(async () => (await phase())?.state === "waiting-user" || undefined);
+
+            await enter(f, pane, "keep this run active");
+            await waitFor(() => existsSync(providerStarted) || undefined);
+            const canceledText = "discard this steering message";
+            const deferredText = "keep this deferred follow-up";
+            const waitedText = "keep this follow-up after the sender stops waiting";
+            if (isFinalBoundary) {
+              writeFileSync(releaseProvider, "");
+              await waitFor(() => existsSync(finalBoundary) || undefined);
+              assert.deepEqual(JSON.parse(readFileSync(finalBoundary, "utf8")), {
+                idle: false,
+                hasSignal: false,
+              });
+              const accepted = await f.run(["send", pane.id, deferredText], f.cwdB);
+              assert.deepEqual(accepted, { code: 0, out: "", err: "" });
+              const waiting = await f.run(["send", "--wait", "3", pane.id, waitedText], f.cwdB);
+              assert.equal(waiting.code, 1, waiting.out);
+              assert.match(waiting.err, /was not consumed within 3 seconds/);
+              const pending = await f.tmux(["show-options", "-p", "-t", pane.pane]);
+              assert.equal(pending.out.match(/^@pi-mux-msg-/gm)?.length, 2);
+            } else {
+              const received = await f.run(["send", "--wait", "10", pane.id, canceledText], f.cwdB);
+              assert.equal(received.code, 0, received.err);
+              assert.equal(received.out.trim(), "delivered");
+              assert.equal(readFileSync(pane.file, "utf8").includes(canceledText), false);
+            }
+            assert.equal((await phase())?.state, "running");
+
+            assert.equal((await f.tmux(["send-keys", "-t", pane.pane, "Escape"])).code, 0);
+            if (isFinalBoundary) {
+              const escapeDispatchMs = 200;
+              await Bun.sleep(escapeDispatchMs);
+              writeFileSync(releaseBoundary, "");
+            }
+            await waitFor(() => existsSync(abortedSettlement) || undefined);
+            const beforeOldPublication = readFileSync(waitingWrites, "utf8");
+            if (followUpArrival === "settled") {
+              const deferred = await f.run(["send", "--wait", "10", pane.id, deferredText], f.cwdB);
+              assert.equal(deferred.code, 0, deferred.err);
+              assert.equal(deferred.out.trim(), "delivered");
+              assert.equal(existsSync(deferredRunStarted), false);
+            }
+
+            writeFileSync(releaseProvider, "");
+            writeFileSync(releaseSettlement, "");
+            const hasFollowUp = followUpArrival !== "none";
+            if (hasFollowUp) {
+              await waitFor(() => existsSync(deferredRunStarted) || undefined);
+              await waitFor(
+                () => readFileSync(waitingWrites, "utf8") !== beforeOldPublication || undefined,
+              );
+              assert.notEqual((await phase())?.state, "waiting-user");
+              assert.equal(readFileSync(pane.file, "utf8").includes(deferredText), false);
+            }
+            writeFileSync(releaseDeferredRun, "");
+            await waitFor(async () => {
+              const current = await phase();
+              return current?.state === "waiting-user" && current.lastRun?.aborted === !hasFollowUp
+                ? current
+                : undefined;
+            });
+            const transcript = readFileSync(pane.file, "utf8");
+            const followUps = transcript
+              .trimEnd()
+              .split("\n")
+              .map((line) => JSON.parse(line))
+              .filter(
+                (entry) => entry.type === "custom_message" && entry.customType === "agent-message",
+              )
+              .map((entry) => entry.content.split("\n").at(-1));
+            assert.deepEqual(
+              followUps,
+              isFinalBoundary ? [deferredText, waitedText] : hasFollowUp ? [deferredText] : [],
+            );
+          } finally {
+            for (const path of [
+              releaseProvider,
+              releaseBoundary,
+              releaseSettlement,
+              releaseDeferredRun,
+            ])
+              writeFileSync(path, "");
+          }
+        });
+      },
+      TIMEOUT_MS,
+    );
+  }
+
+  it(
+    "returns to waiting-user after dequeue discards steering without aborting the run",
+    async () => {
+      await fixture(async (f) => {
+        useRealStateCommand(f);
+        writeFileSync(
+          join(f.agent, "keybindings.json"),
+          JSON.stringify({ "app.message.dequeue": "alt+q" }),
+        );
+        const requests: string[] = [];
+        const releaseProvider = Promise.withResolvers<void>();
+        const responseText = "Fixture completed normally";
+        const response = {
+          id: "fixture-response",
+          object: "chat.completion.chunk",
+          model: "fixture",
+          choices: [{ index: 0, delta: { content: responseText }, finish_reason: "stop" }],
+        };
+        const provider = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          async fetch(request) {
+            requests.push(await request.text());
+            await releaseProvider.promise;
+            return new Response(`data: ${JSON.stringify(response)}\n\ndata: [DONE]\n\n`, {
+              headers: { "Content-Type": "text/event-stream" },
+            });
+          },
+        });
+        try {
+          const modelPath = join(f.agent, "models.json");
+          const models = JSON.parse(readFileSync(modelPath, "utf8"));
+          models.providers.fixture.baseUrl = `${provider.url.origin}/v1`;
+          writeFileSync(modelPath, JSON.stringify(models));
+          const created = await f.run(["new", "--detached", "fixture-initial dequeue"], f.cwdA);
+          assert.equal(created.code, 0, created.err);
+          const pane = await firstPane(f);
+          await enter(f, pane, "finish this request without steering");
+          await waitFor(() => requests[0]);
+
+          const canceledText = "discard this steering by dequeue";
+          const received = await f.run(["send", "--wait", "10", pane.id, canceledText], f.cwdB);
+          assert.deepEqual(received, { code: 0, out: "delivered\n", err: "" });
+          assert.equal((await f.tmux(["send-keys", "-t", pane.pane, "M-q"])).code, 0);
+          await waitForEditor(f, pane, "No queued messages to restore");
+          releaseProvider.resolve();
+
+          const transcript = await waitFor(() => {
+            const saved = readFileSync(pane.file, "utf8");
+            return saved.includes('"customType":"pi-mux-last-run"') ? saved : undefined;
+          });
+          assert.ok(transcript.includes(responseText));
+          assert.match(transcript, /"stopReason":"stop"/);
+          assert.match(transcript, /"aborted":false/);
+          assert.equal(requests.length, 1);
+          assert.equal(requests[0]?.includes(canceledText), false);
+          assert.equal(transcript.includes(canceledText), false);
+
+          const publicationTimeoutMs = 5_000;
+          await waitFor(async () => {
+            const current = (await paneState(f, pane.pane)) as
+              | { state: string; lastRun?: { aborted: boolean } }
+              | undefined;
+            return current?.state === "waiting-user" && current.lastRun?.aborted === false
+              ? current
+              : undefined;
+          }, publicationTimeoutMs);
+        } finally {
+          releaseProvider.resolve();
+          provider.stop(true);
+        }
       });
     },
     TIMEOUT_MS,

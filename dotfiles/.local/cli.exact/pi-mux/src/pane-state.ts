@@ -11,11 +11,13 @@ export type StateSource = {
 
 export type StateNotification =
   | { clear: true }
-  | { clear: false; state: SessionState; title: string | null };
+  | { clear: false; state: SessionState; title: string | null; settledMessageId?: string };
 
 const sessionStates = ["running", "compacting", "waiting-approval", "waiting-user"] as const;
 export type SessionState = (typeof sessionStates)[number];
 
+export const ACCEPTED_MESSAGE_OPTION = "@pi-mux-accepted-message";
+export const WAITING_USER_FORMAT = '#{m:*"state":"waiting-user"*,#{@pi_session_state}}';
 export const SEND_DELAY_OPTION = "@pi-mux-send-delay";
 export const WAITING_SEND_STATE = "waiting-send";
 

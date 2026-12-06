@@ -454,11 +454,24 @@ function parseStateOperation(argv: string[]): Operation {
       options.has("--source") && (clear ? options.size === 1 : options.has("--title"));
     if (!hasRequiredOptions)
       throw new Error("State requires source and title; clear requires only source");
-    const source = parseSource(options.get("--source"));
+    const rawSource = options.get("--source");
+    const source = parseSource(rawSource);
     if (clear) return { kind: "state", id, source, notification: { clear: true } };
 
     const title = options.get("--title");
     if (title !== null && typeof title !== "string") throw new Error("Invalid title");
+    const settledMessageId =
+      state === "waiting-user" && isRecord(rawSource) ? rawSource.settledMessageId : undefined;
+    if (settledMessageId !== undefined) {
+      if (typeof settledMessageId !== "string" || !UUID.test(settledMessageId))
+        throw new Error("Invalid settled message ID");
+      return {
+        kind: "state",
+        id,
+        source,
+        notification: { clear: false, state, title, settledMessageId },
+      };
+    }
     return { kind: "state", id, source, notification: { clear: false, state, title } };
   } catch (error) {
     throw new Error(`state ${id ?? "<missing>"}: ${errorMessage(error)}`);

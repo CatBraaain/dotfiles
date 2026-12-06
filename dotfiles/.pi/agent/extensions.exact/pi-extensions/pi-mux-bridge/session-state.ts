@@ -11,6 +11,12 @@ import type {
 import { subagentSessionDir } from "../agents/session-path.ts";
 import { SEND_DELAY_STATUS_EVENT } from "../send-delay/status.ts";
 import { resolvePiMuxExecutable } from "./executable.ts";
+import {
+  agentMessageOptionName,
+  followUpInbox,
+  settledMessageId,
+  settleRunMessages,
+} from "./messages.ts";
 import { resolveTmuxPaths, resolvedTmuxPaths } from "./shared.ts";
 import {
   detectManagedPane,
@@ -58,6 +64,7 @@ interface StateSnapshot {
   state: SessionState;
   title: string | null;
   runRevision?: number;
+  settledMessageId?: string;
 }
 
 interface PublicationGeneration {
@@ -80,7 +87,7 @@ interface PublicationGeneration {
   environment: Pick<NodeJS.ProcessEnv, "TMUX" | "TMUX_PANE">;
 }
 
-export function registerSessionState(pi: ExtensionAPI): void {
+export function registerSessionState(pi: ExtensionAPI): (ctx: ExtensionContext) => void {
   let generation: PublicationGeneration | undefined;
   function currentGeneration(ctx: ExtensionContext): PublicationGeneration | undefined {
     if (!generation || generation.controller.signal.aborted) return undefined;
@@ -139,6 +146,7 @@ export function registerSessionState(pi: ExtensionAPI): void {
             sessionId,
             snapshot.state,
             snapshot.title,
+            snapshot.settledMessageId,
           );
           if (gen.controller.signal.aborted) return;
           needsRetry = outcome.status !== "published";
@@ -254,6 +262,15 @@ export function registerSessionState(pi: ExtensionAPI): void {
     scheduleStatePublication(gen);
   });
 
+  pi.on("before_agent_start", (event, ctx) => {
+    const gen = currentGeneration(ctx);
+    if (!gen || event.messageType !== "custom") return;
+    const optionName = agentMessageOptionName(event.message);
+    if (optionName === undefined) return;
+    const inbox = followUpInbox(gen.sessionId);
+    if (inbox.messages.get(optionName) === "queued") inbox.messages.set(optionName, "current-run");
+  });
+
   pi.on("agent_start", (_event, ctx) => {
     const gen = currentGeneration(ctx);
     if (!gen) return;
@@ -289,9 +306,20 @@ export function registerSessionState(pi: ExtensionAPI): void {
     gen.isWaitingForApproval = false;
     scheduleStatePublication(gen);
   });
+  pi.on("message_end", ({ message }, ctx) => {
+    const gen = currentGeneration(ctx);
+    if (!gen || message.role !== "custom") return;
+    const optionName = agentMessageOptionName(message);
+    if (optionName === undefined) return;
+    const inbox = followUpInbox(gen.sessionId);
+    const tracked = inbox.messages.get(optionName);
+    if (tracked === "queued" || tracked === "current-run")
+      inbox.messages.set(optionName, "included");
+  });
   pi.on("agent_settled", (event, ctx) => {
     const gen = currentGeneration(ctx);
     if (!gen) return;
+    settleRunMessages(followUpInbox(gen.sessionId));
     const settlement = { atMs: Date.now(), aborted: event.aborted };
     gen.isAgentRunActive = false;
     if (gen.binding) recordSettlement(pi, gen, settlement);
@@ -311,6 +339,11 @@ export function registerSessionState(pi: ExtensionAPI): void {
     });
     await publicationProcess.queue;
   });
+
+  return function onFollowUpProgress(ctx): void {
+    const gen = currentGeneration(ctx);
+    if (gen) scheduleStatePublication(gen);
+  };
 }
 
 function clearsSendDelay(state: SessionState | undefined): boolean {
@@ -329,6 +362,8 @@ function stateSnapshot(gen: PublicationGeneration): StateSnapshot {
     state,
     title: gen.title,
     runRevision: state === "waiting-user" ? gen.runRevision : undefined,
+    settledMessageId:
+      state === "waiting-user" ? settledMessageId(followUpInbox(gen.sessionId)) : undefined,
   };
 }
 
@@ -336,7 +371,8 @@ function sameSnapshot(published: StateSnapshot | undefined, snapshot: StateSnaps
   return (
     published?.state === snapshot.state &&
     published.title === snapshot.title &&
-    published.runRevision === snapshot.runRevision
+    published.runRevision === snapshot.runRevision &&
+    published.settledMessageId === snapshot.settledMessageId
   );
 }
 

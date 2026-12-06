@@ -53,6 +53,7 @@ export function stateCommandArgs(
   binding: ManagedPaneBinding,
   sessionId: string,
   args: string[],
+  settledMessageId?: string,
 ): string[] {
   const source = {
     socket: binding.socketPath,
@@ -60,6 +61,7 @@ export function stateCommandArgs(
     pane: binding.paneId,
     pid: binding.pid,
     token: binding.token,
+    settledMessageId,
   };
   return ["state", sessionId, ...args, "--source", JSON.stringify(source)];
 }
@@ -118,11 +120,17 @@ export async function publishState(
   sessionId: string,
   state: SessionState,
   title: string | null = null,
+  settledMessageId?: string,
 ): Promise<PublicationOutcome> {
   try {
     const result = await run(
       "pi-mux",
-      stateCommandArgs(binding, sessionId, [state, "--title", JSON.stringify(title)]),
+      stateCommandArgs(
+        binding,
+        sessionId,
+        [state, "--title", JSON.stringify(title)],
+        settledMessageId,
+      ),
     );
     return executionFailure(result) ?? { status: "published" };
   } catch (error) {

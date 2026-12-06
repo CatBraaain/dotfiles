@@ -8,7 +8,14 @@ import type {
 import { Text } from "@earendil-works/pi-tui";
 import { quote } from "shell-quote";
 import { resolvePiMuxExecutable } from "./executable.ts";
-import { partitionMessageOptions, messageOptions, type AgentMessage } from "./messages.ts";
+import {
+  acceptedMessageId,
+  followUpInbox,
+  markInboxDrained,
+  messageOptions,
+  partitionMessageOptions,
+  type AgentMessage,
+} from "./messages.ts";
 import { registerLegacyDraftRecovery } from "./first-input-handoff.ts";
 import { recordDispatchTicket, recordViewReceipt, viewOptions } from "./session-metadata.ts";
 import { registerSessionState } from "./session-state.ts";
@@ -65,6 +72,7 @@ function startMessageWatcher(
   pi: Pick<ExtensionAPI, "exec" | "sendMessage" | "appendEntry">,
   ctx: ExtensionContext,
   saveDiagnostics: boolean,
+  onFollowUpProgress: (ctx: ExtensionContext) => void,
 ): void {
   stopMessageWatcher();
   if (ctx.mode !== "tui" || !isDedicatedSocket(pi)) return;
@@ -75,7 +83,7 @@ function startMessageWatcher(
     if (polling || generation !== messageWatcherGeneration) return;
     polling = true;
     try {
-      await drainAgentMessages(pi, ctx);
+      await drainAgentMessages(pi, ctx, onFollowUpProgress);
       reportedFailures.clear();
     } catch (error) {
       if (generation === messageWatcherGeneration)
@@ -136,6 +144,7 @@ function publishMessagePollFailure(
 export async function drainAgentMessages(
   pi: Pick<ExtensionAPI, "exec" | "sendMessage" | "appendEntry">,
   ctx: ExtensionContext,
+  onFollowUpProgress?: (ctx: ExtensionContext) => void,
 ): Promise<void> {
   const generation = messageWatcherGeneration;
   function isCurrentWatcher(): boolean {
@@ -175,21 +184,50 @@ export async function drainAgentMessages(
     });
     if (!isCurrentWatcher()) return;
   }
-  const { valid, invalid } = partitionMessageOptions(messageOptions(listing));
+  const inbox = acceptedMessageId(listing)
+    ? followUpInbox(ctx.sessionManager.getSessionId())
+    : undefined;
+  const options = messageOptions(listing);
+  const { valid, invalid } = partitionMessageOptions(options);
   for (const name of invalid) {
     await handleOption(() => unsetMessageOption(execute, paths, identity, name));
     if (!isCurrentWatcher()) return;
   }
+  let hasDeferredMessage = false;
   for (const { name, message } of valid) {
     await handleOption(async () => {
-      if (!injectedMessageNames.has(name)) {
-        deliverAgentMessage(pi, name, message);
+      if (!injectedMessageNames.has(name) && !inbox?.messages.has(name)) {
+        const isIdle = ctx.isIdle();
+        const signal = ctx.signal;
+        const hasLiveTurn = signal !== undefined && !signal.aborted;
+        if (!isIdle && !hasLiveTurn) {
+          hasDeferredMessage = true;
+          return;
+        }
+        inbox?.messages.set(name, isIdle ? "queued" : "current-run");
+        try {
+          deliverAgentMessage(pi, name, message);
+        } catch (error) {
+          inbox?.messages.delete(name);
+          throw error;
+        }
         if (!isCurrentWatcher()) return;
         injectedMessageNames.add(name);
       }
       await unsetMessageOption(execute, paths, identity, name);
     });
     if (!isCurrentWatcher()) return;
+    if (hasDeferredMessage) break;
+  }
+  if (inbox && !hasDeferredMessage) {
+    const current =
+      options.length > 0 ? await readMessageOptions(execute, paths, identity) : listing;
+    if (!isCurrentWatcher()) return;
+    if (current === undefined) {
+      stopMessageWatcher();
+      return;
+    }
+    if (markInboxDrained(inbox, current)) onFollowUpProgress?.(ctx);
   }
   if (firstOptionFailure) throw firstOptionFailure.error;
 
@@ -286,7 +324,7 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
     if (ctx.mode !== "tui") return;
     if (process.env.TMUX) {
       const resolution = await resolveTmuxPaths(pi);
-      if ("paths" in resolution) startMessageWatcher(pi, ctx, saveDiagnostics);
+      if ("paths" in resolution) startMessageWatcher(pi, ctx, saveDiagnostics, onFollowUpProgress);
       else ctx.ui.notify(`pi-mux: this session is not managed: ${resolution.failure}`, "warning");
     }
     recordDispatchTicket(pi, ctx.sessionManager, process.env);
@@ -357,7 +395,7 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
     if (isCreate || (!startupCommand && isDedicatedSocket(pi)))
       await startStartupPublication(ctx, "accepted");
   });
-  registerSessionState(pi);
+  const onFollowUpProgress = registerSessionState(pi);
 
   async function deferAcceptance(ctx: ExtensionContext): Promise<void> {
     if (ctx.mode !== "tui") return;

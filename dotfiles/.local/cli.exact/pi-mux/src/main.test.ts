@@ -24,7 +24,7 @@ import { basename, dirname, join } from "node:path";
 import { INITIAL_REQUEST_DIRECTORY } from "./initial-request-files";
 import { parseOperation, type StateSource } from "./main";
 import { PANE_FORMAT, RELOAD_COMPLETION_OPTION, sessionName } from "./pane-inventory";
-import { SEND_DELAY_OPTION } from "./pane-state";
+import { ACCEPTED_MESSAGE_OPTION, SEND_DELAY_OPTION } from "./pane-state";
 import { REPLACING_PANES_FORMAT, type ListedWorkspace } from "./session-list";
 import type { Pane } from "./session-model";
 
@@ -460,7 +460,11 @@ function stateSource(fixture: CloseFixture) {
   };
 }
 
-function notify(fixture: CloseFixture, args: string[], origin: StateSource = stateSource(fixture)) {
+function notify(
+  fixture: CloseFixture,
+  args: string[],
+  origin: StateSource & { settledMessageId?: string } = stateSource(fixture),
+) {
   return spawnSync(
     process.execPath,
     ["run", source, "state", fixture.id, ...args, "--source", JSON.stringify(origin)],
@@ -670,6 +674,94 @@ exec ${JSON.stringify(realTmux)} "$@"
 });
 
 describe("state notifications", () => {
+  it("withdraws waiting-user on acceptance and waits for settlement after receipt", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start();
+      const origin = stateSource(fixture);
+      const waiting = ["waiting-user", "--title", "null"];
+      assert.equal(notify(fixture, waiting, origin).status, 0);
+      assert.equal(JSON.parse(publicState(fixture)).state, "waiting-user");
+
+      const result = spawnSync(process.execPath, ["run", source, "send", fixture.id, "follow up"], {
+        cwd: fixture.cwd,
+        env: fixture.env,
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(publicState(fixture), "");
+      const messageId = fixture.tmux(["show-options", "-pqv", ACCEPTED_MESSAGE_OPTION]);
+      assert.match(messageId, /^[0-9a-f-]{36}$/);
+      fixture.tmux(["set-option", "-pu", `@pi-mux-msg-${messageId}`]);
+      assert.equal(notify(fixture, ["--clear"], origin).status, 0);
+      assert.equal(fixture.tmux(["show-options", "-pqv", ACCEPTED_MESSAGE_OPTION]), messageId);
+      assert.equal(notify(fixture, waiting, origin).status, 0);
+      assert.equal(publicState(fixture), "");
+
+      const settled = { ...origin, settledMessageId: messageId };
+      assert.equal(notify(fixture, waiting, settled).status, 0);
+      assert.equal(JSON.parse(publicState(fixture)).state, "waiting-user");
+      assert.equal(fixture.tmux(["show-options", "-pqv", ACCEPTED_MESSAGE_OPTION]), "");
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("keeps a newer accepted message pending when it arrives at the waiting-user write boundary", async () => {
+    const fixture = new CloseFixture("none");
+    try {
+      fixture.start();
+      const origin = stateSource(fixture);
+      const deliver = ["run", source, "send", fixture.id, "follow up"];
+      const result = spawnSync(process.execPath, deliver, {
+        cwd: fixture.cwd,
+        env: fixture.env,
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      assert.equal(result.status, 0, result.stderr);
+      const previous = fixture.tmux(["show-options", "-pqv", ACCEPTED_MESSAGE_OPTION]);
+      assert.match(previous, /^[0-9a-f-]{36}$/);
+      fixture.tmux(["set-option", "-pu", `@pi-mux-msg-${previous}`]);
+
+      assert.equal(notify(fixture, ["compacting", "--title", "null"], origin).status, 0);
+      const before = publicState(fixture);
+      const wrapper = join(fixture.directory, "bin/tmux");
+      const original = readFileSync(wrapper, "utf8");
+      const execTmux = `exec ${JSON.stringify(realTmux)} "$@"`;
+      const send = [process.execPath, ...deliver].map((arg) => JSON.stringify(arg)).join(" ");
+      writeFileSync(
+        wrapper,
+        original.replace(
+          execTmux,
+          `if [ "$5" = source-file ] && [ "$6" = - ]; then
+  input=$(cat)
+  case "$input" in *"@pi-mux-state-source"*) ${send} || exit $? ;; esac
+  printf '%s\\n' "$input" | ${JSON.stringify(realTmux)} "$@"
+  exit $?
+fi
+${execTmux}`,
+        ),
+      );
+
+      const waiting = ["waiting-user", "--title", "null"];
+      const stale = notify(fixture, waiting, { ...origin, settledMessageId: previous });
+      assert.equal(stale.status, 0, stale.stderr);
+      const latest = fixture.tmux(["show-options", "-pqv", ACCEPTED_MESSAGE_OPTION]);
+      assert.match(latest, /^[0-9a-f-]{36}$/);
+      assert.notEqual(latest, previous);
+      assert.equal(publicState(fixture), before);
+
+      writeFileSync(wrapper, original);
+      fixture.tmux(["set-option", "-pu", `@pi-mux-msg-${latest}`]);
+      assert.equal(notify(fixture, waiting, { ...origin, settledMessageId: latest }).status, 0);
+      assert.equal(JSON.parse(publicState(fixture)).state, "waiting-user");
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   for (const failure of ["metadata", "owner"] as const) {
     it(`fails closed when ${failure} inspection fails and recovers on retry`, async () => {
       const fixture = new CloseFixture("none");
@@ -2531,6 +2623,10 @@ ${execTmux}`,
       ]);
       assert.equal(exitCode, 0, stderr);
       assert.equal(stdout.trim(), "delivered");
+      assert.match(
+        fixture.tmux(["show-options", "-pqv", "-t", pane, ACCEPTED_MESSAGE_OPTION]),
+        /^[0-9a-f-]{36}$/,
+      );
     } finally {
       await fixture.cleanup();
     }
@@ -5818,6 +5914,24 @@ describe("state argument parsing", () => {
         notification: { clear: true },
       },
     );
+  });
+
+  it("rejects a malformed settled message ID in a waiting-user notification", () => {
+    for (const settledMessageId of [null, 42, "", "#{pane_id}"]) {
+      assert.throws(
+        () =>
+          parseOperation([
+            "state",
+            "abc123",
+            "waiting-user",
+            "--title",
+            "null",
+            "--source",
+            JSON.stringify({ ...validSource, settledMessageId }),
+          ]),
+        /Invalid settled message ID/,
+      );
+    }
   });
 
   it("documents state notifications with only source and title", () => {
