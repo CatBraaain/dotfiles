@@ -134,30 +134,27 @@ function sanitizeStatusText(text: string): string {
 }
 
 function rightAlignedLine(left: string, right: string, width: number): string {
-  let availableLeft = left;
-  if (visibleWidth(availableLeft) > width) {
-    availableLeft = truncateToWidth(availableLeft, width, "...");
-  }
-
-  const leftWidth = visibleWidth(availableLeft);
+  const leftWidth = visibleWidth(left);
   const availableForRight = width - leftWidth - MIN_LINE_PADDING;
-  if (availableForRight <= 0) return availableLeft;
+  if (availableForRight <= 0) return left;
 
   const availableRight = truncateToWidth(right, availableForRight, "");
   const padding = " ".repeat(
     Math.max(MIN_LINE_PADDING, width - leftWidth - visibleWidth(availableRight)),
   );
-  return availableLeft + padding + availableRight;
+  return left + padding + availableRight;
 }
 
 function contextDisplay(
   contextUsage: FooterRenderData["contextUsage"],
   model: FooterModel | undefined,
 ): string {
-  const contextWindow = contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
+  const contextWindow = formatTokens(contextUsage?.contextWindow ?? model?.contextWindow ?? 0);
   const percent = contextUsage?.percent ?? null;
-  const contextPercent = percent === null ? "?" : `${percent.toFixed(1)}%`;
-  return `Context ${contextPercent} / ${formatTokens(contextWindow)}`;
+  const usedTokens = contextUsage?.tokens ?? null;
+  if (percent === null || usedTokens === null) return `Context ? / ${contextWindow}`;
+
+  return `Context ${percent.toFixed(1)}% (${formatTokens(usedTokens)} / ${contextWindow})`;
 }
 
 function modelDisplay(
@@ -179,8 +176,9 @@ function modelDisplay(
 
 function buildModelLines(width: number, data: FooterRenderData, theme: FooterTheme): string[] {
   const context = contextDisplay(data.contextUsage, data.model);
-  const contextAndCost = `${context} · Session $${data.sessionCostUsd.toFixed(3)}`;
-  const left = theme.fg("dim", visibleWidth(contextAndCost) <= width ? contextAndCost : context);
+  const contextAndCost = `${context} | Session $${data.sessionCostUsd.toFixed(3)}`;
+  const contextLine = visibleWidth(contextAndCost) <= width ? contextAndCost : context;
+  const left = truncateToWidth(theme.fg("dim", contextLine), width, theme.fg("dim", "..."));
   const model = data.startupModel ?? data.model;
   const isCurrentModel = model?.provider === data.model?.provider && model?.id === data.model?.id;
   const thinkingLevel =

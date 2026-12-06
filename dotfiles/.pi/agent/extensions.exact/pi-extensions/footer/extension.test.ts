@@ -299,7 +299,7 @@ describe("extension lifecycle", () => {
     const harness = createFooterHarness("tui", null);
     harness.emit("session_start");
 
-    assert.match(harness.render()?.at(-1) ?? "", /^Context \? \/ 0 · Session \$0\.000 /);
+    assert.match(harness.render()?.at(-1) ?? "", /^Context \? \/ 0 \| Session \$0\.000 /);
   });
 
   it("reuses the displayed cost without reading unchanged history again", () => {
@@ -580,7 +580,7 @@ describe("startup model", () => {
     assert.equal(lines.length, 2);
     assert.match(
       lines[1]!,
-      /^Context \? \/ 272k · Session \$0\.000 {2,}🧬 model: prepared\/prepared-model$/,
+      /^Context \? \/ 272k \| Session \$0\.000 {2,}🧬 model: prepared\/prepared-model$/,
     );
     assert.equal(visibleWidth(lines[1]!), 120);
     assert.equal(harness.renderRequests(), 1);
@@ -705,10 +705,17 @@ describe("footer", () => {
     assert.doesNotMatch(lines[0]!, /title:/);
     assert.match(
       lines[1]!,
-      /^Context 22\.7% \/ 500k · Session \$0\.731 {2,}🧬 model: openai-codex\/gpt-5\.6-luna\(high\)$/,
+      /^Context 22\.7% \(114k \/ 500k\) \| Session \$0\.731 {2,}🧬 model: openai-codex\/gpt-5\.6-luna\(high\)$/,
     );
     assert.equal(visibleWidth(lines[0]!), 140);
     assert.equal(visibleWidth(lines[1]!), 140);
+  });
+
+  it("shows the reported token count instead of deriving it from the percentage", () => {
+    const contextUsage = { tokens: 113499, contextWindow: 500000, percent: 22.7 };
+    const lines = buildFooterLines(140, renderData({ contextUsage }), plainTheme);
+
+    assert.match(lines[1]!, /^Context 22\.7% \(113k \/ 500k\) /);
   });
 
   it("shows thinking off in parentheses", () => {
@@ -748,7 +755,7 @@ describe("footer", () => {
 
   it("omits the provider when it cannot fit or there is only one provider", () => {
     const widthForProvider =
-      visibleWidth("Context 22.7% / 500k · Session $0.731") +
+      visibleWidth("Context 22.7% (114k / 500k) | Session $0.731") +
       2 +
       visibleWidth("🧬 model: openai-codex/gpt-5.6-luna(high)");
     const exact = buildFooterLines(widthForProvider, renderData(), plainTheme);
@@ -861,14 +868,18 @@ describe("footer", () => {
     assert.ok(lines.every((line) => visibleWidth(line) <= width));
   });
 
-  it("context usage が不明な場合は ? と上限を表示する", () => {
-    const lines = buildFooterLines(
-      100,
-      renderData({ contextUsage: { tokens: null, contextWindow: 272000, percent: null } }),
-      plainTheme,
-    );
+  it("shows a question mark and the window when the context percentage is unknown", () => {
+    const contextUsage = { tokens: 113500, contextWindow: 500000, percent: null };
+    const lines = buildFooterLines(100, renderData({ contextUsage }), plainTheme);
 
-    assert.match(lines[1]!, /^Context \? \/ 272k /);
+    assert.match(lines[1]!, /^Context \? \/ 500k /);
+  });
+
+  it("shows a question mark and the window when the token count is unknown", () => {
+    const contextUsage = { tokens: null, contextWindow: 500000, percent: 22.7 };
+    const lines = buildFooterLines(100, renderData({ contextUsage }), plainTheme);
+
+    assert.match(lines[1]!, /^Context \? \/ 500k /);
   });
 
   it("shows the model's context window when usage data is unavailable", () => {
@@ -878,11 +889,20 @@ describe("footer", () => {
   });
 
   it("keeps context visible, omits the cost and shortens the model in a narrow terminal", () => {
-    const width = 36;
+    const width = 43;
     const lines = buildFooterLines(width, renderData(), plainTheme);
 
-    assert.match(lines.at(-1)!, /^Context 22\.7% \/ 500k {2,}🧬 model: gpt-/);
+    assert.match(lines.at(-1)!, /^Context 22\.7% \(114k \/ 500k\) {2,}🧬 model: gpt-/);
     assert.ok(lines.every((line) => visibleWidth(line) <= width));
+  });
+
+  it("keeps the entire context line dim when it needs to be truncated", () => {
+    const width = 25;
+    const contextLine = buildFooterLines(width, renderData(), taggingTheme).at(-1)!;
+
+    assert.equal(visibleWidth(contextLine), width);
+    assert.ok(contextLine.startsWith("\x1B[2mContext "), JSON.stringify(contextLine));
+    assert.ok(contextLine.includes(taggingTheme.fg("dim", "...")), JSON.stringify(contextLine));
   });
 
   it("uses only dim on every line, including wrapped session fields", () => {
