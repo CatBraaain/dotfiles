@@ -43,24 +43,29 @@ import {
 
 function skillTree(path: string) {
   assert(lstatSync(join(path, "SKILL.md")).isFile(), `Missing SKILL.md: ${path}`);
-  return captureTree(path, [".git", "evals.ignore"]);
+  return captureTree(path, [".git", ".harness-evals"]);
 }
 
 function targetAt(path: string) {
-  if (existsSync(join(path, "SKILL.md"))) return { kind: "skill", entries: skillTree(path) };
-  const file = join(path, "AGENTS.md");
   const partsDirectoryName = "AGENTS.md.data";
-  const parts = join(path, partsDirectoryName);
-  if (!existsSync(parts)) return { kind: "AGENTS.md", bytes: readRegular(file) };
-  assert(!existsSync(file), `Ambiguous AGENTS.md and parts: ${path}`);
-  assert(lstatSync(parts).isDirectory(), `Invalid parts directory: ${parts}`);
-  const names = readdirSync(parts, { withFileTypes: true })
+  if (basename(path) !== partsDirectoryName) {
+    if (existsSync(join(path, "SKILL.md"))) return { kind: "skill", entries: skillTree(path) };
+    assert(
+      !existsSync(join(path, partsDirectoryName)),
+      `Place split AGENTS.md scenarios in ${partsDirectoryName}/.harness-evals/: ${path}`,
+    );
+    return { kind: "AGENTS.md", bytes: readRegular(join(path, "AGENTS.md")) };
+  }
+  const parent = dirname(path);
+  assert(!existsSync(join(parent, "AGENTS.md")), `Ambiguous AGENTS.md and parts: ${parent}`);
+  assert(lstatSync(path).isDirectory(), `Invalid parts directory: ${path}`);
+  const names = readdirSync(path, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
     .map((entry) => entry.name)
     .sort();
-  assert(names.length, `No Markdown parts in ${parts}`);
+  assert(names.length, `No Markdown parts in ${path}`);
   const sections = names.map(
-    (name) => readRegular(join(parts, name)).toString("utf8").trimEnd() + "\n",
+    (name) => readRegular(join(path, name)).toString("utf8").trimEnd() + "\n",
   );
   return { kind: partsDirectoryName, bytes: Buffer.from(sections.join("\n")) };
 }
@@ -374,7 +379,7 @@ const help = `${usage}
 Show a scenario's evaluation plan, or run it after approval.
 
 Arguments:
-  <FILE>  YAML file in evals.ignore/ in the current worktree.
+  <FILE>  YAML file in .harness-evals/ in the current worktree.
   <NAME>  Exact name of the scenario in that file.
 
 Options:

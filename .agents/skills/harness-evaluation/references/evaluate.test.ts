@@ -124,7 +124,7 @@ afterAll(() => {
   if (bin) rmSync(bin, { recursive: true, force: true });
 });
 
-function sandbox() {
+function sandbox(kind: "skill" | "AGENTS.md" | "AGENTS.md.data" = "skill") {
   const dir = mkdtempSync(join(tmpdir(), "eval-test-"));
   temp.push(dir);
   mkdirSync(join(dir, ".git"));
@@ -148,7 +148,8 @@ function sandbox() {
   put(join(piSource, "bun.lock"), "{}");
   mkdirSync(join(piSource, "node_modules"));
   const target = join(dir, "sand skill");
-  const yaml = join(target, "evals.ignore", "case.yaml");
+  const scenarioOwner = kind === "AGENTS.md.data" ? join(target, kind) : target;
+  const yaml = join(scenarioOwner, ".harness-evals", "case.yaml");
   const agent = join(dir, "agent-source");
   const env: NodeJS.ProcessEnv = {
     SystemRoot: process.env.SystemRoot,
@@ -170,7 +171,7 @@ function sandbox() {
   for (const name of ["evaluate.ts", "scenario-schema.ts", "fixture.ts", "protection.ts"]) {
     copyFileSync(join(import.meta.dir, name), join(dirname(runner), name));
   }
-  put(join(target, "SKILL.md"), "---\nname: sand-skill\n---\nUse sand.\n");
+  if (kind === "skill") put(join(target, "SKILL.md"), "---\nname: sand-skill\n---\nUse sand.\n");
   put(join(agent, "settings.json"), '{"enabledModels":["test/**"],"packages":["ignore"]}');
   put(join(agent, "auth.json"), "fake file for link tests only");
   put(join(agent, "models.json"), "{}");
@@ -270,7 +271,7 @@ test("preview includes effective defaults and does not prepare trials", () => {
   assert.deepEqual(JSON.parse(readFileSync(join(isolated, "settings.json"), "utf8")), {
     enabledModels: ["test/**"],
   });
-  assert.equal(existsSync(join(root, "target/run-1/target/sand skill/evals.ignore")), false);
+  assert.equal(existsSync(join(root, "target/run-1/target/sand skill/.harness-evals")), false);
 });
 
 function realBwrapPath() {
@@ -652,10 +653,9 @@ test("the runner invokes pi for the frozen target and comparison with only the t
   }
 });
 
-for (const kind of ["AGENTS.md", "AGENTS.md.data"]) {
+for (const kind of ["AGENTS.md", "AGENTS.md.data"] as const) {
   test(`stages ${kind} only for target trials and configures discovery independently`, () => {
-    const f = sandbox();
-    rmSync(join(f.target, "SKILL.md"));
+    const f = sandbox(kind);
     const content = "# One\n\n# Two\n";
     if (kind === "AGENTS.md") put(join(f.target, kind), content);
     else {
@@ -695,9 +695,21 @@ for (const kind of ["AGENTS.md", "AGENTS.md.data"]) {
   });
 }
 
+test("rejects scenarios outside the split AGENTS.md parts directory", () => {
+  const f = sandbox("AGENTS.md.data");
+  put(join(f.target, "AGENTS.md.data", "10.md"), "# Instructions\n");
+  const misplaced = join(f.target, ".harness-evals", "case.yaml");
+  put(misplaced, readFileSync(f.yaml, "utf8"));
+  const result = f.cli(undefined, [misplaced, f.example.name]);
+  assert.equal(result.status, 1);
+  assert.match(
+    result.stderr,
+    /Place split AGENTS\.md scenarios in AGENTS\.md\.data\/\.harness-evals\//,
+  );
+});
+
 test("changing a split AGENTS.md part invalidates the preview digest", () => {
-  const f = sandbox();
-  rmSync(join(f.target, "SKILL.md"));
+  const f = sandbox("AGENTS.md.data");
   const part = join(f.target, "AGENTS.md.data", "10.md");
   put(part, "# Original\n");
   const initial = f.preview();

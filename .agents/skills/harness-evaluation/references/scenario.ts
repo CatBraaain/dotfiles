@@ -15,7 +15,7 @@ function init(file: string, name: string) {
   const path = resolve(file);
   assertScenarioPath(root, path);
   const target = realpathSync(dirname(dirname(path)));
-  const directory = join(target, "evals.ignore");
+  const directory = join(target, ".harness-evals");
   assertScenarioPath(root, join(directory, basename(path)));
   mkdirSync(directory, { recursive: true });
   const destination = join(realpathSync(directory), basename(path));
@@ -64,7 +64,7 @@ Commands:
   validate  Check every entry in a file without running an evaluation.
 
 Arguments:
-  <FILE>  YAML file in evals.ignore/ in the current worktree.
+  <FILE>  YAML file in .harness-evals/ in the current worktree.
   <NAME>  Name of the new scenario.
 
 Options:

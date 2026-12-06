@@ -28,7 +28,7 @@ function tempDirectory() {
 function project() {
   const cwd = tempDirectory();
   mkdirSync(join(cwd, ".git"));
-  const file = join("subject", "evals.ignore", "trial.yaml");
+  const file = join("subject", ".harness-evals", "trial.yaml");
   const path = join(cwd, file);
   mkdirSync(join(cwd, "subject"));
   function cli(...args: string[]) {
@@ -92,9 +92,9 @@ test("init accepts only scenario locations inside the worktree", () => {
   const { cli, cwd } = project();
   const outside = tempDirectory();
   assert.equal(cli("init", "wrong/misplaced.yaml", "Name").status, 1);
-  assert.equal(cli("init", join(outside, "evals.ignore", "other.yaml"), "Name").status, 1);
-  symlinkSync(outside, join(cwd, "subject", "evals.ignore"), "junction");
-  const result = cli("init", "subject/evals.ignore/escaped.yaml", "Name");
+  assert.equal(cli("init", join(outside, ".harness-evals", "other.yaml"), "Name").status, 1);
+  symlinkSync(outside, join(cwd, "subject", ".harness-evals"), "junction");
+  const result = cli("init", "subject/.harness-evals/escaped.yaml", "Name");
   assert.equal(result.status, 1);
   assert.match(result.stderr, /outside the current project/);
   assert.equal(existsSync(join(outside, "escaped.yaml")), false);

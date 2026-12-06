@@ -21,6 +21,7 @@ An empty cell keeps the entry at its original path; `-` removes it from `dist/`.
 | **/\*.test.ts | - | - | - |
 | **/SPEC.md | - | - | - |
 | **/REQUIREMENTS.md | - | - | - |
+| **/.harness-evals | - | - | - |
 | **/node_modules | - | - | - |
 | camoufox | .cache/camoufox | AppData/Local/camoufox/camoufox/Cache | - |
 | chrome |  |  | - |

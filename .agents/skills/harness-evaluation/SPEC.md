@@ -18,8 +18,8 @@ Commands:
             親のモデル設定は不要。ファイルの変更や pi の起動は行わない。
 
 Arguments:
-  <FILE>  worktree 内の evals.ignore/ 直下にある .yaml または .yml ファイル。
-          worktree ルートから指定する。init は必要なら evals.ignore/ を作る。
+  <FILE>  worktree 内の .harness-evals/ 直下にある .yaml または .yml ファイル。
+          worktree ルートから指定する。init は必要なら .harness-evals/ を作る。
   <NAME>  新しいシナリオ名。
           空白を含む名前は引用して1引数で渡す。
 
@@ -37,10 +37,10 @@ Exit status:
 
 Example:
   bun .agents/skills/harness-evaluation/references/scenario.ts init \
-    dotfiles/.agents/evals.ignore/new-case.yaml '判定したいこと'
+    dotfiles/.agents/AGENTS.md.data/.harness-evals/new-case.yaml '判定したいこと'
   # YAML の prompt と expect を埋める
   bun .agents/skills/harness-evaluation/references/scenario.ts validate \
-    dotfiles/.agents/evals.ignore/new-case.yaml
+    dotfiles/.agents/AGENTS.md.data/.harness-evals/new-case.yaml
 ```
 
 ## [`evaluate.ts`](references/evaluate.ts)
@@ -59,7 +59,7 @@ Usage:
   cwd と結果ディレクトリは互いの配下に置かず、結果パスを評価対象のプロセスに渡さない。
 
 Arguments:
-  <FILE>  worktree 内の evals.ignore/ 直下にある .yaml または .yml ファイル。
+  <FILE>  worktree 内の .harness-evals/ 直下にある .yaml または .yml ファイル。
   <NAME>  FILE 内で一意のシナリオ名。name と完全一致する1件を選ぶ。
 
 Options:
@@ -90,7 +90,7 @@ Example (計画表示):
   # 親の pi で PI_PROVIDER、PI_MODEL、PI_REASONING_LEVEL が設定済みの場合
   unset EVAL_APPROVED_PLAN
   bun --no-env-file .agents/skills/harness-evaluation/references/evaluate.ts \
-    dotfiles/.agents/evals.ignore/abbreviations.yaml '略語は展開して応答する'
+    dotfiles/.agents/AGENTS.md.data/.harness-evals/abbreviations.yaml '略語は展開して応答する'
 ```
 
 ### 評価対象のファイルアクセス制限

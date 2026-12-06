@@ -126,8 +126,8 @@ export function assertScenarioPath(root: string, path: string) {
     "Scenario is outside the current project",
   );
   assert(
-    basename(dirname(path)) === "evals.ignore" && [".yaml", ".yml"].includes(extname(path)),
-    "Expected evals.ignore/<file>.yaml",
+    basename(dirname(path)) === ".harness-evals" && [".yaml", ".yml"].includes(extname(path)),
+    "Expected .harness-evals/<file>.yaml",
   );
 }
 

@@ -4,13 +4,17 @@
 
 ## 置き場所
 
-- シナリオは、評価対象のそばの `evals.ignore/` に YAML ファイルで置く。評価対象は `evals.ignore/` のある場所で決まる。スキルのディレクトリ内ならそのスキル、`AGENTS.md` または `AGENTS.md.data/` と同じディレクトリならその指示を評価する。ツール説明なら、そのツールを登録する拡張のディレクトリに置く。
+- シナリオは `.harness-evals/` に YAML ファイルで置く。配置先は評価対象で決まる。
+  - 分割した `AGENTS.md`：`AGENTS.md.data/.harness-evals/`
+  - 単一ファイルの `AGENTS.md`：`AGENTS.md` と同じディレクトリの `.harness-evals/`
+  - スキル：`SKILL.md` と同じディレクトリの `.harness-evals/`
+  - ツール説明：ツールを登録する拡張のディレクトリ内の `.harness-evals/`
 - ファイルは、まとめて試したい単位 (`AGENTS.md` の節など) ごとに分ける。ファイル名はその単位が分かる英語の kebab-case にする。
 - fixture は、この skill の `references/envs/<name>/` にディレクトリ単位で置き、評価対象をまたいで共有する。`<name>/setup.ts` は cwd に展開せず、展開後に cwd で実行する。git repository の状態など、実行時に作るものはここで作る。
 
 ## 作成と検証
 
-評価対象の worktree ルートから Bun で [scenario.ts](scenario.ts) を使う。以下の `scenario` はこのスクリプトの絶対パス、`file` は対象のそばの `evals.ignore/` に置く YAML のパス、`name` は新しいシナリオ名。各 Bash 呼び出しで使用する変数を設定する。
+評価対象の worktree ルートから Bun で [scenario.ts](scenario.ts) を使う。以下の `scenario` はこのスクリプトの絶対パス、`file` は[置き場所](#置き場所)の規則に従った YAML のパス、`name` は新しいシナリオ名。各 Bash 呼び出しで使用する変数を設定する。
 
 使える引数は `bun "$scenario" --help` で確認できる。新規ファイルには `init` でひな形を作る。既存ファイルは上書きしない。
 
@@ -46,7 +50,7 @@ bun "$scenario" validate "$file"
 | `expect` | 合格条件の list。1項目が1つの検証可能な文で、toolCall の有無・並び、実行前のコピーとの `git diff --no-index`、最後の `role: assistant` の `text` で判定できる形にする |
 | `runtime` | スキル・`AGENTS.md` をランナーで評価するときの実行条件。省略時は対象単独で3回 |
 
-評価対象のファイルは fixture に含めない。`AGENTS.md` は試行の cwd に置く。分割した `AGENTS.md.data/` の場合は、直下の Markdown をファイル名順に合成する。計画表示の前に `AGENTS.md` を生成する必要はない。スキルは評価用データ (`evals.ignore/`) を除いてコピーし、`--skill` で渡す。fixture とスキルには通常のファイルとディレクトリを使う。
+評価対象のファイルは fixture に含めない。`AGENTS.md` は試行の cwd に置く。分割した `AGENTS.md.data/` の場合は、直下の Markdown をファイル名順に合成する。計画表示の前に `AGENTS.md` を生成する必要はない。スキルは評価用データ (`.harness-evals/`) を除いてコピーし、`--skill` で渡す。fixture とスキルには通常のファイルとディレクトリを使う。
 
 ### 試行ファイルの配置
 
@@ -78,7 +82,7 @@ runtime:
 
 ## 実行するシナリオの選び方
 
-1. シナリオのファイルやディレクトリが指定されていればそこを調べる。指定がなければ、評価対象のそばの `evals.ignore/` を調べる。
+1. シナリオのファイルやディレクトリが指定されていればそこを調べる。指定がなければ、[置き場所](#置き場所)に従って `.harness-evals/` を調べる。
 2. 試すシナリオを `name` で選ぶ。
 
 ## 書き方
