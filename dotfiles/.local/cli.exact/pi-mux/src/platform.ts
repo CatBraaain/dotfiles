@@ -155,6 +155,16 @@ export function platformFor(platformName: string) {
     processIsAlive(pid: number): boolean {
       return isAlive(pid);
     },
+    processHasExited(pid: number): boolean {
+      if (platformName !== "linux") return false;
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        const nameEnd = stat.lastIndexOf(")");
+        return nameEnd >= 0 && /^ [ZXx] /.test(stat.slice(nameEnd + 1));
+      } catch {
+        return false;
+      }
+    },
     processAncestryAvailable: !windows,
     processDescendsFrom(pid: number, ancestor: number): boolean {
       if (windows) return false;

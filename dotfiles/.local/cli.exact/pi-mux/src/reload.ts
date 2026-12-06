@@ -391,6 +391,7 @@ function verifiedStartingId(pid: number, launch: string, replacingId?: string): 
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
     if (code === "ENOENT" || code === "ESRCH") return;
+    if (code === "EACCES" && platform.processHasExited(pid)) return;
     if (platform.processIsAlive(pid)) throw error;
   }
 }

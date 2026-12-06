@@ -9559,66 +9559,94 @@ esac`);
     }
   }, 20000);
 
-  it("continues reloading other conversations when a starting pane's environment read fails with ESRCH", async () => {
-    const fixture = new SessionFixture();
-    let child: ReturnType<typeof startReload> | undefined;
-    try {
-      prepareManagedPi(fixture);
-      const missingId = addManagedSession(fixture, "missing", "running");
-      const remainingId = addManagedSession(fixture, "remaining", "running");
-      const missingPid = fixture.tmux(["display-message", "-p", "-t", "missing", "#{pane_pid}"]);
-      const preload = join(fixture.directory, "fail-starting-pane-environment.ts");
-      writeFileSync(
-        preload,
-        `
+  it.each([
+    "ESRCH",
+    "EACCES on a zombie process",
+    "EACCES on a live process",
+    "EACCES on a live process with a hidden stat file",
+  ] as const)(
+    "classifies a starting pane's environment read failure: %s",
+    async (scenario) => {
+      const fixture = new SessionFixture();
+      let child: ReturnType<typeof startReload> | undefined;
+      try {
+        prepareManagedPi(fixture);
+        const targetId = addManagedSession(fixture, "target", "running");
+        const remainingId = addManagedSession(fixture, "remaining", "running");
+        const targetPid = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_pid}"]);
+        const code = scenario === "ESRCH" ? "ESRCH" : "EACCES";
+        const injectZombie = scenario === "EACCES on a zombie process";
+        const hideStat = scenario === "EACCES on a live process with a hidden stat file";
+        const message = `${code}: cannot read the starting pane's environment`;
+        const preload = join(fixture.directory, "fail-starting-pane-environment.ts");
+        writeFileSync(
+          preload,
+          `
 import { spyOn } from "bun:test";
 import * as fs from "node:fs";
 const readFile = fs.readFileSync;
 spyOn(fs, "readFileSync").mockImplementation((...args) => {
-  if (args[0] === ${JSON.stringify(`/proc/${missingPid}/environ`)}) {
-    throw Object.assign(new Error("No such process reading starting pane environment"), { code: "ESRCH" });
+  if (args[0] === ${JSON.stringify(`/proc/${targetPid}/environ`)}) {
+    throw Object.assign(new Error(${JSON.stringify(message)}), { code: ${JSON.stringify(code)} });
+  }
+  if (args[0] === ${JSON.stringify(`/proc/${targetPid}/stat`)}) {
+    if (${hideStat}) throw Object.assign(new Error("Process stat is hidden"), { code: "ENOENT" });
+    if (${injectZombie}) {
+      const stat = readFile(args[0], "utf8");
+      const stateIndex = stat.lastIndexOf(")") + 2;
+      return stat.slice(0, stateIndex) + "Z" + stat.slice(stateIndex + 1);
+    }
   }
   return Reflect.apply(readFile, fs, args);
 });
 `,
-      );
-      child = startReload(fixture, [], preload);
-      await waitUntil(() => waitingReloadIds(fixture).includes(missingId));
-      fixture.tmux([
-        "set-option",
-        "-p",
-        "-t",
-        "missing",
-        "@pi-mux-launch",
-        JSON.stringify({
-          id: missingId,
-          pid: Number(missingPid),
-          token: fixture.launchTokenOf("missing"),
-        }),
-        ";",
-        "set-option",
-        "-pu",
-        "-t",
-        "missing",
-        "@pi-tmux-session",
-      ]);
-      await waitUntil(
-        () =>
-          child?.exitCode !== null ||
-          !reloadRecordTargets(fixture).some(({ id }) => id === missingId),
-      );
-      restartState(fixture, "remaining", remainingId, "waiting-user");
+        );
+        child = startReload(fixture, [], preload);
+        await waitUntil(() => waitingReloadIds(fixture).includes(targetId));
+        fixture.tmux([
+          "set-option",
+          "-p",
+          "-t",
+          "target",
+          "@pi-mux-launch",
+          JSON.stringify({
+            id: targetId,
+            pid: Number(targetPid),
+            token: fixture.launchTokenOf("target"),
+          }),
+          ";",
+          "set-option",
+          "-pu",
+          "-t",
+          "target",
+          "@pi-tmux-session",
+        ]);
+        await waitUntil(
+          () =>
+            child?.exitCode !== null ||
+            !reloadRecordTargets(fixture).some(({ id }) => id === targetId),
+        );
+        restartState(fixture, "remaining", remainingId, "waiting-user");
 
-      const result = await finishReload(child);
-      assert.equal(result.status, 2, result.stderr);
-      assert.equal(result.stderr.trim(), `pi-mux: reload ${missingId}: The pi is not running`);
-      assert.equal(result.stdout.trim(), `reloaded ${remainingId}`);
-    } finally {
-      child?.kill();
-      await child?.exited;
-      await fixture.cleanup();
-    }
-  }, 20000);
+        const result = await finishReload(child);
+        if (code === "EACCES" && !injectZombie) {
+          assert.ok(fixtureProcessIsAlive(Number(targetPid)));
+          assert.equal(result.status, 1, result.stderr);
+          assert.equal(result.stderr.trim(), `pi-mux: ${message}`);
+          assert.equal(result.stdout, "");
+        } else {
+          assert.equal(result.status, 2, result.stderr);
+          assert.equal(result.stderr.trim(), `pi-mux: reload ${targetId}: The pi is not running`);
+          assert.equal(result.stdout.trim(), `reloaded ${remainingId}`);
+        }
+      } finally {
+        child?.kill();
+        await child?.exited;
+        await fixture.cleanup();
+      }
+    },
+    20000,
+  );
 
   it("restores the saved set when no server exists", async () => {
     const fixture = new SessionFixture();
