@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { statSync } from "node:fs";
-import { access, mkdir, symlink, writeFile } from "node:fs/promises";
+import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   EMPTY_WINDOW_OPEN_TIMEOUT_MS,
@@ -71,6 +71,14 @@ function setup(folderPaths: string[] | undefined, options: SetupOptions = {}): v
   disposable = engine.start();
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
 /** Flush the startup transition queued by start(). */
 async function boot(): Promise<void> {
   await vi.advanceTimersByTimeAsync(0);
@@ -93,185 +101,175 @@ async function detectOnce(): Promise<void> {
   await engine.idle();
 }
 
-// SPEC 起動時の付け替え: a folder 0 outside the agents workspace is swapped
-// to [agents workspace, previous folder 0] with one edit in every startup
-// configuration; in folder mode the edit itself is the untitled transition.
-describe("startup folder-0 swap", () => {
-  it("swaps folder 0 in a folder-mode window, transitions to untitled, and writes the title", async () => {
-    setup(["/other/project"]);
-    await boot();
+describe("startup workspace confirmation", () => {
+  it.each`
+    mode          | folderPaths                    | workspaceFile
+    ${"folder"}   | ${[MAIN]}                      | ${undefined}
+    ${"saved"}    | ${[MAIN, "/user/dir", AGENTS]} | ${savedWorkspace("/user/browse.code-workspace")}
+    ${"untitled"} | ${[MAIN, "/user/dir"]}         | ${untitledWorkspace()}
+  `(
+    "keeps the original $mode workspace after declining",
+    async ({ folderPaths, workspaceFile }) => {
+      setup([...folderPaths], { workspaceFile, entries: [mainEntry, featEntry] });
+      const confirm = vi.spyOn(api, "confirmReopenWorkspace").mockResolvedValue(false);
+      const tabs = [`${MAIN}/a.ts`, "/user/dir/notes.md"];
+      api.openTabs(...tabs);
 
-    expect(createdDirectories).toEqual([AGENTS]);
-    expect(api.folderPaths).toEqual([AGENTS, "/other/project"]);
-    expect(api.workspace.workspaceFile?.scheme).toBe("untitled");
-    expect(api.titleUpdates).toEqual([TITLE_UPDATE]);
-  });
-
-  it("swaps folder 0 in a saved workspace without changing the workspace file", async () => {
-    const workspaceFile = savedWorkspace(`${AGENTS}/ws.code-workspace`);
-    setup([MAIN, "/user/dir"], { workspaceFile });
-    await boot();
-
-    expect(createdDirectories).toEqual([AGENTS]);
-    expect(api.folderPaths).toEqual([AGENTS, MAIN, "/user/dir"]);
-    expect(api.workspace.workspaceFile).toEqual(workspaceFile);
-    expect(api.titleUpdates).toEqual([]);
-  });
-
-  it("swaps folder 0 in a multi-folder untitled workspace and keeps syncing", async () => {
-    setup([MAIN, "/user/dir"], {
-      workspaceFile: untitledWorkspace(),
-      entries: [mainEntry, featEntry],
-    });
-    await boot();
-
-    expect(api.folderPaths).toEqual([AGENTS, MAIN, "/user/dir"]);
-
-    await pushList([MAIN]);
-    await detectOnce();
-    expect(api.folderPaths).toEqual([AGENTS, MAIN, FEAT]);
-  });
-
-  it("swaps folder 0 in a single-folder untitled workspace and writes the title", async () => {
-    setup(["/other/project"], { workspaceFile: untitledWorkspace() });
-    await boot();
-
-    expect(api.folderPaths).toEqual([AGENTS, "/other/project"]);
-    expect(api.titleUpdates).toEqual([TITLE_UPDATE]);
-  });
-
-  it("creates the agents workspace directory on the real file system before registering it", async () => {
-    const root = await tempDir("folder-sync-mkdir-");
-    try {
-      const home = join(root, "home");
-      const project = join(root, "project");
-      await mkdir(project, { recursive: true });
-      const agents = join(home, ".agents", "workspace");
-      api = new FakeVscode([project]);
-      git = createFakeGit([mainEntry]);
-      engine = new FolderSyncEngine({ vscode: api, execFile: git.exec, homeDir: home });
-      disposable = engine.start();
       await boot();
+      await pushList([MAIN, FEAT]);
+      await detectOnce();
 
-      await expect(access(agents)).resolves.toBeUndefined();
-      expect(api.folderPaths).toEqual([agents, project]);
-    } finally {
-      await cleanup(root);
-    }
-  });
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(createdDirectories).toEqual([]);
+      expect(api.openedFolders).toEqual([]);
+      expect(api.updateCalls).toBe(0);
+      expect(api.folderPaths).toEqual(folderPaths);
+      expect(api.workspace.workspaceFile).toBe(workspaceFile);
+      expect(api.openTabPaths).toEqual(tabs);
+      expect(api.titleUpdates).toEqual([]);
+      expect(git.calls).toEqual([]);
+    },
+  );
 
-  it("retries a rejected swap before the next sync application", async () => {
-    setup(["/other/project"], { entries: [mainEntry, featEntry] });
-    api.failNextUpdate = true;
-    await boot();
+  it("keeps the saved workspace unchanged both before confirmation and while the reopen is pending", async () => {
+    const workspaceFile = savedWorkspace("/user/browse.code-workspace");
+    setup([MAIN, "/user/dir"], { workspaceFile, entries: [mainEntry, featEntry] });
+    const confirmation = deferred<boolean>();
+    const reopen = deferred<void>();
+    const confirm = vi.spyOn(api, "confirmReopenWorkspace").mockReturnValue(confirmation.promise);
+    const open = vi.spyOn(api, "openFolderInCurrentWindow").mockReturnValue(reopen.promise);
+    const browsedTab = "/user/dir/notes.md";
+    api.openTabs(browsedTab);
 
-    expect(api.folderPaths).toEqual(["/other/project"]);
-    expect(api.workspace.workspaceFile).toBeUndefined();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+    engine.updateList([MAIN]);
+    await vi.advanceTimersByTimeAsync(WORKTREE_DETECT_INTERVAL_MS);
+    expect(open).not.toHaveBeenCalled();
+    expect(createdDirectories).toEqual([]);
+    expect(api.updateCalls).toBe(0);
+
+    confirmation.resolve(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(createdDirectories).toEqual([AGENTS]);
+    expect(open).toHaveBeenCalledExactlyOnceWith(AGENTS);
+    engine.updateList([MAIN, FEAT]);
+    await vi.advanceTimersByTimeAsync(WORKTREE_DETECT_INTERVAL_MS);
+
+    expect(api.folderPaths).toEqual([MAIN, "/user/dir"]);
+    expect(api.workspace.workspaceFile).toBe(workspaceFile);
+    expect(api.openTabPaths).toEqual([browsedTab]);
+    expect(api.updateCalls).toBe(0);
     expect(api.titleUpdates).toEqual([]);
+    expect(git.calls).toEqual([]);
 
+    reopen.resolve();
+    await engine.idle();
     await pushList([MAIN]);
-    expect(api.folderPaths).toEqual([AGENTS, MAIN]);
     await detectOnce();
-    expect(api.folderPaths).toEqual([AGENTS, MAIN, FEAT]);
-    expect(api.workspace.workspaceFile?.scheme).toBe("untitled");
-    expect(api.titleUpdates).toEqual([TITLE_UPDATE]);
+    expect(api.updateCalls).toBe(0);
+    expect(git.calls).toEqual([]);
   });
 
-  it("aborts the swap when creating the agents workspace fails and retries later", async () => {
-    api = new FakeVscode(["/other/project"]);
-    git = createFakeGit([mainEntry]);
-    let failMkdir = true;
-    engine = new FolderSyncEngine({
-      vscode: api,
-      execFile: git.exec,
-      homeDir: HOME,
-      ensureDirectory: async () => {
-        if (failMkdir) throw new Error("mkdir failed");
-      },
-    });
-    disposable = engine.start();
-    await boot();
-    expect(api.folderPaths).toEqual(["/other/project"]);
-
-    failMkdir = false;
-    await pushList([MAIN]);
-    expect(api.folderPaths).toEqual([AGENTS, MAIN]);
-  });
-
-  it("waits for folders to appear and then starts the transition and sync", async () => {
+  it("starts syncing if the agents folder appears before the empty-window timeout", async () => {
     setup(undefined, { entries: [mainEntry, featEntry] });
+    const confirm = vi.spyOn(api, "confirmReopenWorkspace");
     const booting = boot();
 
     engine.updateList([MAIN]);
-    await vi.advanceTimersByTimeAsync(WORKTREE_DETECT_INTERVAL_MS);
-    await vi.advanceTimersByTimeAsync(WORKTREE_DETECT_INTERVAL_MS);
-    expect(git.calls).toHaveLength(0);
-    expect(api.added).toEqual([]);
+    await vi.advanceTimersByTimeAsync(EMPTY_WINDOW_OPEN_TIMEOUT_MS - 1);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(api.updateCalls).toBe(0);
 
-    api.resolveFolders([MAIN]);
+    api.resolveFolders([AGENTS]);
     await booting;
-    await pushList([MAIN]);
     await detectOnce();
 
+    expect(confirm).not.toHaveBeenCalled();
     expect(api.folderPaths).toEqual([AGENTS, MAIN, FEAT]);
     expect(api.workspace.workspaceFile?.scheme).toBe("untitled");
     expect(api.titleUpdates).toEqual([TITLE_UPDATE]);
   });
 
-  it("does not open a folder while a saved workspace is still restoring", async () => {
-    setup(undefined, {
-      workspaceFile: savedWorkspace(`${AGENTS}/ws.code-workspace`),
-      entries: [mainEntry, featEntry],
-    });
+  it("waits beyond the empty-window timeout for saved workspace folders, then checks folder 0", async () => {
+    const workspaceFile = savedWorkspace("/user/browse.code-workspace");
+    setup(undefined, { workspaceFile });
+    const confirm = vi.spyOn(api, "confirmReopenWorkspace");
     const booting = boot();
 
-    await vi.advanceTimersByTimeAsync(EMPTY_WINDOW_OPEN_TIMEOUT_MS);
-    expect(api.openedFolders).toEqual([]);
+    await vi.advanceTimersByTimeAsync(EMPTY_WINDOW_OPEN_TIMEOUT_MS + 1);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(createdDirectories).toEqual([]);
 
     api.resolveFolders([MAIN]);
     await booting;
+    await pushList([FEAT]);
+    await detectOnce();
+
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(api.folderPaths).toEqual([MAIN]);
+    expect(api.workspace.workspaceFile).toBe(workspaceFile);
+    expect(api.updateCalls).toBe(0);
+    expect(git.calls).toEqual([]);
+  });
+
+  it("does not create or open a folder when the empty-window confirmation is declined", async () => {
+    setup(undefined);
+    const confirm = vi.spyOn(api, "confirmReopenWorkspace");
+    await vi.advanceTimersByTimeAsync(EMPTY_WINDOW_OPEN_TIMEOUT_MS - 1);
+    expect(confirm).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    await engine.idle();
     await pushList([MAIN]);
     await detectOnce();
 
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(createdDirectories).toEqual([]);
     expect(api.openedFolders).toEqual([]);
-    expect(api.folderPaths).toEqual([AGENTS, MAIN, FEAT]);
+    expect(api.updateCalls).toBe(0);
+    expect(api.titleUpdates).toEqual([]);
+    expect(git.calls).toEqual([]);
   });
 
-  it("creates the agents workspace before opening it in an empty window", async () => {
+  it("creates the agents directory before reopening an empty window after confirmation", async () => {
     const home = await tempDir("folder-sync-empty-home-");
     try {
       const agents = join(home, ".agents", "workspace");
       api = new FakeVscode(undefined);
       git = createFakeGit([mainEntry]);
       let directoryExistedAtOpen: boolean | undefined;
-      const openFolder = vi.spyOn(api, "openFolder").mockImplementation(async (folderPath) => {
-        directoryExistedAtOpen =
-          statSync(folderPath, { throwIfNoEntry: false })?.isDirectory() ?? false;
-      });
+      const confirm = vi.spyOn(api, "confirmReopenWorkspace").mockResolvedValue(true);
+      const open = vi
+        .spyOn(api, "openFolderInCurrentWindow")
+        .mockImplementation(async (folderPath) => {
+          directoryExistedAtOpen =
+            statSync(folderPath, { throwIfNoEntry: false })?.isDirectory() ?? false;
+        });
       engine = new FolderSyncEngine({ vscode: api, execFile: git.exec, homeDir: home });
       disposable = engine.start();
-      const booting = boot();
 
       await vi.advanceTimersByTimeAsync(EMPTY_WINDOW_OPEN_TIMEOUT_MS - 1);
-      expect(openFolder).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(1);
-      await vi.waitFor(() => expect(openFolder).toHaveBeenCalledExactlyOnceWith(agents));
-      expect(directoryExistedAtOpen).toBe(true);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(statSync(agents, { throwIfNoEntry: false })).toBeUndefined();
 
-      disposable.dispose();
-      await booting;
-      expect(api.added).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await engine.idle();
+
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(open).toHaveBeenCalledExactlyOnceWith(agents);
+      expect(directoryExistedAtOpen).toBe(true);
+      expect(api.updateCalls).toBe(0);
     } finally {
       disposable?.dispose();
       await cleanup(home);
     }
   });
 
-  it("continues waiting for folders when creating the agents workspace fails", async () => {
-    api = new FakeVscode(undefined);
+  it("does not attempt to reopen or retry if creating the agents directory fails", async () => {
+    api = new FakeVscode([MAIN]);
     git = createFakeGit([mainEntry]);
-    const ensureDirectory = vi.fn(async (_folderPath: string) => {});
-    ensureDirectory.mockRejectedValueOnce(new Error("mkdir failed"));
+    const ensureDirectory = vi.fn().mockRejectedValue(new Error("mkdir failed"));
+    vi.spyOn(api, "confirmReopenWorkspace").mockResolvedValue(true);
     engine = new FolderSyncEngine({
       vscode: api,
       execFile: git.exec,
@@ -279,15 +277,42 @@ describe("startup folder-0 swap", () => {
       ensureDirectory,
     });
     disposable = engine.start();
-    const booting = boot();
+    await boot();
+    await pushList([FEAT]);
+    await detectOnce();
 
-    await vi.advanceTimersByTimeAsync(EMPTY_WINDOW_OPEN_TIMEOUT_MS);
     expect(ensureDirectory).toHaveBeenCalledExactlyOnceWith(AGENTS);
     expect(api.openedFolders).toEqual([]);
+    expect(api.updateCalls).toBe(0);
+    expect(git.calls).toEqual([]);
+  });
 
-    api.resolveFolders([MAIN]);
-    await booting;
-    expect(api.folderPaths).toEqual([AGENTS, MAIN]);
+  it("does not reopen if disposed while waiting for confirmation", async () => {
+    setup([MAIN]);
+    const confirmation = deferred<boolean>();
+    const confirm = vi.spyOn(api, "confirmReopenWorkspace").mockReturnValue(confirmation.promise);
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+
+    disposable.dispose();
+    confirmation.resolve(true);
+    await engine.idle();
+
+    expect(createdDirectories).toEqual([]);
+    expect(api.openedFolders).toEqual([]);
+    expect(api.updateCalls).toBe(0);
+  });
+
+  it("does not prompt after disposal during the empty-window wait", async () => {
+    setup(undefined);
+    const confirm = vi.spyOn(api, "confirmReopenWorkspace");
+    await vi.advanceTimersByTimeAsync(0);
+
+    disposable.dispose();
+    await vi.advanceTimersByTimeAsync(EMPTY_WINDOW_OPEN_TIMEOUT_MS);
+    await engine.idle();
+
+    expect(confirm).not.toHaveBeenCalled();
+    expect(api.updateCalls).toBe(0);
   });
 });
 
@@ -340,31 +365,55 @@ describe("startup workspace transition", () => {
   });
 
   it("aborts the promotion when folders grow while waiting", async () => {
-    const folders = [AGENTS];
-    const currentApi = new FakeVscode(folders);
-    let releaseIdentity!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      releaseIdentity = resolve;
-    });
+    const currentApi = new FakeVscode([AGENTS]);
+    const started = deferred<void>();
+    const identity = deferred<void>();
     engine = new FolderSyncEngine({
       vscode: currentApi,
       execFile: createFakeGit([mainEntry, featEntry]).exec,
       homeDir: HOME,
-      resolveIdentity: (folderPath) => gate.then(() => folderPath),
+      resolveIdentity: async (folderPath) => {
+        started.resolve();
+        await identity.promise;
+        return folderPath;
+      },
     });
     disposable = engine.start();
-    // The folder grows while the identity resolution is pending (a direct
-    // workspace mutation, not a folder edit, so no untitled state is made).
-    currentApi.workspace.workspaceFolders?.push({
-      uri: { scheme: "file", fsPath: "/user/dir" },
-      name: "dir",
-    });
-    releaseIdentity();
+    await started.promise;
+    currentApi.resolveFolders([AGENTS, "/user/dir"]);
+    identity.resolve();
     await boot();
 
     expect(currentApi.added).toEqual([]);
     expect(currentApi.folderPaths).toEqual([AGENTS, "/user/dir"]);
     expect(currentApi.titleUpdates).toEqual([]);
+  });
+
+  it("recognizes a symlink to the agents workspace as the same folder", async () => {
+    const home = await tempDir("folder-sync-alias-");
+    try {
+      const agents = join(home, ".agents", "workspace");
+      const alias = join(home, "alias");
+      await mkdir(agents, { recursive: true });
+      await symlink(agents, alias, "junction");
+      api = new FakeVscode([alias]);
+      const confirm = vi.spyOn(api, "confirmReopenWorkspace");
+      engine = new FolderSyncEngine({
+        vscode: api,
+        execFile: createFakeGit([]).exec,
+        homeDir: home,
+      });
+      disposable = engine.start();
+      await boot();
+
+      expect(confirm).not.toHaveBeenCalled();
+      expect(api.folderPaths).toEqual([alias]);
+      expect(api.workspace.workspaceFile?.scheme).toBe("untitled");
+      expect(api.titleUpdates).toEqual([TITLE_UPDATE]);
+    } finally {
+      disposable?.dispose();
+      await cleanup(home);
+    }
   });
 });
 
@@ -845,15 +894,6 @@ describe("title bar", () => {
     await pushList([MAIN]);
     await detectOnce();
 
-    expect(api.titleUpdates).toEqual([]);
-  });
-
-  it("does not write the title while the window stays in folder mode", async () => {
-    setup(["/other/project"]);
-    api.failNextUpdate = true;
-    await boot();
-
-    expect(api.workspace.workspaceFile).toBeUndefined();
     expect(api.titleUpdates).toEqual([]);
   });
 

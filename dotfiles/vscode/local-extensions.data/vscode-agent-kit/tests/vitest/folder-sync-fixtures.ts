@@ -49,10 +49,16 @@ interface MutableWorkspace {
 export class FakeVscode implements VscodeLike {
   readonly configurationTarget = { Workspace: WORKSPACE_TARGET };
   openedFolders: string[] = [];
-  openFolder = (folderPath: string): PromiseLike<unknown> => {
+
+  confirmReopenWorkspace(): Promise<boolean> {
+    return Promise.resolve(false);
+  }
+
+  openFolderInCurrentWindow(folderPath: string): Promise<unknown> {
     this.openedFolders.push(folderPath);
     return Promise.resolve(undefined);
-  };
+  }
+
   /** When true, the next updateWorkspaceFolders call is rejected (returns false, changes nothing). */
   failNextUpdate = false;
   /** When true, the next tabGroups.close call simulates a cancelled confirmation dialog. */

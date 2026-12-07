@@ -17,9 +17,9 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 - pi-mux: Pi を専用 tmux 内で起動・再接続する CLI。専用 tmux の管理と設定適用、セッション ID の採番と固定、保存済みセッションの再開を担う。拡張は pi-mux を通じて Pi を起動・再開し、pi-mux の稼働一覧（`pi-mux list --active --json`）で稼働中のセッションを確認する。仕様は dotfiles リポジトリの `pi-mux` SPEC に従う。
 - 本体リポジトリ: worktree でないリポジトリ本体。`pi-mux list --active --json` に載る workspace であり、worktree の検出起点になる。
 - worktree: `git worktree` で作った作業用 worktree。追加・削除と表示名は「workspaceFolders 同期」に従う。
-- フォルダ0: ワークスペースの最初のフォルダ。起動時の付け替え後は `~/.agents/workspace` を固定で使い、同期対象から除く。
+- フォルダ0: ワークスペースの最初のフォルダ。`~/.agents/workspace` と同じ実体なら Agent Kit 用のウィンドウとみなし、フォルダ0は同期対象から除く。
 - 管理フォルダ: 拡張機能が「workspaceFolders 同期」に従って追加・削除・並べ替えするフォルダ。folder 1 以降。
-- untitled ワークスペース: 保存していないマルチルートワークスペース。フォルダ0と管理フォルダをこの形式で扱う。
+- untitled ワークスペース: 保存していないマルチルートワークスペース。
 - フォルダモード: フォルダをワークスペースとして開いた状態。保存済みワークスペースでも untitled ワークスペースでもない単一フォルダの状態。
 - 同じ実体: パスを正規化し symlink を解決した後の絶対パスが一致すること。
 
@@ -43,7 +43,7 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 | E2E-15 | 一覧の取得状態に応じて、取得中・既存一覧・成功空・取得エラーを区別できる | [一覧の取得状態](#一覧の取得状態)どおりの案内・一覧保持・エラー表示 | 初回loading／自動更新中の一覧保持／成功空／取得error | 保存 E2E（実Webviewへの入力制御） |
 | E2E-16 | 稼働 Pi の list.title と非表示中の workspace 追加を自動反映する | [データソース](#データソース)・[実行フェーズの表示](#実行フェーズの表示)どおりの一覧反映 | なし | 保存 E2E（隔離環境の公開 CLI） |
 | E2E-17 | 本体リポジトリの worktree を作成・削除すると `workspaceFolders` に反映する | [workspaceFolders 同期](#workspacefolders-同期)どおりの管理フォルダの追加・削除 | Worktree added／Worktree removed | 保存 E2E（隔離環境の公開 CLI と git） |
-| E2E-18 | どの構成で開いた起動でもフォルダ0を `~/.agents/workspace` に付け替え、フォルダモードでは untitled ワークスペースへ遷移し、タイトルバーからフォルダ名を除く | [workspaceFolders 同期](#workspacefolders-同期)どおりの遷移とタイトルバーの書き込み | After promotion | 保存 E2E |
+| E2E-18 | 閲覧用フォルダで起動し、Agent Kit 用ワークスペースへの開き直しを断るか承諾する | [起動時のワークスペース遷移](#起動時のワークスペース遷移)どおりの閲覧状態の保持と、承諾後の遷移・タイトルバーの書き込み | After promotion | 保存 E2E |
 | E2E-19 | Sessions 本体で dispatch を開始・停止し、設定を変更する | [Ticket Dispatch アクション](#ticket-dispatch-アクション)どおりの切替、CLI から起動した設定の反映、変更していない設定と起動済み Pi の保持 | Dispatch stopped／Dispatch running／Dispatch settings | 保存 E2E（隔離環境の公開 CLI） |
 
 保存 E2E 以外の振る舞いは、unit が workspace 登録 CLI・セッション読み取り・表示名・グルーピング・Webview の描画・グループの開閉・行の選択表示（共有 Terminal の表示先への追従）・メッセージプロトコル・Activate と Deactivate・実行フェーズ表示・Terminal 対応付け・New Session と New Workspace の各契約、worktree の検出・管理フォルダの同期・タイトルバーの書き込みの各契約を検証し、Storybook 静的カタログの smoke が Webview の表示と操作を検証する。各契約の詳細は後続の定義節に従う。
@@ -587,19 +587,18 @@ Sessions 本体のアイコンは、選択中のセッションやワークス�
 
 ## workspaceFolders 同期
 
-拡張機能は `pi-mux list --active --json` の workspace と本体リポジトリの worktree を、VS Code の `workspaceFolders` へ反映する。フォルダ0は `~/.agents/workspace` に固定し、同期対象は folder 1 以降の管理フォルダに限る。`workspaceFolders` は、フォルダ0、`pi-mux list --active --json` の順に並ぶ workspace、各 workspace の直後に続くその本体リポジトリの worktree フォルダだけを持つ。
+Agent Kit 用のウィンドウで、拡張機能は `pi-mux list --active --json` の workspace と本体リポジトリの worktree を、VS Code の `workspaceFolders` へ反映する。フォルダ0は `~/.agents/workspace` に固定し、同期対象は folder 1 以降の管理フォルダに限る。`workspaceFolders` は、フォルダ0、`pi-mux list --active --json` の順に並ぶ workspace、各 workspace の直後に続くその本体リポジトリの worktree フォルダだけを持つ。
 
 ### 起動時のワークスペース遷移
 
 | 条件 | 動作 |
 | --- | --- |
-| フォルダ0が `~/.agents/workspace` と同じ実体で起動する | 単一フォルダのときは、フォルダ0を同一内容で保持したまま untitled ワークスペースへ遷移する。それ以外の構成では遷移せず、その構成のまま同期を続ける |
-| フォルダ0が `~/.agents/workspace` と異なる実体で起動する（フォルダモード・保存済みワークスペース・複数フォルダ・untitled ワークスペースを含む） | `~/.agents/workspace` を位置0へ挿入し、もとのフォルダ0を位置1へ移す1回の編集でフォルダ0を付け替える。保存済みワークスペースでは、この編集がワークスペースファイルに反映される。フォルダモードでは、この編集自体が untitled ワークスペースへの遷移になる |
-| フォルダが1つも無いウィンドウで起動する | フォルダが現れるのを待ち、現れた時点で、その時点の構成に起動時と同じ遷移と同期を適用する。待ちの間は worktree の検出も `workspaceFolders` の適用も行わない |
-| ワークスペースファイルを持たないウィンドウで、フォルダが現れないまま空ウィンドウ判定のタイムアウト (10秒) を過ぎる | 空ウィンドウとみなし、現在のウィンドウで `~/.agents/workspace` を開き直す。開き直ったウィンドウの次の起動で、通常どおり遷移と同期が始まる |
-| `~/.agents/workspace` が存在しない | フォルダ0として登録する前にディレクトリを作成する |
-| 付け替えの編集が拒否される | 付け替えを中止し、通知しない。次の同期の適用前に再試行する |
-| 単一フォルダの untitled 昇格が拒否される、遷移待ちの間にフォルダが増える | 遷移を中止し、通知しない。フォルダの追加適用時に untitled への遷移が起こる |
+| フォルダ0が `~/.agents/workspace` と同じ実体で起動する | 確認せずに同期を開始する。フォルダモードでは、フォルダ0を同一内容で保持したまま untitled ワークスペースへ遷移する。それ以外の構成では遷移しない |
+| フォルダ0が `~/.agents/workspace` と異なる実体で起動する | `Reopen this window as the Agent Kit workspace?` と確認する |
+| フォルダが1つも無いウィンドウで起動する | フォルダが現れるのを待ち、現れた時点の構成で起動時の分岐を適用する。ワークスペースファイルを持たず、10秒以内にフォルダが現れない場合は、同じ確認を出す |
+| `Reopen` を選ぶ | `~/.agents/workspace` がなければ作成し、現在のウィンドウで開き直す。元のワークスペースのフォルダ構成は変更せず、そこから同期対象にフォルダを追加しない。開き直したウィンドウの起動時に同期を開始する |
+| `Keep Current Window` を選ぶ、または確認を閉じる | 元のフォルダ構成・タブ・ワークスペース設定を保持する。その起動ではフォルダ同期を開始しない |
+| Agent Kit 用のフォルダモードで、untitled への遷移が拒否される、または遷移待ちの間にフォルダが増える | 遷移を中止し、通知しない。フォルダの追加適用時に untitled への遷移が起こる |
 
 ### worktree の検出
 
@@ -646,7 +645,7 @@ Sessions 本体のアイコンは、選択中のセッションやワークス�
 
 | 条件 | 動作 |
 | --- | --- |
-| フォルダ0が `~/.agents/workspace` である untitled ワークスペース | `window.title` のテンプレートを `${dirty}${activeEditorShort}${separator}${profileName}${separator}${appName}` にし、workspace スコープへ書き込む。拡張機能の起動時に書き、既存値を上書きする。付け替えが起動後の再試行で達成された場合も、達成時に書く |
+| フォルダ0が `~/.agents/workspace` である untitled ワークスペース | `window.title` のテンプレートを `${dirty}${activeEditorShort}${separator}${profileName}${separator}${appName}` にし、workspace スコープへ書き込む。拡張機能の起動時に書き、既存値を上書きする |
 | フォルダモード・保存済みワークスペース・フォルダ0が `~/.agents/workspace` 以外の untitled ワークスペース | タイトルバーの設定を書き込まない |
 
 ## 選択セッションの SCM 表示
@@ -770,5 +769,5 @@ e2e テストが拡張機能の読み込み先として使う固定バージョ�
 - Pi がセッションとエージェントの source of truth である。拡張機能は Pi を再実装せず、Pi セッション形式の独自変換も行わない
 - Pi の保持先は pi-mux が管理する専用 tmux である。拡張は専用 tmux への socket 接続や tmux コマンドを直接使わず、表示の切替と表示中セッションの確認は pi-mux CLI（`switch` / `list --displayed`）、Pi の停止は公開操作 `pi-mux close` を使う。pi-mux の設定・管理対象を変更しない
 - workspace 登録と復元候補の共有は pi-mux の公開 CLI を通じて行う。拡張機能による永続情報の扱いは「workspace 登録と永続情報」に従う
-- `workspaceFolders` の同期は `pi-mux list --active --json` と `git worktree list` を正とする。フォルダ0 (`~/.agents/workspace`) を固定で使い、同期は folder 1 以降の管理フォルダに限る
+- Agent Kit 用のウィンドウの `workspaceFolders` 同期は `pi-mux list --active --json` と `git worktree list` を正とする。同期は folder 1 以降の管理フォルダに限る
 - セッションファイルは read-only として扱い、セッションの作成・更新は Pi CLI に行わせる

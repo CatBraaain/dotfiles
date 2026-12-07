@@ -1,18 +1,3 @@
-/**
- * workspaceFolders sync (SPEC "workspaceFolders 同期"): the startup folder-0
- * swap into the agents workspace, periodic worktree detection, the ordered
- * managed-folder application, and the untitled-workspace title bar write.
- * Folder 0 (`~/.agents/workspace`) is fixed and never managed; folder
- * 1 and beyond are all managed folders.
- *
- * The pi-mux list side of the sync is push-driven: the session provider
- * calls updateList() with the latest `pi-mux list` cwds on every successful
- * list acquisition, and each call applies one ordered diff. Worktree
- * detection runs on its own 2500 ms timer. The vscode API is injected as
- * VscodeLike so the sync logic never imports "vscode" and tests can use a
- * plain fake.
- */
-
 import { mkdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -63,8 +48,8 @@ export interface VscodeLike {
       close(tabs: readonly TabLike[], preserveFocus?: boolean): PromiseLike<boolean>;
     };
   };
-  /** SPEC 起動時の遷移: open a folder into the current window (replacing an empty window). */
-  readonly openFolder: (folderPath: string) => PromiseLike<unknown>;
+  readonly confirmReopenWorkspace: () => PromiseLike<boolean>;
+  readonly openFolderInCurrentWindow: (folderPath: string) => PromiseLike<unknown>;
   readonly configurationTarget: { readonly Workspace: unknown };
 }
 
@@ -172,12 +157,8 @@ export class FolderSyncEngine {
   private readonly agentsWorkspace: string;
   private started = false;
   private stopped = false;
-  /** Subscription of the startup wait for the window's folders; disposed on stop. */
-  private folderWaitSubscription: { dispose(): void } | undefined;
-  /** Resolves the pending folder wait on stop. */
   private folderWaitRelease: (() => void) | undefined;
-  /** SPEC: a rejected folder-0 swap is retried before the next sync application. */
-  private swapPending = false;
+  private syncEnabled = false;
   /** SPEC: the first folder application waits for the first successful list acquisition. */
   private listReceived = false;
   private detectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -211,7 +192,7 @@ export class FolderSyncEngine {
     if (!this.started || this.stopped) return;
     this.listReceived = true;
     this.latestListCwds = [...cwds];
-    void this.enqueue(() => this.applySync());
+    if (this.syncEnabled) void this.enqueue(() => this.applySync());
   }
 
   /** Resolves when every queued sync step has settled (for tests). */
@@ -241,7 +222,6 @@ export class FolderSyncEngine {
     return (this.deps.resolveIdentity ?? pathIdentity)(folderPath);
   }
 
-  /** SPEC: the agents workspace directory is created before it becomes folder 0. */
   private ensureDirectory(dirPath: string): Promise<void> {
     const ensure = this.deps.ensureDirectory;
     if (ensure !== undefined) return ensure(dirPath);
@@ -252,85 +232,72 @@ export class FolderSyncEngine {
     return this.deps.vscode.workspace.workspaceFolders ?? [];
   }
 
-  /**
-   * SPEC 起動時のワークスペース遷移: wait for the window to have folders
-   * before the transition and sync. Returns the first non-empty folder
-   * list, or undefined when stopped. While folders are missing (for
-   * example before a saved workspace finishes restoring), neither the
-   * detection nor the sync application runs. A window without a workspace
-   * file never provides folders when it is an empty window, so after the
-   * timeout the agents workspace is opened into this window.
-   */
-  private async waitForFolders(): Promise<readonly WorkspaceFolderLike[] | undefined> {
+  private async waitForStartupFolder(): Promise<WorkspaceFolderLike | undefined> {
     const workspace = this.deps.vscode.workspace;
-    let folders = workspace.workspaceFolders;
-    while (!this.stopped && (folders?.length ?? 0) === 0) {
-      const appeared = await this.waitForFoldersEvent(
-        workspace.workspaceFile === undefined ? EMPTY_WINDOW_OPEN_TIMEOUT_MS : undefined,
-      );
-      if (!appeared && !this.stopped && this.currentFolders().length === 0) {
-        await this.openAgentsWorkspaceIfEmpty();
-      }
-      folders = workspace.workspaceFolders;
+    while (!this.stopped) {
+      const folder = this.currentFolders()[0];
+      if (folder !== undefined) return folder;
+
+      const timeoutMs =
+        workspace.workspaceFile === undefined ? EMPTY_WINDOW_OPEN_TIMEOUT_MS : undefined;
+      const foldersChanged = await this.waitForFoldersEvent(timeoutMs);
+      if (!foldersChanged && workspace.workspaceFile === undefined) return this.currentFolders()[0];
     }
-    this.folderWaitSubscription = undefined;
-    return this.stopped ? undefined : folders;
+    return undefined;
   }
 
-  private async openAgentsWorkspaceIfEmpty(): Promise<void> {
-    try {
-      await this.ensureDirectory(this.agentsWorkspace);
-    } catch {
-      return;
-    }
-    if (this.stopped || this.deps.vscode.workspace.workspaceFile !== undefined) return;
-    if (this.currentFolders().length !== 0) return;
-    await this.deps.vscode.openFolder(this.agentsWorkspace);
-  }
-
-  /** Resolves true when the window's folders change; false on timeout or stop. */
   private waitForFoldersEvent(timeoutMs?: number): Promise<boolean> {
-    return new Promise((resolve) => {
-      const done = (appeared: boolean) => {
+    return new Promise<boolean>((resolve) => {
+      function done(foldersChanged: boolean) {
         subscription.dispose();
-        this.folderWaitSubscription = undefined;
-        this.folderWaitRelease = undefined;
-        if (timeout !== undefined) {
-          clearTimeout(timeout);
-        }
-        resolve(appeared);
-      };
+        clearTimeout(timeout);
+        resolve(foldersChanged);
+      }
       const subscription = this.deps.vscode.workspace.onDidChangeWorkspaceFolders(() => done(true));
-      this.folderWaitSubscription = subscription;
       this.folderWaitRelease = () => done(false);
       const timeout =
         timeoutMs === undefined ? undefined : setTimeout(() => done(false), timeoutMs);
+    }).finally(() => {
+      this.folderWaitRelease = undefined;
     });
   }
 
-  /**
-   * SPEC 起動時のワークスペース遷移: swap folder 0 to the agents workspace
-   * for any other startup configuration, promote a single-folder window
-   * already on the agents workspace to an untitled workspace, write the
-   * title bar, and start detection. A window may have no folders yet when
-   * the extension activates (for example while a saved workspace is still
-   * restoring), so the startup waits for its folders instead of deciding
-   * the window is empty.
-   */
   private async startup(): Promise<void> {
-    const folders = await this.waitForFolders();
-    if (this.stopped || folders === undefined) return;
-    const agentsIdentity = await this.identity(this.agentsWorkspace);
-    const folder0Identity = await this.identity(folders[0].uri.fsPath);
-    if (this.stopped) return;
-    if (folder0Identity !== agentsIdentity) {
-      if (!(await this.swapFolder0())) this.swapPending = true;
-    } else if (folders.length === 1 && this.deps.vscode.workspace.workspaceFile === undefined) {
-      await this.promoteSingleFolder();
+    while (!this.stopped) {
+      const folder = await this.waitForStartupFolder();
+      if (this.stopped) return;
+
+      const folderPath = folder?.uri.fsPath;
+      const isAgentsWorkspace =
+        folderPath !== undefined &&
+        (await this.identity(folderPath)) === (await this.identity(this.agentsWorkspace));
+      if (this.stopped) return;
+      if (folderPath !== this.currentFolders()[0]?.uri.fsPath) continue;
+
+      if (!isAgentsWorkspace) {
+        await this.confirmAndReopenWorkspace();
+        return;
+      }
+
+      if (this.deps.vscode.workspace.workspaceFile === undefined) {
+        await this.promoteSingleFolder();
+      }
+      if (this.stopped) return;
+      await this.applyTitle().catch(() => undefined);
+      if (this.stopped) return;
+      this.syncEnabled = true;
+      this.scheduleDetection(WORKTREE_DETECT_INTERVAL_MS);
+      await this.applySync();
+      return;
     }
-    // Title updates are cosmetic; a failure must not break the sync.
-    await this.applyTitle().catch(() => undefined);
-    this.scheduleDetection(WORKTREE_DETECT_INTERVAL_MS);
+  }
+
+  private async confirmAndReopenWorkspace(): Promise<void> {
+    const shouldReopen = await this.deps.vscode.confirmReopenWorkspace();
+    if (!shouldReopen || this.stopped) return;
+    await this.ensureDirectory(this.agentsWorkspace);
+    if (this.stopped) return;
+    await this.deps.vscode.openFolderInCurrentWindow(this.agentsWorkspace);
   }
 
   /**
@@ -350,42 +317,6 @@ export class FolderSyncEngine {
     });
   }
 
-  /**
-   * SPEC 起動時の付け替え: insert the agents workspace at position 0 and
-   * move the previous folder 0 to position 1 with one edit; in folder
-   * mode the edit itself transitions the window to an untitled
-   * workspace. The agents workspace directory is created first when it
-   * does not exist. Returns false when the edit is rejected or did not
-   * take effect, so the caller retries before the next sync application.
-   */
-  private async swapFolder0(): Promise<boolean> {
-    const folders = this.currentFolders();
-    if (folders.length === 0) return false;
-    const agentsIdentity = await this.identity(this.agentsWorkspace);
-    const previousFolder0 = folders[0];
-    if ((await this.identity(previousFolder0.uri.fsPath)) === agentsIdentity) return true;
-    try {
-      await this.ensureDirectory(this.agentsWorkspace);
-    } catch {
-      return false;
-    }
-    // Folders may have changed while the identities were resolved.
-    const current = this.currentFolders();
-    if (current.length === 0 || current[0].uri.fsPath !== previousFolder0.uri.fsPath) {
-      return false;
-    }
-    await updateFoldersAndWait(
-      this.deps.vscode,
-      0,
-      1,
-      { uri: { fsPath: this.agentsWorkspace } },
-      { uri: previousFolder0.uri, name: previousFolder0.name },
-    );
-    const after = this.currentFolders();
-    if (after.length === 0) return false;
-    return (await this.identity(after[0].uri.fsPath)) === agentsIdentity;
-  }
-
   /** SPEC タイトルバー: write the title template once at startup, overwriting any existing value. */
   private async applyTitle(): Promise<void> {
     const workspace = this.deps.vscode.workspace;
@@ -395,6 +326,7 @@ export class FolderSyncEngine {
     if ((await this.identity(folder.uri.fsPath)) !== (await this.identity(this.agentsWorkspace))) {
       return;
     }
+    if (this.stopped) return;
     await workspace
       .getConfiguration("window")
       .update("title", UNTITLED_TITLE_TEMPLATE, this.deps.vscode.configurationTarget.Workspace);
@@ -564,15 +496,7 @@ export class FolderSyncEngine {
    * rejected edit keeps the current state so the next sync retries.
    */
   private async applySync(): Promise<void> {
-    if (this.stopped) return;
-    if (this.swapPending) {
-      if (!(await this.swapFolder0())) return;
-      this.swapPending = false;
-      // The swap can move the window to an untitled workspace; the title
-      // write is cosmetic and must not break the sync.
-      await this.applyTitle().catch(() => undefined);
-    }
-    if (!this.listReceived) return;
+    if (this.stopped || !this.listReceived) return;
     const folders = this.currentFolders();
     if (folders.length === 0) return;
     const identities = await Promise.all(folders.map((folder) => this.identity(folder.uri.fsPath)));

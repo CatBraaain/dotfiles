@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import type * as vscode from "vscode";
 import manifest from "../../package.json";
 import { activate } from "../../src/extension";
+import { FolderSyncEngine } from "../../src/folder-sync";
 import { PiMux } from "../../src/pi-mux";
 import { SessionScmSelection } from "../../src/session-scm";
 import { SessionWebviewProvider } from "../../src/webview/session-webview-provider";
@@ -496,6 +497,60 @@ describe("extension commands", () => {
       "Could not reload all Pi sessions: reload denied",
     );
   });
+
+  it.each`
+    selection                           | shouldReopen
+    ${{ title: "Reopen" }}              | ${true}
+    ${{ title: "Keep Current Window" }} | ${false}
+    ${undefined}                        | ${false}
+  `(
+    "uses the startup dialog selection $selection to decide whether to reopen",
+    async ({ selection, shouldReopen }) => {
+      const repository = join(root, "browse");
+      const agents = join(root, ".agents", "workspace");
+      const originalFolders = [{ uri: { fsPath: repository }, name: "browse" }];
+      api.folders = [...originalFolders];
+      api.showInformationMessage.mockResolvedValueOnce(selection);
+      const startSync = vi.spyOn(FolderSyncEngine.prototype, "start");
+      const subscriptions: { dispose(): void }[] = [];
+      activate({
+        subscriptions,
+        extensionUri: { fsPath: "/extension" },
+        globalStorageUri: { fsPath: join(root, "profile-storage") },
+        globalState,
+        workspaceState,
+      } as unknown as vscode.ExtensionContext);
+
+      try {
+        expect(startSync).toHaveBeenCalledOnce();
+        const [folderSync] = startSync.mock.contexts;
+        if (!(folderSync instanceof FolderSyncEngine))
+          throw new Error("Missing folder sync engine");
+        await folderSync.idle();
+
+        expect(api.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
+          "Reopen this window as the Agent Kit workspace?",
+          { modal: true },
+          { title: "Reopen" },
+          { title: "Keep Current Window", isCloseAffordance: true },
+        );
+        const openFolderCalls = api.executeCommand.mock.calls.filter(
+          ([command]) => command === "vscode.openFolder",
+        );
+        expect(openFolderCalls).toEqual(
+          shouldReopen
+            ? [["vscode.openFolder", { fsPath: agents }, { forceReuseWindow: true }]]
+            : [],
+        );
+        expect(api.folders).toEqual(originalFolders);
+        expect(api.updateWorkspaceFolders).not.toHaveBeenCalled();
+        expect(api.titleUpdates).toEqual([]);
+        expect(api.registerWebviewViewProvider).toHaveBeenCalledOnce();
+      } finally {
+        for (const subscription of subscriptions) subscription.dispose();
+      }
+    },
+  );
 
   // SPEC workspaceFolders 同期: verify the real activate() wiring from the
   // vscode adapter down to the sync engine, with git running for real in a

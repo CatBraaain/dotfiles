@@ -64,9 +64,20 @@ function folderSyncApi(): VscodeLike {
           vscode.window.tabGroups.close(tabs as unknown as readonly vscode.Tab[], preserveFocus),
       },
     },
-    openFolder: (folderPath: string) =>
+    async confirmReopenWorkspace() {
+      const reopen = { title: "Reopen" };
+      const keepCurrentWindow = { title: "Keep Current Window", isCloseAffordance: true };
+      const selection = await vscode.window.showInformationMessage(
+        "Reopen this window as the Agent Kit workspace?",
+        { modal: true },
+        reopen,
+        keepCurrentWindow,
+      );
+      return selection?.title === reopen.title;
+    },
+    openFolderInCurrentWindow: (folderPath: string) =>
       vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(folderPath), {
-        forceNewWindow: false,
+        forceReuseWindow: true,
       }),
     configurationTarget: vscode.ConfigurationTarget,
   };

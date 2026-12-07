@@ -60,6 +60,7 @@ export interface Snapshot {
   maxOwnedDisplays: number;
   maxTerminalTabs: number;
   folders: string[];
+  workspaceFileScheme?: string;
   /** `window.title` configuration inspection recorded by the probe. */
   windowTitle?: {
     key: string;
@@ -114,8 +115,8 @@ export class VSCodeFixture {
   };
   readonly sessions: Record<string, SessionFixture> = {};
   readonly gitBefore: Record<string, string> = {};
-  /** Launch the window in folder mode on a plain folder, not the agents workspace (E2E-18). */
   folderMode = false;
+  readonly browsingFile = join(this.directory, "other", "browse.txt");
   responseProvider?: FixedResponseProvider;
   app!: ElectronApplication;
   page!: Page;
@@ -127,11 +128,7 @@ export class VSCodeFixture {
     this.prepareSessions();
     this.prepareHost();
     this.preparePiMux();
-    // E2E-18 registers only the opened folder, so the workspaceFolders sync
-    // keeps the swapped-in shape [agents workspace, opened folder] stable.
-    const registeredCwds = this.folderMode
-      ? [join(this.directory, "other")]
-      : [this.sessions.A.cwd, this.sessions.B.cwd, this.sessions.External.cwd];
+    const registeredCwds = [this.sessions.A.cwd, this.sessions.B.cwd, this.sessions.External.cwd];
     for (const cwd of new Set(registeredCwds)) {
       this.piMux(["workspace", "register", cwd]);
     }
@@ -166,9 +163,9 @@ export class VSCodeFixture {
         "--skip-release-notes",
         "--new-window",
         "--window-size=1600,1000",
-        this.folderMode
-          ? join(this.directory, "other")
-          : join(this.directory, "fixture.code-workspace"),
+        ...(this.folderMode
+          ? [dirname(this.browsingFile), this.browsingFile]
+          : [join(this.directory, "fixture.code-workspace")]),
       ],
       timeout: 30_000,
     });
@@ -786,6 +783,7 @@ exec '${realTmux}' -N "$@"
       "git.openRepositoryInParentFolders": "never",
       "git.detectSubmodules": false,
       "files.simpleDialog.enable": true,
+      ...(this.folderMode ? { "window.dialogStyle": "custom" } : {}),
       "terminal.integrated.profiles.linux": {
         fixture: { path: "/bin/bash", args: ["--noprofile", "--norc"] },
       },
@@ -795,12 +793,20 @@ exec '${realTmux}' -N "$@"
       "terminal.integrated.confirmOnKill": "never",
     };
     write(join(this.directory, "userdata/User/settings.json"), JSON.stringify(settings));
-    write(
-      join(this.directory, "fixture.code-workspace"),
-      JSON.stringify({
-        folders: [{ path: this.sessions.A.cwd }, { path: this.sessions.B.cwd }],
-      }),
-    );
+    if (this.folderMode) {
+      write(this.browsingFile, "Browsing fixture\n");
+    } else {
+      const agentsWorkspace = join(this.directory, "home", ".agents", "workspace");
+      mkdirSync(agentsWorkspace, { recursive: true });
+      write(
+        join(this.directory, "fixture.code-workspace"),
+        JSON.stringify({
+          folders: [agentsWorkspace, this.sessions.A.cwd, this.sessions.B.cwd].map((path) => ({
+            path,
+          })),
+        }),
+      );
+    }
     const probe = join(this.directory, "extensions/fixture.probe-0.0.1");
     write(
       join(probe, "package.json"),
@@ -941,16 +947,6 @@ export async function provideVSCodeFixture(
           ).toHaveText(expectedName);
         }
       });
-    } else {
-      // The extension activates on startup (onStartupFinished), so the
-      // folder-0 swap completes during the launch without opening the
-      // Sessions view.
-      await expect
-        .poll(() => host.snapshot().folders)
-        .toEqual([
-          join(host.directory, "home", ".agents", "workspace"),
-          join(host.directory, "other"),
-        ]);
     }
     expect(host.tmux(["-V"]).trim()).toBe("tmux 3.8");
     await use(host);

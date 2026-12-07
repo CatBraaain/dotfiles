@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Page } from "playwright/test";
 import { expect, test } from "../support/vscode";
 import { UNTITLED_TITLE_TEMPLATE } from "../../src/folder-sync";
 
@@ -21,10 +23,6 @@ test(
     const main = host.sessions.A.cwd;
     const external = join(host.directory, "external");
     const worktree = join(host.directory, "wt-fixture-new");
-    // The saved workspace opens with the main repository as folder 0, so
-    // the startup swap prepends the agents workspace; the worktrees of the
-    // main repository follow it in folder-name order (fixture-b,
-    // fixture-external), and `external` is a registered pi-mux workspace.
     const agentsWorkspace = join(host.directory, "home", ".agents", "workspace");
     const baseline = [agentsWorkspace, main, host.sessions.B.cwd, external];
 
@@ -101,47 +99,83 @@ test.describe("folder-mode startup", () => {
   test.use({ folderMode: true });
 
   test(
-    "フォルダモードの起動でフォルダ0を agents workspace に付け替え、untitled ワークスペースへ遷移し、タイトルバーからフォルダ名を除く",
+    "Keeping the current window preserves the browsing folder and open tab",
+    { annotation: { type: "spec", description: "E2E-18" } },
+    async ({ host }) => {
+      const openedFolder = dirname(host.browsingFile);
+      const browsingFileUri = pathToFileURL(host.browsingFile).href;
+      const dialog = reopenDialog(host.page);
+
+      await test.step("Wait for the startup confirmation with the browsing file open", async () => {
+        await expect(dialog).toBeVisible();
+        await expect.poll(() => host.snapshot().folders).toEqual([openedFolder]);
+        await expect.poll(() => host.snapshot().activeEditor).toBe(browsingFileUri);
+      });
+
+      await test.step("Keep the current window and inspect its Explorer and editor", async () => {
+        const titleBefore = await host.page.title();
+        const workspaceTitleBefore = host.snapshot().windowTitle?.workspaceValue;
+        await dialog.getByRole("button", { name: "Keep Current Window", exact: true }).click();
+        await expect(dialog).toBeHidden();
+        await host.page.keyboard.press("Control+Shift+E");
+        const browsingFileName = basename(host.browsingFile);
+        const browsingFileRow = host.page
+          .getByRole("tree", { name: "Files Explorer" })
+          .getByRole("treeitem", { name: browsingFileName, exact: true })
+          .describe("Browsing file in Explorer");
+        const browsingTab = host.page
+          .getByRole("tab", { name: browsingFileName, exact: true })
+          .describe("Open browsing file tab");
+        await expect(browsingFileRow).toBeVisible();
+        await expect(browsingTab).toBeVisible();
+        await expect(host.page).toHaveTitle(titleBefore);
+        await expect.poll(() => host.snapshot().folders).toEqual([openedFolder]);
+        expect(host.snapshot().workspaceFileScheme).toBeUndefined();
+        expect(host.snapshot().windowTitle?.workspaceValue).toBe(workspaceTitleBefore);
+      });
+    },
+  );
+
+  test(
+    "Reopening replaces the browsing folder in the same window and starts Agent Kit sync",
     { annotation: { type: "spec", description: "E2E-18" } },
     async ({ host }, testInfo) => {
+      const dialog = reopenDialog(host.page);
       const agentsWorkspace = join(host.directory, "home", ".agents", "workspace");
-      const openedFolder = join(host.directory, "other");
+      const syncedFolders = [
+        agentsWorkspace,
+        host.sessions.A.cwd,
+        host.sessions.B.cwd,
+        host.sessions.External.cwd,
+      ];
+      const agentsWindowTitle = "[Extension Development Host] Visual Studio Code";
 
-      await test.step("Observe the folder-0 swap with the untitled transition and the title write", async () => {
-        // The extension activates on startup (onStartupFinished), so the
-        // swap happens without opening the Sessions view. The swap edits
-        // the folders of the folder-mode window, which moves it to an
-        // untitled workspace whose folder 0 is the agents workspace; the
-        // opened folder is kept at position 1.
-        await expect
-          .poll(() => host.page.title())
-          .toBe("[Extension Development Host] Visual Studio Code");
-        await expect
-          .poll(() =>
-            host.app.evaluate(
-              ({
-                BrowserWindow,
-              }: {
-                BrowserWindow: { getAllWindows(): { getTitle(): string }[] };
-              }) => BrowserWindow.getAllWindows().map((window) => window.getTitle()),
-            ),
-          )
-          .toEqual(["[Extension Development Host] Visual Studio Code"]);
-        // The template is written to the untitled workspace's own scope.
+      await test.step("Accept the startup confirmation while browsing a different folder", async () => {
+        await expect(dialog).toBeVisible();
+        await expect.poll(() => host.snapshot().folders).toEqual([dirname(host.browsingFile)]);
+        await dialog.getByRole("button", { name: "Reopen", exact: true }).click();
+      });
+
+      await test.step("Inspect the same window after it opens and syncs the Agent Kit workspace", async () => {
+        await expect.poll(() => host.snapshot().folders).toEqual(syncedFolders);
+        await expect.poll(() => host.snapshot().workspaceFileScheme).toBe("untitled");
         await expect
           .poll(() => host.snapshot().windowTitle?.workspaceValue)
           .toBe(UNTITLED_TITLE_TEMPLATE);
-        // Folder 0 is swapped: the agents workspace takes position 0 and
-        // the opened folder is kept at position 1. The opened folder is a
-        // registered workspace, so the sync keeps this shape.
-        await expect.poll(() => host.snapshot().folders).toEqual([agentsWorkspace, openedFolder]);
+        expect(host.app.windows()).toEqual([host.page]);
+        await expect(host.page).toHaveTitle(agentsWindowTitle);
         await testInfo.attach("After promotion", {
-          body: await host.page.screenshot({
-            path: testInfo.outputPath("after-promotion.png"),
-          }),
+          body: await host.page.screenshot({ path: testInfo.outputPath("after-promotion.png") }),
           contentType: "image/png",
         });
       });
     },
   );
 });
+
+function reopenDialog(page: Page) {
+  return page
+    .getByRole("dialog")
+    .filter({ hasText: "Reopen this window as the Agent Kit workspace?" })
+    .describe("Agent Kit workspace startup confirmation");
+}
