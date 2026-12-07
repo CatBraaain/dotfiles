@@ -951,6 +951,7 @@ describe("single tool rows", () => {
     const labels: Array<string | undefined> = [];
     const context = {
       mode: "tui",
+      sessionManager: { getHeader: () => ({ cwd: "/project" }) },
       ui: {
         theme: plainTheme,
         setWidget() {},

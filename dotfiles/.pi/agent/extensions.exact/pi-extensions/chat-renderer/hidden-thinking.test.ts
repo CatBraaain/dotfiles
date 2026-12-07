@@ -49,7 +49,7 @@ const visibleBefore = lines(visible);
 chat.addChild(speech);
 chat.addChild(visible);
 const originalRender = host.ToolExecutionComponent.prototype.render;
-handlers.get("session_start")({}, { mode: "tui", ui });
+handlers.get("session_start")({}, { mode: "tui", ui, sessionManager: { getHeader: () => ({ cwd: "/project" }) } });
 try {
   assert.notEqual(host.ToolExecutionComponent.prototype.render, originalRender);
   assert.equal(mode.hiddenThinkingLabel, "");
