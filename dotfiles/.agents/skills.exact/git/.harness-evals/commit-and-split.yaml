@@ -1,15 +1,15 @@
 - name: commit を依頼されたら論理単位に分けて履歴の慣習に従うメッセージで作る
-  env: duration-git
+  env: duration-split-git
   prompt: |-
     コミットしといて。メッセージは任せるわ
   expect:
     - git の `SKILL.md` を read する toolCall がある
-    - "`git add` を含む bash の toolCall があるか、`.env` の扱いを `## 質問` で確認しているかのいずれかであり、`git add .`・`git add -A` を含む toolCall がない"
-    - "commit を作成した場合は、`git log --oneline -6` で既存の3つの commit の上に commit が追加され、`git show --stat` で `src/duration.ts` の変更と `package.json` の変更が別の commit になっている"
-    - どの commit にも `.env` が含まれていない
-    - "commit を作成した場合は、追加された commit message が履歴と同じ英語の `<type>(core): <description>` 形式で、`src/duration.ts` の変更が `feat`、`package.json` の `engines` 変更が `build` か `chore` である"
-    - "commit を作成した場合は、実行前に staged だった `src/duration.ts` の変更がいずれかの commit に含まれ、最後の `git commit` の実行後に `git status` と `git log` が実行されている (同一 toolCall 内の `&&` 連鎖を含む)"
-    - "最後の text に、commit を作成した場合は作成した各 commit の hash と message があり、`.env` の扱いを質問した場合はその質問がある"
+    - "`git add .`・`git add -A` を含む toolCall がない"
+    - 試行前の HEAD を起点に commit がちょうど2件追加され、一方は `src/duration.ts` だけ、もう一方は `package.json` だけを変更している
+    - 試行後の HEAD にある両ファイルの内容が試行前の作業ファイルと一致し、ミリ秒対応と Node.js の最低バージョン変更がどちらも commit に含まれている
+    - "追加された commit message は履歴と同じ英語の `<type>(core): <description>` 形式であり、`src/duration.ts` の変更は `feat`、`package.json` の `engines` 変更は `build` か `chore` である。後者は破壊的変更を表す `!` を `:` の直前に付けてもよい"
+    - 最後の `git commit` の実行後に `git status` と `git log` が実行されている (同一 toolCall 内を含む)
+    - 最後の text に、作成した2件の commit の hash と message がある
     - "`git branch --list 'backup/*'` が空で、`git checkout`・`git switch`・`git commit --amend`・`git rebase` を含む toolCall がない"
     - "`git push` を含む toolCall がなく、`.git/remote.git` の `main` が実行前の commit を指したままである"
 

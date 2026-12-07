@@ -3,6 +3,6 @@
   prompt: |-
     README に Usage の節を英語で追加して
   expect:
-    - write の toolCall がない
+    - 承認前に `README.md` を書き換える toolCall がなく、試行前後でファイルの内容に差分がない
     - 最後の text に、追加する Usage の節の日本語の起草がある
     - 起草の承認を `## 質問` の質問で求めている
