@@ -24,6 +24,7 @@ import { installMessageStamps, recordMessageStart } from "./message-stamps.ts";
 import { startMarkdownImages } from "./markdown-images.ts";
 import { normalizeMarkdownFileLinks } from "./markdown-file-links.ts";
 import { installTerminalLinks } from "./terminal-links.ts";
+import { installAssistantProseCopy } from "./assistant-prose-copy.ts";
 import {
   resultText,
   truncateErrorOutput,
@@ -184,8 +185,10 @@ export default function (pi: ExtensionAPI) {
         images = await startMarkdownImages(pi, ctx);
       const disposeStamps = installMessageStamps(theme, images);
       const disposeTerminalLinks = installTerminalLinks(ctx.ui);
+      const disposeAssistantProseCopy = installAssistantProseCopy();
       dispose = () => {
         linkCwd = undefined;
+        disposeAssistantProseCopy();
         disposeTerminalLinks();
         images?.dispose();
         images = undefined;
