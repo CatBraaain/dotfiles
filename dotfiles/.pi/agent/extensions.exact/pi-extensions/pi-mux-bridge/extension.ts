@@ -5,7 +5,7 @@ import type {
   ExtensionContext,
   InteractiveMode,
 } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 import { quote } from "shell-quote";
 import { resolvePiMuxExecutable } from "./executable.ts";
 import {
@@ -34,7 +34,8 @@ import {
 
 const TMUX_TIMEOUT_MS = 1_000;
 const MESSAGE_POLL_INTERVAL_MS = 2_000;
-const MESSAGE_POLL_ERROR_ENTRY = "pi-mux-poll-error";
+const MESSAGE_POLL_FAILURE_WIDGET = "pi-mux-poll-failure";
+const RELOAD_POLL_FAILURE = Symbol.for("pi-mux-bridge.reload-poll-failure");
 const TMUX_SUBCOMMAND_INDEX = 4;
 const PANE_MISSING_REASON =
   /^(?:(?:tmux|psmux|ERROR):[ \t]*)?(?:(?:can't find pane|no such pane)(?::[^\r\n]*)?|no sessions)$/;
@@ -71,74 +72,38 @@ export function stopMessageWatcher(): void {
 function startMessageWatcher(
   pi: Pick<ExtensionAPI, "exec" | "sendMessage" | "appendEntry">,
   ctx: ExtensionContext,
-  saveDiagnostics: boolean,
   onFollowUpProgress: (ctx: ExtensionContext) => void,
+  onPollFailure: (line: string) => void,
 ): void {
   stopMessageWatcher();
   if (ctx.mode !== "tui" || !isDedicatedSocket(pi)) return;
   const generation = messageWatcherGeneration;
-  const reportedFailures = new Set<string>();
   let polling = false;
   messageTimer = setInterval(async () => {
     if (polling || generation !== messageWatcherGeneration) return;
     polling = true;
     try {
       await drainAgentMessages(pi, ctx, onFollowUpProgress);
-      reportedFailures.clear();
     } catch (error) {
-      if (generation === messageWatcherGeneration)
-        reportMessagePollFailure(error, reportedFailures);
+      if (generation !== messageWatcherGeneration) return;
+      if (error instanceof MessagePollCommandError && error.isPaneMissing) {
+        stopMessageWatcher();
+        return;
+      }
+      const diagnostic = error instanceof MessagePollError ? error.message : "message handling";
+      const timestamp = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+      onPollFailure(`${timestamp} pi-mux last error: ${diagnostic}`);
     } finally {
       polling = false;
     }
   }, MESSAGE_POLL_INTERVAL_MS);
-
-  function reportMessagePollFailure(error: unknown, seen: Set<string>): void {
-    if (error instanceof MessagePollCommandError && error.isPaneMissing) {
-      stopMessageWatcher();
-      return;
-    }
-    const pollError = error instanceof MessagePollError ? error : undefined;
-    const diagnostic = pollError?.message ?? "message handling";
-    const key = pollError?.key ?? diagnostic;
-    if (seen.has(key)) return;
-    seen.add(key);
-    publishMessagePollFailure(pi, ctx, diagnostic, saveDiagnostics);
-  }
 }
 
-function formatMessagePollError(timestamp: string, diagnostic: string): string {
-  return `${timestamp} pi-mux: message polling failed: ${diagnostic}`;
-}
-
-function canSaveMessagePollDiagnostics(version: string): boolean {
-  const release = /^(\d+)\.(\d+)\.\d+$/.exec(version);
-  if (!release) return false;
-  const major = Number(release[1]);
-  const minor = Number(release[2]);
-  // Pi 1.5.0 first rolls back the session entry on write failure: https://github.com/earendil-works/pi/pull/11486
-  return major > 1 || (major === 1 && minor >= 5);
-}
-
-function publishMessagePollFailure(
-  pi: Pick<ExtensionAPI, "appendEntry">,
-  ctx: ExtensionContext,
-  diagnostic: string,
-  saveDiagnostics: boolean,
-): void {
-  if (saveDiagnostics) {
-    try {
-      pi.appendEntry(MESSAGE_POLL_ERROR_ENTRY, diagnostic);
-      return;
-    } catch {
-      ctx.ui.notify(
-        `${formatMessagePollError(new Date().toISOString(), diagnostic)} (not saved)`,
-        "warning",
-      );
-      return;
-    }
-  }
-  ctx.ui.notify(formatMessagePollError(new Date().toISOString(), diagnostic), "warning");
+function showMessagePollFailure(ctx: ExtensionContext, line: string): void {
+  ctx.ui.setWidget(MESSAGE_POLL_FAILURE_WIDGET, (_tui, theme) => ({
+    render: (width) => [theme.fg("dim", truncateToWidth(line, width, "…"))],
+    invalidate() {},
+  }));
 }
 
 export async function drainAgentMessages(
@@ -308,26 +273,35 @@ async function unsetMessageOption(
   );
 }
 
-export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VERSION): void {
-  const saveDiagnostics = canSaveMessagePollDiagnostics(version);
-  pi.registerEntryRenderer(MESSAGE_POLL_ERROR_ENTRY, ({ data, timestamp }) => {
-    if (typeof data !== "string" || !data || /[^ -~]/.test(data)) return;
-    const time = Date.parse(timestamp);
-    if (!Number.isFinite(time)) return;
-    return new Text(formatMessagePollError(new Date(time).toISOString(), data), 0, 0);
-  });
+export default function fixedSessionExtension(pi: ExtensionAPI): void {
   pi.on("session_before_switch", (_event, ctx) => rejectSessionChange(pi, ctx));
   pi.on("session_before_fork", (_event, ctx) => rejectSessionChange(pi, ctx));
   let hasReloaded = false;
+  let lastPollFailure: string | undefined;
   pi.on("session_start", async (event, ctx) => {
     hasReloaded ||= event?.reason === "reload";
     if (ctx.mode !== "tui") return;
+    if (event?.reason === "reload") {
+      const previous: { sessionId: string; line: string } | undefined = Reflect.get(
+        globalThis,
+        RELOAD_POLL_FAILURE,
+      );
+      Reflect.deleteProperty(globalThis, RELOAD_POLL_FAILURE);
+      if (previous?.sessionId === ctx.sessionManager.getSessionId())
+        reportPollFailure(previous.line);
+    }
     if (process.env.TMUX) {
       const resolution = await resolveTmuxPaths(pi);
-      if ("paths" in resolution) startMessageWatcher(pi, ctx, saveDiagnostics, onFollowUpProgress);
+      if ("paths" in resolution)
+        startMessageWatcher(pi, ctx, onFollowUpProgress, reportPollFailure);
       else ctx.ui.notify(`pi-mux: this session is not managed: ${resolution.failure}`, "warning");
     }
     recordDispatchTicket(pi, ctx.sessionManager, process.env);
+
+    function reportPollFailure(line: string): void {
+      lastPollFailure = line;
+      showMessagePollFailure(ctx, line);
+    }
   });
   const reloadMode = captureInteractiveMode();
   let reloadProof: ReloadProof | undefined;
@@ -342,6 +316,12 @@ export default function fixedSessionExtension(pi: ExtensionAPI, version = sdk.VE
     isShuttingDown = true;
     isDetachingForReload = event?.reason === "reload";
     stopMessageWatcher();
+    if (isDetachingForReload && lastPollFailure) {
+      Reflect.set(globalThis, RELOAD_POLL_FAILURE, {
+        sessionId: ctx.sessionManager.getSessionId(),
+        line: lastPollFailure,
+      });
+    }
     reloadMode?.stop();
     detachReloadPublisher?.();
     if (!isDetachingForReload && reloadProof) finishReloadProof(reloadProof);
@@ -908,14 +888,7 @@ type MessageExecute = (
   ...args: [...Parameters<Execute>, operationName?: string]
 ) => Promise<MessageExecResult>;
 
-class MessagePollError extends Error {
-  constructor(
-    message: string,
-    readonly key = message,
-  ) {
-    super(message);
-  }
-}
+class MessagePollError extends Error {}
 
 class MessagePollCommandError extends MessagePollError {
   readonly isPaneMissing: boolean;
@@ -934,8 +907,15 @@ class MessagePollCommandError extends MessagePollError {
         ? "unknown"
         : (result?.code ?? "unknown");
     const truncation = result ? (truncated ? "yes" : "no") : "unknown";
-    const status = `exec_code=${execCode} timeout=${timeout} truncated=${truncation}`;
-    super(`tmux ${operation} elapsed=${elapsedMs}ms ${status}`, `${operation} ${status}`);
+    const execStatus = `exec_code=${execCode}`;
+    const timeoutStatus = `timeout=${timeout}`;
+    const truncationStatus = `truncated=${truncation}`;
+    const status = truncated
+      ? [truncationStatus, execStatus, timeoutStatus]
+      : timeout === "yes"
+        ? [timeoutStatus, execStatus, truncationStatus]
+        : [execStatus, timeoutStatus, truncationStatus];
+    super(`tmux ${operation} ${status.join(" ")} elapsed=${elapsedMs}ms`);
     const reason = result
       ? result.stderr || result.stdout
       : rejection instanceof Error

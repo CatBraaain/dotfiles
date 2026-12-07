@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
-  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -23,6 +23,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { parse } from "shell-quote";
 import * as executable from "./executable.ts";
 import { resolveTmuxPaths, resolvedTmuxPaths } from "./shared.ts";
@@ -72,7 +73,6 @@ function captureHandlers(
   sendMessage?: ExtensionAPI["sendMessage"],
   appendEntry?: ExtensionAPI["appendEntry"],
   sessionManager = SessionManager.inMemory(),
-  piVersion = "1.5.0",
   factory = extension,
 ) {
   const handlers = new Map<string, Handler>();
@@ -114,7 +114,7 @@ function captureHandlers(
         throw new Error("No message fixture");
       }),
   } as unknown as ExtensionAPI;
-  factory(pi, piVersion);
+  factory(pi);
   return Object.assign(handlers, { entryRenderers, sessionManager, pi });
 }
 
@@ -131,6 +131,8 @@ async function discoverResources(
 
 function context(mode = "tui") {
   const notifications: Array<{ text: string; type: string }> = [];
+  const widgets = new Map<string, { render(width: number): string[] }>();
+  type SetWidget = ExtensionContext["ui"]["setWidget"];
   const ctx = {
     modelRegistry,
     mode,
@@ -153,9 +155,25 @@ function context(mode = "tui") {
       notify(text: string, type: string) {
         notifications.push({ text, type });
       },
+      setWidget(key: string, content: Parameters<SetWidget>[1]) {
+        if (!content) {
+          widgets.delete(key);
+        } else if (typeof content === "function") {
+          const theme = { fg: (_color: string, text: string) => text };
+          widgets.set(
+            key,
+            content({} as Parameters<typeof content>[0], theme as Parameters<typeof content>[1]),
+          );
+        } else {
+          widgets.set(key, { render: () => content });
+        }
+      },
     },
   } as unknown as ExtensionContext;
-  return { ctx, notifications };
+  function renderWidgets(width = 200): string[] {
+    return [...widgets.values()].flatMap((widget) => widget.render(width));
+  }
+  return { ctx, notifications, renderWidgets };
 }
 
 async function withManagedEnvironment(test: () => Promise<void>): Promise<void> {
@@ -490,7 +508,6 @@ describe("reload input proof", () => {
           undefined,
           undefined,
           undefined,
-          undefined,
           reloaded.default,
         );
         ctx = context().ctx;
@@ -618,7 +635,6 @@ describe("reload input proof", () => {
         );
         const handlers = captureHandlers(
           fixture.execute,
-          undefined,
           undefined,
           undefined,
           undefined,
@@ -835,7 +851,6 @@ describe("reload input proof", () => {
             );
             handlers = captureHandlers(
               fixture.execute,
-              undefined,
               undefined,
               undefined,
               undefined,
@@ -1799,7 +1814,7 @@ describe("agent message reception", () => {
           .mockReturnValue(newTimer);
         const clear = spyOn(globalThis, "clearInterval").mockImplementation(() => {});
         const stderr = spyOn(process.stderr, "write").mockReturnValue(true);
-        const { ctx } = context();
+        const { ctx, renderWidgets } = context();
         ctx.sessionManager.getSessionFile = () => file;
         try {
           await handlers.get("session_start")!({}, ctx);
@@ -1817,6 +1832,7 @@ describe("agent message reception", () => {
             killed: false,
           });
           await oldPoll;
+          assert.deepEqual(renderWidgets(), []);
           assert.deepEqual(actions, actionsBeforeResponse);
           assert.deepEqual(clear.mock.calls, [[oldTimer]]);
           assert.deepEqual(stderr.mock.calls, []);
@@ -1859,17 +1875,17 @@ describe("agent message reception", () => {
     {
       name: "timeout after listing options",
       result: { code: 143, killed: true },
-      diagnostic: "exec_code=143 timeout=yes truncated=no",
+      diagnostic: "timeout=yes exec_code=143 truncated=no",
     },
     {
       name: "truncated pane options",
       result: { code: 143, killed: true, truncated: true },
-      diagnostic: "exec_code=143 timeout=unknown truncated=yes",
+      diagnostic: "truncated=yes exec_code=143 timeout=unknown",
     },
     {
       name: "timeout without an exit code from the older SDK",
       result: { code: 0, killed: true },
-      diagnostic: "exec_code=unknown timeout=yes truncated=no",
+      diagnostic: "timeout=yes exec_code=unknown truncated=no",
     },
     {
       name: "rejected command without execution data",
@@ -1882,7 +1898,7 @@ describe("agent message reception", () => {
       diagnostic: "tmux show-options: incomplete pane option listing",
     },
   ]) {
-    it(`records ${name} once until a successful poll, then records recurrence`, async () => {
+    it(`shows ${name} only as the latest poll failure`, async () => {
       await withManagedEnvironment(async () => {
         let nowMs = 0;
         let listAttempts = 0;
@@ -1910,27 +1926,50 @@ describe("agent message reception", () => {
         const stderr = spyOn(process.stderr, "write").mockReturnValue(true);
         const clock = spyOn(performance, "now").mockImplementation(() => nowMs);
         try {
-          await handlers.get("session_start")!({}, context().ctx);
+          const { ctx, notifications, renderWidgets } = context();
+          await handlers.get("session_start")!({}, ctx);
           assert.equal(interval.mock.calls.length, 1);
           const [poll] = interval.mock.calls[0]!;
-          await poll();
-          await poll();
-          await poll();
-          await poll();
-          const entries = handlers.sessionManager
-            .getEntries()
-            .filter((entry) => entry.type === "custom");
-          assert.equal(listAttempts, 4);
           const commandSucceeded = result?.code === 0 && !result.killed;
-          assert.deepEqual(
-            entries.map(({ customType, data }) => ({ customType, data })),
-            [1_000, 4_000].map((elapsedMs) => ({
-              customType: "pi-mux-poll-error",
-              data: commandSucceeded
-                ? diagnostic
-                : `tmux show-options elapsed=${elapsedMs}ms ${diagnostic}`,
-            })),
+          function expectedDiagnostic(elapsedMs: number): string {
+            return commandSucceeded
+              ? diagnostic
+              : `tmux show-options ${diagnostic} elapsed=${elapsedMs}ms`;
+          }
+          await poll();
+          const firstFailure = renderWidgets();
+          assert.equal(firstFailure.length, 1);
+          const [timestamp] = firstFailure[0]!.split(" ");
+          assert.match(timestamp!, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+          assert.equal(
+            firstFailure[0],
+            `${timestamp} pi-mux last error: ${expectedDiagnostic(1_000)}`,
           );
+
+          await poll();
+          const secondFailure = renderWidgets();
+          assert.equal(secondFailure.length, 1);
+          assert.ok(secondFailure[0]!.endsWith(expectedDiagnostic(2_000)));
+          await poll();
+          assert.deepEqual(renderWidgets(), secondFailure);
+
+          await poll();
+          const [lastFailure] = renderWidgets();
+          assert.equal(renderWidgets().length, 1);
+          assert.ok(lastFailure!.endsWith(expectedDiagnostic(4_000)));
+          const narrowLines = renderWidgets(80);
+          const leadingDiagnostic = commandSucceeded
+            ? "tmux show-options: incomplete"
+            : `tmux show-options ${diagnostic.split(" ")[0]}`;
+          assert.equal(narrowLines.length, 1);
+          assert.ok(narrowLines[0]!.includes(leadingDiagnostic));
+          assert.ok(visibleWidth(narrowLines[0]!) <= 80);
+          assert.equal(listAttempts, 4);
+          assert.deepEqual(
+            handlers.sessionManager.getEntries().filter((entry) => entry.type === "custom"),
+            [],
+          );
+          assert.deepEqual(notifications, []);
           assert.deepEqual(stderr.mock.calls, []);
         } finally {
           stopMessageWatcher();
@@ -1942,26 +1981,28 @@ describe("agent message reception", () => {
     });
   }
 
-  it("shows a cleanup failure in Pi history without creating a file for an empty conversation", async () => {
+  it("shows a cleanup failure without writing to the conversation file", async () => {
     await withManagedEnvironment(async () => {
       const testRoot = "/tmp/work/dotfiles";
       mkdirSync(testRoot, { recursive: true });
       const directory = mkdtempSync(join(testRoot, "poll-history-"));
       const manager = SessionManager.create(directory, directory);
-      const file = manager.getSessionFile();
+      const file = manager.getSessionFile()!;
+      manager.appendCustomEntry("pi-mux-poll-error", "previous process failure");
+      manager.appendMessage({ role: "user", content: "fixture prompt", timestamp: Date.now() });
+      const savedConversation = readFileSync(file);
+      assert.ok(savedConversation.includes("previous process failure"));
       const option = {
         name: `@pi-mux-msg-${EARLY_ID}`,
         value: messageOptionValue(EARLY_ID, "2026-11-21T00:00:01.000Z", "fixture message"),
       };
       const handlers = captureHandlers(
-        async (_command, args) => {
-          if (isPathsInspection(_command, args)) return execResult(pathsOutput());
+        withPathsInspection(async (_command, args) => {
           if (args.includes("display-message"))
             return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
-          if (isPaneOptionListing(args))
-            return { stdout: paneListing([option]), stderr: "", code: 0, killed: false };
+          if (isPaneOptionListing(args)) return execResult(paneListing([option]));
           return { stdout: "", stderr: "fixture option deletion failed", code: 1, killed: false };
-        },
+        }),
         () => {},
         undefined,
         manager,
@@ -1969,117 +2010,71 @@ describe("agent message reception", () => {
       const interval = spyOn(globalThis, "setInterval").mockReturnValue(
         {} as ReturnType<typeof setInterval>,
       );
-      const stderr = spyOn(process.stderr, "write").mockReturnValue(true);
       try {
-        const { ctx } = context();
+        const { ctx, renderWidgets } = context();
         await handlers.get("session_start")!({}, ctx);
+        assert.deepEqual(renderWidgets(), []);
         const [poll] = interval.mock.calls[0]!;
         await poll();
-        await poll();
 
-        const entries = manager.getEntries().filter((entry) => entry.type === "custom");
-        assert.equal(entries.length, 1, "Successful listing alone must not reset suppression");
-        const entry = entries[0]!;
-        assert.equal(entry.customType, "pi-mux-poll-error");
-        assert.match(
-          String(entry.data),
-          /^tmux if-shell elapsed=\d+ms exec_code=1 timeout=no truncated=no$/,
-        );
-        assert.ok(Number.isFinite(Date.parse(entry.timestamp)));
-        const render = handlers.entryRenderers.get(entry.customType);
-        assert.ok(render);
-        const theme = {} as Parameters<EntryRenderer>[2];
-        const displayed = render(entry, { expanded: false }, theme);
-        assert.equal(
-          displayed?.render(200).join("\n").trimEnd(),
-          `${entry.timestamp} pi-mux: message polling failed: ${entry.data}`,
-        );
-        assert.equal(
-          render({ ...entry, data: "text\u001b[2J" }, { expanded: false }, theme),
-          undefined,
-        );
-        assert.deepEqual(stderr.mock.calls, []);
-        assert.ok(file && !existsSync(file));
-
-        manager.appendMessage({ role: "user", content: "fixture prompt", timestamp: Date.now() });
-        const reopened = SessionManager.open(file);
-        assert.deepEqual(
-          reopened.getEntries().find((saved) => saved.type === "custom"),
-          entry,
-        );
-        assert.deepEqual(
-          reopened.buildSessionContext().messages.map((message) => message.role),
-          ["user"],
-        );
+        const lines = renderWidgets();
+        assert.equal(lines.length, 1);
+        assert.match(lines[0]!, /tmux if-shell exec_code=1 timeout=no truncated=no elapsed=\d+ms$/);
+        assert.deepEqual(readFileSync(file), savedConversation);
+        assert.equal(handlers.entryRenderers.has("pi-mux-poll-error"), false);
       } finally {
         stopMessageWatcher();
-        stderr.mockRestore();
         interval.mockRestore();
         rmSync(directory, { recursive: true });
       }
     });
   });
 
-  for (const [piVersion, attemptsToSave] of [
-    ["1.4.0", false],
-    ["1.5.0-beta.1", false],
-    ["1.5.0", true],
-  ] as const) {
-    it(`warns again after recovery on Pi ${piVersion} when diagnostics cannot be saved`, async () => {
-      await withManagedEnvironment(async () => {
-        let listAttempts = 0;
-        const handlers = captureHandlers(
-          async (_command, args) => {
-            if (isPathsInspection(_command, args)) return execResult(pathsOutput());
-            if (args.includes("display-message"))
-              return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
-            assert.ok(isPaneOptionListing(args));
-            if (++listAttempts === 3)
-              return { stdout: paneListing([]), stderr: "", code: 0, killed: false };
-            return { stdout: "", stderr: "raw command error", code: 1, killed: false };
-          },
-          undefined,
-          undefined,
-          undefined,
-          piVersion,
-        );
-        const append = spyOn(handlers.sessionManager, "appendCustomEntry").mockImplementation(
-          () => {
-            throw new Error("raw storage error");
-          },
-        );
-        const interval = spyOn(globalThis, "setInterval").mockReturnValue(
-          {} as ReturnType<typeof setInterval>,
-        );
-        const stderr = spyOn(process.stderr, "write").mockReturnValue(true);
-        try {
-          const { ctx, notifications } = context();
-          await handlers.get("session_start")!({}, ctx);
-          const [poll] = interval.mock.calls[0]!;
-          await poll();
-          await poll();
-          await poll();
-          await poll();
-          assert.equal(append.mock.calls.length, attemptsToSave ? 2 : 0);
-          assert.equal(notifications.length, 2);
-          for (const warning of notifications) {
-            assert.equal(warning.type, "warning");
-            assert.match(
-              warning.text,
-              /^\d{4}-\S+ pi-mux: message polling failed: tmux show-options elapsed=\d+ms exec_code=1 timeout=no truncated=no(?: \(not saved\))?$/,
-            );
-            assert.equal(warning.text.endsWith(" (not saved)"), attemptsToSave);
-          }
-          assert.deepEqual(stderr.mock.calls, []);
-        } finally {
-          stopMessageWatcher();
-          stderr.mockRestore();
-          interval.mockRestore();
-          append.mockRestore();
+  it("keeps the latest poll failure when the same session reloads", async () => {
+    await withManagedEnvironment(async () => {
+      let paneMissing = false;
+      const execute = withPathsInspection(async (_command, args) => {
+        if (args.at(-1) === "#{@pi-tmux-session}") return execResult("");
+        if (args.includes("display-message")) {
+          if (!paneMissing) throw new Error("socket unavailable");
+          return execResult(managedPaneOutput());
         }
+        assert.ok(isPaneOptionListing(args));
+        return { stdout: "", stderr: "no such pane: %3", code: 1, killed: false };
       });
+      const original = captureHandlers(execute);
+      const interval = spyOn(globalThis, "setInterval").mockReturnValue(
+        {} as ReturnType<typeof setInterval>,
+      );
+      try {
+        const before = context();
+        await original.get("session_start")!({}, before.ctx);
+        await interval.mock.calls[0]![0]();
+        const failure = before.renderWidgets();
+        assert.equal(failure.length, 1);
+        assert.match(before.renderWidgets(80)[0]!, /tmux display-message exec_code=unknown/);
+        paneMissing = true;
+        await interval.mock.calls[0]![0]();
+        assert.deepEqual(before.renderWidgets(), failure);
+
+        await original.get("session_shutdown")!({ reason: "reload" }, before.ctx);
+        const reloaded: typeof import("./extension.ts") = await import(
+          `./extension.ts?reload=${randomUUID()}`
+        );
+        const after = captureHandlers(execute, undefined, undefined, undefined, reloaded.default);
+        const next = context();
+        try {
+          await after.get("session_start")!({ reason: "reload" }, next.ctx);
+          assert.deepEqual(next.renderWidgets(), failure);
+        } finally {
+          await after.get("session_shutdown")!({}, next.ctx);
+        }
+      } finally {
+        stopMessageWatcher();
+        interval.mockRestore();
+      }
     });
-  }
+  });
 
   it("receives a message after the connection to the same pane recovers", async () => {
     await withManagedEnvironment(async () => {
@@ -2194,9 +2189,11 @@ describe("agent message reception", () => {
         const clear = spyOn(globalThis, "clearInterval").mockImplementation(() => {});
         const stderr = spyOn(process.stderr, "write").mockReturnValue(true);
         try {
-          await handlers.get("session_start")!({}, context().ctx);
+          const { ctx, renderWidgets } = context();
+          await handlers.get("session_start")!({}, ctx);
           const [poll] = interval.mock.calls[0]!;
           await poll();
+          assert.deepEqual(renderWidgets(), []);
           const expectedRemovals = operation === "if-shell" ? [invalidOption] : [];
           assert.deepEqual(attemptedRemovals, expectedRemovals);
           assert.deepEqual(delivered, []);
@@ -2378,7 +2375,7 @@ describe("agent message reception", () => {
         const injected: string[] = [];
         const injectionFailure = new Error("message injection failed");
         const removalFailure =
-          /^Error: tmux if-shell elapsed=\d+ms exec_code=1 timeout=no truncated=no$/;
+          /^Error: tmux if-shell exec_code=1 timeout=no truncated=no elapsed=\d+ms$/;
         const expectedFailure = failure === "message injection" ? injectionFailure : removalFailure;
         const injectedBeforeRecovery =
           failure === "message removal" ? [earlyMessage, lateMessage] : [lateMessage];
