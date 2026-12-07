@@ -1,4 +1,4 @@
-import { basename, isAbsolute } from "node:path";
+import { basename, isAbsolute, sep } from "node:path";
 import type { ExecFile } from "./git-worktrees";
 import { errorMessage } from "./guards";
 
@@ -218,6 +218,10 @@ function isAbsolutePath(path: unknown): path is string {
   return typeof path === "string" && isAbsolute(path) && !path.includes("\0");
 }
 
+function worktreePathKey(path: string): string {
+  return sep === "\\" ? path.replaceAll("/", sep) : path;
+}
+
 async function resolveWorktreeScope(
   cwd: string,
   ownedPaths: readonly string[],
@@ -232,7 +236,14 @@ async function resolveWorktreeScope(
   if (main === undefined || (cwdRoot !== main && !linked.includes(cwdRoot)))
     throw new Error(`Could not resolve the main Git worktree from ${cwd}`);
 
-  const candidates = ownedPaths.filter((path) => path !== main && linked.includes(path));
+  const unmatchedLinkedKeys = new Set(
+    linked.filter((path) => path !== undefined).map(worktreePathKey),
+  );
+  unmatchedLinkedKeys.delete(worktreePathKey(main));
+  const candidates: string[] = [];
+  for (const path of ownedPaths) {
+    if (unmatchedLinkedKeys.delete(worktreePathKey(path))) candidates.push(path);
+  }
   if (candidates.length === 0) return [main];
 
   const common = await execFile(
