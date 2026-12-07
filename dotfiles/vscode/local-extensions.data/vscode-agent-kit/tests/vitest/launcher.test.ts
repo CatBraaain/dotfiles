@@ -10,7 +10,7 @@ import { fakeRuntimes } from "./runtime-fixtures";
 import { cleanup, tempDir } from "./fixtures";
 
 const api = vi.hoisted(() => ({
-  terminals: [],
+  terminals: [] as vscode.Terminal[],
   state: { focused: false },
   createTerminal: vi.fn(),
 }));
@@ -239,6 +239,64 @@ describe("SessionLauncher", () => {
     expect(await first).toBeUndefined();
     expect(registry.displayedSessionId).toBe("new-2");
     pid.resolve(123);
+  });
+
+  it("focuses a fresh New Session terminal while the stopped display is still closing", async () => {
+    const old = await existingDisplay();
+    old.dispose.mockImplementation(() => {});
+    api.terminals.push(old);
+    const stopping = registry.run(() => registry.stop("old"));
+    const pid = deferred<number>();
+    const onPresented = vi.fn();
+    let launching: Promise<string | undefined> | undefined;
+    try {
+      await vi.waitFor(() => expect(old.dispose).toHaveBeenCalledOnce());
+      processId = pid.promise;
+      launching = launcher.start(root, onPresented);
+      await vi.waitFor(() => expect(onPresented).toHaveBeenCalledOnce());
+      const next = api.createTerminal.mock.results[1].value;
+      expect(old.show).not.toHaveBeenCalled();
+      expect(next.show).toHaveBeenCalledExactlyOnceWith(false);
+      expect(onSessionStarted).not.toHaveBeenCalled();
+    } finally {
+      registry.onTerminalClosed(old);
+      pid.resolve(123);
+      api.terminals.length = 0;
+      await Promise.all([stopping, launching]);
+    }
+    expect(registry.displayedSessionId).toBe("new-1");
+    expect(onSessionStarted).toHaveBeenCalledExactlyOnceWith("new-1");
+  });
+
+  it("does not close a pending New Session display when deactivating the previously selected Pi", async () => {
+    const old = await existingDisplay();
+    registry.onTerminalClosed(old);
+    const priorOperation = deferred<void>();
+    const earlier = registry.run(() => priorOperation.promise);
+    const stopped = vi.fn();
+    const stopping = registry.run(() => registry.stop("old")).then(stopped);
+    const pid = deferred<number>();
+    processId = pid.promise;
+    const onPresented = vi.fn();
+    const launching = launcher.start(root, onPresented);
+    try {
+      await vi.waitFor(() => expect(onPresented).toHaveBeenCalledOnce());
+      const next = api.createTerminal.mock.results[1].value;
+      expect(registry.displayedSessionId).toBe("old");
+      priorOperation.resolve();
+      await vi.waitFor(() => expect(stopped).toHaveBeenCalledOnce());
+
+      expect(runtimes.mocks.closeSession).toHaveBeenCalledExactlyOnceWith("old");
+      expect(registry.displayedSessionId).toBeUndefined();
+      expect(next.dispose).not.toHaveBeenCalled();
+      expect(onSessionStarted).not.toHaveBeenCalled();
+    } finally {
+      priorOperation.resolve();
+      pid.resolve(123);
+      await Promise.all([earlier, stopping, launching]);
+    }
+    expect(registry.displayedSessionId).toBe("new-1");
+    expect(onSessionStarted).toHaveBeenCalledExactlyOnceWith("new-1");
   });
 
   it("reuses the shared display across cwds without creating extra display tabs", async () => {

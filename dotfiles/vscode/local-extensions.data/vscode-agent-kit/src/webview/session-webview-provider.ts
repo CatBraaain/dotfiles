@@ -87,6 +87,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     | undefined;
   private readonly openedAtBySession = new Map<string, number>();
   private refreshVersion = 0;
+  private settledRefreshVersion = 0;
   private latestSelection: symbol | undefined;
   private readonly pendingOpens = new Map<AbortController, string>();
   private readonly pendingHistoryViews = new Map<string, Promise<void>>();
@@ -103,6 +104,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
   private pendingList: Promise<PiMuxWorkspace[]> | undefined;
   private pendingHistoryRefresh: Promise<void> | undefined;
   private latestWorkspaces: PiMuxWorkspace[] = [];
+  private latestWorkspacesVersion = 0;
   private listFailed = false;
   private historySnapshot: PiMuxHistoryEntry[] | undefined;
   private publishedSessionFiles:
@@ -234,7 +236,23 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       this.refreshRequested = true;
     }
     this.manualLoadingRequested ||= trigger === "manual";
-    if (this.isDrainingListRequests) return this.pendingRefresh;
+    if (this.isDrainingListRequests) {
+      const latest = this.latestListMessage;
+      const lastSelection =
+        latest?.type === "loading" && latest.displayedSessionId !== undefined
+          ? latest.displayedSessionId
+          : (latest?.state?.displayedSessionId ?? null);
+      const displayedSessionId = this.deps.registry.displayedSessionId ?? null;
+      if (this.view?.visible && displayedSessionId !== lastSelection) {
+        this.post({
+          type: "loading",
+          manual: latest?.type === "loading" && latest.manual,
+          displayedSessionId,
+          state: latest?.state,
+        });
+      }
+      return this.pendingRefresh;
+    }
     this.isDrainingListRequests = true;
     const pending = this.drainRefreshes();
     this.pendingRefresh = pending;
@@ -386,6 +404,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     );
     this.historyRequested ||= added || newlySaved;
     this.latestWorkspaces = workspaces;
+    this.latestWorkspacesVersion = version;
     this.acknowledgeAnsweredSessions(previousWorkspaces, workspaces);
     this.registeredCwds = registered;
     if (registered.size === 0) {
@@ -586,6 +605,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     )
       return;
     const workspaces = this.latestWorkspaces;
+    const workspacesVersion = this.latestWorkspacesVersion;
     const history = this.historySnapshot;
     const published = this.publishedSessions;
     const delayedIds = delayedSessionIdsFromWorkspaces(workspaces, Date.now());
@@ -600,8 +620,10 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       isDeepStrictEqual(this.addedCwds, published.addedCwds) &&
       isDeepStrictEqual(unreadIds, published.unreadIds) &&
       isDeepStrictEqual(delayedIds, published.delayedIds)
-    )
+    ) {
+      this.settledRefreshVersion = workspacesVersion;
       return;
+    }
     const version = this.refreshVersion;
     const addedCwds = this.addedCwds;
     const { sessions, inactiveIds } = await listSessionSnapshot(history, workspaces);
@@ -633,6 +655,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       displayedSessionId: this.deps.registry.displayedSessionId,
     };
     this.hasCorrectedLiveRows = false;
+    this.settledRefreshVersion = workspacesVersion;
     this.postState(state);
     this.publishedSessions = {
       workspaces,
@@ -684,6 +707,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       !this.isAwaitingListSnapshot &&
       !this.listFailed
     ) {
+      this.settledRefreshVersion = this.latestWorkspacesVersion;
       const latest = this.latestListMessage;
       if (
         latest?.type === "sessionsError" &&
@@ -700,6 +724,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     if (this.disposed || version !== this.refreshVersion) return;
     this.isAwaitingListSnapshot = false;
     this.listFailed = true;
+    this.settledRefreshVersion = version;
     this.reportAcquisitionError(error, "list");
   }
 
@@ -711,6 +736,8 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       if (!(await this.acceptWorkspaces(workspaces, version))) return;
       if (!this.view?.visible) {
         await this.publishSessions("retained");
+        if (version === this.refreshVersion && !this.view?.visible)
+          this.settledRefreshVersion = version;
         return;
       }
       const pendingHistory = this.pendingHistoryRefresh;
@@ -905,7 +932,10 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     }
     if (request.type === "deactivateSession") {
       try {
-        await this.deps.registry.run(() => this.deactivateSession(request.sessionId));
+        const stopped = await this.deps.registry.run(() =>
+          this.deactivateSession(request.sessionId),
+        );
+        await stopped?.refreshed;
       } finally {
         if (request.requestId !== undefined)
           this.post({ type: "deactivateFinished", requestId: request.requestId });
@@ -923,7 +953,9 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     }
   }
 
-  private async deactivateSession(sessionId: string): Promise<void> {
+  private async deactivateSession(
+    sessionId: string,
+  ): Promise<{ refreshed: Promise<void> } | undefined> {
     const session = this.sessionsById.get(sessionId);
     if (session === undefined) {
       this.postError(`Session not found: ${sessionId}`);
@@ -938,6 +970,8 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
       return;
     }
 
+    this.inactiveSessionIds.add(sessionId);
+    this.temporarySessionIds.delete(sessionId);
     this.refreshVersion += 1;
     if (this.state !== undefined) {
       this.postState({
@@ -953,7 +987,19 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
         displayedSessionId: this.deps.registry.displayedSessionId,
       });
     }
-    await this.refresh(false);
+    return { refreshed: this.refreshAfterDeactivate() };
+  }
+
+  private async refreshAfterDeactivate(): Promise<void> {
+    const refresh = this.refresh(false);
+    const requestedVersion = this.refreshVersion;
+    await refresh;
+    let latest = this.pendingRefresh;
+    while (this.settledRefreshVersion < requestedVersion && latest !== undefined) {
+      await latest;
+      if (latest === this.pendingRefresh) return;
+      latest = this.pendingRefresh;
+    }
   }
 
   private postState(state: WebviewState): void {

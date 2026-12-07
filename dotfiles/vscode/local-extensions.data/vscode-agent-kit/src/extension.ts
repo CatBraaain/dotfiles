@@ -121,10 +121,7 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 
   context.subscriptions.push(
-    vscode.window.onDidCloseTerminal((closed) => {
-      terminals.forget(closed);
-      registry.onTerminalClosed(closed);
-    }),
+    vscode.window.onDidCloseTerminal((closed) => registry.onTerminalClosed(closed)),
     vscode.window.onDidChangeActiveTerminal(updateActiveTerminalContext),
     log,
   );

@@ -38,7 +38,10 @@ function session(sessionId: string, cwd = "/project"): PiSession {
 function setup(restored?: vscode.Terminal) {
   const runtimes = fakeRuntimes();
   for (const id of ["A", "B"]) runtimes.live.set(id, { ...session(id), target: `pi-${id}` });
+  const retired = new WeakSet<vscode.Terminal>();
   const displays = {
+    retire: vi.fn((terminal: vscode.Terminal) => retired.add(terminal)),
+    isRetired: vi.fn((terminal: vscode.Terminal) => retired.has(terminal)),
     create: vi.fn((request: PiSession) => {
       runtimes.mocks.open(request);
       const terminal = displayTerminal(request.cwd);
@@ -356,23 +359,37 @@ describe("TerminalRegistry", () => {
     expect(live.has("A")).toBe(true);
   });
 
-  it("waits for close completion before recreating a display or handling a queued selection", async () => {
+  it("presents the replacement without waiting for the old terminal's close event", async () => {
     const { registry, displays, live } = setup();
     const { terminal } = await registry.open(session("A"));
     live.delete("B");
-    vi.mocked(terminal.dispose).mockImplementation(() => {});
-    const toB = registry.run(() => registry.open(session("B", "/worktree")));
-    const toA = registry.run(() => registry.open(session("A")));
-    await vi.waitFor(() => expect(terminal.dispose).toHaveBeenCalledOnce());
-    expect(displays.create).toHaveBeenCalledTimes(1);
-    registry.onTerminalClosed(displayTerminal());
-    expect(displays.create).toHaveBeenCalledTimes(1);
-    registry.onTerminalClosed(terminal);
-    const b = await toB;
-    const a = await toA;
-    expect(b.terminal).not.toBe(terminal);
-    expect(a.terminal).toBe(b.terminal);
-    expect(displays.create).toHaveBeenCalledTimes(2);
+    const disposeOld = vi.spyOn(terminal, "dispose").mockImplementation(() => {});
+    const showOld = vi.spyOn(terminal, "show");
+    const present = registry.preparePresentation("focus");
+    const replacement = registry.run(async () => {
+      const next = await registry.open(session("B", "/worktree"));
+      present(next.terminal);
+      return next.terminal;
+    });
+    try {
+      await vi.waitFor(() => {
+        expect(displays.create).toHaveBeenCalledTimes(2);
+        expect(displays.create.mock.results[1]?.value.show).toHaveBeenCalledWith(false);
+      });
+      const next = await replacement;
+      expect(next).not.toBe(terminal);
+      expect(disposeOld).toHaveBeenCalledOnce();
+      expect(present(terminal)).toBe(false);
+
+      registry.onTerminalClosed(terminal);
+      expect(registry.displayedSessionId).toBe("B");
+      expect(await registry.displayForSession("B")).toBe(next);
+      expect(showOld).not.toHaveBeenCalled();
+      expect(vi.spyOn(next, "show")).toHaveBeenCalledExactlyOnceWith(false);
+    } finally {
+      registry.onTerminalClosed(terminal);
+      await replacement;
+    }
   });
 
   it("keeps selection and live Pi when the tab closes and reconnects with a new display", async () => {
@@ -705,20 +722,29 @@ describe("TerminalRegistry", () => {
       });
       const original = live.get("A");
       live.delete("B");
+      const disposeOld = vi.spyOn(first.terminal, "dispose").mockImplementation(() => {});
       displays.create.mockImplementationOnce(() => {
         throw new Error("creation failed");
       });
-      await expect(
-        registry.open(
-          { ...session("B"), ...(intent === "select" ? { temporary: true as const } : {}) },
-          intent,
-        ),
-      ).rejects.toThrow("creation failed; showing previous Pi session A");
+      const opening = registry.open(
+        { ...session("B"), ...(intent === "select" ? { temporary: true as const } : {}) },
+        intent,
+      );
+      const failure = expect(opening).rejects.toThrow(
+        "creation failed; showing previous Pi session A",
+      );
+      try {
+        await vi.waitFor(() => expect(displays.create).toHaveBeenCalledTimes(3));
+        await failure;
+      } finally {
+        registry.onTerminalClosed(first.terminal);
+        await failure;
+      }
       const restored = await registry.displayForSession("A");
       expect(restored).toBeDefined();
       expect(restored).not.toBe(first.terminal);
       expect(restored?.show).toHaveBeenCalledOnce();
-      expect(first.terminal.dispose).toHaveBeenCalledOnce();
+      expect(disposeOld).toHaveBeenCalledOnce();
       expect(displays.create).toHaveBeenCalledTimes(3);
       expect(displays.create).toHaveBeenLastCalledWith({
         ...session("A"),
@@ -1121,6 +1147,67 @@ describe("editorTerminals", () => {
     expect(editorTerminals().find()).toBe(owned);
     windowMock.terminals = [unrelated];
     expect(editorTerminals().find()).toBeUndefined();
+  });
+
+  it("does not rediscover a closing terminal or clear the replacement's persisted PID", async () => {
+    const { live, mux, mocks } = fakeRuntimes();
+    live.set("A", { ...session("A"), target: "pi-A" });
+    const previous = { ...displayTerminal(), processId: Promise.resolve(123), dispose: vi.fn() };
+    const replacement = { ...displayTerminal(), processId: Promise.resolve(456) };
+    const ownedOptions = { env: { PI_SESSIONS_DISPLAY: "1" } };
+    Object.assign(previous, { creationOptions: ownedOptions });
+    Object.assign(replacement, { creationOptions: ownedOptions });
+    windowMock.terminals = [previous];
+    windowMock.createTerminal.mockImplementation(() => {
+      windowMock.terminals.push(replacement);
+      return replacement;
+    });
+    let savedPid: number | undefined = 123;
+    const update = vi.fn(async (_key: string, pid: number | undefined) => {
+      savedPid = pid;
+    });
+    const terminals = editorTerminals({
+      state: { get: () => savedPid, update } as unknown as vscode.Memento,
+      mux,
+      onRestored: vi.fn(),
+      log: { error: vi.fn() } as unknown as vscode.LogOutputChannel,
+    });
+    const registry = new TerminalRegistry(terminals, mux);
+    function closeEvent() {
+      registry.onTerminalClosed(previous);
+    }
+    try {
+      mocks.current.mockResolvedValue({
+        id: "A",
+        cwd: "/project",
+        file: "/A.jsonl",
+        target: "pi-A",
+      });
+      await terminals.restore();
+      await registry.open(session("A"));
+      const stopping = registry.stop("A");
+      try {
+        await vi.waitFor(() => expect(previous.dispose).toHaveBeenCalledOnce());
+        expect(terminals.owns(previous)).toBe(false);
+        expect(terminals.find()).toBeUndefined();
+      } finally {
+        if (terminals.owns(previous)) closeEvent();
+        await stopping;
+      }
+      await terminals.restore();
+      expect(terminals.find()).toBeUndefined();
+      expect(mocks.current).toHaveBeenCalledTimes(2);
+
+      const next = await registry.open(session("B"));
+      expect(next.terminal).toBe(replacement);
+      expect(savedPid).toBe(456);
+      closeEvent();
+      expect(savedPid).toBe(456);
+      expect(update.mock.calls.map(([, pid]) => pid)).toEqual([undefined, 456]);
+    } finally {
+      windowMock.terminals = [];
+      windowMock.createTerminal.mockReset();
+    }
   });
 
   it("does not create a second display if the live terminal PID is not available yet", async () => {

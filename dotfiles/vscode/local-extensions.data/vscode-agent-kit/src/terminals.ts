@@ -10,6 +10,8 @@ const RESTORED_TERMINAL_WAIT_MS = 1_000;
 
 export interface DisplayTerminals {
   find(): vscode.Terminal | undefined;
+  retire(terminal: vscode.Terminal): void;
+  isRetired(terminal: vscode.Terminal): boolean;
   restore(): Promise<void>;
   create(session: PiSession): vscode.Terminal;
   createNew(cwd: string): vscode.Terminal;
@@ -26,6 +28,12 @@ interface DisplayPersistence {
 export function editorTerminals(persistence?: DisplayPersistence) {
   let managed: vscode.Terminal | undefined;
   let restoration: Promise<void> | undefined;
+  let needsRestoration = persistence !== undefined;
+  const retired = new WeakSet<vscode.Terminal>();
+
+  function isRetired(terminal: vscode.Terminal): boolean {
+    return retired.has(terminal);
+  }
 
   function writePid(pid: number | undefined): void {
     if (persistence === undefined) return;
@@ -44,6 +52,7 @@ export function editorTerminals(persistence?: DisplayPersistence) {
       isTransient: false,
     });
     if (persistence !== undefined) {
+      needsRestoration = false;
       managed = terminal;
       void terminal.processId.then(
         (pid) => {
@@ -57,31 +66,40 @@ export function editorTerminals(persistence?: DisplayPersistence) {
   }
 
   async function restoreDisplay(): Promise<void> {
-    if (persistence === undefined || managed !== undefined) return;
+    if (persistence === undefined) return;
     const pid = persistence.state.get<unknown>(DISPLAY_PID_KEY);
     if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 1) return;
-    const terminal = await findTerminalByPid(pid);
+    const terminal = await findTerminalByPid(pid, isRetired);
+    if (!needsRestoration) return;
     const current = await persistence.mux.current(pid);
-    if (managed !== undefined || current === undefined) return;
+    if (!needsRestoration || current === undefined) return;
     if (terminal === undefined) {
       throw new Error(`VS Code has not restored the Pi display terminal (PID ${pid}). Try again.`);
     }
-    if (terminal.exitStatus !== undefined || !vscode.window.terminals.includes(terminal)) return;
+    if (isRetired(terminal) || terminal.exitStatus !== undefined) return;
+    if (!vscode.window.terminals.includes(terminal)) return;
+    needsRestoration = false;
     managed = terminal;
     persistence.onRestored();
   }
 
   return {
     owns(terminal: vscode.Terminal | undefined): boolean {
-      if (terminal === undefined || terminal.exitStatus !== undefined) return false;
+      if (terminal === undefined || isRetired(terminal) || terminal.exitStatus !== undefined)
+        return false;
       return terminal === managed || hasDisplayMarker(terminal);
     },
-    forget(terminal: vscode.Terminal): void {
-      if (managed !== terminal) return;
+    retire(terminal: vscode.Terminal): void {
+      if (isRetired(terminal)) return;
+      retired.add(terminal);
+      if (managed !== terminal && !(needsRestoration && hasDisplayMarker(terminal))) return;
+      needsRestoration = false;
       managed = undefined;
       writePid(undefined);
     },
-    restore(): Promise<void> {
+    isRetired,
+    async restore(): Promise<void> {
+      if (!needsRestoration) return;
       restoration ??= restoreDisplay()
         .catch((error: unknown) => {
           persistence?.log.error("Could not restore the Pi display terminal", error);
@@ -101,7 +119,9 @@ export function editorTerminals(persistence?: DisplayPersistence) {
     },
     find(): vscode.Terminal | undefined {
       if (managed !== undefined && managed.exitStatus === undefined) return managed;
-      return vscode.window.terminals.find(hasDisplayMarker);
+      return vscode.window.terminals.find(
+        (terminal) => !isRetired(terminal) && hasDisplayMarker(terminal),
+      );
     },
     create(session: PiSession): vscode.Terminal {
       return createDisplay(
@@ -125,15 +145,20 @@ function hasDisplayMarker(terminal: vscode.Terminal): boolean {
   );
 }
 
-async function findTerminalByPid(pid: number): Promise<vscode.Terminal | undefined> {
+async function findTerminalByPid(
+  pid: number,
+  isRetired: (terminal: vscode.Terminal) => boolean,
+): Promise<vscode.Terminal | undefined> {
   const timeout = new AbortController();
   let onOpen: vscode.Disposable | undefined;
   try {
     const match = new Promise<vscode.Terminal>((resolve) => {
       function inspect(terminal: vscode.Terminal): void {
+        if (isRetired(terminal)) return;
         void terminal.processId.then(
           (candidatePid) => {
-            if (candidatePid === pid && terminal.exitStatus === undefined) resolve(terminal);
+            if (candidatePid === pid && !isRetired(terminal) && terminal.exitStatus === undefined)
+              resolve(terminal);
           },
           () => {},
         );

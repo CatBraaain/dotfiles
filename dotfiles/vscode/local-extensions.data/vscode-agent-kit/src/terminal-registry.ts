@@ -29,18 +29,12 @@ export interface EarlyNewSession {
 export class TerminalRegistry implements vscode.Disposable {
   private disposed = false;
   private display: vscode.Terminal | undefined;
-  private displayedSession: string | undefined;
-  private displayedSessionCwd: string | undefined;
+  private displayedSession: (DisplayedScmSession & { terminal?: vscode.Terminal }) | undefined;
   private pending = Promise.resolve();
   private displayChanges = Promise.resolve();
   private presentationVersion = 0;
   private readonly recoveries = new Set<DisplayRecovery>();
-  private readonly closeWaiters = new Map<
-    vscode.Terminal,
-    { promise: Promise<void>; resolve: () => void }
-  >();
   private readonly attachments = new Map<vscode.Terminal, AbortController>();
-  private readonly closed = new WeakSet<vscode.Terminal>();
 
   constructor(
     private readonly terminals: DisplayTerminals,
@@ -49,7 +43,7 @@ export class TerminalRegistry implements vscode.Disposable {
   ) {}
 
   get displayedSessionId(): string | undefined {
-    return this.displayedSession;
+    return this.displayedSession?.sessionId;
   }
 
   run<T>(operation: () => Promise<T>): Promise<T> {
@@ -67,7 +61,7 @@ export class TerminalRegistry implements vscode.Disposable {
   }
 
   private present(terminal: vscode.Terminal, mode: "reveal" | "focus", version: number): boolean {
-    if (this.disposed || this.closed.has(terminal)) return false;
+    if (this.disposed || this.terminals.isRetired(terminal)) return false;
     const preserveFocus = mode === "reveal" || version !== this.presentationVersion;
     terminal.show(preserveFocus);
     void terminal.processId.then(
@@ -76,7 +70,6 @@ export class TerminalRegistry implements vscode.Disposable {
           pid !== undefined &&
           !this.disposed &&
           version === this.presentationVersion &&
-          !this.closed.has(terminal) &&
           terminal.exitStatus === undefined &&
           this.currentDisplay() === terminal &&
           this.terminals.canFocus(terminal);
@@ -89,8 +82,7 @@ export class TerminalRegistry implements vscode.Disposable {
 
   presentExisting(): void {
     const display = this.currentDisplay();
-    if (display !== undefined && !this.closeWaiters.has(display))
-      this.present(display, "reveal", this.presentationVersion);
+    if (display !== undefined) this.present(display, "reveal", this.presentationVersion);
   }
 
   async prepareNew(
@@ -129,10 +121,10 @@ export class TerminalRegistry implements vscode.Disposable {
   keepsEarlyDisplay(early: EarlyNewSession, session: PiSession): boolean {
     return (
       !this.disposed &&
-      !this.closed.has(early.terminal) &&
       early.terminal.exitStatus === undefined &&
       this.currentDisplay() === early.terminal &&
-      this.displayedSession === session.sessionId
+      this.displayedSession?.terminal === early.terminal &&
+      this.displayedSession.sessionId === session.sessionId
     );
   }
 
@@ -142,14 +134,15 @@ export class TerminalRegistry implements vscode.Disposable {
     signal?: AbortSignal,
     requiredLiveFile?: string,
   ): Promise<{ terminal: vscode.Terminal }> {
+    const previous = this.displayedSession;
     const recovery: DisplayRecovery | undefined =
-      this.displayedSession !== undefined && this.displayedSessionCwd !== undefined
-        ? {
-            previous: { sessionId: this.displayedSession, cwd: this.displayedSessionCwd },
+      previous === undefined
+        ? undefined
+        : {
+            previous: { sessionId: previous.sessionId, cwd: previous.cwd },
             requestedCwd: session.cwd,
             cancelled: false,
-          }
-        : undefined;
+          };
     if (recovery !== undefined) this.recoveries.add(recovery);
     try {
       signal?.throwIfAborted();
@@ -168,7 +161,7 @@ export class TerminalRegistry implements vscode.Disposable {
       }
       const reuseDisplay = intent === "select" && hasLiveSession(workspaces, session.sessionId);
       const display = await this.connect(session, reuseDisplay, signal, recovery);
-      if (this.disposed || this.closed.has(display.terminal)) return display;
+      if (this.disposed || this.terminals.isRetired(display.terminal)) return display;
       this.onDisplayedSession?.({ sessionId: session.sessionId, cwd: session.cwd });
       return display;
     } catch (error) {
@@ -220,7 +213,8 @@ export class TerminalRegistry implements vscode.Disposable {
       !this.disposed &&
       terminal.exitStatus === undefined &&
       this.currentDisplay() === terminal &&
-      this.displayedSession === sessionId
+      this.displayedSession?.terminal === terminal &&
+      this.displayedSession.sessionId === sessionId
     );
   }
 
@@ -228,31 +222,40 @@ export class TerminalRegistry implements vscode.Disposable {
     const display =
       this.currentDisplay() ?? (await this.restoreExistingDisplay().catch(() => undefined));
     if (display === undefined || display.exitStatus !== undefined) return undefined;
-    if (this.displayedSession !== undefined) {
-      return this.displayedSession === sessionId ? display : undefined;
+    if (display === this.display) {
+      return this.displayedSession?.terminal === display &&
+        this.displayedSession.sessionId === sessionId
+        ? display
+        : undefined;
     }
-    return (await this.resolveRestoredSession(display))?.id === sessionId ? display : undefined;
+    const restored = await this.resolveRestoredSession(display);
+    return restored?.id === sessionId && this.currentDisplay() === display ? display : undefined;
   }
 
   async stop(sessionId: string): Promise<void> {
     const display =
       this.currentDisplay() ?? (await this.restoreExistingDisplay().catch(() => undefined));
-    let displayedSessionId = this.displayedSession;
-    if (displayedSessionId === undefined && display !== undefined) {
-      const restored =
-        (await this.resolveRestoredSession(display)) ??
-        (await this.resolveRestoredSession(display));
-      displayedSessionId = restored?.id;
+    const selection = this.displayedSession;
+    let displayedSessionId: string | undefined;
+    if (display !== undefined) {
+      if (selection?.terminal === display) displayedSessionId = selection.sessionId;
+      else if (display !== this.display) {
+        const restored =
+          (await this.resolveRestoredSession(display)) ??
+          (await this.resolveRestoredSession(display));
+        displayedSessionId = restored?.id;
+      }
     }
 
     await this.mux.closeSession(sessionId);
-    if (displayedSessionId !== sessionId) return;
-
-    if (display !== undefined) {
-      await this.changeDisplay(() => this.closeDisplay(display));
-    }
+    if (this.displayedSession !== selection) return;
+    const closesDisplay =
+      display !== undefined &&
+      displayedSessionId === sessionId &&
+      this.currentDisplay() === display;
+    if (closesDisplay) this.closeDisplay(display);
+    if (selection?.sessionId !== sessionId && !closesDisplay) return;
     this.displayedSession = undefined;
-    this.displayedSessionCwd = undefined;
     this.onDisplayedSession?.(undefined);
   }
 
@@ -268,13 +271,10 @@ export class TerminalRegistry implements vscode.Disposable {
   }
 
   onTerminalClosed(terminal: vscode.Terminal): void {
-    if (this.display === terminal) {
-      this.display = undefined;
-      if (!this.closeWaiters.has(terminal)) this.onDisplayedSession?.(undefined);
-    }
-    this.closed.add(terminal);
-    this.attachments.get(terminal)?.abort(new Error("Pi display closed during attachment"));
-    this.closeWaiters.get(terminal)?.resolve();
+    if (this.terminals.isRetired(terminal)) return;
+    const wasCurrent = this.display === terminal;
+    this.retireDisplay(terminal);
+    if (wasCurrent) this.onDisplayedSession?.(undefined);
   }
 
   dispose(): void {
@@ -282,7 +282,6 @@ export class TerminalRegistry implements vscode.Disposable {
     for (const controller of this.attachments.values()) {
       controller.abort(new Error("Pi display registry disposed"));
     }
-    for (const waiter of this.closeWaiters.values()) waiter.resolve();
   }
 
   private requireActive(): void {
@@ -291,7 +290,7 @@ export class TerminalRegistry implements vscode.Disposable {
 
   private currentDisplay(): vscode.Terminal | undefined {
     const terminal = this.display ?? this.terminals.find();
-    return terminal !== undefined && !this.closed.has(terminal) ? terminal : undefined;
+    return terminal !== undefined && !this.terminals.isRetired(terminal) ? terminal : undefined;
   }
 
   private async restoreExistingDisplay(): Promise<vscode.Terminal | undefined> {
@@ -311,7 +310,7 @@ export class TerminalRegistry implements vscode.Disposable {
     }
   }
 
-  private changeDisplay<T>(operation: () => Promise<T>): Promise<T> {
+  private changeDisplay<T>(operation: () => T | Promise<T>): Promise<T> {
     const next = this.displayChanges.then(() => {
       this.requireActive();
       return operation();
@@ -339,7 +338,7 @@ export class TerminalRegistry implements vscode.Disposable {
         const options = restored.creationOptions;
         const hasLegacyTitle = options.name === "Pi" && restored.name === "Pi";
         if (restored.exitStatus !== undefined || hasLegacyTitle || !reuseDisplay) {
-          await this.closeDisplay(restored);
+          this.closeDisplay(restored);
           previousClosed = true;
           restored = undefined;
         }
@@ -349,16 +348,16 @@ export class TerminalRegistry implements vscode.Disposable {
       const terminal =
         restored ??
         (await this.createDisplay(session, previousClosed ? recovery : undefined, signal));
-      this.display = terminal;
+      if (!this.terminals.isRetired(terminal)) this.display = terminal;
       return { terminal, created: restored === undefined };
     });
     try {
       if (!created) await this.waitForClient(terminal, session, signal);
       this.requireActive();
       signal?.throwIfAborted();
-      if (this.closed.has(terminal)) throw new Error("Pi display closed during attachment");
-      this.displayedSession = session.sessionId;
-      this.displayedSessionCwd = session.cwd;
+      if (this.terminals.isRetired(terminal))
+        throw new Error("Pi display closed during attachment");
+      this.displayedSession = { sessionId: session.sessionId, cwd: session.cwd, terminal };
       return { terminal };
     } catch (error) {
       if (created && !this.disposed) await this.changeDisplay(() => this.closeDisplay(terminal));
@@ -380,16 +379,12 @@ export class TerminalRegistry implements vscode.Disposable {
         restored = await this.restoreDisplay(recovery, signal);
         this.requireRecoveryActive(recovery, signal);
         if (restored !== undefined) {
-          if (this.closed.has(restored)) throw new Error("Pi display closed during restoration");
+          if (this.terminals.isRetired(restored))
+            throw new Error("Pi display closed during restoration");
           this.present(restored, "reveal", this.presentationVersion);
         }
       } catch (recoveryError) {
-        if (restored !== undefined && !this.closed.has(restored)) {
-          if (this.disposed) {
-            restored.dispose();
-            this.onTerminalClosed(restored);
-          } else await this.closeDisplay(restored);
-        }
+        if (restored !== undefined) this.closeDisplay(restored);
         this.requireRecoveryActive(recovery, signal);
         throw new Error(
           `${errorMessage(error)}; failed to restore display: ${errorMessage(recoveryError)}`,
@@ -423,27 +418,27 @@ export class TerminalRegistry implements vscode.Disposable {
         cwd,
         ...(previous.temporary ? { temporary: true as const } : {}),
       });
-      this.display = terminal;
+      if (!this.terminals.isRetired(terminal)) {
+        this.display = terminal;
+        const selection = this.displayedSession;
+        if (selection?.sessionId === previous.id) selection.terminal = terminal;
+      }
       return terminal;
     }
     return undefined;
   }
 
-  private async closeDisplay(terminal: vscode.Terminal): Promise<void> {
-    if (this.closed.has(terminal)) return;
-    const existing = this.closeWaiters.get(terminal);
-    if (existing !== undefined) return existing.promise;
-    let resolve!: () => void;
-    const promise = new Promise<void>((complete) => {
-      resolve = complete;
-    });
-    this.closeWaiters.set(terminal, { promise, resolve });
-    try {
-      terminal.dispose();
-      await promise;
-    } finally {
-      this.closeWaiters.delete(terminal);
-    }
+  private closeDisplay(terminal: vscode.Terminal): void {
+    if (this.terminals.isRetired(terminal)) return;
+    this.retireDisplay(terminal);
+    terminal.dispose();
+  }
+
+  private retireDisplay(terminal: vscode.Terminal): void {
+    this.terminals.retire(terminal);
+    if (this.display === terminal) this.display = undefined;
+    if (this.displayedSession?.terminal === terminal) this.displayedSession.terminal = undefined;
+    this.attachments.get(terminal)?.abort(new Error("Pi display closed during attachment"));
   }
 
   private waitForClient(
@@ -476,7 +471,7 @@ export class TerminalRegistry implements vscode.Disposable {
     });
     this.attachments.set(terminal, controller);
     try {
-      if (this.closed.has(terminal))
+      if (this.terminals.isRetired(terminal))
         controller.abort(new Error("Pi display closed during attachment"));
       return await Promise.race([poll(signal), closed]);
     } finally {
@@ -494,14 +489,13 @@ export class TerminalRegistry implements vscode.Disposable {
       const session = await this.withAttachment(terminal, undefined, (signal) =>
         this.pollFirstSession(terminal, cwd, signal),
       );
-      if (this.disposed || this.closed.has(terminal)) return undefined;
-      this.displayedSession = session.sessionId;
-      this.displayedSessionCwd = session.cwd;
+      if (this.disposed || this.terminals.isRetired(terminal)) return undefined;
+      this.displayedSession = { ...session, terminal };
       this.onDisplayedSession?.(session);
       return session;
     } catch (error) {
-      if (this.disposed || this.closed.has(terminal)) return undefined;
-      await this.closeDisplay(terminal);
+      if (this.disposed || this.terminals.isRetired(terminal)) return undefined;
+      this.closeDisplay(terminal);
       throw new Error(`Pi new session in ${cwd}: ${errorMessage(error)}`);
     }
   }

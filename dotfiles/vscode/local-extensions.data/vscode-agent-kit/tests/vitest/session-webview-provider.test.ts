@@ -3423,6 +3423,88 @@ describe("SessionWebviewProvider", () => {
     expect(mocks.open).toHaveBeenLastCalledWith({ sessionId: activeSessionId, cwd: root });
   });
 
+  it.each`
+    sessionId            | temporary | scenario
+    ${inactiveSessionId} | ${false}  | ${"opens a different conversation"}
+    ${activeSessionId}   | ${true}   | ${"reopens the stopped conversation temporarily"}
+  `(
+    "$scenario before Deactivate reloads the list or receives the old close event",
+    async ({ sessionId, temporary }) => {
+      const { webview, registry, terminal, mocks } = await deactivateFixture();
+      await webview.receive({ type: "openSession", sessionId: activeSessionId });
+      terminal.dispose.mockImplementation(() => {});
+      terminal.show.mockClear();
+      const createTerminal = vscodeMocks.createTerminal.getMockImplementation()!;
+      vscodeMocks.createTerminal.mockImplementationOnce((options) =>
+        Object.assign(createTerminal(options), { show: vi.fn() }),
+      );
+      webview.postMessage.mockClear();
+      const heldStop = deferred<void>();
+      const stop = mocks.closeSession.getMockImplementation()!;
+      mocks.closeSession.mockImplementationOnce(async (id) => {
+        await heldStop.promise;
+        await stop(id);
+      });
+      const heldList = deferred<PiMuxWorkspace[]>();
+      const refreshStarted = vi.fn();
+      const list = mocks.list.getMockImplementation()!;
+      mocks.list.mockImplementationOnce(() => {
+        refreshStarted();
+        return heldList.promise;
+      });
+      const deactivation = webview.receive({
+        type: "deactivateSession",
+        sessionId: activeSessionId,
+        requestId: "deactivate-1",
+      });
+      const selection = webview.receive({ type: "openSession", sessionId });
+      try {
+        await vi.waitFor(() => expect(mocks.closeSession).toHaveBeenCalledOnce());
+        expect(vscodeMocks.createTerminal).toHaveBeenCalledOnce();
+        expect(terminal.dispose).not.toHaveBeenCalled();
+        heldStop.resolve();
+
+        await vi.waitFor(() => {
+          expect(refreshStarted).toHaveBeenCalledOnce();
+          expect(vscodeMocks.createTerminal).toHaveBeenCalledTimes(2);
+          expect(registry.displayedSessionId).toBe(sessionId);
+        });
+        const next = vscodeMocks.createTerminal.mock.results[1]?.value;
+        expect(next.show).toHaveBeenCalledWith(false);
+        expect(terminal.show).not.toHaveBeenCalled();
+        expect(vscodeMocks.createTerminal).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            shellArgs: temporary ? ["open", "--temporary", sessionId] : ["open", sessionId],
+          }),
+        );
+        expect(webview.postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "loading",
+            displayedSessionId: sessionId,
+          }),
+        );
+        expect(webview.postMessage).not.toHaveBeenCalledWith({
+          type: "deactivateFinished",
+          requestId: "deactivate-1",
+        });
+        webview.postMessage.mockClear();
+        registry.onTerminalClosed(terminal as never);
+        expect(registry.displayedSessionId).toBe(sessionId);
+        expect(next.show).toHaveBeenCalledExactlyOnceWith(false);
+        expect(webview.postMessage).not.toHaveBeenCalled();
+      } finally {
+        heldStop.resolve();
+        registry.onTerminalClosed(terminal as never);
+        heldList.resolve(await list());
+        await Promise.all([deactivation, selection]);
+      }
+      expect(webview.postMessage).toHaveBeenCalledWith({
+        type: "deactivateFinished",
+        requestId: "deactivate-1",
+      });
+    },
+  );
+
   it("does not reopen a tab the user closed before deactivating", async () => {
     const { webview, registry, terminal, live } = await deactivateFixture();
     await webview.receive({ type: "openSession", sessionId: activeSessionId });
@@ -3579,6 +3661,129 @@ describe("SessionWebviewProvider", () => {
       { type: "deactivateFinished", requestId: "deactivate-1" },
     ]);
   });
+
+  it.each(["sessions", "sessionsError"] as const)(
+    "keeps a superseded Deactivate pending until the newer list reports %s",
+    async (outcome) => {
+      const { webview, provider, mocks, history } = await deactivateFixture();
+      const readList = mocks.list.getMockImplementation()!;
+      const projection = await sessionStore.listSessionSnapshot(
+        [...history.values()],
+        await readList(),
+      );
+      const heldProjection = deferred<typeof projection>();
+      const project = vi.spyOn(sessionStore, "listSessionSnapshot");
+      project.mockReturnValueOnce(heldProjection.promise);
+      const first = webview.receive({
+        type: "deactivateSession",
+        sessionId: activeSessionId,
+        requestId: "first-stop",
+      });
+      const finishedFirst = { type: "deactivateFinished", requestId: "first-stop" };
+      const finishedSecond = { type: "deactivateFinished", requestId: "second-stop" };
+      const heldList = deferred<PiMuxWorkspace[]>();
+      const startedList = vi.fn();
+      let second: Promise<void> | undefined;
+      try {
+        await vi.waitFor(() => expect(project).toHaveBeenCalledOnce());
+        const firstRefresh = finishRefresh(provider);
+        mocks.list.mockImplementationOnce(() => {
+          startedList();
+          return heldList.promise;
+        });
+        second = webview.receive({
+          type: "deactivateSession",
+          sessionId: inactiveSessionId,
+          requestId: "second-stop",
+        });
+        await vi.waitFor(() => expect(startedList).toHaveBeenCalledOnce());
+        expect(mocks.closeSession.mock.calls).toEqual([[activeSessionId], [inactiveSessionId]]);
+        webview.postMessage.mockClear();
+
+        heldProjection.resolve(projection);
+        await firstRefresh;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(webview.postMessage).not.toHaveBeenCalledWith(finishedFirst);
+        expect(webview.postMessage).not.toHaveBeenCalledWith(finishedSecond);
+      } finally {
+        heldProjection.resolve(projection);
+        if (outcome === "sessions" || second === undefined) heldList.resolve(await readList());
+        else heldList.reject(new Error("latest list unavailable"));
+        await Promise.all([first, second]);
+      }
+      const messages = webview.postMessage.mock.calls.map(([message]) => message);
+      const result = messages.findIndex(({ type }) => type === outcome);
+      expect(result).toBeGreaterThanOrEqual(0);
+      expect(messages.slice(result + 1)).toEqual(
+        expect.arrayContaining([finishedFirst, finishedSecond]),
+      );
+    },
+  );
+
+  it.each(["sessions", "sessionsError"] as const)(
+    "finishes Deactivate after its own %s even when the next Deactivate is still refreshing",
+    async (outcome) => {
+      const { webview, mocks, live } = await deactivateFixture();
+      const readList = mocks.list.getMockImplementation()!;
+      const firstList = deferred<PiMuxWorkspace[]>();
+      const secondList = deferred<PiMuxWorkspace[]>();
+      const secondStop = deferred<void>();
+      const firstListStarted = vi.fn();
+      const secondListStarted = vi.fn();
+      mocks.list
+        .mockImplementationOnce(() => {
+          firstListStarted();
+          return firstList.promise;
+        })
+        .mockImplementationOnce(() => {
+          secondListStarted();
+          return secondList.promise;
+        });
+      const first = webview.receive({
+        type: "deactivateSession",
+        sessionId: activeSessionId,
+        requestId: "first-stop",
+      });
+      let second: Promise<void> | undefined;
+      try {
+        await vi.waitFor(() => expect(firstListStarted).toHaveBeenCalledOnce());
+        const snapshot = await readList();
+        mocks.closeSession.mockImplementationOnce((id) => {
+          live.delete(id);
+          return secondStop.promise;
+        });
+        second = webview.receive({
+          type: "deactivateSession",
+          sessionId: inactiveSessionId,
+          requestId: "second-stop",
+        });
+        await vi.waitFor(() => expect(mocks.closeSession).toHaveBeenCalledTimes(2));
+        webview.postMessage.mockImplementation(async (message) => {
+          if (message.type === outcome) secondStop.resolve();
+          return true;
+        });
+        if (outcome === "sessions") firstList.resolve(snapshot);
+        else firstList.reject(new Error("first list unavailable"));
+        await vi.waitFor(() => expect(secondListStarted).toHaveBeenCalledOnce());
+
+        await vi.waitFor(() =>
+          expect(webview.postMessage).toHaveBeenCalledWith({
+            type: "deactivateFinished",
+            requestId: "first-stop",
+          }),
+        );
+        expect(webview.postMessage).not.toHaveBeenCalledWith({
+          type: "deactivateFinished",
+          requestId: "second-stop",
+        });
+      } finally {
+        firstList.resolve(await readList());
+        secondStop.resolve();
+        secondList.resolve(await readList());
+        await Promise.all([first, second]);
+      }
+    },
+  );
 
   it("sends the deactivate finish message when the close fails", async () => {
     const { webview, mocks } = await deactivateFixture();
