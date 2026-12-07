@@ -102,12 +102,7 @@ export function activate(context: vscode.ExtensionContext): void {
     selectRepositories: (paths) => vscode.commands.executeCommand(SELECT_SCM_REPOSITORIES, paths),
     log: (message) => log.error(message),
   });
-  const terminals = editorTerminals({
-    state: context.workspaceState,
-    mux,
-    onRestored: () => updateActiveTerminalContext(vscode.window.activeTerminal),
-    log,
-  });
+  const terminals = editorTerminals();
   const registry = new TerminalRegistry(terminals, mux, (session) => scm.track(session));
 
   function updateActiveTerminalContext(terminal: vscode.Terminal | undefined): void {
@@ -126,7 +121,6 @@ export function activate(context: vscode.ExtensionContext): void {
     log,
   );
   updateActiveTerminalContext(vscode.window.activeTerminal);
-  void terminals.restore().catch(() => {});
 
   const folderSync = new FolderSyncEngine({
     vscode: folderSyncApi(),

@@ -467,28 +467,30 @@ test(
       expect(restarted[0].pid).not.toBe(firstPids.get("A"));
       expect(host.sessionRuntime("B")?.pid).toBe(firstPids.get("B"));
     });
-    const displayPid = host.snapshot().terminals.find((terminal) => terminal.owned)?.pid;
-    expect(displayPid).toBeDefined();
-    const displayClient = host.displayClient(displayPid)!;
-    await test.step("Reload VS Code with the same terminal and Pi connection", async () => {
+    const piA = host.sessionRuntime("A")!;
+    const piB = host.sessionRuntime("B")!;
+    const previousDisplayPid = host.snapshot().terminals.find((terminal) => terminal.owned)!.pid;
+    await test.step("Reload VS Code without restoring the display or stopping Pi", async () => {
       await host.reloadWindow();
+      await host.sessionFrame();
       await expect
-        .poll(() => host.snapshot().terminals.map(({ pid }) => pid))
-        .toEqual([displayPid]);
-      expect(host.displayClient(displayPid)).toEqual(displayClient);
+        .poll(() => {
+          const { terminals, tabs } = host.snapshot();
+          return { terminals, terminalTabs: tabs.filter((tab) => tab.terminal) };
+        })
+        .toEqual({ terminals: [], terminalTabs: [] });
+      expect(host.sessionRuntime("A")?.pid).toBe(piA.pid);
+      expect(host.sessionRuntime("B")?.pid).toBe(piB.pid);
     });
-    await test.step("Select B without opening another terminal after Reload", async () => {
+    await test.step("Select B to reconnect one native display to the same Pi", async () => {
+      expect(host.snapshot().maxTerminalTabs).toBe(0);
       await host.selectSession("B");
-      const screen = host.page.locator(".terminal.xterm:visible").describe("Restored Pi display");
+      await host.expectNativeDisplay("B");
+      const screen = host.page.locator(".terminal.xterm:visible").describe("B's Pi TUI");
       await expect(screen).toContainText("• Fixture B");
-      await expect
-        .poll(() => host.snapshot().terminals.map(({ pid }) => pid))
-        .toEqual([displayPid]);
-      expect(host.displayClient(displayPid)).toEqual({
-        pid: displayClient.pid,
-        target: host.sessionRuntime("B")?.target,
-      });
-      expect(host.snapshot().maxTerminalTabs).toBe(1);
+      const displayPid = host.snapshot().terminals.find((terminal) => terminal.owned)!.pid;
+      expect(displayPid).not.toBe(previousDisplayPid);
+      expect(host.sessionRuntime("B")?.pid).toBe(piB.pid);
     });
   },
 );

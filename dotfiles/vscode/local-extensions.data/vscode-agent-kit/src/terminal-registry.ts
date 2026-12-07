@@ -101,13 +101,6 @@ export class TerminalRegistry implements vscode.Disposable {
         resolveCreation(undefined);
         return;
       }
-      const restored = await this.restoreExistingDisplay();
-      this.requireActive();
-      if (restored !== undefined) {
-        this.presentExisting();
-        resolveCreation(undefined);
-        return;
-      }
       const terminal = this.terminals.createNew(cwd);
       this.display = terminal;
       present(terminal);
@@ -219,8 +212,7 @@ export class TerminalRegistry implements vscode.Disposable {
   }
 
   async displayForSession(sessionId: string): Promise<vscode.Terminal | undefined> {
-    const display =
-      this.currentDisplay() ?? (await this.restoreExistingDisplay().catch(() => undefined));
+    const display = this.currentDisplay();
     if (display === undefined || display.exitStatus !== undefined) return undefined;
     if (display === this.display) {
       return this.displayedSession?.terminal === display &&
@@ -228,22 +220,21 @@ export class TerminalRegistry implements vscode.Disposable {
         ? display
         : undefined;
     }
-    const restored = await this.resolveRestoredSession(display);
-    return restored?.id === sessionId && this.currentDisplay() === display ? display : undefined;
+    const current = await this.resolveDisplayedSession(display);
+    return current?.id === sessionId && this.currentDisplay() === display ? display : undefined;
   }
 
   async stop(sessionId: string): Promise<void> {
-    const display =
-      this.currentDisplay() ?? (await this.restoreExistingDisplay().catch(() => undefined));
+    const display = this.currentDisplay();
     const selection = this.displayedSession;
     let displayedSessionId: string | undefined;
     if (display !== undefined) {
       if (selection?.terminal === display) displayedSessionId = selection.sessionId;
       else if (display !== this.display) {
-        const restored =
-          (await this.resolveRestoredSession(display)) ??
-          (await this.resolveRestoredSession(display));
-        displayedSessionId = restored?.id;
+        const current =
+          (await this.resolveDisplayedSession(display)) ??
+          (await this.resolveDisplayedSession(display));
+        displayedSessionId = current?.id;
       }
     }
 
@@ -293,12 +284,7 @@ export class TerminalRegistry implements vscode.Disposable {
     return terminal !== undefined && !this.terminals.isRetired(terminal) ? terminal : undefined;
   }
 
-  private async restoreExistingDisplay(): Promise<vscode.Terminal | undefined> {
-    await this.terminals.restore();
-    return this.disposed ? undefined : this.currentDisplay();
-  }
-
-  private async resolveRestoredSession(
+  private async resolveDisplayedSession(
     display: vscode.Terminal,
   ): Promise<PiMuxCurrentSession | undefined> {
     try {
@@ -330,26 +316,24 @@ export class TerminalRegistry implements vscode.Disposable {
   ) {
     const { terminal, created } = await this.changeDisplay(async () => {
       signal?.throwIfAborted();
-      let restored = this.currentDisplay() ?? (await this.restoreExistingDisplay());
-      this.requireActive();
-      signal?.throwIfAborted();
+      let existing = this.currentDisplay();
       let previousClosed = false;
-      if (restored !== undefined) {
-        const options = restored.creationOptions;
-        const hasLegacyTitle = options.name === "Pi" && restored.name === "Pi";
-        if (restored.exitStatus !== undefined || hasLegacyTitle || !reuseDisplay) {
-          this.closeDisplay(restored);
+      if (existing !== undefined) {
+        const options = existing.creationOptions;
+        const hasLegacyTitle = options.name === "Pi" && existing.name === "Pi";
+        if (existing.exitStatus !== undefined || hasLegacyTitle || !reuseDisplay) {
+          this.closeDisplay(existing);
           previousClosed = true;
-          restored = undefined;
+          existing = undefined;
         }
       }
       this.requireActive();
       signal?.throwIfAborted();
       const terminal =
-        restored ??
+        existing ??
         (await this.createDisplay(session, previousClosed ? recovery : undefined, signal));
       if (!this.terminals.isRetired(terminal)) this.display = terminal;
-      return { terminal, created: restored === undefined };
+      return { terminal, created: existing === undefined };
     });
     try {
       if (!created) await this.waitForClient(terminal, session, signal);

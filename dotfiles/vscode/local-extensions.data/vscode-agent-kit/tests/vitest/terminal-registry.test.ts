@@ -9,7 +9,6 @@ import { fakeRuntimes } from "./runtime-fixtures";
 
 const windowMock = vi.hoisted(() => ({
   terminals: [] as vscode.Terminal[],
-  onDidOpenTerminal: vi.fn(() => ({ dispose: vi.fn() })),
   createTerminal: vi.fn(),
   state: { focused: false },
   activeTerminal: undefined as vscode.Terminal | undefined,
@@ -54,7 +53,6 @@ function setup(restored?: vscode.Terminal) {
       return terminal;
     }),
     find: vi.fn(() => restored),
-    restore: vi.fn(async () => {}),
     canFocus: vi.fn(() => false),
   };
   const registry = new TerminalRegistry(displays, runtimes.mux);
@@ -964,16 +962,6 @@ describe("TerminalRegistry", () => {
     expect(mocks.newSession).not.toHaveBeenCalled();
   });
 
-  it("stops the requested session even if the restored display cannot be verified", async () => {
-    const { registry, displays, mocks } = setup();
-    displays.restore.mockRejectedValueOnce(new Error("Client lookup failed"));
-
-    await registry.stop("A");
-
-    expect(mocks.closeSession).toHaveBeenCalledExactlyOnceWith("A");
-    expect(displays.create).not.toHaveBeenCalled();
-  });
-
   it("closes a stopped displayed session and clears its selection", async () => {
     const { registry, live, mocks } = setup();
     const { terminal } = await registry.open(session("A"));
@@ -1149,11 +1137,11 @@ describe("editorTerminals", () => {
     expect(editorTerminals().find()).toBeUndefined();
   });
 
-  it("does not rediscover a closing terminal or clear the replacement's persisted PID", async () => {
+  it("ignores a closing terminal and keeps its replacement after the old close event", async () => {
     const { live, mux, mocks } = fakeRuntimes();
     live.set("A", { ...session("A"), target: "pi-A" });
-    const previous = { ...displayTerminal(), processId: Promise.resolve(123), dispose: vi.fn() };
-    const replacement = { ...displayTerminal(), processId: Promise.resolve(456) };
+    const previous = displayTerminal();
+    const replacement = displayTerminal();
     const ownedOptions = { env: { PI_SESSIONS_DISPLAY: "1" } };
     Object.assign(previous, { creationOptions: ownedOptions });
     Object.assign(replacement, { creationOptions: ownedOptions });
@@ -1162,20 +1150,8 @@ describe("editorTerminals", () => {
       windowMock.terminals.push(replacement);
       return replacement;
     });
-    let savedPid: number | undefined = 123;
-    const update = vi.fn(async (_key: string, pid: number | undefined) => {
-      savedPid = pid;
-    });
-    const terminals = editorTerminals({
-      state: { get: () => savedPid, update } as unknown as vscode.Memento,
-      mux,
-      onRestored: vi.fn(),
-      log: { error: vi.fn() } as unknown as vscode.LogOutputChannel,
-    });
+    const terminals = editorTerminals();
     const registry = new TerminalRegistry(terminals, mux);
-    function closeEvent() {
-      registry.onTerminalClosed(previous);
-    }
     try {
       mocks.current.mockResolvedValue({
         id: "A",
@@ -1183,54 +1159,22 @@ describe("editorTerminals", () => {
         file: "/A.jsonl",
         target: "pi-A",
       });
-      await terminals.restore();
-      await registry.open(session("A"));
-      const stopping = registry.stop("A");
-      try {
-        await vi.waitFor(() => expect(previous.dispose).toHaveBeenCalledOnce());
-        expect(terminals.owns(previous)).toBe(false);
-        expect(terminals.find()).toBeUndefined();
-      } finally {
-        if (terminals.owns(previous)) closeEvent();
-        await stopping;
-      }
-      await terminals.restore();
+      expect((await registry.open(session("A"))).terminal).toBe(previous);
+      await registry.stop("A");
+      expect(previous.dispose).toHaveBeenCalledOnce();
+      expect(terminals.owns(previous)).toBe(false);
       expect(terminals.find()).toBeUndefined();
-      expect(mocks.current).toHaveBeenCalledTimes(2);
 
       const next = await registry.open(session("B"));
       expect(next.terminal).toBe(replacement);
-      expect(savedPid).toBe(456);
-      closeEvent();
-      expect(savedPid).toBe(456);
-      expect(update.mock.calls.map(([, pid]) => pid)).toEqual([undefined, 456]);
+      registry.onTerminalClosed(previous);
+      expect(terminals.owns(replacement)).toBe(true);
+      expect(terminals.find()).toBe(replacement);
+      expect(await registry.displayForSession("B")).toBe(replacement);
     } finally {
       windowMock.terminals = [];
       windowMock.createTerminal.mockReset();
     }
-  });
-
-  it("does not create a second display if the live terminal PID is not available yet", async () => {
-    const { live, mux, mocks } = fakeRuntimes();
-    live.set("A", { ...session("A"), target: "pi-A" });
-    mocks.current.mockResolvedValue({ id: "A", cwd: "/project", file: "/A.jsonl", target: "pi-A" });
-    const terminals = editorTerminals({
-      state: { get: vi.fn(() => 123) } as unknown as vscode.Memento,
-      mux,
-      onRestored: vi.fn(),
-      log: { error: vi.fn() } as unknown as vscode.LogOutputChannel,
-    });
-    const registry = new TerminalRegistry(terminals, mux);
-    const pending = { ...displayTerminal(), processId: new Promise<number | undefined>(() => {}) };
-    windowMock.terminals = [pending];
-    windowMock.createTerminal.mockClear();
-
-    await expect(registry.open(session("A"))).rejects.toThrow("has not restored the Pi display");
-    const restored = displayTerminal();
-    windowMock.terminals = [restored];
-    await expect(registry.open(session("A"))).resolves.toEqual({ terminal: restored });
-    expect(windowMock.createTerminal).not.toHaveBeenCalled();
-    windowMock.terminals = [];
   });
 
   it("passes temporary open as argv to the native Terminal", () => {
@@ -1253,7 +1197,7 @@ describe("editorTerminals", () => {
       shellPath: "pi-mux",
       shellArgs: ["open", "A"],
       env: { PI_SESSIONS_DISPLAY: "1", TMUX: null, TMUX_PANE: null },
-      isTransient: false,
+      isTransient: true,
     });
     expect(windowMock.createTerminal.mock.calls[0][0]).not.toHaveProperty("name");
   });
@@ -1267,7 +1211,7 @@ describe("editorTerminals", () => {
       shellPath: "pi-mux",
       shellArgs: ["new", "--cwd", "/project with 'quotes'; && spaces"],
       env: { PI_SESSIONS_DISPLAY: "1", TMUX: null, TMUX_PANE: null },
-      isTransient: false,
+      isTransient: true,
     });
   });
 });

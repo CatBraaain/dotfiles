@@ -26,7 +26,6 @@ const api = vi.hoisted(() => ({
   showInformationMessage: vi.fn(),
   showErrorMessage: vi.fn(),
   onDidCloseTerminal: vi.fn(),
-  onDidOpenTerminal: vi.fn(() => ({ dispose: vi.fn() })),
   terminals: [] as vscode.Terminal[],
   onDidChangeActiveTerminal: vi.fn(
     (_listener: (terminal: vscode.Terminal | undefined) => void) => ({
@@ -257,49 +256,26 @@ describe("extension commands", () => {
     );
   });
 
-  it.each([true, false])(
-    "sets the restored Pi terminal context only for a verified connection (%s)",
-    async (connected) => {
-      const terminal = {
-        processId: Promise.resolve(123),
-        creationOptions: {},
-      } as unknown as vscode.Terminal;
-      const current = vi
-        .spyOn(PiMux.prototype, "current")
-        .mockResolvedValue(
-          connected
-            ? { id: "A", cwd: "/project", file: "/session.jsonl", target: "pi-A" }
-            : undefined,
-        );
-      api.activeTerminal = terminal;
-      api.terminals = [terminal];
-      workspaceState.get.mockReturnValue(123);
-      register();
+  it("ignores a saved display PID even when an unmarked terminal has that PID", () => {
+    const savedPidKey = "displayTerminalPid";
+    const savedPid = 123;
+    const terminal = {
+      processId: Promise.resolve(savedPid),
+      creationOptions: {},
+    } as unknown as vscode.Terminal;
+    api.activeTerminal = terminal;
+    api.terminals = [terminal];
+    workspaceState.get.mockImplementation((key) => (key === savedPidKey ? savedPid : undefined));
 
-      await vi.waitFor(() => expect(current).toHaveBeenCalledExactlyOnceWith(123));
-      if (connected) {
-        await vi.waitFor(() =>
-          expect(api.executeCommand).toHaveBeenCalledWith(
-            "setContext",
-            "agentKit.piTerminalActive",
-            true,
-          ),
-        );
-        const [onClose] = api.onDidCloseTerminal.mock.calls[0];
-        onClose(terminal);
-        expect(workspaceState.update).toHaveBeenCalledExactlyOnceWith(
-          "displayTerminalPid",
-          undefined,
-        );
-      } else {
-        expect(api.executeCommand).not.toHaveBeenCalledWith(
-          "setContext",
-          "agentKit.piTerminalActive",
-          true,
-        );
-      }
-    },
-  );
+    register();
+
+    expect(workspaceState.get.mock.calls.map(([key]) => key)).not.toContain(savedPidKey);
+    expect(workspaceState.update.mock.calls.map(([key]) => key)).not.toContain(savedPidKey);
+    const terminalContextUpdates = api.executeCommand.mock.calls.filter(
+      ([command, key]) => command === "setContext" && key === "agentKit.piTerminalActive",
+    );
+    expect(terminalContextUpdates.map(([, , value]) => value)).toEqual([false]);
+  });
 
   it("keeps the Pi terminal context in sync when the active terminal changes", () => {
     register();
