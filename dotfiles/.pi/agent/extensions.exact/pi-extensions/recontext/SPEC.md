@@ -15,9 +15,15 @@ recontext拡張は、モデルに渡すコンテキストを編集する拡張�
 
 ## `recontext` ツールの利用条件
 
-`recontext` ツールはmain agentだけが使う。コンテキストをリセットして長い次の作業phaseへ移る場合に限り、収束ループ開始前、またはseniorによるレビュー・実装の完了後に次の長いphaseがある場合に呼び出す。レビュー・実装の完了だけでは呼び出さない。
+`recontext` を使うのは main agent だけとする。次の節目で承認済みの長い作業phaseに入るときは、最初の作業ツールの呼び出しや委譲の前に切替の要否を判断する。
 
-`finish wt`・`discard` の承認待ち、user の判断待ち、単なる作業完了報告では呼び出さず、main agent は `Ready` または `Waiting` として通常の質問で終了する。切替後のmain agentは次のphaseを別のseniorへ委譲する。
+- 調査・設計から実装へ移るとき
+- 実装から収束へ移るとき
+- 方針転換で旧案が不要になったとき
+
+旧履歴の相当部分を外せて、次phaseに必要な決定事項・制約・根拠・再開地点を短い `handoff` に残せる場合に使う。
+
+次が短い確認だけなら呼び出さない。`finish wt`・`discard` の承認待ち、user の判断待ち、単なる作業完了報告では呼び出さず、main agent は `Ready` または `Waiting` として通常の質問で終了する。切替後のmain agentは次のphaseを別のseniorへ委譲する。
 
 収束条件を満たしたmain agentは、`recontext` を呼び出さずユーザーへ結果を報告する。
 

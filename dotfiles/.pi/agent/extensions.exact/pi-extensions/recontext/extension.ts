@@ -126,7 +126,13 @@ export default function recontextExtension(pi: ExtensionAPI): void {
       " 元の履歴はこのセッションに保持し、LLM による要約を挟まず、モデルのコンテキストを `handoff` で置き換える。" +
       " 3回目の置き換え、または Max モードへの切り替えには承認が必要。ツールがターンの境目で承認を求めるため、事前にユーザーへ承認を求めない。",
     promptGuidelines: [
-      "Use recontext only before a substantial next phase, such as a convergence loop or long work after implementation or review. Do not call it just because work finished. For finish/discard approval, owner decisions, or completion reports, report Ready or Waiting and ask normally. Include the goal, approved spec and work file paths, decisions, completed work and checks, open questions, and completion conditions in handoff. Continue as the main agent and delegate the next phase to another senior. If approval is denied, the current agent receives no(<reason>). The tool asks for approval at the end of the turn when switching to Max mode or on the third replacement. Do not ask the user for this approval in advance.",
+      "`recontext` を使うのは main agent だけ。承認済みの長い次工程に入るときは、最初の作業ツールの呼び出しや委譲の前に切替の要否を判断する。" +
+        " 判断する節目は、調査・設計から実装へ移るとき、実装から収束へ移るとき、方針転換で旧案が不要になったときの3つ。" +
+        " その節目で、旧履歴の相当部分を外せて、決定事項・制約・根拠・再開地点を短い `handoff` に残せるなら `recontext` を使う。" +
+        " 短い確認だけが残る場合は `recontext` を使わない。finish・discard の承認、ユーザーの判断、完了報告には使わず、`Ready` または `Waiting` として報告し、必要な確認は通常の質問で行う。" +
+        " `handoff` には目的、承認済み spec と作業ファイルのパス、決定事項、完了した作業と検証、未決事項、完了条件を含める。" +
+        " 切替後も main agent として続行し、次工程を別の senior に委譲する。承認が拒否された場合、現在の agent に `no(<reason>)` が届く。" +
+        " Max モードへの切替時または3回目の置き換え時は、ツールがターンの終わりに承認を求める。この承認を事前にユーザーへ求めない。",
     ],
     parameters: Type.Object({
       reason: Type.String({ description: "Why the context reset is needed (non-empty)" }),
