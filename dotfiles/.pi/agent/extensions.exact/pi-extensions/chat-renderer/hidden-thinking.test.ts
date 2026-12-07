@@ -31,7 +31,7 @@ const theme = themes.getThemeByName("purple-dark");
 assert.ok(theme);
 const chat = new tui.Container();
 const mode = { chatContainer: chat, ui: { requestRender() {} }, defaultHiddenThinkingLabel: "Thinking..." };
-const ui = { theme, setHiddenThinkingLabel(label) { InteractiveMode.prototype.setHiddenThinkingLabel.call(mode, label); } };
+const ui = { theme, setWidget() {}, setHiddenThinkingLabel(label) { InteractiveMode.prototype.setHiddenThinkingLabel.call(mode, label); } };
 const handlers = new Map();
 extension.default({ on(name, handler) { handlers.set(name, handler); } });
 const thinking = { type: "thinking", thinking: "Visible reasoning" };

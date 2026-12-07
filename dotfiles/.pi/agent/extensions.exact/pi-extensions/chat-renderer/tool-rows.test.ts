@@ -953,6 +953,7 @@ describe("single tool rows", () => {
       mode: "tui",
       ui: {
         theme: plainTheme,
+        setWidget() {},
         setHiddenThinkingLabel(label?: string) {
           labels.push(label);
         },

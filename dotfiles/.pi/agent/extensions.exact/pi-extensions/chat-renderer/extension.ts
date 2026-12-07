@@ -22,6 +22,7 @@ import { spinnerTimers } from "../shared/spinner-timers.ts";
 import { stampSuffix, stampTime } from "./stamp-time.ts";
 import { installMessageStamps, recordMessageStart } from "./message-stamps.ts";
 import { startMarkdownImages } from "./markdown-images.ts";
+import { installTerminalLinks } from "./terminal-links.ts";
 import {
   resultText,
   truncateErrorOutput,
@@ -178,7 +179,9 @@ export default function (pi: ExtensionAPI) {
       if (typeof pi.registerMarkdownTransformer === "function")
         images = await startMarkdownImages(pi, ctx);
       const disposeStamps = installMessageStamps(theme, images);
+      const disposeTerminalLinks = installTerminalLinks(ctx.ui);
       dispose = () => {
+        disposeTerminalLinks();
         images?.dispose();
         images = undefined;
         disposeToolRows();
