@@ -1,0 +1,32 @@
+{
+  "name": "vscode-svg-fit-preview",
+  "displayName": "SVG Fit Preview",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Preview SVG files at the largest size that fits in the editor.",
+  "publisher": "catbraaain",
+  "files": [
+    "extension.js"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "catbraaain.vscode-svg-fit-preview",
+        "displayName": "SVG Fit Preview",
+        "selector": [
+          {
+            "filenamePattern": "*.svg"
+          }
+        ],
+        "priority": "default"
+      }
+    ]
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  }
+}

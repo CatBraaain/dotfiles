@@ -54,7 +54,13 @@ const extensionsForLinux = [
 
 const todoLspId = "todo-lsp.todo";
 const agentKitId = "agent-kit.agent-kit";
-const localExtensionIds = [todoLspId, agentKitId, "catbraaain.vscode-custom-patch"];
+const svgFitPreviewId = "catbraaain.vscode-svg-fit-preview";
+const localExtensionIds = [
+  todoLspId,
+  agentKitId,
+  svgFitPreviewId,
+  "catbraaain.vscode-custom-patch",
+];
 
 const todoLspUrl = "https://github.com/CatBraaain/todo-lsp.git";
 const defaultBranch = "main";
@@ -96,6 +102,7 @@ export async function applyExtensions(
     selectTarget = selectExtensionTarget,
     installLocal = installLocalExtensions,
     installWindowsAgentKit = installAgentKit,
+    installSvgFit = installSvgFitPreview,
     run = runCommand,
     findPowerShell = findWindowsPowerShell,
   } = {},
@@ -114,6 +121,12 @@ export async function applyExtensions(
     await syncMarketplaceExtensions(target, run);
     if (platform === "win32" && !isWsl && target.label === "windows") {
       await installWindowsAgentKit(target, run);
+    }
+    try {
+      await installSvgFit(target, run);
+    } catch (error) {
+      console.error(`[${target.label}] ${svgFitPreviewId}: ${error}`);
+      process.exitCode = 1;
     }
   }
 
@@ -282,6 +295,12 @@ async function installAgentKit(target: Target, run = runCommand) {
   await syncAgentKit(target, { homeRoot, project }, { run });
 }
 
+async function installSvgFitPreview(target: Target, run: Run) {
+  const { homeRoot, distRoot, vscodeRelativeDir } = applyPaths();
+  const project = join(distRoot, vscodeRelativeDir, "local-extensions.data/vscode-svg-fit-preview");
+  await syncSvgFitPreview(target, { homeRoot, project }, { run });
+}
+
 const agentKitVsixName = "agent-kit.vsix";
 const generatedAgentKitEntries = new Set([
   "node_modules",
@@ -291,59 +310,109 @@ const generatedAgentKitEntries = new Set([
   agentKitVsixName,
 ]);
 
+type LocalExtensionPaths = { homeRoot: string; project: string };
+
 export async function syncAgentKit(
   target: Target,
-  { homeRoot, project }: { homeRoot: string; project: string },
-  { run = runCommand, runStep = runAgentKitStep } = {},
+  paths: LocalExtensionPaths,
+  { run = runCommand, runStep = runLocalExtensionStep } = {},
+) {
+  await syncLocalExtension(target, paths, {
+    extensionId: agentKitId,
+    generatedEntries: generatedAgentKitEntries,
+    run,
+    install: async (project) => {
+      const vsixPath = join(project, agentKitVsixName);
+      rmSync(vsixPath, { force: true });
+      await runStep("Install dependencies", ["bun", "install", "--frozen-lockfile"], project);
+      await runStep("Build extension", ["bun", "run", "build"], project);
+      await packageAndInstallExtension(target, { project, vsixPath }, { run, runStep });
+    },
+  });
+}
+
+export async function syncSvgFitPreview(
+  target: Target,
+  paths: LocalExtensionPaths,
+  { run = runCommand, runStep = runLocalExtensionStep } = {},
+) {
+  await syncLocalExtension(target, paths, {
+    extensionId: svgFitPreviewId,
+    generatedEntries: new Set(),
+    run,
+    install: async (project) => {
+      const stage = await mkdtemp(join(await localStagingRoot(), "dotfiles-svg-fit-"));
+      try {
+        const vsixPath = join(stage, "svg-fit-preview.vsix");
+        await packageAndInstallExtension(target, { project, vsixPath }, { run, runStep });
+      } finally {
+        await rm(stage, { recursive: true, force: true });
+      }
+    },
+  });
+}
+
+async function syncLocalExtension(
+  target: Target,
+  { homeRoot, project }: LocalExtensionPaths,
+  {
+    extensionId,
+    generatedEntries,
+    run,
+    install,
+  }: {
+    extensionId: string;
+    generatedEntries: ReadonlySet<string>;
+    run: Run;
+    install: (project: string) => Promise<void>;
+  },
 ) {
   const manifest = await Bun.file(join(project, "package.json")).json();
-  const contentHash = await hashAgentKitBuildInputs(project);
+  const contentHash = await hashLocalExtensionInputs(project, generatedEntries);
   const receipt = join(
     homeRoot,
     ".cache/dotfiles/vscode-extensions",
     target.label === "windows" ? "windows" : "linux",
-    `${agentKitId}.sha256`,
+    `${extensionId}.sha256`,
   );
   const installed = (await readExtensionEntries(target, true, run)).some(
-    ([id, version]) => id === agentKitId && version === manifest.version,
+    ([id, version]) => id === extensionId && version === manifest.version,
   );
   if (installed && (await readReceipt(receipt)) === contentHash) return;
 
-  console.log(`[${target.label}] build and install ${agentKitId}`);
+  console.log(`[${target.label}] build and install ${extensionId}`);
   if (target.label === "windows" && win32.parse(project).root.startsWith("\\\\")) {
-    const tempRoot = await realpath(tmpdir());
-    if (!/^[a-z]:\\$/i.test(win32.parse(tempRoot).root)) {
-      throw new Error(`Agent Kit staging requires a local Windows temp directory: ${tempRoot}`);
-    }
-    const stage = await mkdtemp(join(tempRoot, "dotfiles-agent-kit-"));
+    const stage = await mkdtemp(join(await localStagingRoot(), "dotfiles-vscode-extension-"));
     try {
-      const stagedProject = join(stage, "vscode-agent-kit");
+      const stagedProject = join(stage, basename(project));
       await cp(project, stagedProject, {
         recursive: true,
-        filter: (path) =>
-          !generatedAgentKitEntries.has(relative(project, path).split(sep)[0] ?? ""),
+        filter: (path) => !generatedEntries.has(relative(project, path).split(sep)[0] ?? ""),
       });
-      await buildAndInstallAgentKit(target, stagedProject, run, runStep);
+      await install(stagedProject);
     } finally {
       await rm(stage, { recursive: true, force: true });
     }
   } else {
-    await buildAndInstallAgentKit(target, project, run, runStep);
+    await install(project);
   }
   await mkdir(dirname(receipt), { recursive: true });
   await Bun.write(receipt, `${contentHash}\n`);
 }
 
-async function buildAndInstallAgentKit(
+async function localStagingRoot() {
+  const root = await realpath(tmpdir());
+  if (process.platform === "win32" && !/^[a-z]:\\$/i.test(win32.parse(root).root)) {
+    throw new Error(`VS Code extension staging requires a local Windows temp directory: ${root}`);
+  }
+  return root;
+}
+
+async function packageAndInstallExtension(
   target: Target,
-  project: string,
-  run: Run,
-  runStep: typeof runAgentKitStep,
+  { project, vsixPath }: { project: string; vsixPath: string },
+  { run, runStep }: { run: Run; runStep: typeof runLocalExtensionStep },
 ) {
-  const vsixPath = join(project, agentKitVsixName);
-  rmSync(vsixPath, { force: true });
-  await runStep("Install dependencies", ["bun", "install", "--frozen-lockfile"], project);
-  await runStep("Build extension", ["bun", "run", "build"], project);
   await runStep(
     "Package VSIX",
     [
@@ -367,11 +436,14 @@ async function buildAndInstallAgentKit(
   }
 }
 
-async function hashAgentKitBuildInputs(project: string): Promise<string> {
+async function hashLocalExtensionInputs(
+  project: string,
+  generatedEntries: ReadonlySet<string>,
+): Promise<string> {
   const paths: string[] = [];
   const childFiles = new Bun.Glob("**/*");
   for (const entry of await readdir(project, { withFileTypes: true })) {
-    if (generatedAgentKitEntries.has(entry.name)) continue;
+    if (generatedEntries.has(entry.name)) continue;
     if (entry.isDirectory()) {
       const cwd = join(project, entry.name);
       for await (const path of childFiles.scan({ cwd, dot: true })) {
@@ -481,7 +553,7 @@ function runNativeVsixInstall(
   );
 }
 
-async function runAgentKitStep(step: string, argv: string[], cwd?: string): Promise<string> {
+async function runLocalExtensionStep(step: string, argv: string[], cwd?: string): Promise<string> {
   const command = $`${argv}`.quiet().nothrow();
   if (cwd) command.cwd(cwd);
   const { stdout, stderr, exitCode } = await command;

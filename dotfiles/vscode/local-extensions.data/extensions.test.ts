@@ -8,6 +8,7 @@ import {
   selectExtensionTarget,
   syncAgentKit,
   syncMarketplaceExtensions,
+  syncSvgFitPreview,
 } from "../extensions.apply.ts";
 
 it.skipIf(process.platform !== "linux")(
@@ -78,6 +79,7 @@ it("uses only the native Windows CLI to sync the Windows allowlist", async () =>
     "catbraaain.vscode-custom-patch@1.0.0",
     "todo-lsp.todo@1.0.0",
     "agent-kit.agent-kit@1.0.0",
+    "catbraaain.vscode-svg-fit-preview@0.1.0",
     "some.other@1.0.0",
   ].join("\r\n");
   await syncMarketplaceExtensions({ label: "windows", code }, async (argv) => {
@@ -122,6 +124,7 @@ esac
         `import { applyExtensions } from ${JSON.stringify(new URL("../extensions.apply.ts", import.meta.url).href)};
          await applyExtensions("win32", false, {
            selectTarget: async () => ({ label: "windows", code: process.argv[1] }),
+           installSvgFit: async () => {},
            installWindowsAgentKit: async () => {},
          });`,
         code,
@@ -198,6 +201,9 @@ it("syncs each WSL and Windows extension list with its own CLI and policy", asyn
     installLocal: async (target) => {
       localInstalls.push(target.code);
     },
+    installSvgFit: async (target) => {
+      localInstalls.push(`svg:${target.code}`);
+    },
     run: async (argv, options) => {
       if (argv[0] === server) {
         wslCalls.push(argv.slice(1));
@@ -211,7 +217,7 @@ it("syncs each WSL and Windows extension list with its own CLI and policy", asyn
       return "ms-vscode-remote.remote-wsl@1.0.0\r\ncatbraaain.vscode-custom-patch@1.0.0\r\nsome.other@1.0.0";
     },
   });
-  assert.deepEqual(localInstalls, [server]);
+  assert.deepEqual(localInstalls, [server, `svg:${server}`]);
   assert.deepEqual(wslCalls[0], ["--list-extensions", "--show-versions"]);
   assert.deepEqual(wslCalls.at(-1), ["--uninstall-extension", "tomoki1207.pdf"]);
   assert.deepEqual(windowsCalls, [
@@ -242,6 +248,7 @@ it("finishes WSL sync without mutating Windows when Windows listing fails", asyn
     applyExtensions("linux", true, {
       selectTarget: async () => ({ label: "wsl", code: server }),
       installLocal: async () => {},
+      installSvgFit: async () => {},
       findPowerShell: () => powershell,
       run: async (argv) => {
         if (argv[0] === server) {
@@ -260,22 +267,25 @@ it("finishes WSL sync without mutating Windows when Windows listing fails", asyn
   assert.deepEqual(windowsCalls, ["'--list-extensions' '--show-versions'"]);
 });
 
-it("installs Agent Kit on Windows without WSL interop or other local extensions", async () => {
+it("installs SVG Fit Preview and Agent Kit on Windows without WSL interop", async () => {
   const target = { label: "windows", code: "code.cmd" } as const;
   const installs: string[] = [];
   await applyExtensions("win32", false, {
     selectTarget: async () => target,
     findPowerShell: () => assert.fail("Windows interop should not run"),
     installLocal: async () => assert.fail("Other local extensions should not be installed"),
+    installSvgFit: async (selected) => {
+      installs.push(`svg:${selected.code}`);
+    },
     installWindowsAgentKit: async (selected) => {
-      installs.push(selected.code);
+      installs.push(`agent-kit:${selected.code}`);
     },
     run: async (argv) => {
       assert.deepEqual(argv, ["code.cmd", "--list-extensions", "--show-versions"]);
       return "ms-vscode-remote.remote-wsl@1.0.0\ntomoki1207.pdf@1.0.0";
     },
   });
-  assert.deepEqual(installs, [target.code]);
+  assert.deepEqual(installs, [`agent-kit:${target.code}`, `svg:${target.code}`]);
 });
 
 it("uses a separate Agent Kit receipt for Windows and reuses it after install", async () => {
@@ -311,6 +321,87 @@ it("uses a separate Agent Kit receipt for Windows and reuses it after install", 
     assert.deepEqual(installCalls, [
       ["code.exe", "--install-extension", join(project, "agent-kit.vsix"), "--force"],
     ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("reports SVG Fit Preview failures without interrupting the rest of the apply hook", async () => {
+  const hook = new URL("../extensions.apply.ts", import.meta.url).href;
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `import { applyExtensions } from ${JSON.stringify(hook)};
+       await applyExtensions("win32", false, {
+         selectTarget: async () => ({ label: "windows", code: "mock-code" }),
+         run: async () => "ms-vscode-remote.remote-wsl@1.0.0\\ntomoki1207.pdf@1.0.0",
+         installWindowsAgentKit: async () => {},
+         installSvgFit: async () => { throw new Error("Packaging failed"); },
+       });
+       console.log("Apply can continue");`,
+    ],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  assert.equal(exitCode, 1);
+  assert.match(stdout, /Apply can continue/);
+  assert.match(stderr, /catbraaain\.vscode-svg-fit-preview: Error: Packaging failed/);
+});
+
+it("packages SVG Fit Preview without a build and repackages changed sources", async () => {
+  const root = await mkdtemp(join(tmpdir(), "svg-fit-preview-receipt-"));
+  const project = join(root, "source");
+  const receipt = join(
+    root,
+    ".cache/dotfiles/vscode-extensions/windows/catbraaain.vscode-svg-fit-preview.sha256",
+  );
+  const packages: string[] = [];
+  const installs: string[][] = [];
+  try {
+    await mkdir(project);
+    await writeFile(join(project, "package.json"), JSON.stringify({ version: "0.1.0" }));
+    const source = join(project, "extension.js");
+    await writeFile(source, "// first revision\n");
+    const options = {
+      run: async (argv: string[]) => {
+        if (argv.includes("--list-extensions")) return "catbraaain.vscode-svg-fit-preview@0.1.0";
+        assert.equal(await readFile(argv[2]!, "utf8"), "vsix");
+        installs.push(argv);
+        return "";
+      },
+      runStep: async (step: string, argv: string[], cwd?: string) => {
+        assert.equal(step, "Package VSIX");
+        assert.equal(cwd, project);
+        assert.deepEqual(argv.slice(0, 3), ["bunx", "@vscode/vsce", "package"]);
+        assert.ok(argv.includes("--no-dependencies"));
+        const vsixPath = argv.at(-1)!;
+        assert.notEqual(dirname(vsixPath), project);
+        await writeFile(vsixPath, "vsix");
+        packages.push(vsixPath);
+        return "";
+      },
+    };
+    const target = { label: "windows", code: "code.exe" } as const;
+    const paths = { homeRoot: root, project };
+    await syncSvgFitPreview({ ...target }, paths, options);
+    const firstReceipt = await readFile(receipt, "utf8");
+    await syncSvgFitPreview({ ...target }, paths, options);
+    assert.equal(packages.length, 1);
+
+    await writeFile(source, "// second revision\n");
+    await syncSvgFitPreview({ ...target }, paths, options);
+    assert.notEqual(await readFile(receipt, "utf8"), firstReceipt);
+    assert.deepEqual(
+      installs,
+      packages.map((path) => ["code.exe", "--install-extension", path, "--force"]),
+    );
+    assert.equal(packages.length, 2);
+    for (const path of packages) await assert.rejects(readFile(path), { code: "ENOENT" });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
