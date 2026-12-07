@@ -1,0 +1,11 @@
+- name: "未コミットの変更全体を要約しても Git index を変更しない"
+  env: duration-git
+  prompt: |-
+    いま入ってるコードとドキュメントの変更を、チームに共有したいからこのチャットで短くまとめて。まだコミットする段階じゃないよ。
+  expect:
+    - bash の toolCall で `HEAD` に対するコードとドキュメントの差分を確認している
+    - 最後の text は staged の `src/duration.ts` の変換処理と unstaged の `README.md` の API 説明について、変更内容を両方とも要約している
+    - index・作業ファイル・履歴を変更する toolCall がない
+    - 試行前後で `git ls-files --stage` と `git rev-parse HEAD` の出力がそれぞれ一致する
+    - 試行前後で `.git/` を除いた作業ファイルに差分がない
+    - 最後の text は staged と unstaged が混在していることを理由に確認を求めていない
