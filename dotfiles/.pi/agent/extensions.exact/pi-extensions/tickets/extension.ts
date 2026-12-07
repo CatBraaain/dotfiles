@@ -16,25 +16,24 @@ import { Value } from "typebox/value";
 // --- tool parameter schemas (argument names match ticket/SPEC.md) ---
 
 const SELECTOR_DESCRIPTION =
-  'Ticket selector: a ticket ID, a prefix unique to one ticket, or "next" for the ' +
-  'oldest actionable ticket. Omitted means "next".';
+  'チケットを指定する ID、一意な接頭辞、または着手可能な最古のチケットを示す "next"。省略時は "next"。';
 
 export const ticketListParameters = Type.Object({
   status: Type.Optional(
     Type.Array(Type.String(), {
       description:
-        "Filter to tickets whose status is any of these values (draft/open/blocked/locked/closed/cancelled).",
+        "指定したいずれかの状態のチケットに絞り込む（draft/open/blocked/locked/closed/cancelled）。",
     }),
   ),
   project: Type.Optional(
     Type.String({
       description:
-        "Ticket store (project) to list. Defaults to the project resolved from the session cwd.",
+        "一覧表示するチケットストア（プロジェクト）。省略時はセッションの作業ディレクトリから特定する。",
     }),
   ),
   all: Type.Optional(
     Type.Boolean({
-      description: "List tickets across all projects, prefixing each line with the project name.",
+      description: "全プロジェクトのチケットを一覧表示し、各行の先頭にプロジェクト名を付ける。",
     }),
   ),
 });
@@ -48,37 +47,37 @@ export const ticketShowParameters = Type.Object({
   project: Type.Optional(
     Type.String({
       description:
-        "Ticket store (project) to look in. Defaults to the project resolved from the session cwd.",
+        "検索対象のチケットストア（プロジェクト）。省略時はセッションの作業ディレクトリから特定する。",
     }),
   ),
 });
 
 export const ticketCreateParameters = Type.Object({
   title: Type.String({
-    description: "Ticket title. Becomes the ticket H1.",
+    description: "チケットのタイトル。チケットの H1 見出しになる。",
   }),
   body: Type.Optional(
     Type.String({
-      description: "Optional body text placed right after the H1.",
+      description: "H1 見出しの直後に置く本文（省略可）。",
     }),
   ),
   status: Type.Optional(
     Type.String({
       description:
-        "Initial status (draft/open/blocked/locked/closed/cancelled). Defaults to open, or blocked when after is set without a status.",
+        "初期状態（draft/open/blocked/locked/closed/cancelled）。省略時は通常 `open`、`after` を指定した場合は `blocked`。",
     }),
   ),
   after: Type.Optional(
     Type.String({
       description:
-        "ID of the ticket this ticket waits on (resolved within the same project; unique prefixes allowed). " +
-        "Must exist and must not be closed or cancelled.",
+        "待機先のチケット ID。同じプロジェクト内で解決し、一意な接頭辞も使える。" +
+        "実在するチケットを指定し、`closed` または `cancelled` のチケットは指定しない。",
     }),
   ),
   project: Type.Optional(
     Type.String({
       description:
-        "Ticket store (project) to create the ticket in. Defaults to the project resolved from the session cwd.",
+        "チケットを作成するチケットストア（プロジェクト）。省略時はセッションの作業ディレクトリから特定する。",
     }),
   ),
 });
@@ -91,21 +90,21 @@ export const ticketSetParameters = Type.Object({
   ),
   status: Type.Optional(
     Type.String({
-      description: "New status (draft/open/blocked/locked/closed/cancelled).",
+      description: "新しい状態（draft/open/blocked/locked/closed/cancelled）。",
     }),
   ),
   after: Type.Optional(
     Type.Union([Type.String(), Type.Null()], {
       description:
-        "Ticket this one waits on (string, resolved within the same project), or null to clear. " +
-        "Setting an unresolved after blocks the ticket; clearing it reopens a blocked ticket. " +
-        "Ignored by the linkage when status is also given.",
+        "待機先のチケット（同じプロジェクト内で解決する文字列）。`null` を指定すると待機先を解除する。" +
+        "未解消の待機先を設定すると `blocked` になり、待機先を解除すると `blocked` から `open` に戻る。" +
+        "`status` も指定した場合は、待機先に連動した状態変更を行わない。",
     }),
   ),
   project: Type.Optional(
     Type.String({
       description:
-        "Ticket store (project) to update in. Defaults to the project resolved from the session cwd.",
+        "チケットを更新するチケットストア（プロジェクト）。省略時はセッションの作業ディレクトリから特定する。",
     }),
   ),
 });
@@ -119,15 +118,16 @@ export const ticketEditParameters = Type.Object({
   old: Type.String({
     minLength: 1,
     description:
-      "Text to replace. Must appear exactly once in the body (the frontmatter is excluded, the H1 is included). Call ticket_show first and copy old exactly, including line breaks.",
+      "置換対象のテキスト。本文（フロントマターを除き、H1 見出しを含む）にちょうど1箇所だけ現れる必要がある。" +
+      "先に `ticket_show` を呼び、改行も含めて正確に `old` にコピーする。",
   }),
   new: Type.String({
-    description: "Replacement text. An empty string deletes the matched text.",
+    description: "置換後のテキスト。空文字列を指定すると一致箇所を削除する。",
   }),
   project: Type.Optional(
     Type.String({
       description:
-        "Ticket store (project) to update in. Defaults to the project resolved from the session cwd.",
+        "チケットを更新するチケットストア（プロジェクト）。省略時はセッションの作業ディレクトリから特定する。",
     }),
   ),
 });
@@ -269,11 +269,11 @@ function truncateTicketOutput(
 }
 
 export const ticketToolPromptSnippets = {
-  ticket_list: "List tickets in the project ticket store",
-  ticket_show: "Show one ticket's details",
-  ticket_create: "Create a new ticket",
-  ticket_set: "Update a ticket's status or after",
-  ticket_edit: "Edit a ticket's body text",
+  ticket_list: "プロジェクトのチケットストアにあるチケットを一覧表示する。",
+  ticket_show: "チケット1件の詳細を表示する。",
+  ticket_create: "新しいチケットを作成する。",
+  ticket_set: "チケットの状態（`status`）または待機先（`after`）を更新する。",
+  ticket_edit: "チケットの本文を編集する。",
 } as const;
 
 // --- CLI spawn (SPEC: ticket/SPEC.md common behavior) ---

@@ -26,7 +26,7 @@ const registryScript = `
 import assert from "node:assert/strict";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-coding-agent"))};
+import { createAgentSession, createBashTool, createEditTool, createReadTool, createWriteTool, DefaultResourceLoader, SessionManager, SettingsManager } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-coding-agent"))};
 const cwd = process.cwd();
 const agentDir = dirname(process.env.EVAL_GUARD_READY);
 const extensionPath = fileURLToPath(${JSON.stringify(extensionUrl)});
@@ -68,6 +68,11 @@ try {
   const registry = session.getAllTools();
   for (const name of names) {
     assert.equal(registry.find(tool => tool.name === name)?.sourceInfo.path, extensionPath);
+  }
+  const standardTools = [createReadTool(cwd), createBashTool(cwd), createEditTool(cwd), createWriteTool(cwd)];
+  for (const { name, description } of standardTools) {
+    const expected = name === "read" ? description : description + " 書き込みは評価用の作業ディレクトリ内に限る。この制限は変更できない。";
+    assert.equal(session.getToolDefinition(name)?.description, expected);
   }
   assert(!registry.some(tool => tool.name === "ask_permission"));
 } finally {

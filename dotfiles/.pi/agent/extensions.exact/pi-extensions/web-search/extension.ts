@@ -227,14 +227,14 @@ function webToolFailure(error: unknown) {
 }
 
 const searchParameters = Type.Object({
-  query: Type.String({ description: "Single search query" }),
+  query: Type.String({ description: "検索クエリ1つ" }),
   lang: Type.Optional(
     Type.String({
-      description: "Language hint reflected in the search engine locale (e.g. EN, DE, JA).",
+      description: "検索エンジンのロケールに反映する言語のヒント（例: EN、DE、JA）。",
     }),
   ),
 });
-const fetchParameters = Type.Object({ url: Type.String({ description: "Absolute URL to fetch" }) });
+const fetchParameters = Type.Object({ url: Type.String({ description: "取得する絶対 URL" }) });
 
 export default function (pi: ExtensionAPI, deps: WebCliDeps = {}) {
   pi.registerTool({

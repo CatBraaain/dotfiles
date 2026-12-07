@@ -14,17 +14,22 @@ import { Type, type Static } from "typebox";
 const parameters = Type.Object({
   action: Type.Union([Type.Literal("search"), Type.Literal("list"), Type.Literal("show")]),
   query: Type.Optional(
-    Type.String({ description: "Required search query; optional literal context query for show." }),
+    Type.String({
+      description:
+        "`search` では必須の検索語。`show` では、指定した文字列をそのまま文脈検索に使う（省略可）。",
+    }),
   ),
-  id: Type.Optional(Type.String({ description: "Required session id prefix for show." })),
+  id: Type.Optional(Type.String({ description: "`show` で必須のセッション ID の接頭辞。" })),
   project: Type.Optional(
-    Type.String({ description: "Case-sensitive project directory substring." }),
+    Type.String({
+      description: "プロジェクトのディレクトリ名に含まれる文字列。大文字・小文字を区別する。",
+    }),
   ),
-  since: Type.Optional(Type.String({ description: "Inclusive YYYY-MM-DD start date." })),
-  until: Type.Optional(Type.String({ description: "Inclusive YYYY-MM-DD end date." })),
+  since: Type.Optional(Type.String({ description: "開始日（YYYY-MM-DD、指定日を含む）。" })),
+  until: Type.Optional(Type.String({ description: "終了日（YYYY-MM-DD、指定日を含む）。" })),
   limit: Type.Optional(Type.Integer({ minimum: 1 })),
   offset: Type.Optional(
-    Type.Integer({ minimum: 1, description: "One-based record offset for show." }),
+    Type.Integer({ minimum: 1, description: "`show` のレコードの開始位置（1始まり）。" }),
   ),
   role: Type.Optional(Type.Union([Type.Literal("user"), Type.Literal("assistant")])),
 });

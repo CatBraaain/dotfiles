@@ -375,7 +375,7 @@ describe("registration", () => {
     );
   });
 
-  it("gives every tool its description and a single-line promptSnippet", () => {
+  it("gives every tool its description and a single-line Japanese promptSnippet", () => {
     const tools = captureTools();
     assert.deepEqual(
       tools.map(({ name, description, promptSnippet, parameters }) => ({
@@ -388,6 +388,7 @@ describe("registration", () => {
     );
     for (const tool of tools) {
       assert.ok(!tool.promptSnippet?.includes("\n"));
+      assert.match(tool.promptSnippet ?? "", /\p{Script=Hiragana}/u, tool.name);
     }
   });
 });

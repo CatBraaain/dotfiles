@@ -4671,22 +4671,32 @@ commands:
     assert.match(permissionTool.description, /明示的な `deny` と認証情報のパスは許可できない/);
     assert.match(permissionTool.description, /編集作業が多い場合は、着手前/);
     assert.match(permissionTool.description, /拒否されたコマンドをそのまま渡す/);
+    assert.match(permissionTool.promptSnippet, /書き込み許可.*実行承認/);
     assert.equal(permissionTool.promptGuidelines?.length, 2);
+    const [writeGuideline, commandGuideline] = permissionTool.promptGuidelines;
+    assert.match(writeGuideline, /guardrails\.yaml の最終アクション別の実効書き込みパス/);
+    assert.match(writeGuideline, /`allow` は許可申請不要/);
     assert.match(
-      permissionTool.promptGuidelines[0],
-      /Effective write paths grouped by final action/,
+      writeGuideline,
+      /`ask` は承認が必要で、承認された範囲の Guardrails の書き込み権限が更新される/,
     );
-    assert.match(permissionTool.promptGuidelines[0], /allow needs no permission request/);
+    assert.match(writeGuideline, /`deny` は許可できない/);
     assert.match(
-      permissionTool.promptGuidelines[0],
-      /ask requires approval to update Guardrails write permissions for the approved scope/,
+      writeGuideline,
+      /一致する書き込みルールがないパスは、認証情報のパスでなければ申請できる/,
     );
-    assert.match(permissionTool.promptGuidelines[0], /deny cannot be granted/);
-    assert.match(permissionTool.promptGuidelines[0], /no matching write rule can be requested/);
-    assert.match(permissionTool.promptGuidelines[0], /requestable path/);
-    assert.match(permissionTool.promptGuidelines[0], /Credentials override listed ancestors/);
-    assert.match(permissionTool.promptGuidelines[0], /last matching rule determines each action/);
-    assert.match(permissionTool.promptGuidelines[1], /Command requires a reason/);
+    assert.match(writeGuideline, /着手前.*ask_permission/);
+    assert.match(writeGuideline, /"Read-only file system".*申請可能なパスに限って許可を求める/);
+    assert.match(writeGuideline, /コマンドを書き換えて再試行しない/);
+    assert.match(
+      writeGuideline,
+      /認証情報のパスは一覧に載せず、一覧にある祖先パスのルールより優先/,
+    );
+    assert.match(writeGuideline, /パスの具体性ではなく、最後に一致したルールで決まる/);
+    assert.match(
+      commandGuideline,
+      /"Command requires a reason".*コマンドを書き換えず、そのまま理由を添えて ask_permission/,
+    );
     for (const toolName of ["write", "edit"]) {
       const description = tools.get(toolName).description;
       assert.match(description, /実効書き込みルールが `ask` または未設定/);
@@ -4758,12 +4768,16 @@ commands:
         assert.ok(!guidance.includes(JSON.stringify(path)), `credential path leaked: ${path}`);
       }
       assert.ok(!guidance.includes("sudo"));
-      assert.ok(guidance.includes("The last matching rule determines each action"));
-      assert.ok(guidance.includes("Credentials override listed ancestors"));
-      assert.ok(guidance.includes("no matching write rule can be requested"));
+      assert.ok(guidance.includes("パスの具体性ではなく、最後に一致したルールで決まる"));
+      assert.ok(
+        guidance.includes("認証情報のパスは一覧に載せず、一覧にある祖先パスのルールより優先"),
+      );
+      assert.ok(
+        guidance.includes("一致する書き込みルールがないパスは、認証情報のパスでなければ申請できる"),
+      );
       assert.match(
         guidance,
-        /ask requires approval to update Guardrails write permissions for the approved scope/,
+        /`ask` は承認が必要で、承認された範囲の Guardrails の書き込み権限が更新される/,
       );
     }),
   );

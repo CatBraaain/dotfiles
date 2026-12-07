@@ -1170,21 +1170,21 @@ export default function agentsExtension(
     label: "Subagent",
     description: "設定済みのエージェントを使い、独立した pi の子プロセスを起動する。",
     parameters: Type.Object({
-      task: Type.String({ description: "Task to delegate to the child process" }),
-      agent: Type.String({ description: "Configured child agent name" }),
+      task: Type.String({ description: "子プロセスに委譲するタスク" }),
+      agent: Type.String({ description: "設定済みの子エージェント名" }),
       cwd: Type.Optional(
-        Type.String({ description: "Working directory; defaults to the parent cwd" }),
+        Type.String({ description: "作業ディレクトリ。省略時は親の作業ディレクトリを使う。" }),
       ),
       session: Type.Optional(
         Type.String({
           description:
-            "Child session ID or absolute session file path to continue. Omit to start a new child session",
+            "引き継ぐ子セッションの ID またはセッションファイルの絶対パス。省略時は新しい子セッションを開始する。",
         }),
       ),
       fork: Type.Optional(
         Type.Boolean({
           description:
-            "Fork the given session into a new child session instead of resuming it. Requires session",
+            "指定したセッションを再開せず、新しい子セッションにフォークする。`session` の指定が必要。",
         }),
       ),
     }),

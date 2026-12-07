@@ -218,7 +218,7 @@ describe("native prompt options", () => {
       "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
     expected.tools = expected.tools!.replace(
       "In addition to the tools above, you may have access to other custom tools depending on the project.",
-      "Additional tools may be available.",
+      "一覧以外のツールも利用できる場合がある。",
     );
     expected.skills = expected.skills!.replace(
       "When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.",
@@ -228,6 +228,51 @@ describe("native prompt options", () => {
     assert.deepEqual(rendered.updated.selectedTools, options.selectedTools);
     assert.equal(rendered.updated.forceSystemPrompt, undefined);
   });
+
+  it("uses the Japanese empty tool list in the deployed template", async () => {
+    const path = join(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../../../../.agents/SYSTEM_PROMPT.yaml",
+    );
+    const rendered = await render(readFileSync(path, "utf8"), {
+      ...richOptions(),
+      selectedTools: [],
+    });
+    assert.equal(
+      rendered.sections.tools,
+      "<tools>\n（一覧に表示するツールなし）\n\n一覧以外のツールも利用できる場合がある。\n</tools>",
+    );
+  });
+
+  it.each([
+    {
+      selectedTools: ["bash"],
+      shellGuidance: "ファイル操作には bash を使う。例: ls、rg、find。",
+    },
+    {
+      selectedTools: ["powershell"],
+      shellGuidance:
+        "ファイル操作（一覧表示、内容検索、ファイルの探索など）には PowerShell を使う。",
+    },
+    {
+      selectedTools: ["bash", "powershell"],
+      shellGuidance:
+        "ファイル操作（一覧表示、内容検索、ファイルの探索など）には bash または PowerShell を使う。",
+    },
+    { selectedTools: ["bash", "grep"], shellGuidance: undefined },
+  ])(
+    "localizes only the shell guidance for $selectedTools",
+    async ({ selectedTools, shellGuidance }) => {
+      const options = { ...richOptions(), selectedTools: [...selectedTools] };
+      const rendered = await render(YAML.stringify({ sections }), options);
+      const standardRules = oracle.buildSystemPromptSections(options).rules!;
+      const expectedRules =
+        shellGuidance === undefined
+          ? standardRules
+          : standardRules.replace(/^(- )[^\n]+/m, `$1${shellGuidance}`);
+      assert.equal(rendered.sections.rules, expectedRules);
+    },
+  );
 
   it("keeps other extensions' sections and preserves an explicit forced prompt", async () => {
     const options = {

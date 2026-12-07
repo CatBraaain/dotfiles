@@ -44,8 +44,8 @@ sections:
 
   tools:
     each: "- {{name}}: {{description}}"
-    post: "\nAdditional tools may be available."
-    empty: "(none)"
+    post: "\n一覧以外のツールも利用できる場合がある。"
+    empty: "（一覧に表示するツールなし）"
 
   rules:
     each: "- {{rule}}"

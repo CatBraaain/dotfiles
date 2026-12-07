@@ -57,11 +57,19 @@ function buildProjectContext(contextFiles: ReadonlyArray<{ path: string; content
   ].join("\n\n");
 }
 
+const standardShellGuidance = {
+  bashAndPowerShell:
+    "Use bash or PowerShell for file operations like listing, searching, and finding files",
+  powershell: "Use PowerShell for file operations like listing, searching, and finding files",
+  bash: "Use bash for file operations like ls, rg, find",
+};
+
 /** Compose the deduplicated rule lines Pi's rules section lists. */
 export function buildRuleLines(
   selectedTools: readonly string[],
   toolGuidelines: Readonly<Record<string, readonly string[]>>,
   promptGuidelines: readonly string[],
+  shellGuidance = standardShellGuidance,
 ): string[] {
   const rules: string[] = [];
   const seen = new Set<string>();
@@ -78,13 +86,11 @@ export function buildRuleLines(
   const hasLs = selectedTools.includes("ls");
   if ((hasBash || hasPowerShell) && !hasGrep && !hasFind && !hasLs) {
     if (hasBash && hasPowerShell) {
-      addRule(
-        "Use bash or PowerShell for file operations like listing, searching, and finding files",
-      );
+      addRule(shellGuidance.bashAndPowerShell);
     } else if (hasPowerShell) {
-      addRule("Use PowerShell for file operations like listing, searching, and finding files");
+      addRule(shellGuidance.powershell);
     } else {
-      addRule("Use bash for file operations like ls, rg, find");
+      addRule(shellGuidance.bash);
     }
   }
   for (const name of selectedTools) {

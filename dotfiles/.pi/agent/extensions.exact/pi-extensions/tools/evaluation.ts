@@ -111,7 +111,7 @@ function registerTools(pi: ExtensionAPI, cwd: string, guardrails: GuardrailsAPI)
     const description =
       name === "read"
         ? definition.description
-        : `${definition.description} You can only write inside the evaluation working directory. This limit cannot be changed.`;
+        : `${definition.description} 書き込みは評価用の作業ディレクトリ内に限る。この制限は変更できない。`;
     pi.registerTool({
       ...definition,
       description,

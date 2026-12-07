@@ -126,7 +126,7 @@ function bindGuardrailsAPI(
     if (approval === "disabled" || startup.status !== "ready") return [];
     return [
       writePermissionGuideline(startup.guardrail.startupWritePaths),
-      'When bash rejects a command with "Command requires a reason", call ask_permission with that exact command and a reason instead of rewriting the command.',
+      'bash が "Command requires a reason" でコマンドを拒否した場合は、コマンドを書き換えず、そのまま理由を添えて ask_permission を呼び出す。',
     ];
   }
 
@@ -142,7 +142,8 @@ function bindGuardrailsAPI(
         " 対象パスで編集作業が多い場合は、着手前に使う。承認すると、対象ディレクトリとその配下に対する Guardrails の書き込み権限がセッション終了まで更新され、その権限を使うすべてのツールで共有される。明示的な `deny` と認証情報のパスは保護されたまま。" +
         " コマンドの場合は、拒否されたコマンドをそのまま渡す。ユーザーは1回限りで承認するか、一致した設定パターンをこのターン中またはセッション終了まで承認できる。" +
         " 1回限りの承認後は、同じ `bash` 呼び出しを再送すると確認なしで実行される。ターン承認は次のユーザーメッセージで失効する。",
-      promptSnippet: "Ask the user for write access to a directory subtree or command approval",
+      promptSnippet:
+        "ディレクトリとその配下への書き込み許可、またはコマンドの実行承認をユーザーに求める。",
       promptGuidelines: askPermissionGuidelines(),
       // No Type.Union/anyOf here: some models (e.g. GLM-5.3-Flash) fail to generate
       // arguments for union schemas. See SPEC §3.
@@ -150,18 +151,18 @@ function bindGuardrailsAPI(
         path: Type.Optional(
           Type.String({
             description:
-              "Directory to request write access for. Absolute path (~ allowed); relative paths resolve against the current cwd. A file path requests its parent directory subtree.",
+              "書き込み許可を求めるディレクトリ。絶対パス（~ も可）と相対パスを指定できる。相対パスは現在の作業ディレクトリを基準に解決する。ファイルパスを指定すると、その親ディレクトリと配下への許可を求める。",
           }),
         ),
         command: Type.Optional(
           Type.String({
             description:
-              'Exact command string that bash rejected with "Command requires a reason". Pass it verbatim; the user can approve it once, or approve its matched config pattern for this turn or the rest of the session. Turn approval expires at the next user message.',
+              'bash が "Command requires a reason" で拒否したコマンド文字列をそのまま渡す。ユーザーは1回限りで承認するか、一致した設定パターンをこのターン中またはセッション終了まで承認できる。ターン承認は次のユーザーメッセージで失効する。',
           }),
         ),
         reason: Type.String({
           description:
-            "Why write access or command execution is needed. Shown to the user in the confirmation dialog as a decision hint; keep it to one or two sentences.",
+            "書き込み許可またはコマンドの実行が必要な理由。ユーザーの判断材料として確認ダイアログに表示されるため、1〜2文で記す。",
         }),
       }),
       async execute(_id, params, _signal, _onUpdate, context) {
@@ -526,16 +527,16 @@ function writePermissionGuideline(paths: {
 }): string {
   const listPaths = (action: string, paths: string[]) => [
     `${action}:`,
-    ...(paths.length > 0 ? paths.map((path) => `- ${JSON.stringify(path)}`) : ["- (none)"]),
+    ...(paths.length > 0 ? paths.map((path) => `- ${JSON.stringify(path)}`) : ["- (なし)"]),
   ];
   return [
-    "Effective write paths grouped by final action in guardrails.yaml:",
+    "guardrails.yaml の最終アクション別の実効書き込みパス:",
     ...listPaths("allow", paths.allow),
     ...listPaths("ask", paths.ask),
     ...listPaths("deny", paths.deny),
-    "The last matching rule determines each action, not path specificity. Credentials override listed ancestors and are never listed.",
-    "allow needs no permission request; ask requires approval to update Guardrails write permissions for the approved scope; deny cannot be granted. A path with no matching write rule can be requested unless it is a credential path.",
-    'Before edit-heavy work on a requestable path, call ask_permission on the target subtree. After bash reports "Read-only file system", request access only for a requestable path. All tools using Guardrails write permissions share the approved scope and lifetime. Do not rewrite the command to retry.',
+    "最終アクションはパスの具体性ではなく、最後に一致したルールで決まる。認証情報のパスは一覧に載せず、一覧にある祖先パスのルールより優先して保護する。",
+    "`allow` は許可申請不要。`ask` は承認が必要で、承認された範囲の Guardrails の書き込み権限が更新される。`deny` は許可できない。一致する書き込みルールがないパスは、認証情報のパスでなければ申請できる。",
+    '申請可能なパスで編集作業が多い場合は、着手前に対象ディレクトリとその配下について ask_permission を呼び出す。bash が "Read-only file system" を返した場合は、申請可能なパスに限って許可を求める。Guardrails の書き込み権限を使うすべてのツールで、承認範囲と有効期間を共有する。コマンドを書き換えて再試行しない。',
   ].join("\n");
 }
 

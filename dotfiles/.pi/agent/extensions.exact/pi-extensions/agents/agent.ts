@@ -32,35 +32,36 @@ const parameters = Type.Object(
   {
     message: Type.String({
       description:
-        "Text delivered to the target session. Without session-id it becomes the initial prompt of a new session.",
+        "送信先セッションに届けるテキスト。`session-id` を省略すると、新規セッションの初期プロンプトになる。",
     }),
     "session-id": Type.Optional(
       Type.String({
-        description: "Session ID to send the message to. Omit to create a new main-agent session.",
+        description:
+          "メッセージの送信先セッション ID。省略すると新しい main セッションを作成する。",
       }),
     ),
     "same-group": Type.Optional(
       Type.Boolean({
         description:
-          "Create a peer in the current session's group. False or omitted creates an independent session. Only valid without session-id.",
+          "現在のセッションと同じグループに新規セッションを作成する。`false` または省略時は独立したセッションを作成する。`session-id` を指定しない場合のみ有効。",
       }),
     ),
     wait: Type.Optional(
       Type.Number({
         description:
-          "Seconds to wait until the recipient consumes the message. Only valid with session-id.",
+          "送信先がメッセージを取り込むまで待つ秒数。`session-id` を指定した場合のみ有効。",
       }),
     ),
     cwd: Type.Optional(
       Type.String({
         description:
-          "Working directory of the new session. Only valid without session-id. Relative paths resolve from the current working directory, which is also the default.",
+          "新規セッションの作業ディレクトリ。`session-id` を指定しない場合のみ有効。相対パスは現在の作業ディレクトリを基準に解決し、省略時も同ディレクトリを使う。",
       }),
     ),
     mode: Type.Optional(
       Type.Literal("max", {
         description:
-          "Initial mode of the new session. Only valid without session-id, and only when the current session is in max mode.",
+          "新規セッションの初期モード。`session-id` を指定せず、現在のセッションが `max` モードの場合のみ有効。",
       }),
     ),
   },

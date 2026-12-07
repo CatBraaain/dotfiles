@@ -135,23 +135,22 @@ export default function recontextExtension(pi: ExtensionAPI): void {
         " Max モードへの切替時または3回目の置き換え時は、ツールがターンの終わりに承認を求める。この承認を事前にユーザーへ求めない。",
     ],
     parameters: Type.Object({
-      reason: Type.String({ description: "Why the context reset is needed (non-empty)" }),
+      reason: Type.String({ description: "コンテキストのリセットが必要な理由（空でない文字列）" }),
       handoff: Type.String({
-        description: "Self-contained prompt for the next work phase (non-empty)",
+        description: "次の作業フェーズに渡す自己完結したプロンプト（空でない文字列）",
       }),
       class: Type.Optional(
         Type.String({
           description:
-            'Effective model class for the next phase, such as "high", "middle", or "low". ' +
-            'Use "high" for demanding phases like design, integration, or complex debugging, ' +
-            '"middle" for ordinary work, and "low" for light routine work. ' +
-            "Omit it to keep the current class.",
+            '次のフェーズで使う実効モデルクラス。例: "high"、"middle"、"low"。' +
+            '設計・統合・複雑なデバッグなど難度の高い作業には "high"、通常の作業には "middle"、軽い定型作業には "low" を使う。' +
+            "省略時は現在のクラスを維持する。",
         }),
       ),
       mode: Type.Optional(
         Type.Literal("max", {
           description:
-            "Hand off in Max mode and keep it for the session. Omit to keep the current mode.",
+            "Max モードで引き継ぎ、セッション中は維持する。省略時は現在のモードを維持する。",
         }),
       ),
     }),

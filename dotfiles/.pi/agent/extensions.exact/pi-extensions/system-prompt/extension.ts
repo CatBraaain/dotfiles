@@ -179,6 +179,13 @@ function buildListSectionData(
           options.selectedTools,
           options.toolGuidelines,
           options.promptGuidelines,
+          {
+            bashAndPowerShell:
+              "ファイル操作（一覧表示、内容検索、ファイルの探索など）には bash または PowerShell を使う。",
+            powershell:
+              "ファイル操作（一覧表示、内容検索、ファイルの探索など）には PowerShell を使う。",
+            bash: "ファイル操作には bash を使う。例: ls、rg、find。",
+          },
         ).map((rule) => ({ rule })),
         escapeItems: false,
         dropWhenEmpty: false,
