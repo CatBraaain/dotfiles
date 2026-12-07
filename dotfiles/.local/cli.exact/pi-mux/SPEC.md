@@ -975,6 +975,7 @@ Windows 以外の対象環境は、PATH上の pi と tmux 3.8である。Windows
 | マウス | mouseを有効にする。rootテーブルの `C-MouseDrag1Pane` だけを解除し、Ctrl+左ドラッグによるfloating pane作成を無効にする。その他のマウス操作は維持する |
 | status・prefix | `status off`・`prefix None` とし、status barを非表示、prefixキーを無効にする |
 | タイトル | `set-titles on`・`set-titles-string "#{pane_title}"` とし、paneタイトルを接続先端末へ転送する |
+| リンク | POSIX の専用tmux は、端末名 `xterm-256color` で接続する端末へ、`-T hyperlinks` の指定なしで OSC 8 のリンクを転送する |
 | 修飾キー | POSIX の tmux では `extended-keys on`・`extended-keys-format csi-u` とし、拡張キーの報告形式をCSI-uにする。`extended-keys-format` が未対応の場合は、その設定だけを飛ばす |
 | Shift+Enter | rootテーブルの `S-Enter` を、paneへCSI-uシーケンス `ESC [ 13 ; 2 u`（hex: `1b 5b 31 33 3b 32 75`）を送るbindにする。`S-Enter` キー名または `send-keys -H` が未対応の場合は、そのbindだけを飛ばす |
 
