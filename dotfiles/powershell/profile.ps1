@@ -45,7 +45,7 @@ function prompt {
     if ($path -eq $HOME -or $path.StartsWith($homePrefix, [StringComparison]::OrdinalIgnoreCase)) {
         $path = '~' + $path.Substring($HOME.Length)
     }
-    "$path$('>' * ($nestedPromptLevel + 1)) "
+    "$path $('>' * ($nestedPromptLevel + 1)) "
 }
 
 function restart-ime {
