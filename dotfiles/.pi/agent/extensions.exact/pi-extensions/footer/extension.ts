@@ -152,9 +152,9 @@ function contextDisplay(
   const contextWindow = formatTokens(contextUsage?.contextWindow ?? model?.contextWindow ?? 0);
   const percent = contextUsage?.percent ?? null;
   const usedTokens = contextUsage?.tokens ?? null;
-  if (percent === null || usedTokens === null) return `Context ? / ${contextWindow}`;
+  if (percent === null || usedTokens === null) return `? / ${contextWindow}`;
 
-  return `Context ${percent.toFixed(1)}% (${formatTokens(usedTokens)} / ${contextWindow})`;
+  return `${percent.toFixed(1)}% (${formatTokens(usedTokens)} / ${contextWindow})`;
 }
 
 function modelDisplay(
@@ -176,7 +176,7 @@ function modelDisplay(
 
 function buildModelLines(width: number, data: FooterRenderData, theme: FooterTheme): string[] {
   const context = contextDisplay(data.contextUsage, data.model);
-  const contextAndCost = `${context} | Session $${data.sessionCostUsd.toFixed(3)}`;
+  const contextAndCost = `${context} | $${data.sessionCostUsd.toFixed(3)}`;
   const contextLine = visibleWidth(contextAndCost) <= width ? contextAndCost : context;
   const left = truncateToWidth(theme.fg("dim", contextLine), width, theme.fg("dim", "..."));
   const model = data.startupModel ?? data.model;

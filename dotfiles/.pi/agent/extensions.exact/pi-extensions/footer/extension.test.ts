@@ -299,7 +299,7 @@ describe("extension lifecycle", () => {
     const harness = createFooterHarness("tui", null);
     harness.emit("session_start");
 
-    assert.match(harness.render()?.at(-1) ?? "", /^Context \? \/ 0 \| Session \$0\.000 /);
+    assert.match(harness.render()?.at(-1) ?? "", /^\? \/ 0 \| \$0\.000 /);
   });
 
   it("reuses the displayed cost without reading unchanged history again", () => {
@@ -308,7 +308,7 @@ describe("extension lifecycle", () => {
     harness.emit("session_start");
 
     const firstRender = harness.render();
-    assert.match(firstRender?.at(-1) ?? "", /Session \$0\.375 /);
+    assert.match(firstRender?.at(-1) ?? "", /\| \$0\.375 /);
     assert.deepEqual(harness.render(), firstRender);
     assert.equal(harness.getEntries.mock.calls.length, 1);
   });
@@ -319,10 +319,10 @@ describe("extension lifecycle", () => {
     const first = compactionEntry("first", 0.375);
     harness.setEntries([first]);
     harness.emit("session_start");
-    assert.match(harness.render()?.at(-1) ?? "", /Session \$0\.375 /);
+    assert.match(harness.render()?.at(-1) ?? "", /\| \$0\.375 /);
 
     harness.setEntries([first, compactionEntry("second", 0.25)]);
-    assert.match(harness.render()?.at(-1) ?? "", /Session \$0\.625 /);
+    assert.match(harness.render()?.at(-1) ?? "", /\| \$0\.625 /);
   });
 
   it("updates the displayed cost when an entry is appended", () => {
@@ -330,10 +330,10 @@ describe("extension lifecycle", () => {
     const first = compactionEntry("first", 0.375);
     harness.setEntries([first]);
     harness.emit("session_start");
-    assert.match(harness.render()?.at(-1) ?? "", /Session \$0\.375 /);
+    assert.match(harness.render()?.at(-1) ?? "", /\| \$0\.375 /);
 
     harness.setEntries([first, compactionEntry("second", 0.25)]);
-    assert.match(harness.render()?.at(-1) ?? "", /Session \$0\.625 /);
+    assert.match(harness.render()?.at(-1) ?? "", /\| \$0\.625 /);
     assert.equal(harness.getEntries.mock.calls.length, 2);
   });
 
@@ -344,13 +344,13 @@ describe("extension lifecycle", () => {
     const harness = createFooterHarness("tui", null);
     harness.setEntries([compactionEntry("first", 0.375)]);
     harness.emit("session_start");
-    assert.match(harness.render()?.at(-1) ?? "", /Session \$0\.375 /);
+    assert.match(harness.render()?.at(-1) ?? "", /\| \$0\.375 /);
 
     harness.emit("session_shutdown");
     harness.setSessionId(next.sessionId);
     harness.setEntries([compactionEntry("second", 0.625)]);
     harness.emit("session_start", { reason: next.reason });
-    assert.match(harness.render()?.at(-1) ?? "", /Session \$0\.625 /);
+    assert.match(harness.render()?.at(-1) ?? "", /\| \$0\.625 /);
     assert.equal(harness.getEntries.mock.calls.length, 2);
   });
 
@@ -578,10 +578,7 @@ describe("startup model", () => {
 
     const lines = harness.render()!;
     assert.equal(lines.length, 2);
-    assert.match(
-      lines[1]!,
-      /^Context \? \/ 272k \| Session \$0\.000 {2,}🧬 model: prepared\/prepared-model$/,
-    );
+    assert.match(lines[1]!, /^\? \/ 272k \| \$0\.000 {2,}🧬 model: prepared\/prepared-model$/);
     assert.equal(visibleWidth(lines[1]!), 120);
     assert.equal(harness.renderRequests(), 1);
   });
@@ -705,7 +702,7 @@ describe("footer", () => {
     assert.doesNotMatch(lines[0]!, /title:/);
     assert.match(
       lines[1]!,
-      /^Context 22\.7% \(114k \/ 500k\) \| Session \$0\.731 {2,}🧬 model: openai-codex\/gpt-5\.6-luna\(high\)$/,
+      /^22\.7% \(114k \/ 500k\) \| \$0\.731 {2,}🧬 model: openai-codex\/gpt-5\.6-luna\(high\)$/,
     );
     assert.equal(visibleWidth(lines[0]!), 140);
     assert.equal(visibleWidth(lines[1]!), 140);
@@ -715,7 +712,7 @@ describe("footer", () => {
     const contextUsage = { tokens: 113499, contextWindow: 500000, percent: 22.7 };
     const lines = buildFooterLines(140, renderData({ contextUsage }), plainTheme);
 
-    assert.match(lines[1]!, /^Context 22\.7% \(113k \/ 500k\) /);
+    assert.match(lines[1]!, /^22\.7% \(113k \/ 500k\) /);
   });
 
   it("shows thinking off in parentheses", () => {
@@ -755,7 +752,7 @@ describe("footer", () => {
 
   it("omits the provider when it cannot fit or there is only one provider", () => {
     const widthForProvider =
-      visibleWidth("Context 22.7% (114k / 500k) | Session $0.731") +
+      visibleWidth("22.7% (114k / 500k) | $0.731") +
       2 +
       visibleWidth("🧬 model: openai-codex/gpt-5.6-luna(high)");
     const exact = buildFooterLines(widthForProvider, renderData(), plainTheme);
@@ -766,9 +763,9 @@ describe("footer", () => {
       plainTheme,
     );
 
-    assert.ok(exact[1]!.endsWith("🧬 model: openai-codex/gpt-5.6-luna(high)"));
-    assert.ok(narrow[1]!.endsWith("🧬 model: gpt-5.6-luna(high)"));
-    assert.ok(singleProvider[1]!.endsWith("🧬 model: gpt-5.6-luna(high)"));
+    assert.ok(exact.at(-1)!.endsWith("🧬 model: openai-codex/gpt-5.6-luna(high)"));
+    assert.ok(narrow.at(-1)!.endsWith("🧬 model: gpt-5.6-luna(high)"));
+    assert.ok(singleProvider.at(-1)!.endsWith("🧬 model: gpt-5.6-luna(high)"));
   });
 
   it("extension status をキーのアルファベット順に3行目へ表示する", () => {
@@ -806,7 +803,7 @@ describe("footer", () => {
     );
     assert.equal(visibleWidth(lines[0]!), width);
     assert.equal(lines[1], "worktree: zeta, alpha  ticket: project/ticket");
-    assert.match(lines[2]!, /^Context /);
+    assert.match(lines[2]!, /^22\.7% /);
   });
 
   it("puts assignments after the session when the session ID wraps", () => {
@@ -821,7 +818,7 @@ describe("footer", () => {
     assert.equal(lines[1]!.trimStart(), `session: ${SESSION_ID}`);
     assert.equal(visibleWidth(lines[1]!), width);
     assert.equal(lines[2], "worktree: feature");
-    assert.match(lines[3]!, /^Context /);
+    assert.match(lines[3]!, /^22\.7% /);
   });
 
   it("wraps the ticket when it does not fit beside the worktree", () => {
@@ -839,7 +836,7 @@ describe("footer", () => {
 
     assert.equal(lines[1], `worktree: ${worktree}`);
     assert.equal(lines[2], "ticket: project/ticket");
-    assert.match(lines[3]!, /^Context /);
+    assert.match(lines[3]!, /^22\.7% /);
   });
 
   it("escapes assignment characters that could affect the terminal or break a line", () => {
@@ -872,36 +869,45 @@ describe("footer", () => {
     const contextUsage = { tokens: 113500, contextWindow: 500000, percent: null };
     const lines = buildFooterLines(100, renderData({ contextUsage }), plainTheme);
 
-    assert.match(lines[1]!, /^Context \? \/ 500k /);
+    assert.match(lines[1]!, /^\? \/ 500k /);
   });
 
   it("shows a question mark and the window when the token count is unknown", () => {
     const contextUsage = { tokens: null, contextWindow: 500000, percent: 22.7 };
     const lines = buildFooterLines(100, renderData({ contextUsage }), plainTheme);
 
-    assert.match(lines[1]!, /^Context \? \/ 500k /);
+    assert.match(lines[1]!, /^\? \/ 500k /);
   });
 
   it("shows the model's context window when usage data is unavailable", () => {
     const lines = buildFooterLines(100, renderData({ contextUsage: undefined }), plainTheme);
 
-    assert.match(lines[1]!, /^Context \? \/ 272k /);
+    assert.match(lines[1]!, /^\? \/ 272k /);
   });
 
-  it("keeps context visible, omits the cost and shortens the model in a narrow terminal", () => {
-    const width = 43;
+  it("omits the cost when only the context fits", () => {
+    const context = "22.7% (114k / 500k)";
+    const width = visibleWidth(context);
     const lines = buildFooterLines(width, renderData(), plainTheme);
 
-    assert.match(lines.at(-1)!, /^Context 22\.7% \(114k \/ 500k\) {2,}🧬 model: gpt-/);
+    assert.equal(lines.at(-1), context);
+    assert.ok(lines.every((line) => visibleWidth(line) <= width));
+  });
+
+  it("shortens the model when the full name does not fit beside the context and cost", () => {
+    const width = 45;
+    const lines = buildFooterLines(width, renderData(), plainTheme);
+
+    assert.match(lines.at(-1)!, /^22\.7% \(114k \/ 500k\) \| \$0\.731 {2,}🧬 model: gpt-/);
     assert.ok(lines.every((line) => visibleWidth(line) <= width));
   });
 
   it("keeps the entire context line dim when it needs to be truncated", () => {
-    const width = 25;
+    const width = 16;
     const contextLine = buildFooterLines(width, renderData(), taggingTheme).at(-1)!;
 
     assert.equal(visibleWidth(contextLine), width);
-    assert.ok(contextLine.startsWith("\x1B[2mContext "), JSON.stringify(contextLine));
+    assert.ok(contextLine.startsWith("\x1B[2m22.7% "), JSON.stringify(contextLine));
     assert.ok(contextLine.includes(taggingTheme.fg("dim", "...")), JSON.stringify(contextLine));
   });
 
