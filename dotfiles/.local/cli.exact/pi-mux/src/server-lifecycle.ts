@@ -206,6 +206,7 @@ function reportBusyWindowsPanes(
   audit: WindowsLifecycleAudit,
   rights: WindowsLaunchRights,
   status: RestartWaitStatus,
+  kind: ServerOperation["kind"],
 ): boolean {
   const readiness = windowsRestartReadiness(config, audit);
   if (!readiness.busy.length) return false;
@@ -215,7 +216,14 @@ function reportBusyWindowsPanes(
   } catch {
     return status.report(readiness);
   }
-  const outside = live.filter(({ child }) => !audit.pids.includes(child.pid));
+  const outside = live.filter(({ basis, token, child }) => {
+    if (audit.pids.includes(child.pid)) return false;
+    return (
+      kind === "restart" ||
+      basis.instance === audit.basis.instance ||
+      audit.entries.some(({ right }) => right === token)
+    );
+  });
   return status.report(
     outside.length ? windowsRestartReadiness(config, audit, outside) : readiness,
   );
@@ -250,7 +258,7 @@ async function windowsServerLifecycle(
         config,
         management,
         original,
-        operation.force,
+        operation,
         status,
       );
       if (!stoppedPanes) return undefined;
@@ -275,7 +283,7 @@ async function tryStopWindowsServer(
   config: Config,
   management: WindowsManagement,
   original: WindowsManagementBasis | undefined,
-  force: boolean,
+  { kind, force }: ServerOperation,
   status: RestartWaitStatus,
 ): Promise<Pane[] | undefined> {
   const previous = readSnapshot(config);
@@ -287,10 +295,17 @@ async function tryStopWindowsServer(
       throw new Error("Dedicated psmux generation changed during restart");
     if (previous?.generation && previous.generation !== original.instance)
       throw new Error("Snapshot belongs to another psmux generation");
-    if (!force && reportBusyWindowsPanes(config, audit, rights, status)) return undefined;
+    if (!force && reportBusyWindowsPanes(config, audit, rights, status, kind)) return undefined;
 
     const panes = captureWindowsProcesses(audit.pids);
-    const activeLaunches = await rights.fenceForRestart(true);
+    const activeLaunches =
+      kind === "stop"
+        ? await rights.fenceForStop({
+            instance: audit.basis.instance,
+            paneTokens: new Set(audit.entries.flatMap(({ right }) => (right ? [right] : []))),
+            paneProcesses: panes,
+          })
+        : await rights.fenceForRestart(true);
     if (!force) {
       const outside = activeLaunches.filter(
         ({ child }) =>
@@ -348,7 +363,8 @@ async function tryStopWindowsServer(
         const inventoryChanged =
           windowsStopInventory(final) !== windowsStopInventory(audit) ||
           JSON.stringify(captureWindowsProcesses(final.pids)) !== JSON.stringify(panes);
-        if (reportBusyWindowsPanes(config, final, rights, status)) throw WINDOWS_RESTART_RECHECK;
+        if (reportBusyWindowsPanes(config, final, rights, status, kind))
+          throw WINDOWS_RESTART_RECHECK;
         if (inventoryChanged) {
           status.pause();
           throw WINDOWS_RESTART_RECHECK;

@@ -1,7 +1,7 @@
 import { afterEach, describe, it, spyOn } from "bun:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseOperation } from "../cli-arguments";
@@ -345,6 +345,105 @@ it("counts only pi targets and classifies unpublished Windows panes in inventory
   });
 });
 
+describe("Windows stop launch scope", () => {
+  const historicalInstance = "bbbbbbbbbbbbbbbb";
+  const paneProcess = { pid: 57, creationTime: "123" };
+  const cases = [
+    {
+      name: "normal stop ignores an unrelated historical result",
+      kind: "stop",
+      force: false,
+      shouldStop: true,
+    },
+    {
+      name: "forced stop ignores a historical record with a reused PID",
+      kind: "stop",
+      force: true,
+      reusedPid: true,
+      shouldStop: true,
+    },
+    {
+      name: "forced stop refuses an unresolved current launch",
+      kind: "stop",
+      force: true,
+      current: true,
+    },
+    {
+      name: "forced stop refuses an unresolved launch linked by the pane token",
+      kind: "stop",
+      force: true,
+      paneToken: true,
+    },
+    {
+      name: "forced stop refuses an unresolved launch linked by process identity",
+      kind: "stop",
+      force: true,
+      paneProcess: true,
+    },
+    { name: "restart still refuses an unrelated historical result", kind: "restart", force: true },
+  ] as const;
+
+  for (const scenario of cases) {
+    it(scenario.name, async () => {
+      const test = fixture();
+      const token = randomUUID();
+      const entry = "paneToken" in scenario ? { ...managed, right: token } : managed;
+      test.add("alpha", 11, [entry]);
+      const audit = await test.audit();
+      const right = {
+        token,
+        keys: [conversationLaunchKey(managed.managedId!)],
+        basis: { ...audit.basis, instance: "current" in scenario ? instance : historicalInstance },
+        requireRestored: true,
+        claim: randomUUID(),
+        ...("paneProcess" in scenario || "reusedPid" in scenario
+          ? {
+              state: "spawned",
+              completed: true,
+              child:
+                "reusedPid" in scenario ? { ...paneProcess, creationTime: "122" } : paneProcess,
+            }
+          : { state: "pending" }),
+      };
+      const ledger = join(test.management.scope.storageDirectory, "launch-rights.json");
+      const contents = JSON.stringify({ version: 2, rights: [right] });
+      writeFileSync(ledger, contents);
+      const rights = new WindowsLaunchRights({
+        path: ledger,
+        withClaimLock: async (action) => await action(),
+        observeManagement: async () => audit.basis,
+        inspectProcess: () => ({ state: "unknown" }),
+      });
+      const originalWindows = platform.windows;
+      platform.windows = true;
+      const management = spyOn(mux, "windowsManagement").mockReturnValue(test.management);
+      const claim = spyOn(test.management, "createLaunchRights").mockReturnValue(rights);
+      const inventory = spyOn(auditModule, "auditWindowsLifecycle").mockResolvedValue(audit);
+      const lock = spyOn(locks, "withLock").mockImplementation(
+        async (_config, action) => await action(),
+      );
+      const capture = spyOn(lifecycle, "captureWindowsProcesses").mockReturnValue([paneProcess]);
+      const atShutdown = new Error("Reached verified shutdown");
+      const stop = spyOn(lifecycle, "stopWindowsPeers").mockRejectedValue(atShutdown);
+      try {
+        const shouldStop = "shouldStop" in scenario;
+        await assert.rejects(
+          serverLifecycle(
+            { ...test.config, piCommand: () => [] },
+            { kind: scenario.kind, force: scenario.force },
+          ),
+          shouldStop ? atShutdown : /Cannot determine the outcome/,
+        );
+        assert.equal(stop.mock.calls.length, shouldStop ? 1 : 0);
+        assert.equal(readFileSync(ledger, "utf8"), contents);
+      } finally {
+        for (const spy of [management, claim, inventory, lock, capture, stop]) spy.mockRestore();
+        platform.windows = originalWindows;
+      }
+    });
+  }
+});
+
 it("reports panes and live starts together without fencing or finalizing on a recheck", async () => {
   const test = fixture();
   const id = "AbC";
@@ -387,8 +486,15 @@ it("reports panes and live starts together without fencing or finalizing on a re
       keys: [conversationLaunchKey("MiXeD")],
     },
     { ...launch, token: randomUUID(), child: { pid: 57, creationTime: "125" } },
+    {
+      ...launch,
+      basis: { ...launch.basis, instance: "bbbbbbbbbbbbbbbb" },
+      token: randomUUID(),
+      child: { pid: 72, creationTime: "126" },
+      keys: [conversationLaunchKey("historical")],
+    },
   ]);
-  const fence = spyOn(WindowsLaunchRights.prototype, "fenceForRestart").mockResolvedValue([]);
+  const fence = spyOn(WindowsLaunchRights.prototype, "fenceForStop").mockResolvedValue([]);
   const capture = spyOn(lifecycle, "captureWindowsProcesses")
     .mockReturnValueOnce([])
     .mockReturnValueOnce([{ pid: 57, creationTime: "125" }])

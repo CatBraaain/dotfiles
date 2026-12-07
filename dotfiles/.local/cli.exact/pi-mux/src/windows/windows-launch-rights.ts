@@ -22,6 +22,12 @@ const WITNESS = /^[1-9]\d*:[1-9]\d*$/;
 
 export type WindowsManagementBasis = { instance: string; witnesses: string[] };
 
+type WindowsStopLaunchScope = {
+  instance: string;
+  paneTokens: ReadonlySet<string>;
+  paneProcesses: readonly WindowsProcessIdentity[];
+};
+
 type Reservation = {
   token: string;
   keys: string[];
@@ -63,6 +69,17 @@ export function launchBasisStillLive(
   return (
     basis.instance === current.instance &&
     basis.witnesses.some((witness) => current.witnesses.includes(witness))
+  );
+}
+
+function launchMatchesStopScope(right: LaunchRight, scope: WindowsStopLaunchScope): boolean {
+  if (right.basis.instance === scope.instance || scope.paneTokens.has(right.token)) return true;
+  return (
+    right.state === "spawned" &&
+    scope.paneProcesses.some(
+      ({ pid, creationTime }) =>
+        pid === right.child.pid && creationTime === right.child.creationTime,
+    )
   );
 }
 
@@ -327,21 +344,44 @@ export class WindowsLaunchRights {
     );
   }
 
+  async fenceForStop(scope: WindowsStopLaunchScope): Promise<SpawnedRight[]> {
+    return await this.fenceForShutdown({ allowLive: true, stopScope: scope });
+  }
+
   async fenceForRestart(allowLive: boolean): Promise<SpawnedRight[]> {
+    return await this.fenceForShutdown({ allowLive });
+  }
+
+  private async fenceForShutdown({
+    allowLive,
+    stopScope,
+  }: {
+    allowLive: boolean;
+    stopScope?: WindowsStopLaunchScope;
+  }): Promise<SpawnedRight[]> {
     return await this.access.withClaimLock(async () => {
       const rights = readRights(this.access.path);
       const liveLaunches: SpawnedRight[] = [];
+      const retained: LaunchRight[] = [];
       for (const right of rights) {
+        if (stopScope && !launchMatchesStopScope(right, stopScope)) {
+          retained.push(right);
+          continue;
+        }
         if (right.state === "reserved") continue;
         const state = right.state === "spawned" ? this.observeChild(right) : "unknown";
         if (state === "unknown")
-          throw new Error("Cannot determine the outcome of a prior Windows pi-mux launch");
+          throw new Error(
+            stopScope
+              ? "Cannot determine the outcome of a Windows pi-mux launch for the stop target"
+              : "Cannot determine the outcome of a prior Windows pi-mux launch",
+          );
         if (right.state === "spawned" && state === "present") liveLaunches.push(right);
+        retained.push(right);
       }
       if (!allowLive && liveLaunches.length > 0)
         throw new Error("A prior Windows pi-mux launch is still active; cannot restart safely");
-      const claimed = rights.filter((right) => right.state !== "reserved");
-      if (claimed.length !== rights.length) writeRights(this.access.path, claimed);
+      if (retained.length !== rights.length) writeRights(this.access.path, retained);
       return liveLaunches;
     });
   }
