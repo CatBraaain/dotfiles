@@ -10,11 +10,11 @@
   - スキル：`SKILL.md` と同じディレクトリの `.harness-evals/`
   - ツール説明：ツールを登録する拡張のディレクトリ内の `.harness-evals/`
 - ファイルは、まとめて試したい単位 (`AGENTS.md` の節など) ごとに分ける。ファイル名はその単位が分かる英語の kebab-case にする。
-- fixture は、この skill の `references/envs/<name>/` にディレクトリ単位で置き、評価対象をまたいで共有する。`<name>/setup.ts` は cwd に展開せず、展開後に cwd で実行する。git repository の状態など、実行時に作るものはここで作る。
+- fixture は、この skill の `assets/envs/<name>/` にディレクトリ単位で置き、評価対象をまたいで共有する。`<name>/setup.ts` は cwd に展開せず、展開後に cwd で実行する。git repository の状態など、実行時に作るものはここで作る。
 
 ## 作成と検証
 
-評価対象の worktree ルートから Bun で [scenario.ts](scenario.ts) を使う。以下の `scenario` はこのスクリプトの絶対パス、`file` は[置き場所](#置き場所)の規則に従った YAML のパス、`name` は新しいシナリオ名。各 Bash 呼び出しで使用する変数を設定する。
+評価対象の worktree ルートから Bun で [scenario.ts](../scripts/scenario.ts) を使う。以下の `scenario` はこのスクリプトの絶対パス、`file` は[置き場所](#置き場所)の規則に従った YAML のパス、`name` は新しいシナリオ名。各 Bash 呼び出しで使用する変数を設定する。
 
 使える引数は `bun "$scenario" --help` で確認できる。新規ファイルには `init` でひな形を作る。既存ファイルは上書きしない。
 
@@ -45,7 +45,7 @@ bun "$scenario" validate "$file"
 | field | 内容 |
 | --- | --- |
 | `name` | 何を確かめるかが分かる日本語の文。ファイル内で一意。実行時に完全一致で選ぶ |
-| `env` | 実行前に cwd へ展開する fixture。`references/envs/<name>/` の `<name>` を書く。省略時は何も展開しない |
+| `env` | 実行前に cwd へ展開する fixture。`assets/envs/<name>/` の `<name>` を書く。省略時は何も展開しない |
 | `prompt` | user の発話。block scalar で書く |
 | `expect` | 合格条件の list。1項目が1つの検証可能な文で、toolCall の有無・並び、実行前のコピーとの `git diff --no-index`、最後の `role: assistant` の `text` で判定できる形にする |
 | `runtime` | スキル・`AGENTS.md` をランナーで評価するときの実行条件。省略時は対象単独で3回 |

@@ -34,7 +34,7 @@ export function restoreTree(entries: Entry[], root: string) {
 }
 
 export function captureFixture(name: string | undefined) {
-  const path = name === undefined ? null : join(import.meta.dir, "envs", name);
+  const path = name === undefined ? null : join(import.meta.dir, "..", "assets", "envs", name);
   const entries = path === null ? [] : captureTree(path);
   const setup = entries.find(({ relative }) => relative === "setup.ts");
   assert(!setup || setup.bytes, "setup.ts must be a regular file");

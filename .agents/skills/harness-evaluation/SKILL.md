@@ -26,7 +26,7 @@ description: スキル・AGENTS.md・ツール説明がエージェントの行�
 
 [シナリオの書式](references/evals.md) に従い、対象のそばの YAML とシナリオ名を選ぶ。[作成と検証](references/evals.md#作成と検証) に従い、新規 YAML は `init` でひな形を作り、シナリオの記入後は `validate` で書式を確認する。新規シナリオも、実行前に内容をユーザーに示す。
 
-登録 Bash で [evaluate.ts](references/evaluate.ts) を使う。`worktree` は評価対象を含む worktree のルートの絶対パス。スキルを読んだ場所やセッションの開始 cwd とは別に決め、計画表示・実行の各 Bash コマンドで先にそこへ移動する。`runner` はスクリプトの絶対パス、`file` は YAML のパス、`name` はシナリオ名。各 Bash 呼び出しでこれらの変数を設定する。値は単一引用符で囲み、値中の `'` は `'\''` とする。シナリオの文字列をシェルの構文として展開しない。Windows と Linux（WSL を含む）で Bun とインストール済みの `pi` が必要。Windows の登録 Bash は Git Bash を使う。Linux・WSL の試行隔離には `bwrap`、`unshare`、カーネルの user namespace サポート、ランナーがある checkout の pi 拡張依存が必要。拡張依存は checkout のルートから `cd dotfiles/.pi/agent && bun install --frozen-lockfile` で準備できる。
+登録 Bash で [evaluate.ts](scripts/evaluate.ts) を使う。`worktree` は評価対象を含む worktree のルートの絶対パス。スキルを読んだ場所やセッションの開始 cwd とは別に決め、計画表示・実行の各 Bash コマンドで先にそこへ移動する。`runner` はスクリプトの絶対パス、`file` は YAML のパス、`name` はシナリオ名。各 Bash 呼び出しでこれらの変数を設定する。値は単一引用符で囲み、値中の `'` は `'\''` とする。シナリオの文字列をシェルの構文として展開しない。Windows と Linux（WSL を含む）で Bun とインストール済みの `pi` が必要。Windows の登録 Bash は Git Bash を使う。Linux・WSL の試行隔離には `bwrap`、`unshare`、カーネルの user namespace サポート、ランナーがある checkout の pi 拡張依存が必要。拡張依存は checkout のルートから `cd dotfiles/.pi/agent && bun install --frozen-lockfile` で準備できる。
 
 ```bash
 cd "$worktree" || exit 1

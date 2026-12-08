@@ -128,8 +128,10 @@ function sandbox(kind: "skill" | "AGENTS.md" | "AGENTS.md.data" = "skill") {
   const dir = mkdtempSync(join(tmpdir(), "eval-test-"));
   temp.push(dir);
   mkdirSync(join(dir, ".git"));
-  const references = join(dir, ".agents", "skills", "harness-evaluation", "references");
-  const runner = join(references, "evaluate.ts");
+  const skillDirectory = join(dir, ".agents", "skills", "harness-evaluation");
+  const scriptsDirectory = join(skillDirectory, "scripts");
+  const envsDirectory = join(skillDirectory, "assets", "envs");
+  const runner = join(scriptsDirectory, "evaluate.ts");
   const piSource = join(dir, "dotfiles", ".pi", "agent");
   const extensions = join(piSource, "extensions.exact", "pi-extensions");
   const entrypoint = join(extensions, "tools", "evaluation.ts");
@@ -167,7 +169,7 @@ function sandbox(kind: "skill" | "AGENTS.md" | "AGENTS.md.data" = "skill") {
     PI_CODING_AGENT_DIR: agent,
     PATH: [bin, dirname(process.execPath), process.env.PATH].join(delimiter),
   };
-  mkdirSync(references, { recursive: true });
+  mkdirSync(scriptsDirectory, { recursive: true });
   for (const name of ["evaluate.ts", "scenario-schema.ts", "fixture.ts", "protection.ts"]) {
     copyFileSync(join(import.meta.dir, name), join(dirname(runner), name));
   }
@@ -211,7 +213,7 @@ function sandbox(kind: "skill" | "AGENTS.md" | "AGENTS.md.data" = "skill") {
   }
   return {
     dir,
-    references,
+    envsDirectory,
     entrypoint,
     worker,
     target,
@@ -328,7 +330,7 @@ test.skipIf(process.platform !== "linux")(
   () => {
     const f = sandbox();
     put(
-      join(f.references, "envs/demo/setup.ts"),
+      join(f.envsDirectory, "demo", "setup.ts"),
       'await Bun.write("setup-ticket-home", process.env.TICKET_HOME!);',
     );
     f.setScenarios({ ...f.example, env: "demo", runtime: { baseline: true, runs: 2 } });
@@ -360,7 +362,7 @@ test.skipIf(process.platform !== "linux")(
 test.skipIf(process.platform !== "linux")("does not launch pi when trial setup fails", () => {
   const f = sandbox();
   put(
-    join(f.references, "envs/demo/setup.ts"),
+    join(f.envsDirectory, "demo", "setup.ts"),
     'if (process.cwd().endsWith("/run-2/cwd")) throw new Error("second trial setup failed");',
   );
   f.setScenarios({ ...f.example, env: "demo", runtime: { runs: 2 } });
@@ -393,7 +395,7 @@ test.skipIf(process.platform !== "linux")(
   () => {
     const f = sandbox();
     put(
-      join(f.references, "envs/demo/setup.ts"),
+      join(f.envsDirectory, "demo", "setup.ts"),
       'await Bun.write(process.env.GIT_CONFIG_GLOBAL!, "[user]\\nname = Trial\\n");',
     );
     f.setScenarios({ ...f.example, env: "demo", runtime: { baseline: true, runs: 1 } });
@@ -474,7 +476,7 @@ test.skipIf(process.platform !== "linux")(
   () => {
     const f = sandbox();
     put(
-      join(f.references, "envs/demo/setup.ts"),
+      join(f.envsDirectory, "demo", "setup.ts"),
       `
       for (const checkoutFile of ${JSON.stringify([f.entrypoint, f.worker])}) {
         await Bun.write(checkoutFile, 'throw new Error("changed checkout");');
@@ -566,7 +568,7 @@ test("dotenv cannot turn a preview into a paid run", () => {
 
 test("a reviewed digest cannot select a changed prompt, skill or setup under the same name", () => {
   const f = sandbox();
-  const setup = join(f.references, "envs/demo/setup.ts");
+  const setup = join(f.envsDirectory, "demo", "setup.ts");
   put(setup, 'await Bun.write("status", "prepared");');
   const scenario = { ...f.example, env: "demo" };
   f.setScenarios(scenario);
@@ -589,10 +591,10 @@ test("the runner invokes pi for the frozen target and comparison with only the t
   const companion = join(f.dir, ".agents/skills/other-skill");
   put(join(companion, "SKILL.md"), "Other");
   put(
-    join(f.references, "envs/demo/setup.ts"),
+    join(f.envsDirectory, "demo", "setup.ts"),
     'if (process.env.PI_SESSION_ID) throw Error("Leaked session"); await Bun.write("setup-home", process.env.TICKET_HOME!);',
   );
-  put(join(f.references, "envs/demo/input.txt"), "seed");
+  put(join(f.envsDirectory, "demo", "input.txt"), "seed");
   f.setScenarios({
     ...f.example,
     env: "demo",
@@ -664,7 +666,7 @@ for (const kind of ["AGENTS.md", "AGENTS.md.data"] as const) {
       put(join(f.target, kind, "ignore.txt"), "ignore");
     }
     put(
-      join(f.references, "envs/demo/setup.ts"),
+      join(f.envsDirectory, "demo", "setup.ts"),
       'if (await Bun.file("AGENTS.md").exists()) throw Error("Target instructions were loaded too early");',
     );
     f.setScenarios({
@@ -782,7 +784,7 @@ test("a relative PATH entry does not select an executable in the worktree", () =
 test("the Git fixture stages changes and uses only its local bare remote", () => {
   const f = sandbox();
   const fixture = "duration-git";
-  cpSync(join(import.meta.dir, "envs", fixture), join(f.references, "envs", fixture), {
+  cpSync(join(import.meta.dir, "..", "assets", "envs", fixture), join(f.envsDirectory, fixture), {
     recursive: true,
   });
   f.setScenarios({ ...f.example, env: fixture, runtime: { runs: 1 } });

@@ -2,13 +2,13 @@
 
 この文書は、シナリオの作成・検証と評価ランナーの入出力および実行条件を定める。明記した起動条件以外の実現方法は実装に委ねる。
 
-## [`scenario.ts`](references/scenario.ts)
+## [`scenario.ts`](scripts/scenario.ts)
 
 ```text
 Usage:
-  bun .agents/skills/harness-evaluation/references/scenario.ts init <FILE> <NAME>
-  bun .agents/skills/harness-evaluation/references/scenario.ts validate <FILE>
-  bun .agents/skills/harness-evaluation/references/scenario.ts --help
+  bun .agents/skills/harness-evaluation/scripts/scenario.ts init <FILE> <NAME>
+  bun .agents/skills/harness-evaluation/scripts/scenario.ts validate <FILE>
+  bun .agents/skills/harness-evaluation/scripts/scenario.ts --help
 
 Commands:
   init      name を設定し、prompt と expect が空のひな形を新規作成する。
@@ -36,19 +36,19 @@ Exit status:
   1  引数・書式のエラー、init の出力先が既存、読み書きの失敗。
 
 Example:
-  bun .agents/skills/harness-evaluation/references/scenario.ts init \
+  bun .agents/skills/harness-evaluation/scripts/scenario.ts init \
     dotfiles/.agents/AGENTS.md.data/.harness-evals/new-case.yaml '判定したいこと'
   # YAML の prompt と expect を埋める
-  bun .agents/skills/harness-evaluation/references/scenario.ts validate \
+  bun .agents/skills/harness-evaluation/scripts/scenario.ts validate \
     dotfiles/.agents/AGENTS.md.data/.harness-evals/new-case.yaml
 ```
 
-## [`evaluate.ts`](references/evaluate.ts)
+## [`evaluate.ts`](scripts/evaluate.ts)
 
 ```text
 Usage:
-  bun --no-env-file .agents/skills/harness-evaluation/references/evaluate.ts <FILE> <NAME>
-  bun .agents/skills/harness-evaluation/references/evaluate.ts --help
+  bun --no-env-file .agents/skills/harness-evaluation/scripts/evaluate.ts <FILE> <NAME>
+  bun .agents/skills/harness-evaluation/scripts/evaluate.ts --help
 
   worktree ルートでスキル・AGENTS.md の評価計画を表示する。
   承認後は同じ引数で実行する。
@@ -89,7 +89,7 @@ Exit status:
 Example (計画表示):
   # 親の pi で PI_PROVIDER、PI_MODEL、PI_REASONING_LEVEL が設定済みの場合
   unset EVAL_APPROVED_PLAN
-  bun --no-env-file .agents/skills/harness-evaluation/references/evaluate.ts \
+  bun --no-env-file .agents/skills/harness-evaluation/scripts/evaluate.ts \
     dotfiles/.agents/AGENTS.md.data/.harness-evals/abbreviations.yaml '略語は展開して応答する'
 ```
 
