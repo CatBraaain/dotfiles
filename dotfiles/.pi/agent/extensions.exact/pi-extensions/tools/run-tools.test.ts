@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { describe, it } from "bun:test";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
+import { quote } from "shell-quote";
 import { WorkerPool } from "../guardrails/worker-pool.ts";
 
 const entrypoint = fileURLToPath(new URL("./run-tools.ts", import.meta.url));
@@ -147,6 +148,31 @@ describe("Tools standard definitions behind the worker", () => {
       assert.match((result.content[0] as { text: string }).text, /Command exited with code 7/);
       assert.equal((result.structuredContent as { exit_code: number }).exit_code, 7);
     }),
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "reaps an orphaned process even when the whole command is one simple command",
+    withWorker(async ({ directory, run }) => {
+      const pidFile = join(directory, "orphan.pid");
+      const probe = join(directory, "probe.ts");
+      writeFileSync(
+        probe,
+        `
+import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+const pidFile = ${JSON.stringify(pidFile)};
+spawnSync("sh", ["-c", "sleep 300 & echo $! > $1; exit", "sh", pidFile], { stdio: "ignore" });
+const pid = Number(readFileSync(pidFile, "utf8"));
+const statPath = "/proc/" + pid + "/stat";
+process.kill(pid, "SIGKILL");
+for (let attempt = 0; attempt < 40 && existsSync(statPath); attempt++) await Bun.sleep(50);
+console.log(existsSync(statPath) ? "orphan=" + readFileSync(statPath, "utf8").split(" ")[2] : "orphan=reaped");
+`,
+      );
+      const result = await run("bash", { command: quote(["bun", probe]) });
+      assert.equal((result.content[0] as { text: string }).text, "orphan=reaped\n");
+    }),
+    10_000,
   );
 });
 

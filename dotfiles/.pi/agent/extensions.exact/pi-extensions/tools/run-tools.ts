@@ -200,7 +200,9 @@ function wrapCommand(pi: PiTools, command: string, commandPrefix: string | undef
   const uid = process.getuid?.();
   const gid = process.getgid?.();
   const shell = shellQuote(pi.getShellConfig().shell);
-  const namespaced = `exec unshare --user --map-user=${uid} --map-group=${gid} --mount --pid --fork --mount-proc ${shell} -c ${shellQuote(command)}`;
+  // bash execs the last command of `bash -c` (also after `;`, `&&`, `||`), making it a PID 1 that never reaps orphans; an exit trap disables that exec: https://git.savannah.gnu.org/cgit/bash.git/tree/execute_cmd.c ("We can't optimize away forks if ... sets an exit trap")
+  const script = `trap ':' EXIT; ${command}`;
+  const namespaced = `exec unshare --user --map-user=${uid} --map-group=${gid} --mount --pid --fork --mount-proc ${shell} -c ${shellQuote(script)}`;
   return commandPrefix === undefined ? namespaced : `${commandPrefix}\n${namespaced}`;
 }
 

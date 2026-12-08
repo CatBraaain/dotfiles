@@ -6,7 +6,7 @@ pi の全built-in fsツール（read / write / edit / grep / find / ls / bash）
 
 利用者自身のマシンとリポジトリでの利用を前提とする。信頼できないコードの安全な実行を保証するものではない。
 
-この仕様書は、条件ごとの外部から観測できる結果（ツール結果・エラー・確認ダイアログ・進捗・応答時の残留プロセスの有無）を確定し、実現方法は実装に委ねる。実現方法まで固定するのは、§2.2 と §6.1 の bwrap による bind とマスク、§3 の起動時の glob 展開、§6 の `guardrails.yaml` の記法、§7 の公開APIの形（`createGuardrailsAPI`・`execute(request)`・executor descriptor）、「worker」の構成・再利用条件・プロトコル・ファイル配置、Linux の bash 要求ごとの nested user namespace と PID namespace の作成、「bwrap起動」の bwrap 引数である。stderr 進捗の受信方法、キャンセル後の待機時間、bwrap 引数の並び順（本文で順序を指定した箇所を除く）などの手段と値は、振る舞いだけを固定し、実装に委ねる。
+この仕様書は、条件ごとの外部から観測できる結果（ツール結果・エラー・確認ダイアログ・進捗・応答時の残留プロセスの有無・要求の実行中の孤児プロセスの回収）を確定し、実現方法は実装に委ねる。実現方法まで固定するのは、§2.2 と §6.1 の bwrap による bind とマスク、§3 の起動時の glob 展開、§6 の `guardrails.yaml` の記法、§7 の公開APIの形（`createGuardrailsAPI`・`execute(request)`・executor descriptor）、「worker」の構成・再利用条件・プロトコル・ファイル配置、Linux の bash 要求ごとの nested user namespace と PID namespace の作成、「bwrap起動」の bwrap 引数である。stderr 進捗の受信方法、キャンセル後の待機時間、bwrap 引数の並び順（本文で順序を指定した箇所を除く）などの手段と値は、振る舞いだけを固定し、実装に委ねる。
 
 ---
 
@@ -435,7 +435,7 @@ worker は、呼び出しをまたいで起動し続けるプロセスである�
 - 再利用: 呼び出しのたびに、その呼び出しのために新規に作る bwrap 引数・セッションの cwd・entrypoint が一致する同種の worker があれば再利用し、なければ起動する。一致しない worker は新しい呼び出しに使わず、実行中の要求の完了後に終了する。bwrap 引数は動的許可を含むため（§6.1）、許可の追加・解除で bwrap 引数が変わったときは、そのあとの最初の呼び出しで、その種類の worker が入れ替わる。入れ替わりの間、同種の worker が一時的に2つ存在する。
 - 並行処理: worker は受け付けた要求を並行して処理する。同一ファイルへの `write` / `edit` の直列化は pi 標準定義が行うものであり、拡張は直列化を追加しない。
 - 要求ごとの cwd: 要求が `cwd` を持つとき、worker はその要求の実行だけをそのディレクトリで行う。worker 自身の cwd と再利用条件は変えない。
-- bash worker は要求ごとに pi の bash 定義により shell を新規に起動し、前の要求の shell とその状態を引き継がない。Linux では、要求ごとの nested user namespace と PID namespace の中で shell を起動し、bash 要求の中では `/proc` とプロセス一覧はその要求のプロセスだけを示す。`unshare`（util-linux 2.38 以降）を利用できない Linux 環境では bash を実行しない。
+- bash worker は要求ごとに pi の bash 定義により shell を新規に起動し、前の要求の shell とその状態を引き継がない。Linux では、要求ごとの nested user namespace と PID namespace の中で shell を起動し、bash 要求の中では `/proc` とプロセス一覧はその要求のプロセスだけを示す。コマンドが shell を置き換えなければ、その PID namespace の PID 1 には shell が留まり、親を失って終了した子孫プロセスの回収も shell が行う。`unshare`（util-linux 2.38 以降）を利用できない Linux 環境では bash を実行しない。
 - 認可は拡張プロセス内で行う。worker は認可しない。
 - 応答を返す前に worker が終了した要求は失敗として返し、同じ要求を自動的に再送しない。終了した worker は次の呼び出しで起動し直す。
 - 維持と終了: 一致する worker はセッションの間維持する。上記の API の停止、構成の不一致、拡張との接続の切断（stdin の EOF）で終了する。
