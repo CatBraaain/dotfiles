@@ -27,7 +27,7 @@ Pi の TUIフッターで、現在のセッションと担当、コンテキス�
 
 続けてセッション累計コストを ` | $金額` の形式で表示する。金額は米ドルで小数3桁とし、0の場合は `$0.000` と表示する。セッション全体のアシスタントメッセージと、使用量が記録されたツール結果、ブランチ要約、コンパクションの費用を合算する。
 
-右端に `🧬 model: モデルID` を表示する。モデルがなければ `🧬 model: no-model` と表示する。推論対応モデルでは、thinking level を括弧で囲み、モデルIDの直後に空白なしで付ける。thinking level が `off` の場合は `(thinking off)` を付ける。起動時に [モデル選択](../agents/model-routing.spec.md#モデルの適用タイミング) が候補を解決したときは、同じ欄にそのモデルIDを通常の書式で表示する。現在のモデルと異なる候補を表示する間は、thinking level を表示しない。
+右端に `🧬 model: モデルID` を表示する。モデルがなければ `🧬 model: no-model` と表示する。推論対応モデルでは、thinking level を括弧で囲み、モデルIDの直後に ` (thinking level)` を付ける。thinking level が `off` の場合は ` (thinking off)` を付ける。起動時に [モデル選択](../agents/model-routing.spec.md#モデルの適用タイミング) が候補を解決したときは、同じ欄にそのモデルIDを通常の書式で表示する。現在のモデルと異なる候補を表示する間は、thinking level を表示しない。
 
 利用可能なモデルプロバイダーが複数ある場合、左側の表示と2列の間隔を除いた幅に、ラベルと thinking level を含むモデル欄が収まるときだけ、モデルIDに `プロバイダー名/` を前置する。agent・class の幅はこの判定に含めない。
 
@@ -63,5 +63,5 @@ Pi の TUIフッターで、現在のセッションと担当、コンテキス�
 ```text
 ~/projects/example (main)                          session: 12345678-1234-1234-1234-abcdefabcdef
 worktree: footer-layout  ticket: example/20260608-123456 (locked)
-22.7% (114k / 500k) | $0.731    🤖 agent: main | 💎 class: middle (auto) │ 🧬 model: openai-codex/gpt-6.2-sol(high)
+22.7% (114k / 500k) | $0.731    🤖 agent: main | 💎 class: middle (auto) │ 🧬 model: openai-codex/gpt-6.2-sol (high)
 ```

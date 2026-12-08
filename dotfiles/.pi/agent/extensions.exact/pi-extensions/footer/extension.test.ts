@@ -584,7 +584,7 @@ describe("startup model", () => {
   });
 
   it.each([
-    { provider: CURRENT_MODEL.provider, id: CURRENT_MODEL.id, expected: /gpt-5\.6-luna\(high\)$/ },
+    { provider: CURRENT_MODEL.provider, id: CURRENT_MODEL.id, expected: /gpt-5\.6-luna \(high\)$/ },
     { provider: "other", id: CURRENT_MODEL.id, expected: /🧬 model: other\/gpt-5\.6-luna$/ },
     { provider: CURRENT_MODEL.provider, id: "other", expected: /🧬 model: openai-codex\/other$/ },
   ])("only shows thinking for the current model ($provider/$id)", ({ provider, id, expected }) => {
@@ -603,7 +603,7 @@ describe("startup model", () => {
       harness.emit("session_start");
 
       const model =
-        sessionId === SESSION_ID ? /🧬 model: prepared\/prepared-model$/ : /gpt-5\.6-luna\(high\)$/;
+        sessionId === SESSION_ID ? /🧬 model: prepared\/prepared-model$/ : /gpt-5\.6-luna \(high\)$/;
       assert.match(harness.render()!.at(-1)!, model);
     },
   );
@@ -618,7 +618,7 @@ describe("startup model", () => {
     assert.equal(harness.renderRequests(), 1);
 
     harness.events.emit(STARTUP_MODEL_EVENT, { sessionId: SESSION_ID });
-    assert.match(harness.render()!.at(-1)!, /🧬 model: openai-codex\/gpt-5\.6-luna\(high\)$/);
+    assert.match(harness.render()!.at(-1)!, /🧬 model: openai-codex\/gpt-5\.6-luna \(high\)$/);
     assert.equal(harness.renderRequests(), 2);
   });
 
@@ -702,7 +702,7 @@ describe("footer", () => {
     assert.doesNotMatch(lines[0]!, /title:/);
     assert.match(
       lines[1]!,
-      /^22\.7% \(114k \/ 500k\) \| \$0\.731 {2,}🧬 model: openai-codex\/gpt-5\.6-luna\(high\)$/,
+      /^22\.7% \(114k \/ 500k\) \| \$0\.731 {2,}🧬 model: openai-codex\/gpt-5\.6-luna \(high\)$/,
     );
     assert.equal(visibleWidth(lines[0]!), 140);
     assert.equal(visibleWidth(lines[1]!), 140);
@@ -718,7 +718,7 @@ describe("footer", () => {
   it("shows thinking off in parentheses", () => {
     const lines = buildFooterLines(140, renderData({ thinkingLevel: "off" }), plainTheme);
 
-    assert.match(lines[1]!, /gpt-5\.6-luna\(thinking off\)$/);
+    assert.match(lines[1]!, /gpt-5\.6-luna \(thinking off\)$/);
   });
 
   it("puts agent and class before the labeled model without duplicating the status", () => {
@@ -730,7 +730,7 @@ describe("footer", () => {
     const lines = buildFooterLines(width, data, plainTheme);
 
     assert.equal(lines.length, 2);
-    assert.ok(lines[1]!.endsWith(`${agentStatus} │ 🧬 model: openai-codex/gpt-6.2-sol(high)`));
+    assert.ok(lines[1]!.endsWith(`${agentStatus} │ 🧬 model: openai-codex/gpt-6.2-sol (high)`));
     assert.equal(visibleWidth(lines[1]!), width);
   });
 
@@ -754,7 +754,7 @@ describe("footer", () => {
     const widthForProvider =
       visibleWidth("22.7% (114k / 500k) | $0.731") +
       2 +
-      visibleWidth("🧬 model: openai-codex/gpt-5.6-luna(high)");
+      visibleWidth("🧬 model: openai-codex/gpt-5.6-luna (high)");
     const exact = buildFooterLines(widthForProvider, renderData(), plainTheme);
     const narrow = buildFooterLines(widthForProvider - 1, renderData(), plainTheme);
     const singleProvider = buildFooterLines(
@@ -763,9 +763,9 @@ describe("footer", () => {
       plainTheme,
     );
 
-    assert.ok(exact.at(-1)!.endsWith("🧬 model: openai-codex/gpt-5.6-luna(high)"));
-    assert.ok(narrow.at(-1)!.endsWith("🧬 model: gpt-5.6-luna(high)"));
-    assert.ok(singleProvider.at(-1)!.endsWith("🧬 model: gpt-5.6-luna(high)"));
+    assert.ok(exact.at(-1)!.endsWith("🧬 model: openai-codex/gpt-5.6-luna (high)"));
+    assert.ok(narrow.at(-1)!.endsWith("🧬 model: gpt-5.6-luna (high)"));
+    assert.ok(singleProvider.at(-1)!.endsWith("🧬 model: gpt-5.6-luna (high)"));
   });
 
   it("extension status をキーのアルファベット順に3行目へ表示する", () => {
