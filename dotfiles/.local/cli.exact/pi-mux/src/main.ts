@@ -139,19 +139,15 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       if (operation.socket !== config.socket)
         throw new Error("Ticket dispatch socket does not match pi-mux");
       prepareDirectory(config.stateDirectory);
-      await withLock(
-        config,
-        async () => {
-          if (operation.kind === "inspect-dispatch-inventory")
-            console.log(JSON.stringify(await readDispatchInventory(config)));
-          else if (operation.kind === "inspect-dispatch-status")
-            console.log(JSON.stringify({ dispatchers: await readDispatchStatus(config) }));
-          else if (operation.kind === "inspect-stop-dispatch-worker")
-            console.log(JSON.stringify({ stopped: await stopDispatchWorkers(config) }));
-          else await createDispatchWorker(config, operation);
-        },
-        operation.kind === "inspect-create-dispatch-worker" ? "try" : "wait",
-      );
+      await withLock(config, async () => {
+        if (operation.kind === "inspect-dispatch-inventory")
+          console.log(JSON.stringify(await readDispatchInventory(config)));
+        else if (operation.kind === "inspect-dispatch-status")
+          console.log(JSON.stringify({ dispatchers: await readDispatchStatus(config) }));
+        else if (operation.kind === "inspect-stop-dispatch-worker")
+          console.log(JSON.stringify({ stopped: await stopDispatchWorkers(config) }));
+        else await createDispatchWorker(config, operation);
+      });
       return 0;
     }
     if (operation.kind === "claim-initial-request")

@@ -22,7 +22,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { INITIAL_REQUEST_DIRECTORY } from "./initial-request-files";
-import { canonicalSocketPath } from "./locks";
+import { canonicalSocketPath, tryAcquireLock } from "./locks";
 import { parseOperation, type StateSource } from "./main";
 import { PANE_FORMAT, RELOAD_COMPLETION_OPTION, sessionName } from "./pane-inventory";
 import { ACCEPTED_MESSAGE_OPTION, SEND_DELAY_OPTION } from "./pane-state";
@@ -524,6 +524,16 @@ async function holdSharedLock(
     lock.listen(`\0pi-mux-${process.getuid!()}-${key}`, resolve);
   });
   return lock;
+}
+
+async function socketLockIsHeld(fixture: { socket: string }): Promise<boolean> {
+  const key = createHash("sha256")
+    .update(`socket:${canonicalSocketPath(fixture.socket)}`)
+    .digest("hex");
+  const release = await tryAcquireLock(`\0pi-mux-${process.getuid!()}-${key}`);
+  if (!release) return true;
+  await release();
+  return false;
 }
 
 describe("send delay publication", () => {
@@ -4673,6 +4683,72 @@ fi`);
       await fixture.cleanup();
     }
   });
+});
+
+describe("inspect --create-dispatch-worker", () => {
+  it.skipIf(process.platform !== "linux")(
+    "waits for the lifecycle lock held by another operation before creating the session",
+    async () => {
+      const fixture = new SessionFixture();
+      const lock = createServer();
+      let child: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+      try {
+        await holdSharedLock(fixture, lock);
+        const command = Buffer.from(JSON.stringify(["/bin/sleep", "300"])).toString("base64");
+        child = Bun.spawn(
+          [
+            process.execPath,
+            "run",
+            source,
+            "inspect",
+            "--create-dispatch-worker",
+            fixture.socket,
+            "",
+            "ticket_dispatch_all",
+            "",
+            randomUUID(),
+            "settings",
+            "0",
+            fixture.cwd,
+            command,
+          ],
+          {
+            cwd: fixture.cwd,
+            env: fixture.env,
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        const deadline = Date.now() + 10_000;
+        while (!(await socketLockIsHeld(fixture))) {
+          assert.equal(child.exitCode, null, "must wait while another operation holds the lock");
+          assert.ok(Date.now() < deadline, "child must reach the lifecycle lock");
+          await Bun.sleep(10);
+        }
+        await new Promise<void>((resolve) => lock.close(() => resolve()));
+        const [exitCode, stdout, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+        assert.equal(exitCode, 0, stderr);
+        assert.equal(stdout, "");
+        assert.equal(
+          fixture.tmux(["display-message", "-p", "-t", "ticket_dispatch_all", "#{session_name}"]),
+          "ticket_dispatch_all",
+        );
+      } finally {
+        if (child && child.exitCode === null) {
+          child.kill();
+          await Promise.race([child.exited, Bun.sleep(2_000)]);
+        }
+        if (lock.listening) await new Promise<void>((resolve) => lock.close(() => resolve()));
+        await fixture.cleanup();
+      }
+    },
+    20_000,
+  );
 });
 
 describe("inspect --dispatch-ticket", () => {
