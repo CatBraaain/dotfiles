@@ -61,7 +61,7 @@ import resourceLoggingExtension, {
   __resetResourceLoggingState,
   isResourceLoggingActive,
 } from "../resource-logging/extension.ts";
-import { ResourceLogFile } from "../resource-logging/log-file.ts";
+import { ResourceLogFile, ResourceSummaryLogFile } from "../resource-logging/log-file.ts";
 import { SESSION_STATE_EVENT } from "../pi-mux-bridge/session-state-tmux.ts";
 
 function runUsageThroughMockExec(pi: Pick<ExtensionAPI, "exec">, signal?: AbortSignal) {
@@ -5986,6 +5986,7 @@ describe("subagent", () => {
         workerPath: "/unused/worker.ts",
         rootPid: process.pid,
         logFile: new ResourceLogFile(logsDir),
+        summaryFile: new ResourceSummaryLogFile(logsDir),
         launchWorker: () =>
           Object.assign(new EventEmitter(), {
             stdout: new PassThrough(),

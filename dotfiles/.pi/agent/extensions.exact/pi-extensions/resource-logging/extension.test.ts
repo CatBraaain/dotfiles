@@ -22,13 +22,21 @@ import resourceLoggingExtension, {
   isResourceLoggingActive,
   type ResourceLoggingDependencies,
 } from "./extension.ts";
-import { PREVIOUS_RESOURCE_LOG_FILE, RESOURCE_LOG_FILE, ResourceLogFile } from "./log-file.ts";
+import {
+  PREVIOUS_RESOURCE_LOG_FILE,
+  RESOURCE_LOG_FILE,
+  RESOURCE_SUMMARY_FILE_PREFIX,
+  RESOURCE_SUMMARY_SUFFIX,
+  ResourceLogFile,
+  ResourceSummaryLogFile,
+} from "./log-file.ts";
 import type { ProcessRow } from "./samples.ts";
 
 const ROOT_PID = 4242;
 const CHILD_PID = 200;
 const BASH_PID = 300;
 const WAIT_TIMEOUT_MS = 5_000;
+const SAMPLE_AT = "2026-01-01T00:00:10.000Z";
 
 class FakeWorker extends EventEmitter {
   readonly stdout = new PassThrough();
@@ -40,8 +48,8 @@ class FakeWorker extends EventEmitter {
     return true;
   }
 
-  emitSample(processes: ProcessRow[]): void {
-    this.stdout.write(`${JSON.stringify({ at: "2026-01-01T00:00:10.000Z", processes })}\n`);
+  emitSample(processes: ProcessRow[], at = SAMPLE_AT): void {
+    this.stdout.write(`${JSON.stringify({ at, processes })}\n`);
   }
 }
 
@@ -56,6 +64,8 @@ interface Harness {
   sessionState(status: SessionStateStatus): void;
   childLaunch(launch: ChildLaunch): void;
   waitForLines(count: number): Promise<string[]>;
+  summaryPath(date: string): string;
+  waitForSummaryLines(date: string, count: number): Promise<string[]>;
   close(): Promise<void>;
 }
 
@@ -74,10 +84,16 @@ afterEach(() => {
 });
 
 async function createHarness(
-  options: { platform?: NodeJS.Platform; logsDir?: string; logFile?: ResourceLogFile } = {},
+  options: {
+    platform?: NodeJS.Platform;
+    logsDir?: string;
+    logFile?: ResourceLogFile;
+    summaryFile?: ResourceSummaryLogFile;
+  } = {},
 ): Promise<Harness> {
   const logsDir = options.logsDir ?? (await mkdtemp(join(tmpdir(), "resource-log-ext-")));
   const logFile = options.logFile ?? new ResourceLogFile(logsDir);
+  const summaryFile = options.summaryFile ?? new ResourceSummaryLogFile(logsDir);
   const workers: FakeWorker[] = [];
   const launches: Array<[string, number]> = [];
   const handlers = new Map<string, EventHandler[]>();
@@ -93,6 +109,7 @@ async function createHarness(
     workerPath: "/ext/resource-logging/worker.ts",
     rootPid: ROOT_PID,
     logFile,
+    summaryFile,
     launchWorker(workerPath, rootPid) {
       launches.push([workerPath, rootPid]);
       const worker = new FakeWorker();
@@ -102,6 +119,9 @@ async function createHarness(
   };
   resourceLoggingExtension(pi, deps);
   const logPath = join(logsDir, RESOURCE_LOG_FILE);
+  function summaryPath(date: string): string {
+    return join(logsDir, `${RESOURCE_SUMMARY_FILE_PREFIX}${date}${RESOURCE_SUMMARY_SUFFIX}`);
+  }
   return {
     workers,
     launches,
@@ -121,18 +141,26 @@ async function createHarness(
       events.emit(CHILD_LAUNCHED_EVENT, launch);
     },
     async waitForLines(count) {
-      const deadline = performance.now() + WAIT_TIMEOUT_MS;
-      for (;;) {
-        const lines = await readLines(logPath);
-        if (lines.length >= count) return lines;
-        if (performance.now() > deadline) assert.fail(`timeout waiting for ${count} log lines`);
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+      return waitForFileLines(logPath, count);
+    },
+    summaryPath,
+    waitForSummaryLines(date, count) {
+      return waitForFileLines(summaryPath(date), count);
     },
     async close() {
       await rm(logsDir, { recursive: true, force: true });
     },
   };
+}
+
+async function waitForFileLines(path: string, count: number): Promise<string[]> {
+  const deadline = performance.now() + WAIT_TIMEOUT_MS;
+  for (;;) {
+    const lines = await readLines(path);
+    if (lines.length >= count) return lines;
+    if (performance.now() > deadline) assert.fail(`timeout waiting for ${count} log lines`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 }
 
 async function readLines(path: string): Promise<string[]> {
@@ -149,6 +177,7 @@ function processRow(
   pid: number,
   parentPid: number | null,
   startedAt: string | null = null,
+  extra: Partial<ProcessRow> = {},
 ): ProcessRow {
   return {
     pid,
@@ -160,6 +189,7 @@ function processRow(
     workingSetBytes: 1000,
     readBytes: 1,
     writeBytes: 2,
+    ...extra,
   };
 }
 
@@ -502,6 +532,200 @@ describe("resource logging extension", () => {
         /cannot append a sample: cannot keep resources\.previous\.jsonl/,
       );
       assert.equal(harness.workers[0]!.killed, false);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("summarizes the previous minute into the daily summary file when a sample falls in the next minute", async () => {
+    const harness = await createHarness();
+    try {
+      await harness.sessionStart("tui");
+      harness.sessionState({ sessionId: "s1", state: "running", managed: true });
+
+      const startedAt = "2025-12-31T00:00:00.000Z";
+      harness.workers[0]!.emitSample(
+        [processRow(ROOT_PID, 1, startedAt, { cpuMs: 10, readBytes: 1, writeBytes: 2 })],
+        "2026-01-01T00:00:10.000Z",
+      );
+      harness.workers[0]!.emitSample(
+        [
+          processRow(ROOT_PID, 1, startedAt, {
+            cpuMs: 15,
+            readBytes: 4,
+            writeBytes: 2,
+            workingSetBytes: 2000,
+          }),
+        ],
+        "2026-01-01T00:00:15.000Z",
+      );
+      assert.deepEqual(await readLines(harness.summaryPath("2026-01-01")), []);
+      harness.workers[0]!.emitSample(
+        [processRow(ROOT_PID, 1, startedAt, { cpuMs: 25 })],
+        "2026-01-01T00:01:10.000Z",
+      );
+      const lines = await harness.waitForSummaryLines("2026-01-01", 1);
+      await harness.waitForLines(3);
+
+      assert.deepEqual(JSON.parse(lines[0]!), {
+        minute: "2026-01-01T00:00",
+        sessionId: "s1",
+        phase: "running",
+        image: "pi.exe",
+        tool: null,
+        cpuMs: 5,
+        maxWorkingSetBytes: 2000,
+        readBytes: 3,
+        writeBytes: 0,
+      });
+      assert.equal(errorSpy.mock.calls.length, 0);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("summarizes the current minute when the session quits", async () => {
+    const harness = await createHarness();
+    try {
+      await harness.sessionStart("tui");
+      harness.sessionState({ sessionId: "s1", state: "running", managed: true });
+      harness.workers[0]!.emitSample([processRow(ROOT_PID, 1, "2025-12-31T00:00:00.000Z")]);
+      await harness.waitForLines(1);
+
+      await harness.sessionShutdown("quit");
+
+      const lines = await readLines(harness.summaryPath("2026-01-01"));
+      assert.deepEqual(
+        lines.map((line) => {
+          const row = JSON.parse(line);
+          return [row.minute, row.cpuMs, row.maxWorkingSetBytes];
+        }),
+        [["2026-01-01T00:00", null, 1000]],
+      );
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("continues a pending minute across an extension reload that keeps the worker", async () => {
+    const harness = await createHarness();
+    try {
+      const status = { sessionId: "s1", state: "running", managed: true } as const;
+      const startedAt = "2025-12-31T00:00:00.000Z";
+      await harness.sessionStart("tui");
+      harness.sessionState(status);
+      harness.workers[0]!.emitSample([processRow(ROOT_PID, 1, startedAt)]);
+      await harness.waitForLines(1);
+
+      await harness.sessionShutdown("reload");
+      await harness.sessionStart("tui");
+      harness.sessionState(status);
+      harness.workers[0]!.emitSample(
+        [processRow(ROOT_PID, 1, startedAt, { cpuMs: 15 })],
+        "2026-01-01T00:00:15.000Z",
+      );
+      await harness.waitForLines(2);
+      await harness.sessionShutdown("quit");
+
+      const lines = await readLines(harness.summaryPath("2026-01-01"));
+      assert.deepEqual(
+        lines.map((line) => JSON.parse(line).cpuMs),
+        [5],
+      );
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("finishes quitting without waiting indefinitely for a stalled summary writer", async () => {
+    const logsDir = await mkdtemp(join(tmpdir(), "resource-log-stalled-"));
+    const summaryFile = new ResourceSummaryLogFile(logsDir);
+    const append = spyOn(summaryFile, "append").mockImplementation(() => new Promise(() => {}));
+    const harness = await createHarness({ logsDir, summaryFile });
+    try {
+      await harness.sessionStart("tui");
+      harness.sessionState({ sessionId: "s1", state: "running", managed: true });
+      harness.workers[0]!.emitSample([processRow(ROOT_PID, 1)]);
+      await harness.waitForLines(1);
+
+      await harness.sessionShutdown("quit");
+
+      assert.equal(append.mock.calls.length, 1);
+      assert.match(String(errorSpy.mock.calls[0]?.[0]), /gave up waiting for summary writes/);
+    } finally {
+      append.mockRestore();
+      await harness.close();
+    }
+  });
+
+  it("writes no summary when the session quits before any sample", async () => {
+    const harness = await createHarness();
+    try {
+      await harness.sessionStart("tui");
+      harness.sessionState({ sessionId: "s1", state: "running", managed: true });
+
+      await harness.sessionShutdown("quit");
+
+      assert.deepEqual(await readLines(harness.summaryPath("2026-01-01")), []);
+      assert.equal(errorSpy.mock.calls.length, 0);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("summarizes samples that the raw log could not save", async () => {
+    const blocker = await mkdtemp(join(tmpdir(), "resource-log-blocker-"));
+    await writeFile(join(blocker, "file"), "not a directory");
+    const harness = await createHarness({
+      logsDir: blocker,
+      logFile: new ResourceLogFile(join(blocker, "file", "logs")),
+    });
+    try {
+      await harness.sessionStart("tui");
+      harness.sessionState({ sessionId: "s1", state: "running", managed: true });
+      harness.workers[0]!.emitSample([processRow(ROOT_PID, 1)]);
+      const deadline = performance.now() + WAIT_TIMEOUT_MS;
+      while (errorSpy.mock.calls.length === 0 && performance.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+      await harness.sessionShutdown("quit");
+
+      assert.match(String(errorSpy.mock.calls[0]![0]), /cannot append a sample/);
+      assert.equal(errorSpy.mock.calls.length, 1);
+      assert.deepEqual(await readLines(harness.logPath), []);
+      const lines = await readLines(harness.summaryPath("2026-01-01"));
+      assert.deepEqual(
+        lines.map((line) => {
+          const row = JSON.parse(line);
+          return [row.minute, row.sessionId, row.maxWorkingSetBytes];
+        }),
+        [["2026-01-01T00:00", "s1", 1000]],
+      );
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("keeps the session running when the summary file cannot be written", async () => {
+    const blocker = await mkdtemp(join(tmpdir(), "resource-log-blocker-"));
+    await writeFile(join(blocker, "file"), "not a directory");
+    const harness = await createHarness({
+      logsDir: blocker,
+      summaryFile: new ResourceSummaryLogFile(join(blocker, "file", "logs")),
+    });
+    try {
+      await harness.sessionStart("tui");
+      harness.sessionState({ sessionId: "s1", state: "running", managed: true });
+      harness.workers[0]!.emitSample([processRow(ROOT_PID, 1)]);
+      harness.workers[0]!.emitSample([processRow(ROOT_PID, 1)], "2026-01-01T00:01:10.000Z");
+      const deadline = performance.now() + WAIT_TIMEOUT_MS;
+      while (errorSpy.mock.calls.length === 0 && performance.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+      assert.equal(errorSpy.mock.calls.length, 1);
+      assert.match(String(errorSpy.mock.calls[0]![0]), /cannot write a summary: .*mkdir/);
+      assert.equal(harness.workers[0]!.killed, false);
+      await harness.waitForLines(2);
     } finally {
       await harness.close();
     }

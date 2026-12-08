@@ -1,6 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { CHILD_LAUNCHED_EVENT, parseChildLaunch } from "../agents/child-launch.ts";
@@ -9,18 +10,28 @@ import {
   type SessionState,
   type SessionStateStatus,
 } from "../pi-mux-bridge/session-state-tmux.ts";
-import { ResourceLogFile } from "./log-file.ts";
+import { LOCK_WAIT_MAX_MS, ResourceLogFile, ResourceSummaryLogFile } from "./log-file.ts";
 import {
   buildRecords,
   parseWorkerSample,
   type InvocationAssignments,
   type ObservedSession,
+  type ResourceRecord,
+  type WorkerSample,
 } from "./samples.ts";
+import {
+  addSample,
+  emptySummary,
+  pendingRows,
+  type MinuteSummary,
+  type SummaryRow,
+} from "./summary.ts";
 
 const STATE_KEY = Symbol.for("pi-extensions.resource-logging");
 const WORKER_PATH = join(dirname(fileURLToPath(import.meta.url)), "worker.ts");
 const STDERR_TAIL_BYTES = 512;
 const STDERR_PREFIX = "[resource-log]";
+const SUMMARY_SHUTDOWN_WAIT_MS = LOCK_WAIT_MAX_MS;
 const SUPPORTED_PLATFORMS: readonly NodeJS.Platform[] = ["win32", "linux"];
 
 const SESSION_STATES: readonly SessionState[] = [
@@ -35,6 +46,7 @@ export interface ResourceLoggingDependencies {
   readonly workerPath: string;
   readonly rootPid: number;
   readonly logFile: ResourceLogFile;
+  readonly summaryFile: ResourceSummaryLogFile;
   readonly launchWorker: (workerPath: string, rootPid: number) => ChildProcess;
 }
 
@@ -52,7 +64,9 @@ interface LoggingState {
   spawnFailed: boolean;
   reportedInvalidLine: boolean;
   assignments: InvocationAssignments;
+  summary: MinuteSummary;
   writes: Promise<void>;
+  summaryWrites: Promise<void>;
 }
 
 type SharedGlobal = typeof globalThis & { [STATE_KEY]?: LoggingState };
@@ -79,8 +93,12 @@ export default function resourceLoggingExtension(
         launches: [...state.assignments.launches, launch],
       };
   });
-  pi.on("session_shutdown", (event) => {
-    if (event?.reason === "quit") stopWorker(state);
+  pi.on("session_shutdown", async (event) => {
+    if (event?.reason !== "quit") return;
+    stopWorker(state);
+    writeSummary(state, deps, pendingRows(state.summary));
+    state.summary = emptySummary();
+    await waitForSummaryWrites(state.summaryWrites);
   });
 }
 
@@ -93,11 +111,13 @@ export function isResourceLoggingActive(): boolean {
 }
 
 function defaultDependencies(): ResourceLoggingDependencies {
+  const logsDir = join(getAgentDir(), "logs");
   return {
     platform: process.platform,
     workerPath: WORKER_PATH,
     rootPid: process.pid,
-    logFile: new ResourceLogFile(join(getAgentDir(), "logs")),
+    logFile: new ResourceLogFile(logsDir),
+    summaryFile: new ResourceSummaryLogFile(logsDir),
     launchWorker: (workerPath, rootPid) =>
       spawn("bun", [workerPath, String(rootPid)], {
         stdio: ["pipe", "pipe", "pipe"],
@@ -115,7 +135,9 @@ function loggingState(): LoggingState {
     spawnFailed: false,
     reportedInvalidLine: false,
     assignments: { launches: [], invocations: new Map() },
+    summary: emptySummary(),
     writes: Promise.resolve(),
+    summaryWrites: Promise.resolve(),
   });
 }
 
@@ -186,6 +208,54 @@ function receiveSample(
   state.writes = state.writes
     .then(() => deps.logFile.append(outcome.records.map((record) => JSON.stringify(record))))
     .catch((error: unknown) => report(`cannot append a sample: ${describeError(error)}`));
+  summarizeSample(state, deps, sample, outcome.records);
+}
+
+function summarizeSample(
+  state: LoggingState,
+  deps: ResourceLoggingDependencies,
+  sample: WorkerSample,
+  records: readonly ResourceRecord[],
+): void {
+  try {
+    const { summary, flushed } = addSample(state.summary, sample, records);
+    state.summary = summary;
+    writeSummary(state, deps, flushed);
+  } catch (error: unknown) {
+    state.summary = { ...state.summary, previous: new Map() };
+    report(`cannot summarize a sample: ${describeError(error)}`);
+  }
+}
+
+function writeSummary(
+  state: LoggingState,
+  deps: ResourceLoggingDependencies,
+  rows: readonly SummaryRow[],
+): void {
+  if (rows.length === 0) return;
+  const date = rows[0]!.minute.slice(0, 10);
+  state.summaryWrites = state.summaryWrites
+    .then(() =>
+      deps.summaryFile.append(
+        date,
+        rows.map((row) => JSON.stringify(row)),
+      ),
+    )
+    .catch((error: unknown) => report(`cannot write a summary: ${describeError(error)}`));
+}
+
+async function waitForSummaryWrites(writes: Promise<void>): Promise<void> {
+  const timeout = new AbortController();
+  try {
+    const finished = await Promise.race([
+      writes.then(() => true),
+      delay(SUMMARY_SHUTDOWN_WAIT_MS, false, { signal: timeout.signal }),
+    ]);
+    if (!finished)
+      report(`gave up waiting for summary writes after ${SUMMARY_SHUTDOWN_WAIT_MS} ms`);
+  } finally {
+    timeout.abort();
+  }
 }
 
 function parseSessionStateStatus(data: unknown): SessionStateStatus | null {

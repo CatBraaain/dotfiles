@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -13,7 +13,11 @@ import {
   PREVIOUS_RESOURCE_LOG_FILE,
   RESOURCE_LOG_FILE,
   RESOURCE_LOG_LOCK_FILE,
+  RESOURCE_SUMMARY_FILE_PREFIX,
+  RESOURCE_SUMMARY_LOCK_FILE,
+  RESOURCE_SUMMARY_SUFFIX,
   ResourceLogFile,
+  ResourceSummaryLogFile,
 } from "./log-file.ts";
 
 const LINE_BYTES = 11;
@@ -172,6 +176,106 @@ describe("ResourceLogFile", () => {
     }
 
     assert.deepEqual(await sortedEntries(), [RESOURCE_LOG_LOCK_FILE]);
+  });
+});
+
+describe("ResourceSummaryLogFile", () => {
+  it("creates logs/resources-summary-<date>.jsonl on the first append and adds later lines to the same file", async () => {
+    const logFile = new ResourceSummaryLogFile(logsDir);
+
+    await logFile.append("2026-01-01", ['{"minute":"2026-01-01T00:00"}']);
+    await logFile.append("2026-01-01", ['{"minute":"2026-01-01T00:01"}']);
+    await logFile.append("2026-01-02", ['{"minute":"2026-01-02T00:00"}']);
+
+    assert.equal(
+      await readFile(summaryPath("2026-01-01"), "utf8"),
+      '{"minute":"2026-01-01T00:00"}\n{"minute":"2026-01-01T00:01"}\n',
+    );
+    assert.equal(
+      await readFile(summaryPath("2026-01-02"), "utf8"),
+      '{"minute":"2026-01-02T00:00"}\n',
+    );
+    assert.deepEqual(await sortedEntries(), [
+      RESOURCE_SUMMARY_FILE_PREFIX + "2026-01-01" + RESOURCE_SUMMARY_SUFFIX,
+      RESOURCE_SUMMARY_FILE_PREFIX + "2026-01-02" + RESOURCE_SUMMARY_SUFFIX,
+      RESOURCE_SUMMARY_LOCK_FILE,
+    ]);
+  });
+
+  it("does not create any file for an empty batch", async () => {
+    const logFile = new ResourceSummaryLogFile(logsDir);
+
+    await logFile.append("2026-01-01", []);
+
+    assert.deepEqual(await sortedEntries(), []);
+  });
+
+  it("deletes the files older than the 7 days before the date when the date is first written", async () => {
+    const dates = ["2025-12-20", "2025-12-24", "2025-12-25", "2025-12-31"];
+    for (const date of dates) await writeFile(summaryPath(date), "old\n");
+    await writeFile(join(logsDir, RESOURCE_LOG_FILE), "raw\n");
+    await writeFile(summaryPath("2025-02-30"), "not a date\n");
+    const logFile = new ResourceSummaryLogFile(logsDir);
+
+    await logFile.append("2026-01-01", ['{"minute":"2026-01-01T00:00"}']);
+
+    assert.deepEqual(await sortedEntries(), [
+      RESOURCE_SUMMARY_FILE_PREFIX + "2025-02-30" + RESOURCE_SUMMARY_SUFFIX,
+      RESOURCE_SUMMARY_FILE_PREFIX + "2025-12-25" + RESOURCE_SUMMARY_SUFFIX,
+      RESOURCE_SUMMARY_FILE_PREFIX + "2025-12-31" + RESOURCE_SUMMARY_SUFFIX,
+      RESOURCE_SUMMARY_FILE_PREFIX + "2026-01-01" + RESOURCE_SUMMARY_SUFFIX,
+      RESOURCE_SUMMARY_LOCK_FILE,
+      RESOURCE_LOG_FILE,
+    ]);
+  });
+
+  it("does not delete older files again when the date already has its file", async () => {
+    const logFile = new ResourceSummaryLogFile(logsDir);
+    await logFile.append("2026-01-01", ['{"minute":"2026-01-01T00:00"}']);
+    await writeFile(summaryPath("2025-12-20"), "old\n");
+
+    await logFile.append("2026-01-01", ['{"minute":"2026-01-01T00:01"}']);
+
+    assert.equal(await readFile(summaryPath("2025-12-20"), "utf8"), "old\n");
+  });
+
+  it("does not restore an expired date when another writer delivers a delayed batch", async () => {
+    const delayedWriter = new ResourceSummaryLogFile(logsDir);
+    const currentWriter = new ResourceSummaryLogFile(logsDir);
+    const expiredDate = "2026-01-01";
+    const expiredLine = JSON.stringify({ minute: "2026-01-01T23:59" });
+    await delayedWriter.append(expiredDate, [expiredLine]);
+    await currentWriter.append("2026-01-09", [JSON.stringify({ minute: "2026-01-09T00:00" })]);
+
+    await delayedWriter.append(expiredDate, [expiredLine]);
+
+    await assert.rejects(readFile(summaryPath(expiredDate)), { code: "ENOENT" });
+  });
+
+  it("discards a partial trailing line before appending a new batch", async () => {
+    const writer = new ResourceSummaryLogFile(logsDir);
+    const date = "2026-01-01";
+    const first = JSON.stringify({ minute: "2026-01-01T00:00" });
+    const next = JSON.stringify({ minute: "2026-01-01T00:02" });
+    await writeFile(summaryPath(date), `${first}\n{"image":"${"a".repeat(5000)}`);
+
+    await writer.append(date, [next]);
+
+    assert.deepEqual(await readLines(summaryPath(date)), [first, next]);
+  });
+
+  it("keeps both batches when writers open the same new day together", async () => {
+    const firstWriter = new ResourceSummaryLogFile(logsDir);
+    const secondWriter = new ResourceSummaryLogFile(logsDir);
+    const first = JSON.stringify({ minute: "2026-01-01T00:00", sessionId: "s1" });
+    const second = JSON.stringify({ minute: "2026-01-01T00:00", sessionId: "s2" });
+
+    await Promise.all([
+      firstWriter.append("2026-01-01", [first]),
+      secondWriter.append("2026-01-01", [second]),
+    ]);
+
+    assert.deepEqual((await readLines(summaryPath("2026-01-01"))).sort(), [first, second]);
   });
 });
 
@@ -366,6 +470,10 @@ async function readLines(path: string): Promise<string[]> {
 
 async function sortedEntries(): Promise<string[]> {
   return (await readdir(logsDir)).sort();
+}
+
+function summaryPath(date: string): string {
+  return join(logsDir, `${RESOURCE_SUMMARY_FILE_PREFIX}${date}${RESOURCE_SUMMARY_SUFFIX}`);
 }
 
 async function assertLogSizesWithin(limitBytes: number): Promise<void> {
