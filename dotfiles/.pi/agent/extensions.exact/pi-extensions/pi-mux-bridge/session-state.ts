@@ -22,11 +22,13 @@ import {
   detectManagedPane,
   launchToken,
   publishState,
+  SESSION_STATE_EVENT,
   stateCommandArgs,
   unsetStateOption,
   type CommandRunner,
   type ManagedPaneBinding,
   type SessionState,
+  type SessionStateStatus,
 } from "./session-state-tmux.ts";
 
 const TMUX_COMMAND_TIMEOUT_MS = 1_000;
@@ -125,6 +127,7 @@ export function registerSessionState(pi: ExtensionAPI): (ctx: ExtensionContext) 
   }
 
   function scheduleStatePublication(gen: PublicationGeneration): void {
+    announceSessionState(pi, gen);
     if (
       !gen.initializationStarted ||
       gen.pending > 0 ||
@@ -243,6 +246,7 @@ export function registerSessionState(pi: ExtensionAPI): (ctx: ExtensionContext) 
         if (recovery === "retry") continue;
         if (detection.status === "managed") {
           gen.binding = detection.binding;
+          announceSessionState(pi, gen);
           if (gen.sendDelayDeadline != null) publishSendDelay(gen, gen.sendDelayDeadline);
           for (const settlement of gen.settlementsBeforeBinding ?? []) {
             recordSettlement(pi, gen, settlement);
@@ -344,6 +348,14 @@ export function registerSessionState(pi: ExtensionAPI): (ctx: ExtensionContext) 
     const gen = currentGeneration(ctx);
     if (gen) scheduleStatePublication(gen);
   };
+}
+
+function announceSessionState(pi: Pick<ExtensionAPI, "events">, gen: PublicationGeneration): void {
+  pi.events.emit(SESSION_STATE_EVENT, {
+    sessionId: gen.sessionId,
+    state: currentPhase(gen),
+    managed: gen.binding !== undefined,
+  } satisfies SessionStateStatus);
 }
 
 function clearsSendDelay(state: SessionState | undefined): boolean {

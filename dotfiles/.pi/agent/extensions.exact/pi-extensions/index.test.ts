@@ -16,6 +16,7 @@ const MEMBER_NAMES = [
   "pi-mux-bridge",
   "provider-usage",
   "recontext",
+  "resource-logging",
   "run",
   "session-gc",
   "session-search",

@@ -292,7 +292,7 @@ try {
   } else {
     assert.equal(existsSync(restorePath), false);
   }
-  assert.equal(trace.length, 0);
+  assert.ok(trace.every(name => name === "pi-mux-bridge:session-state"), JSON.stringify(trace));
   assert.ok(sandboxCommands.length > 0);
   publishReport({ ok: true, trace, sandboxCommands, pane, executions });
 } catch (error) {

@@ -41,6 +41,15 @@ import {
 import { MAX_HANDOFF_EVENT, type MaxHandoffRequest } from "./max-handoff.ts";
 import { STARTUP_MODEL_EVENT, type StartupModelUpdate } from "./startup-model.ts";
 import { AGENT_STATUS_EVENT, type AgentStatusUpdate } from "./agent-status.ts";
+import {
+  isUnderSubagentIpc,
+  launchedChild,
+  parentIpcChannel,
+  parseChildLaunchMessage,
+  reportChildLaunched,
+  type ChildLaunchReporter,
+} from "./child-launch.ts";
+import { isResourceLoggingActive } from "../resource-logging/extension.ts";
 import { truncateErrorOutput } from "../shared/tool-text.ts";
 import { isQuotaExhaustedError } from "../shared/quota-exhaustion.ts";
 import { isZaiProvider } from "../shared/zai-concurrency.ts";
@@ -718,6 +727,13 @@ export function getPiInvocation(
   return { command: "pi", args };
 }
 
+export function isSameRuntimeInvocation(
+  invocation: { command: string; args: readonly string[] },
+  runtime: Pick<NodeJS.Process, "execPath" | "argv"> = process,
+): boolean {
+  return invocation.command === runtime.execPath && invocation.args[0] === runtime.argv[1];
+}
+
 function stopWindowsProcessTree(pid: number): Promise<string | undefined> {
   return new Promise<string | undefined>((resolve) => {
     const taskkill = win32.join(
@@ -748,7 +764,7 @@ type OnUpdateCallback = (partialResult: AgentToolResult<AgentToolDetails>) => vo
 
 const CHILD_SESSION_CUSTOM_TYPE = "agents.subagent-session";
 
-interface ChildSessionRecorder {
+interface ChildSessionRecorder extends ChildLaunchReporter {
   invocationId: string;
   appendEntry: ExtensionAPI["appendEntry"];
 }
@@ -902,14 +918,27 @@ async function runChild(
     }
 
     const invocation = __spawn.resolvePiInvocation(args);
+    const useIpc =
+      isSameRuntimeInvocation(invocation) &&
+      (isResourceLoggingActive() || isUnderSubagentIpc(process));
     const processHandle = __spawn.current(invocation.command, invocation.args, {
       cwd: childResult.cwd,
       shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: useIpc ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
       // 子セッションの拡張が active agent を知るため。
       // pi の ExtensionContext に agent フィールドはないため、環境変数で伝える。
       env: { ...process.env, PI_AGENT_NAME: agent, PI_AGENT_MODE: agentMode },
     });
+    if (processHandle.pid !== undefined) {
+      const launch = launchedChild(recorder.invocationId, processHandle.pid);
+      if (launch !== null) reportChildLaunched(recorder, launch);
+    }
+    if (useIpc) {
+      processHandle.on("message", (message) => {
+        const launch = parseChildLaunchMessage(message);
+        if (launch !== null) reportChildLaunched(recorder, launch);
+      });
+    }
     let buffer = "";
     let settled = false;
     let processExitCode: number | null | undefined;
@@ -950,6 +979,7 @@ async function runChild(
       clearStallTimer();
       processHandle.stdout?.destroy();
       processHandle.stderr?.destroy();
+      if (processHandle.connected) processHandle.disconnect();
     };
 
     const processLine = (line: string) => {
@@ -1082,14 +1112,14 @@ async function runChild(
       terminateChild();
     };
 
-    processHandle.stdout.on("data", (data) => {
+    processHandle.stdout?.on("data", (data) => {
       buffer += data.toString();
       const lines = buffer.split("\n");
       buffer = lines.pop() || "";
       for (const line of lines) processLine(line);
       if (processExitCode !== undefined && !settled) armIdleTimer();
     });
-    processHandle.stderr.on("data", (data) => {
+    processHandle.stderr?.on("data", (data) => {
       childResult.stderr += data.toString();
       if (processExitCode !== undefined && !settled) armIdleTimer();
     });
@@ -1263,6 +1293,8 @@ export default function agentsExtension(
             {
               invocationId: toolCallId,
               appendEntry: pi.appendEntry.bind(pi),
+              events: pi.events,
+              parentIpc: parentIpcChannel(),
             },
           );
         } finally {

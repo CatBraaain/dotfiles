@@ -21,7 +21,11 @@ import type { ExecResult } from "@earendil-works/pi-coding-agent";
 import { SEND_DELAY_STATUS_EVENT } from "../send-delay/status.ts";
 import * as executable from "./executable.ts";
 import { registerSessionState } from "./session-state.ts";
-import { stateOptionValue } from "./session-state-tmux.ts";
+import {
+  SESSION_STATE_EVENT,
+  stateOptionValue,
+  type SessionStateStatus,
+} from "./session-state-tmux.ts";
 
 const INSPECT_PATHS_ARGS = ["inspect", "--paths"];
 const WINDOWS_PI_MUX = "C:\\Fixture Tools\\pi-mux.exe";
@@ -554,6 +558,30 @@ describe("sessionStateExtension in top-level sessions", () => {
         "-S",
         harness.server.socketPath,
       ]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("announces the managed state and later phases on the event bus", async () => {
+    const harness = await createExtensionHarness();
+    const statuses: SessionStateStatus[] = [];
+    harness.events.on(SESSION_STATE_EVENT, (data) => statuses.push(data as SessionStateStatus));
+    try {
+      await harness.emit("session_start");
+      await waitFor("waiting-user", () => harness.server.paneOptionOf("%0") !== undefined);
+      await harness.emit("agent_start");
+      await waitFor(
+        "running",
+        () => harness.server.paneOptionOf("%0") === stateOptionValue("s1", "running"),
+      );
+
+      assert.deepEqual(statuses.at(-2), { sessionId: "s1", state: "waiting-user", managed: true });
+      assert.deepEqual(statuses.at(-1), { sessionId: "s1", state: "running", managed: true });
+      assert.equal(
+        statuses.every((status) => status.sessionId === "s1"),
+        true,
+      );
     } finally {
       await harness.close();
     }

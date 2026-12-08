@@ -1,7 +1,8 @@
-import { spawn, type SpawnOptions } from "node:child_process";
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import {
+  createEventBus,
   SessionManager,
   type ExtensionAPI,
   type ExtensionContext,
@@ -9,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTask } from "node:timers/promises";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { beforeEach, describe, it, spyOn } from "bun:test";
@@ -33,6 +35,7 @@ import agentsExtension, {
   resolveChildSession,
   subagentSessionDir,
   initialAgent,
+  isSameRuntimeInvocation,
   loadAgentConfig,
   parseAgentConfig,
   parseRoutingUsage,
@@ -45,6 +48,8 @@ import { renderersOf } from "../chat-renderer/extension.ts";
 import { CLASS_CHANGE_EVENT, requestClassChange } from "./class-change.ts";
 import { requestMaxHandoff } from "./max-handoff.ts";
 import { AGENT_STATUS_EVENT, type AgentStatusUpdate } from "./agent-status.ts";
+import { CHILD_LAUNCHED_EVENT, type ChildLaunch } from "./child-launch.ts";
+import { parseStatLine } from "../resource-logging/linux-process.ts";
 import { STARTUP_MODEL_EVENT, type StartupModelUpdate } from "./startup-model.ts";
 import { parseCronExpression } from "./cron.ts";
 import { runUsage, scoreCandidates } from "./usage.ts";
@@ -52,6 +57,12 @@ import { parseUsageJson } from "../provider-usage/extension.ts";
 import type { ModelCandidate } from "./routing.ts";
 import { __resetSlotState, __slotStore } from "./provider-slots.ts";
 import type { ProviderSlotStore } from "./provider-concurrency.ts";
+import resourceLoggingExtension, {
+  __resetResourceLoggingState,
+  isResourceLoggingActive,
+} from "../resource-logging/extension.ts";
+import { ResourceLogFile } from "../resource-logging/log-file.ts";
+import { SESSION_STATE_EVENT } from "../pi-mux-bridge/session-state-tmux.ts";
 
 function runUsageThroughMockExec(pi: Pick<ExtensionAPI, "exec">, signal?: AbortSignal) {
   return runUsage(pi, signal, { platform: "win32" });
@@ -128,6 +139,45 @@ describe("Pi invocation", () => {
       env: {},
     });
     assert.deepEqual(invocation, { command: "pi", args: ["--version"] });
+  });
+
+  it("keeps the parent IPC to the one path that reuses the parent's own runtime and script", () => {
+    const node = "/usr/bin/node";
+    const cli = "/usr/local/lib/node_modules/pi/dist/cli.js";
+    const runtime = { platform: "linux" as const, execPath: node, argv: [node, cli], env: {} };
+    const invocations = {
+      sameRuntime: getPiInvocation([], runtime, (candidate) => candidate === cli),
+      standalone: getPiInvocation([], {
+        platform: "linux",
+        execPath: "/usr/local/bin/pi",
+        argv: ["/usr/local/bin/pi", "/$bunfs/root/pi"],
+        env: {},
+      }),
+      piOnPath: getPiInvocation([], { ...runtime, argv: [node] }),
+      piExeOnPath: getPiInvocation(
+        [],
+        {
+          platform: "win32",
+          execPath: "C:\\nodejs\\node.exe",
+          argv: ["C:\\nodejs\\node.exe", "C:\\npm\\cli.js"],
+          env: { PATH: "C:\\bin" },
+        },
+        (candidate) => candidate === "C:\\bin\\pi.exe",
+      ),
+    };
+    const usesIpc = Object.fromEntries(
+      Object.entries(invocations).map(([name, invocation]) => [
+        name,
+        isSameRuntimeInvocation(invocation, runtime),
+      ]),
+    );
+
+    assert.deepEqual(usesIpc, {
+      sameRuntime: true,
+      standalone: false,
+      piOnPath: false,
+      piExeOnPath: false,
+    });
   });
 });
 
@@ -5876,6 +5926,321 @@ describe("subagent", () => {
       extension.restore();
     }
   });
+
+  function procStartTicks(pid: number): string {
+    return parseStatLine(readFileSync(`/proc/${pid}/stat`, "utf8"))!.startTicks.toString();
+  }
+
+  const PID_ABOVE_PID_MAX = 2 ** 31 - 2;
+
+  function spawnLiveProcess(): { pid: number; kill: () => void } {
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10_000)"], {
+      stdio: "ignore",
+    });
+    assert.ok(child.pid !== undefined);
+    return { pid: child.pid, kill: () => void child.kill() };
+  }
+
+  function sameRuntimeInvocation(args: readonly string[]) {
+    return { command: process.execPath, args: [process.argv[1]!, ...args] };
+  }
+
+  function fakeProcessSend(): { sent: unknown[]; restore: () => void } {
+    const original = Object.getOwnPropertyDescriptor(process, "send");
+    const originalMode = process.env.PI_AGENT_MODE;
+    process.env.PI_AGENT_MODE = "standard";
+    const sent: unknown[] = [];
+    Object.defineProperty(process, "send", {
+      value(message: unknown, callback: (error: Error | null) => void) {
+        sent.push(message);
+        callback(null);
+        return true;
+      },
+      configurable: true,
+      writable: true,
+    });
+    return {
+      sent,
+      restore() {
+        if (original === undefined) delete (process as { send?: unknown }).send;
+        else Object.defineProperty(process, "send", original);
+        if (originalMode === undefined) delete process.env.PI_AGENT_MODE;
+        else process.env.PI_AGENT_MODE = originalMode;
+      },
+    };
+  }
+
+  function startResourceLogging(): () => void {
+    const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
+    const events = createEventBus();
+    const logsDir = mkdtempSync(join(tmpdir(), "agents-logging-"));
+    resourceLoggingExtension(
+      {
+        on(type: string, handler: (event: unknown, ctx: unknown) => unknown) {
+          handlers.set(type, [...(handlers.get(type) ?? []), handler]);
+        },
+        events,
+      } as unknown as ExtensionAPI,
+      {
+        platform: "linux",
+        workerPath: "/unused/worker.ts",
+        rootPid: process.pid,
+        logFile: new ResourceLogFile(logsDir),
+        launchWorker: () =>
+          Object.assign(new EventEmitter(), {
+            stdout: new PassThrough(),
+            stderr: new PassThrough(),
+            kill: () => true,
+          }) as unknown as ChildProcess,
+      },
+    );
+    for (const handler of handlers.get("session_start") ?? [])
+      handler({ reason: "startup" }, { mode: "tui" });
+    events.emit(SESSION_STATE_EVENT, { sessionId: "s1", state: "running", managed: true });
+    assert.equal(isResourceLoggingActive(), true);
+    return () => {
+      __resetResourceLoggingState();
+      rmSync(logsDir, { recursive: true, force: true });
+    };
+  }
+
+  it("子 pi の起動に成功したら起動元・子 PID・呼び出しIDを通知する", async () => {
+    const extension = captureAgentsExtension();
+    const launches: ChildLaunch[] = [];
+    const launch = __spawn.current;
+    const liveChild = spawnLiveProcess();
+    const childPid = liveChild.pid;
+    let spawnStdio: unknown;
+    __spawn.current = ((command: string, args: readonly string[], options: SpawnOptions) => {
+      spawnStdio = options.stdio;
+      return Object.assign(launch(command, args, options), { pid: childPid });
+    }) as unknown as typeof __spawn.current;
+    extension.events.on(CHILD_LAUNCHED_EVENT, (data) => launches.push(data as ChildLaunch));
+    try {
+      await extension.sessionStart();
+      const before = Date.now();
+      const execution = extension.executeSubagent(
+        { agent: "worker", task: "work" },
+        undefined,
+        undefined,
+        "call-7",
+      );
+      const after = Date.now();
+
+      assert.deepEqual(launches, [
+        {
+          toolName: "subagent",
+          invocationId: "call-7",
+          launcherPid: process.pid,
+          childPid,
+          launchedAt: launches[0]?.launchedAt,
+          ...(process.platform === "linux" ? { creationTime: procStartTicks(childPid) } : {}),
+        },
+      ]);
+      assert.ok(launches[0]!.launchedAt >= before && launches[0]!.launchedAt <= after);
+      assert.deepEqual(spawnStdio, ["ignore", "pipe", "pipe"]);
+
+      extension.children[0]?.emit("close", 0);
+      await execution;
+    } finally {
+      liveChild.kill();
+      extension.restore();
+    }
+  });
+
+  it.skipIf(process.platform !== "linux")(
+    "Linux で子の start tick を読めなければ起動を通知しない",
+    async () => {
+      const extension = captureAgentsExtension();
+      const launches: ChildLaunch[] = [];
+      const launch = __spawn.current;
+      __spawn.current = ((command: string, args: readonly string[], options: SpawnOptions) =>
+        Object.assign(launch(command, args, options), {
+          pid: PID_ABOVE_PID_MAX,
+        })) as unknown as typeof __spawn.current;
+      extension.events.on(CHILD_LAUNCHED_EVENT, (data) => launches.push(data as ChildLaunch));
+      try {
+        await extension.sessionStart();
+        const execution = extension.executeSubagent({ agent: "worker", task: "work" });
+        succeedChild(extension.children[0]!);
+        const result = await execution;
+
+        assert.deepEqual(launches, []);
+        assert.equal(result.isError, undefined);
+      } finally {
+        extension.restore();
+      }
+    },
+  );
+
+  function grandchildLaunch(launcherPid: number): ChildLaunch {
+    return {
+      toolName: "subagent",
+      invocationId: "inner",
+      launcherPid,
+      childPid: 8888,
+      launchedAt: 1_700_000_000_000,
+      creationTime: "777",
+    };
+  }
+
+  it("親 IPC 下の subagent は子を IPC 付きで起動し、子からの起動記録を通知して上位へ送る", async () => {
+    const extension = captureAgentsExtension({ config }, { inheritedMode: "mode" });
+    const upward = fakeProcessSend();
+    const launches: ChildLaunch[] = [];
+    const launch = __spawn.current;
+    const liveChild = spawnLiveProcess();
+    __spawn.resolvePiInvocation = sameRuntimeInvocation;
+    __spawn.current = ((command: string, args: readonly string[], options: SpawnOptions) =>
+      Object.assign(launch(command, args, options), {
+        pid: liveChild.pid,
+      })) as unknown as typeof __spawn.current;
+    extension.events.on(CHILD_LAUNCHED_EVENT, (data) => launches.push(data as ChildLaunch));
+    try {
+      await extension.sessionStart();
+      const execution = extension.executeSubagent(
+        { agent: "worker", task: "work" },
+        undefined,
+        undefined,
+        "outer",
+      );
+      extension.children[0]!.emit("message", {
+        type: CHILD_LAUNCHED_EVENT,
+        launch: { ...grandchildLaunch(liveChild.pid), args: { command: "secret" } },
+      });
+      succeedChild(extension.children[0]!);
+      const result = await execution;
+
+      assert.deepEqual(
+        launches.map((entry) => [entry.invocationId, entry.childPid]),
+        [
+          ["outer", liveChild.pid],
+          ["inner", 8888],
+        ],
+      );
+      assert.deepEqual(upward.sent, [
+        { type: CHILD_LAUNCHED_EVENT, launch: launches[0] },
+        { type: CHILD_LAUNCHED_EVENT, launch: grandchildLaunch(liveChild.pid) },
+      ]);
+      assert.equal(result.isError, undefined);
+      assert.equal(JSON.stringify(result).includes("secret"), false);
+    } finally {
+      upward.restore();
+      liveChild.kill();
+      extension.restore();
+    }
+  });
+  it("IPC message が subagent の起動情報でなければ通知も転送もしない", async () => {
+    const extension = captureAgentsExtension({ config }, { inheritedMode: "mode" });
+    const upward = fakeProcessSend();
+    const launches: ChildLaunch[] = [];
+    __spawn.resolvePiInvocation = sameRuntimeInvocation;
+    extension.events.on(CHILD_LAUNCHED_EVENT, (data) => launches.push(data as ChildLaunch));
+    try {
+      await extension.sessionStart();
+      const execution = extension.executeSubagent({ agent: "worker", task: "work" });
+      extension.children[0]!.emit("message", {
+        type: CHILD_LAUNCHED_EVENT,
+        launch: { ...grandchildLaunch(9999), launcherPid: "9999" },
+      });
+      succeedChild(extension.children[0]!);
+      const result = await execution;
+
+      assert.deepEqual(launches, []);
+      assert.deepEqual(upward.sent, []);
+      assert.equal(result.isError, undefined);
+    } finally {
+      upward.restore();
+      extension.restore();
+    }
+  });
+
+  it("実際の Node IPC で、子が起動した孫とその子の起動記録を起点まで受け取る", async () => {
+    const root = mkdtempSync(join(tmpdir(), "child-launch-"));
+    const dummyPi = join(root, "dummy-pi.mjs");
+    const statParser = fileURLToPath(
+      new URL("../resource-logging/linux-process.ts", import.meta.url),
+    );
+    writeFileSync(
+      dummyPi,
+      `
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { parseStatLine } from ${JSON.stringify(statParser)};
+const argv = process.argv.slice(2);
+const task = argv.at(-1);
+const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+const startTicks = (pid) => process.platform !== "linux" ? undefined : parseStatLine(readFileSync("/proc/" + pid + "/stat", "utf8")).startTicks.toString();
+const report = (message) => process.send(message, () => {});
+const sessionDir = argv[argv.indexOf("--session-dir") + 1];
+emit({ type: "session", version: 3, id: "dummy-" + process.pid, timestamp: new Date().toISOString(), cwd: process.cwd() });
+if (task === "Task: spawn a grandchild") {
+  const leaf = spawn(process.execPath, [process.argv[1], "--mode", "json", "-p", "--agent", "leaf", "--session-dir", sessionDir, "Task: leaf"], { stdio: ["ignore", "pipe", "pipe", "ipc"], env: { ...process.env, PI_AGENT_NAME: "leaf", PI_AGENT_MODE: "mode" } });
+  leaf.stdout.resume();
+  leaf.stderr.resume();
+  leaf.on("message", report);
+  const creationTime = startTicks(leaf.pid);
+  report({ type: "agents:child-launched", launch: { toolName: "subagent", invocationId: "inner", launcherPid: process.pid, childPid: leaf.pid, launchedAt: Date.now(), ...(creationTime === undefined ? {} : { creationTime }) } });
+  await new Promise((resolve) => leaf.once("close", resolve));
+}
+if (task === "Task: leaf") {
+  const great = spawn(process.execPath, ["-e", "setTimeout(() => {}, 500)"], { stdio: "ignore" });
+  await new Promise((resolve) => great.once("close", resolve));
+  const creationTime = startTicks(process.pid);
+  report({ type: "agents:child-launched", launch: { toolName: "subagent", invocationId: "leaf-child", launcherPid: process.pid, childPid: process.pid, launchedAt: Date.now(), ...(creationTime === undefined ? {} : { creationTime }) } });
+}
+emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done " + JSON.stringify({ connected: process.connected, hasSend: typeof process.send === "function" }) }], stopReason: "stop" } });
+`,
+    );
+    const stopLogging = startResourceLogging();
+    const extension = captureAgentsExtension();
+    const observed: Array<{ launch: ChildLaunch; startTicks: string | undefined }> = [];
+    extension.events.on(CHILD_LAUNCHED_EVENT, (data) => {
+      const launch = data as ChildLaunch;
+      const startTicks = process.platform === "linux" ? procStartTicks(launch.childPid) : undefined;
+      observed.push({ launch, startTicks });
+    });
+    let childHandle: ChildProcess | undefined;
+    let spawnStdio: unknown;
+    __spawn.resolvePiInvocation = sameRuntimeInvocation;
+    __spawn.current = ((command: string, args: readonly string[], options: SpawnOptions) => {
+      spawnStdio = options.stdio;
+      childHandle = spawn(command, [dummyPi, ...args.slice(1)], options);
+      return childHandle;
+    }) as unknown as typeof __spawn.current;
+    try {
+      await extension.sessionStart();
+      const result = await extension.executeSubagent(
+        { agent: "worker", task: "spawn a grandchild", cwd: root },
+        undefined,
+        undefined,
+        "outer",
+      );
+
+      assert.deepEqual(spawnStdio, ["ignore", "pipe", "pipe", "ipc"]);
+      assert.equal(result.isError, undefined);
+      assert.match(result.content[0]!.text, /done \{"connected":true,"hasSend":true\}/);
+      assert.deepEqual(
+        observed.map(({ launch }) => [launch.invocationId, launch.launcherPid, launch.childPid]),
+        [
+          ["outer", process.pid, childHandle?.pid],
+          ["inner", childHandle?.pid, observed[1]?.launch.childPid],
+          ["leaf-child", observed[1]?.launch.childPid, observed[1]?.launch.childPid],
+        ],
+      );
+      if (process.platform === "linux") {
+        assert.deepEqual(
+          observed.map(({ launch }) => launch.creationTime),
+          observed.map(({ startTicks }) => startTicks),
+        );
+      }
+      assert.equal(childHandle?.connected, false);
+    } finally {
+      extension.restore();
+      stopLogging();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
 
   it("同時実行は2つまでで、3つ目以降は空きが出ると先に待機した順に起動する", async () => {
     const extension = captureAgentsExtension();

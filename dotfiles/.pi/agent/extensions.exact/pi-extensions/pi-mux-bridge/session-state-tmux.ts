@@ -5,6 +5,14 @@ import type { ExecResult } from "@earendil-works/pi-coding-agent";
 
 export type SessionState = "running" | "compacting" | "waiting-approval" | "waiting-user";
 
+export const SESSION_STATE_EVENT = "pi-mux-bridge:session-state";
+
+export interface SessionStateStatus {
+  sessionId: string;
+  state: SessionState;
+  managed: boolean;
+}
+
 export const PANE_OPTION_NAME = "@pi_session_state";
 export const OPTION_VALUE_VERSION = 1;
 

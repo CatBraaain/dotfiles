@@ -25,6 +25,7 @@ export const CORE_MEMBERS: readonly CoreMember[] = [
   { name: "pi-mux-bridge", load: () => import("./pi-mux-bridge/extension.ts") },
   { name: "provider-usage", load: () => import("./provider-usage/extension.ts") },
   { name: "recontext", load: () => import("./recontext/extension.ts") },
+  { name: "resource-logging", load: () => import("./resource-logging/extension.ts") },
   { name: "run", load: () => import("./run/extension.ts") },
   { name: "session-gc", load: () => import("./session-gc/extension.ts") },
   { name: "session-search", load: () => import("./session-search/extension.ts") },
