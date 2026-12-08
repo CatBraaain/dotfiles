@@ -3618,7 +3618,7 @@ spyOn(fs, "renameSync").mockImplementation((...args) => {
         ]);
       } finally {
         await fixture.cleanup();
-        if (pid) await waitUntil(() => !existsSync(`/proc/${pid}`));
+        if (pid) await waitUntil(() => !fixtureProcessIsAlive(Number(pid)));
       }
     });
   }
@@ -6518,7 +6518,7 @@ describe("stop", () => {
         assert.equal(existsSync(`/proc/${pid}`), true);
         restartState(fixture, "target", id, "waiting-user");
         assert.deepEqual(await stderr.finish(), [running]);
-        assert.equal(existsSync(`/proc/${pid}`), false);
+        assert.equal(fixtureProcessIsAlive(Number(pid)), false);
         const server = spawnSync(realTmux!, [
           "-N",
           "-S",
@@ -6555,7 +6555,7 @@ describe("stop", () => {
         const pid = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_pid}"]);
         const result = fixture.run(["stop", "--force"]);
         assert.equal(result.status, 0, result.stderr);
-        assert.equal(existsSync(`/proc/${pid}`), false);
+        assert.equal(fixtureProcessIsAlive(Number(pid)), false);
         const server = spawnSync(realTmux!, [
           "-N",
           "-S",
@@ -6750,7 +6750,7 @@ describe("restart", () => {
         const result = fixture.run(["restart", ...(state === "waiting-user" ? [] : ["--force"])]);
         assert.equal(result.status, 0, result.stderr);
         assert.notEqual(fixture.tmux(["display-message", "-p", "#{pid}"]), previousPid);
-        assert.equal(existsSync(`/proc/${previousPi}`), false);
+        assert.equal(fixtureProcessIsAlive(Number(previousPi)), false);
         const launched = JSON.parse(
           readFileSync(join(fixture.directory, "launches.jsonl"), "utf8").trim(),
         );
@@ -7274,7 +7274,7 @@ describe("restart safety", () => {
           assert.deepEqual(lines, [
             `pi-mux: restart: waiting for waiting-user: 1/1 busy: ${id} (waiting-approval)`,
           ]);
-        assert.equal(existsSync(`/proc/${pid}`), false);
+        assert.equal(fixtureProcessIsAlive(pid), false);
         assert.deepEqual(restoreDocument(fixture).workspaces, [
           { cwd: fixture.cwd, sessions: [id] },
         ]);
@@ -7310,7 +7310,7 @@ describe("restart safety", () => {
       const result = fixture.run(["restart", "--force"]);
       assert.equal(result.status, 0, result.stderr);
       assert.equal(
-        oldPids.some((pid) => existsSync(`/proc/${pid}`)),
+        oldPids.some((pid) => fixtureProcessIsAlive(Number(pid))),
         false,
       );
       const listed = JSON.parse(fixture.run(["list", "--active", "--json"]).stdout);

@@ -554,7 +554,7 @@ async function linuxServerLifecycle(
         }
       }
       const deadline = Date.now() + STARTUP_TIMEOUT_MS;
-      while (targets.some((target) => platform.processIsAlive(target.pid))) {
+      while (targets.some((target) => platform.processIsRunning(target.pid))) {
         if (Date.now() >= deadline)
           throw new Error(`Timed out waiting for pi to exit during ${operation.kind}`);
         await Bun.sleep(POLL_INTERVAL_MS);

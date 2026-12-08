@@ -135,6 +135,36 @@ describe("process inspection", () => {
     assert.equal(linux.processIsAlive(dead.pid), false);
     assert.equal(windows.processIsAlive(dead.pid), false);
   });
+
+  it.skipIf(process.platform !== "linux")(
+    "treats an exited process that its parent has not reaped as not running",
+    async () => {
+      const holder = Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          'const child = Bun.spawn(["/bin/sleep", "60"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });\nconsole.log(child.pid);\nawait Bun.sleep(60_000);',
+        ],
+        { stdin: "ignore", stdout: "pipe", stderr: "ignore" },
+      );
+      try {
+        const { value } = await holder.stdout.getReader().read();
+        const pid = Number(new TextDecoder().decode(value));
+        assert.ok(Number.isSafeInteger(pid) && pid > 0, `No child pid from the holder: ${pid}`);
+        process.kill(holder.pid, "SIGSTOP");
+        process.kill(pid, "SIGKILL");
+        const deadline = Date.now() + 5_000;
+        while (!linux.processHasExited(pid) && Date.now() < deadline) await Bun.sleep(10);
+        assert.equal(linux.processHasExited(pid), true);
+        assert.equal(linux.processIsRunning(pid), false);
+      } finally {
+        holder.kill("SIGCONT");
+        holder.kill();
+        await holder.exited;
+      }
+    },
+    16_000,
+  );
 });
 
 describe("Windows client ancestry", () => {

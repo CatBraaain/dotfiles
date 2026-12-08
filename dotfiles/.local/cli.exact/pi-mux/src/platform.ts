@@ -165,6 +165,9 @@ export function platformFor(platformName: string) {
         return false;
       }
     },
+    processIsRunning(pid: number): boolean {
+      return this.processIsAlive(pid) && !this.processHasExited(pid);
+    },
     processAncestryAvailable: !windows,
     processDescendsFrom(pid: number, ancestor: number): boolean {
       if (windows) return false;
