@@ -32,7 +32,7 @@ import toolRendererExtension, {
   type ToolRenderers,
 } from "./extension.ts";
 import { MemoryTerminal, terminalClick } from "./test-terminal.ts";
-import { installToolRowFolding } from "./tool-rows.ts";
+import { installToolRowFolding, invalidateCollapsedToolRowStamps } from "./tool-rows.ts";
 
 const { CustomEntryComponent } = await import(
   new URL(
@@ -411,16 +411,20 @@ describe("collapsed tool entry boundaries", () => {
       chat.addChild(second);
       for (const width of [24, 80, 120]) {
         const entryLines = entry.render(width);
-        assert.deepEqual(chat.render(width), [
-          ...first.render(width),
-          ...entryLines,
-          ...second.render(width),
-        ]);
+        const firstLine = first.render(width);
+        const secondLine = second.render(width);
+        assert.equal(firstLine.length, 1);
+        assert.equal(secondLine.length, 1);
         const trailingSeparator = kind === "custom" ? [] : [""];
-        assert.deepEqual(first.render(width).slice(1), trailingSeparator);
-        assert.equal(second.render(width).length, 2);
-        assert.equal(second.render(width)[0], "");
-        assert.ok(stripTerminalSequences(second.render(width)[1]!).startsWith(" $ "));
+        assert.deepEqual(chat.render(width), [
+          ...firstLine,
+          ...trailingSeparator,
+          ...entryLines,
+          "",
+          ...secondLine,
+        ]);
+        assert.ok(stripTerminalSequences(firstLine[0]!).startsWith(" read "));
+        assert.ok(stripTerminalSequences(secondLine[0]!).startsWith(" $ "));
       }
     });
   }
@@ -539,7 +543,7 @@ describe("collapsed tool entry boundaries", () => {
     const chat = new Container();
     chat.addChild(entry);
     chat.addChild(row);
-    assert.deepEqual(chat.render(80), [...entry.render(80), ...row.render(80)]);
+    assert.deepEqual(chat.render(80), [...entry.render(80), "", ...row.render(80)]);
     entry.updateContent({
       ...(
         entry as unknown as {
@@ -568,11 +572,97 @@ describe("collapsed tool entry boundaries", () => {
         plainTheme,
       );
       assert.notEqual(Container.prototype.render, original);
-      assert.deepEqual(chat.render(80), [...children[0]!.render(80), ...children[1]!.render(80)]);
+      assert.deepEqual(chat.render(80), [
+        ...children[0]!.render(80),
+        "",
+        ...children[1]!.render(80),
+      ]);
       assert.deepEqual(chat.children, children);
       dispose();
       assert.equal(Container.prototype.render, original);
     }
+  });
+
+  it("routes clicks through the separators around a folded row", () => {
+    const row = createRow("read");
+    const chat = new Container();
+    chat.addChild(createAssistant());
+    chat.addChild(row);
+    chat.addChild(new Text("Entry after tool", 0, 0));
+    const lines = chat.render(80);
+    const rowY = lines.findIndex((line) => stripTerminalSequences(line).startsWith(" read "));
+    assert.equal(lines[rowY - 1], "");
+    assert.equal(lines[rowY + 1], "");
+    const expanded = () => (row as unknown as { expanded: boolean }).expanded;
+    for (const y of [rowY - 1, rowY + 1]) {
+      chat.handleMouse(clickEvent(y, 80, lines.length));
+      assert.equal(expanded(), false);
+    }
+    chat.handleMouse(clickEvent(rowY, 80, lines.length));
+    assert.equal(expanded(), true);
+  });
+});
+
+describe("collapsed row summary cache", () => {
+  let composeCalls: number;
+  beforeEach(() => {
+    dispose();
+    composeCalls = 0;
+    dispose = installToolRowFolding((row, width) => {
+      composeCalls++;
+      return formatCollapsedToolRow(row, plainTheme, width);
+    }, plainTheme);
+  });
+
+  function createChat() {
+    const row = createRow("read");
+    const chat = new Container();
+    chat.addChild(createAssistant());
+    chat.addChild(row);
+    chat.addChild(new Text("Entry after tool", 0, 0));
+    return { chat, row };
+  }
+
+  it("formats a folded row once while its inputs stay the same", () => {
+    const { chat } = createChat();
+    const first = chat.render(80);
+    assert.deepEqual(chat.render(80), first);
+    assert.deepEqual(chat.render(80), first);
+    assert.equal(composeCalls, 1);
+  });
+
+  it("formats a folded row again after the width changes", () => {
+    const { chat } = createChat();
+    chat.render(80);
+    chat.render(40);
+    assert.equal(composeCalls, 2);
+  });
+
+  const changes: Array<[string, (row: ToolExecutionComponent) => void]> = [
+    ["the output padding", (row) => row.setOutputPad(2)],
+    ["the arguments", (row) => row.updateArgs({ path: "other.txt" })],
+    ["the result", (row) => row.updateResult({ content: [], isError: false })],
+    ["the stamp generation", () => invalidateCollapsedToolRowStamps()],
+  ];
+  for (const [title, change] of changes) {
+    it(`formats a folded row again after ${title} changes`, () => {
+      const { chat, row } = createChat();
+      chat.render(80);
+      assert.equal(composeCalls, 1);
+      change(row);
+      chat.render(80);
+      assert.equal(composeCalls, 2);
+    });
+  }
+
+  it("does not format a row while it is expanded", () => {
+    const { chat, row } = createChat();
+    const folded = chat.render(80);
+    row.setExpanded(true);
+    assert.ok(chat.render(80).length > folded.length);
+    row.setExpanded(false);
+    assert.deepEqual(chat.render(80), folded);
+    assert.equal(composeCalls, 1);
   });
 });
 

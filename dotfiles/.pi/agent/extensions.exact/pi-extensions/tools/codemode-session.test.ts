@@ -122,6 +122,8 @@ function renderLines(definition: ToolDefinition, result: AgentToolResult<unknown
     expanded: false,
     showImages: false,
     isError: false,
+    keyText: () => "",
+    keyHint: () => "",
   })
     .render(200)
     .map((line) => stripVTControlCharacters(line).trimEnd());

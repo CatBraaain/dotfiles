@@ -47,7 +47,6 @@ export async function preparationFixture(
     compaction: { enabled: false, keepRecentTokens: 1_000, reserveTokens: 512 },
     retry: { enabled: false },
     cacheWarming: "off",
-    enableInstallTelemetry: false,
     defaultTools: [],
   });
   const notices: string[] = [];

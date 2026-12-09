@@ -10,7 +10,6 @@ import type { BuildSystemPromptOptions, Skill } from "@earendil-works/pi-coding-
 import {
   buildSystemPrompt,
   buildSystemPromptSections,
-  formatSkillsForPrompt,
   normalizeBuildSystemPromptOptions,
 } from "./builder.ts";
 import { DEFAULT_SKILLS_LIST, buildRuntimeVariables, renderListSection } from "./template.ts";
@@ -72,7 +71,7 @@ describe("builder matches the installed Pi", () => {
   it("builds no tool list when no selected tool has a snippet", () => {
     assertMatchesOracle({ cwd: "/w", selectedTools: ["read"], toolSnippets: {} });
     const sections = buildSystemPromptSections({ cwd: "/w", selectedTools: ["read"] });
-    assert.match(sections.tools ?? "", /\(none\)\n\nIn addition to the tools above/);
+    assert.equal(sections.tools, "<tools>\n(none)\n\nAdditional tools may be available.\n</tools>");
   });
 
   it("reproduces every bash/powershell file-operation rule variant", () => {
@@ -81,6 +80,20 @@ describe("builder matches the installed Pi", () => {
     assertMatchesOracle({ cwd: "/w", selectedTools: ["bash", "powershell"] });
     assertMatchesOracle({ cwd: "/w", selectedTools: ["bash", "grep"] });
     assertMatchesOracle({ cwd: "/w", selectedTools: ["bash", "find", "ls"] });
+  });
+
+  it("excludes hidden declarations from the tools section and rules", () => {
+    const options = {
+      ...richOptions(),
+      selectedTools: ["bash", "grep"],
+      hiddenTools: ["grep"],
+      toolSnippets: { bash: "Execute a bash command", grep: "Search files" },
+      toolGuidelines: { grep: ["Prefer grep for search"] },
+    };
+    const expected = oracle.buildSystemPromptSections(options);
+    const sections = buildSystemPromptSections(options);
+    assert.equal(sections.tools, expected.tools);
+    assert.equal(sections.rules, expected.rules);
   });
 
   it("keeps the selected-tool order in the tools section", () => {
@@ -133,8 +146,18 @@ describe("builder matches the installed Pi", () => {
       selectedTools: ["bash"],
       skills: [skill({ name: "bash-only" })],
     });
-    const bashVariant = formatSkillsForPrompt([skill({ name: "bash-only" })], "bash");
+    const bashVariant = skillsOracle.formatSkillsForPrompt([skill({ name: "bash-only" })], "bash");
     assert.match(bashVariant, /Use bash to load a skill's file/);
+  });
+
+  it.each([
+    { hiddenTools: ["read"], reader: "bash" },
+    { hiddenTools: ["read", "bash"], reader: "indirect" },
+  ])("uses the $reader skills hint with the selected readers hidden", ({ hiddenTools }) => {
+    const options = { ...richOptions(), hiddenTools: [...hiddenTools] };
+    const expected = oracle.buildSystemPromptSections(options);
+    const sections = buildSystemPromptSections(options);
+    assert.equal(sections.skills, expected.skills);
   });
 
   it("omits the skills section when no tool can read skill files", () => {
@@ -153,7 +176,7 @@ describe("builder matches the installed Pi", () => {
       selectedTools: ["read"],
       skills: [skill({ name: "visible" }), skill({ name: "hidden", disableModelInvocation: true })],
     });
-    const allDisabled = formatSkillsForPrompt([
+    const allDisabled = skillsOracle.formatSkillsForPrompt([
       skill({ name: "hidden", disableModelInvocation: true }),
     ]);
     assert.equal(allDisabled, "");
@@ -258,7 +281,6 @@ describe("default skills template", () => {
       skills.map(renderItem),
       buildRuntimeVariables({ codingAgent: "pi", fileReadTool: "read" }),
     );
-    assert.equal(rendered, formatSkillsForPrompt(skills, "read").trim());
     assert.equal(rendered, skillsOracle.formatSkillsForPrompt(skills, "read").trim());
   });
 
@@ -268,7 +290,6 @@ describe("default skills template", () => {
       skills.map(renderItem),
       buildRuntimeVariables({ codingAgent: "pi", fileReadTool: "bash" }),
     );
-    assert.equal(rendered, formatSkillsForPrompt(skills, "bash").trim());
     assert.equal(rendered, skillsOracle.formatSkillsForPrompt(skills, "bash").trim());
   });
 });

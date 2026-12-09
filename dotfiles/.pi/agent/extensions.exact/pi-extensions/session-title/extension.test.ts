@@ -1159,7 +1159,6 @@ describe("real SDK title command dispatch", () => {
       retry: { enabled: false },
       cacheWarming: "off",
       defaultTools: [],
-      enableInstallTelemetry: false,
     });
     const renamed = deferred<void>();
     const pendingRetitled = deferred<void>();

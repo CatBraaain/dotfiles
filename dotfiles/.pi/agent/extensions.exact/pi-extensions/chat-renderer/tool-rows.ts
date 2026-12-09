@@ -30,6 +30,31 @@ export type ToolRowState = {
   ui: TUI;
 };
 
+type SummaryCache = {
+  width: number;
+  outputPad: number;
+  args: ToolRowState["args"];
+  result: ToolRowState["result"];
+  isPartial: boolean;
+  stampGeneration: number;
+  lines: string[];
+};
+
+type ChildLinesLayout = {
+  readonly width: number;
+  readonly children: readonly Component[];
+  readonly parts: readonly (readonly string[])[];
+  readonly lines: string[];
+};
+
+type ContainerWithChildLines = { childLines?: ChildLinesLayout };
+
+let stampGeneration = 0;
+
+export function invalidateCollapsedToolRowStamps(): void {
+  stampGeneration++;
+}
+
 export function isPermissionDenied(toolName: string, details: unknown): boolean {
   return (
     toolName === "ask_permission" &&
@@ -51,12 +76,13 @@ export function installToolRowFolding(
   const originalContainerRender = Container.prototype.render;
   const originalSpacerRender = Spacer.prototype.render;
   const headerRows = new WeakMap<ToolExecutionComponent, number>();
+  const summaries = new WeakMap<ToolExecutionComponent, SummaryCache>();
   const positions = new WeakMap<Component, { parent: Container; index: number }>();
   let active = true;
 
-  function renderContainer(this: Container, width: number): string[] {
+  function renderContainer(this: Container, width: number): readonly string[] {
+    const containsTools = this.children.some((child) => child instanceof ToolExecutionComponent);
     if (active) {
-      const containsTools = this.children.some((child) => child instanceof ToolExecutionComponent);
       this.children.forEach((child, index) => {
         if (
           containsTools ||
@@ -66,7 +92,10 @@ export function installToolRowFolding(
         } else positions.delete(child);
       });
     }
-    const lines = originalContainerRender.call(this, width);
+    const lines =
+      active && containsTools
+        ? renderWithSeparators(this, width)
+        : originalContainerRender.call(this, width);
     const position = positions.get(this);
     const isEntry = position?.parent.children[position.index] === this;
     if (
@@ -78,6 +107,35 @@ export function installToolRowFolding(
       return [];
     }
     return lines;
+  }
+
+  function renderWithSeparators(container: Container, width: number): string[] {
+    originalContainerRender.call(container, width);
+    const previous = childLinesOf(container);
+    const parts: string[][] = [];
+    const lines: string[] = [];
+    for (const [index, child] of container.children.entries()) {
+      const part = [...(previous.parts[index] ?? [])];
+      if (child instanceof ToolExecutionComponent && !(child as unknown as ToolRowState).expanded) {
+        const leading = needsSeparator(previous, index, -1);
+        const trailing = needsSeparator(previous, index, 1);
+        headerRows.set(child, leading ? 1 : 0);
+        if (leading) part.unshift("");
+        if (trailing) part.push("");
+      }
+      parts.push(part);
+      for (const line of part) lines.push(line);
+    }
+    setChildLines(container, { width, children: previous.children, parts, lines });
+    return lines;
+  }
+
+  function childLinesOf(container: Container): ChildLinesLayout {
+    return (container as unknown as ContainerWithChildLines).childLines!;
+  }
+
+  function setChildLines(container: Container, layout: ChildLinesLayout): void {
+    (container as unknown as ContainerWithChildLines).childLines = layout;
   }
 
   function isUncoloredBlank(line: string): boolean {
@@ -112,15 +170,10 @@ export function installToolRowFolding(
     return originalSpacerRender.call(this, width);
   }
 
-  function render(this: ToolExecutionComponent, width: number): string[] {
+  function render(this: ToolExecutionComponent, width: number): readonly string[] {
     if (!active) return originalRender.call(this, width);
     const row = this as unknown as ToolRowState;
-    if (!row.expanded) {
-      const leading = needsSeparator(this, width, -1);
-      const trailing = needsSeparator(this, width, 1);
-      headerRows.set(this, leading ? 1 : 0);
-      return [...(leading ? [""] : []), ...renderSummary(row, width), ...(trailing ? [""] : [])];
-    }
+    if (!row.expanded) return foldedLines(this, row, width);
     const lines = originalRender.call(this, width);
     const headerRow = lines.findIndex((line) => stripTerminalSequences(line).trim() !== "");
     headerRows.set(this, headerRow < 0 ? 0 : headerRow);
@@ -128,22 +181,46 @@ export function installToolRowFolding(
     return lines.at(-1) === "" ? lines : [...lines, ""];
   }
 
-  function needsSeparator(row: ToolExecutionComponent, width: number, direction: -1 | 1): boolean {
-    const position = positions.get(row);
-    if (!position) return false;
-    const { parent, index } = position;
-    const siblings = parent.children;
-    if (siblings[index] !== row) return false;
+  function foldedLines(
+    component: ToolExecutionComponent,
+    row: ToolRowState,
+    width: number,
+  ): string[] {
+    const cached = summaries.get(component);
+    if (
+      cached &&
+      cached.width === width &&
+      cached.outputPad === row.outputPad &&
+      cached.args === row.args &&
+      cached.result === row.result &&
+      cached.isPartial === row.isPartial &&
+      cached.stampGeneration === stampGeneration
+    ) {
+      return cached.lines;
+    }
+    const lines = renderSummary(row, width);
+    summaries.set(component, {
+      width,
+      outputPad: row.outputPad,
+      args: row.args,
+      result: row.result,
+      isPartial: row.isPartial,
+      stampGeneration,
+      lines,
+    });
+    return lines;
+  }
+
+  function needsSeparator(layout: ChildLinesLayout, index: number, direction: -1 | 1): boolean {
     for (
       let cursor = index + direction;
-      cursor >= 0 && cursor < siblings.length;
+      cursor >= 0 && cursor < layout.children.length;
       cursor += direction
     ) {
-      const sibling = siblings[cursor]!;
-      if (sibling instanceof ToolExecutionComponent) return false;
-      const lines = sibling.render(width);
-      if (lines.length === 0) continue;
-      const boundary = direction === -1 ? lines.at(-1)! : lines[0]!;
+      if (layout.children[cursor] instanceof ToolExecutionComponent) return false;
+      const part = layout.parts[cursor]!;
+      if (part.length === 0) continue;
+      const boundary = direction === -1 ? part.at(-1)! : part[0]!;
       return !isUncoloredBlank(boundary);
     }
     return false;

@@ -214,15 +214,9 @@ describe("native prompt options", () => {
     const rendered = await render(readFileSync(path, "utf8"), options);
     const expected = oracle.buildSystemPromptSections(options);
     delete expected.docs;
-    expected.preamble =
-      "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
     expected.tools = expected.tools!.replace(
-      "In addition to the tools above, you may have access to other custom tools depending on the project.",
+      "Additional tools may be available.",
       "一覧以外のツールも利用できる場合がある。",
-    );
-    expected.skills = expected.skills!.replace(
-      "When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.",
-      "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.",
     );
     assert.deepEqual(rendered.sections, expected);
     assert.deepEqual(rendered.updated.selectedTools, options.selectedTools);

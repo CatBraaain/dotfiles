@@ -38,6 +38,7 @@ describe("pi-mux bridge executable", () => {
           killed: false,
           stdout: JSON.stringify({ socket: socketPath, config: configPath }),
           stderr: "",
+          truncated: false,
         };
       });
       assert.deepEqual(checked, ["C:\\Denied\\pi-mux.exe", expected]);

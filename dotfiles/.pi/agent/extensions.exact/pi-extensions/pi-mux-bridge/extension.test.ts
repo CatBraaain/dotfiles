@@ -20,6 +20,7 @@ import {
   SessionManager,
   VERSION,
   type EntryRenderer,
+  type ExecResult,
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
@@ -131,7 +132,7 @@ async function discoverResources(
 
 function context(mode = "tui") {
   const notifications: Array<{ text: string; type: string }> = [];
-  const widgets = new Map<string, { render(width: number): string[] }>();
+  const widgets = new Map<string, { render(width: number): readonly string[] }>();
   type SetWidget = ExtensionContext["ui"]["setWidget"];
   const ctx = {
     modelRegistry,
@@ -238,7 +239,7 @@ function managedPaneOutput(socket = UNIT_SOCKET): string {
 }
 
 function execResult(stdout = "") {
-  return { stdout, stderr: "", code: 0, killed: false };
+  return { stdout, stderr: "", code: 0, killed: false, truncated: false };
 }
 
 function startupPaneFixture({
@@ -930,6 +931,7 @@ describe("startup notification timeouts", () => {
           stderr: "",
           code: 0,
           killed: false,
+          truncated: false,
         };
       });
       const { ctx } = context();
@@ -947,7 +949,7 @@ describe("fixed conversation identity", () => {
       const handlers = captureHandlers(
         withPathsInspection(async (_command, args) => {
           commands.push(args);
-          return { stdout: "", stderr: "", code: 0, killed: false };
+          return { stdout: "", stderr: "", code: 0, killed: false, truncated: false };
         }),
       );
       const { ctx } = context();
@@ -1072,6 +1074,7 @@ describe("fixed conversation identity", () => {
               stderr: "",
               code: 0,
               killed: false,
+              truncated: false,
             };
           }),
         );
@@ -1118,10 +1121,22 @@ describe("fixed conversation identity", () => {
               if (fails) {
                 if (phase === "committed-publication" || phase === "unverifiable-publication")
                   published = true;
-                return { stdout: "", stderr: failure, code: 1, killed: failure === "timeout" };
+                return {
+                  stdout: "",
+                  stderr: failure,
+                  code: 1,
+                  killed: failure === "timeout",
+                  truncated: false,
+                };
               }
               if (published && phase === "unverifiable-publication")
-                return { stdout: "", stderr: "verification unavailable", code: 1, killed: false };
+                return {
+                  stdout: "",
+                  stderr: "verification unavailable",
+                  code: 1,
+                  killed: false,
+                  truncated: false,
+                };
               if (args.includes("@pi-tmux-session")) published = true;
               if (args.includes("if-shell")) restoring = false;
               const metadata = published
@@ -1143,6 +1158,7 @@ describe("fixed conversation identity", () => {
                 stderr: "",
                 code: 0,
                 killed: false,
+                truncated: false,
               };
             }),
           );
@@ -1223,6 +1239,7 @@ describe("fixed conversation identity", () => {
             stderr: "denied",
             code: 1,
             killed: false,
+            truncated: false,
           })),
         );
         const stderr = spyOn(process.stderr, "write").mockReturnValue(true);
@@ -1253,6 +1270,7 @@ describe("fixed conversation identity", () => {
             stderr: "",
             code: 0,
             killed: false,
+            truncated: false,
           };
         }),
       );
@@ -1292,6 +1310,7 @@ describe("fixed conversation identity", () => {
               stderr: "",
               code: 0,
               killed: false,
+              truncated: false,
             };
           }),
         );
@@ -1309,7 +1328,13 @@ describe("fixed conversation identity", () => {
       const handlers = captureHandlers(
         withPathsInspection(async () => {
           commandCount++;
-          return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
+          return {
+            stdout: managedPaneOutput(),
+            stderr: "",
+            code: 0,
+            killed: false,
+            truncated: false,
+          };
         }),
       );
       const { ctx, notifications } = context();
@@ -1347,7 +1372,13 @@ describe("fixed conversation identity", () => {
               ? async () => {
                   throw new Error("No process fixture");
                 }
-              : async () => ({ stdout: "", stderr: "denied", code: 1, killed: false }),
+              : async () => ({
+                  stdout: "",
+                  stderr: "denied",
+                  code: 1,
+                  killed: false,
+                  truncated: false,
+                }),
           ),
         );
         const { ctx, notifications } = context();
@@ -1387,6 +1418,7 @@ describe("fixed conversation identity", () => {
             stderr: "",
             code: 0,
             killed: false,
+            truncated: false,
           };
         }),
       );
@@ -1471,6 +1503,7 @@ describe("dedicated tmux paths from pi-mux", () => {
           stderr: "",
           code: 0,
           killed: false,
+          truncated: false,
         };
       });
       const { ctx } = context();
@@ -1506,7 +1539,7 @@ describe("dedicated tmux paths from pi-mux", () => {
       const calls: Array<[string, string[]]> = [];
       const handlers = captureHandlers(async (command, args) => {
         calls.push([command, args]);
-        return { stdout: "", stderr: "denied", code: 1, killed: false };
+        return { stdout: "", stderr: "denied", code: 1, killed: false, truncated: false };
       });
       const { ctx, notifications } = context();
       let switched: unknown;
@@ -1534,7 +1567,7 @@ describe("dedicated tmux paths from pi-mux", () => {
       const calls: Array<[string, string[]]> = [];
       const handlers = captureHandlers(async (command, args) => {
         calls.push([command, args]);
-        return { stdout: "", stderr: "denied", code: 1, killed: false };
+        return { stdout: "", stderr: "denied", code: 1, killed: false, truncated: false };
       });
       const { ctx, notifications } = context();
       let shutdowns = 0;
@@ -1798,7 +1831,7 @@ describe("agent message reception", () => {
             }
             const stdout =
               operation === "inspect" ? managedPaneOutput() : operation === "list" ? listing : "";
-            return { stdout, stderr: "", code: 0, killed: false };
+            return { stdout, stderr: "", code: 0, killed: false, truncated: false };
           },
           () => {
             actions.push("deliver");
@@ -1830,6 +1863,7 @@ describe("agent message reception", () => {
             stderr: failure ?? "",
             code: failure ? 1 : 0,
             killed: false,
+            truncated: false,
           });
           await oldPoll;
           assert.deepEqual(renderWidgets(), []);
@@ -1863,18 +1897,18 @@ describe("agent message reception", () => {
   for (const { name, result, diagnostic, hasInitialStderr } of [
     {
       name: "nonzero exit after listing options",
-      result: { code: 7, killed: false },
+      result: { code: 7, killed: false, truncated: false },
       diagnostic: "exec_code=7 timeout=no truncated=no",
     },
     {
       name: "nonzero exit with multiline stderr",
-      result: { code: 1, killed: false },
+      result: { code: 1, killed: false, truncated: false },
       diagnostic: "exec_code=1 timeout=no truncated=no",
       hasInitialStderr: true,
     },
     {
       name: "timeout after listing options",
-      result: { code: 143, killed: true },
+      result: { code: 143, killed: true, truncated: false },
       diagnostic: "timeout=yes exec_code=143 truncated=no",
     },
     {
@@ -1894,7 +1928,7 @@ describe("agent message reception", () => {
     },
     {
       name: "incomplete listing despite a successful command",
-      result: { code: 0, killed: false },
+      result: { code: 0, killed: false, truncated: false },
       diagnostic: "tmux show-options: incomplete pane option listing",
     },
   ]) {
@@ -1905,19 +1939,31 @@ describe("agent message reception", () => {
         const handlers = captureHandlers(
           withPathsInspection(async (_command, args) => {
             if (args.includes("display-message"))
-              return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
+              return {
+                stdout: managedPaneOutput(),
+                stderr: "",
+                code: 0,
+                killed: false,
+                truncated: false,
+              };
             assert.ok(isPaneOptionListing(args));
             listAttempts++;
             nowMs += listAttempts * 1_000;
             if (listAttempts === 3)
-              return { stdout: paneListing([]), stderr: "", code: 0, killed: false };
+              return {
+                stdout: paneListing([]),
+                stderr: "",
+                code: 0,
+                killed: false,
+                truncated: false,
+              };
             const payload = `${paneListing([])}\n@mouse-force ${listAttempts}\n@pi-mux-msg-fixture secret`;
             if (!result) throw new Error(payload);
             return {
               ...result,
               stdout: `${payload}\n@label no such pane`,
               stderr: hasInitialStderr || listAttempts > 1 ? payload : "",
-            };
+            } as ExecResult;
           }),
         );
         const interval = spyOn(globalThis, "setInterval").mockReturnValue(
@@ -1999,9 +2045,21 @@ describe("agent message reception", () => {
       const handlers = captureHandlers(
         withPathsInspection(async (_command, args) => {
           if (args.includes("display-message"))
-            return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
+            return {
+              stdout: managedPaneOutput(),
+              stderr: "",
+              code: 0,
+              killed: false,
+              truncated: false,
+            };
           if (isPaneOptionListing(args)) return execResult(paneListing([option]));
-          return { stdout: "", stderr: "fixture option deletion failed", code: 1, killed: false };
+          return {
+            stdout: "",
+            stderr: "fixture option deletion failed",
+            code: 1,
+            killed: false,
+            truncated: false,
+          };
         }),
         () => {},
         undefined,
@@ -2040,7 +2098,7 @@ describe("agent message reception", () => {
           return execResult(managedPaneOutput());
         }
         assert.ok(isPaneOptionListing(args));
-        return { stdout: "", stderr: "no such pane: %3", code: 1, killed: false };
+        return { stdout: "", stderr: "no such pane: %3", code: 1, killed: false, truncated: false };
       });
       const original = captureHandlers(execute);
       const interval = spyOn(globalThis, "setInterval").mockReturnValue(
@@ -2086,8 +2144,15 @@ describe("agent message reception", () => {
         async (_command, args) => {
           if (isPathsInspection(_command, args)) return execResult(pathsOutput());
           if (args.includes("display-message"))
-            return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
-          if (!isPaneOptionListing(args)) return { stdout: "", stderr: "", code: 0, killed: false };
+            return {
+              stdout: managedPaneOutput(),
+              stderr: "",
+              code: 0,
+              killed: false,
+              truncated: false,
+            };
+          if (!isPaneOptionListing(args))
+            return { stdout: "", stderr: "", code: 0, killed: false, truncated: false };
           listAttempts++;
           if (listAttempts === 2)
             return {
@@ -2095,6 +2160,7 @@ describe("agent message reception", () => {
               stderr: "error connecting to socket (Connection refused)",
               code: 1,
               killed: false,
+              truncated: false,
             };
           const options =
             listAttempts === 3
@@ -2103,7 +2169,13 @@ describe("agent message reception", () => {
                   { name: optionName, value },
                 ]
               : [];
-          return { stdout: paneListing(options), stderr: "", code: 0, killed: false };
+          return {
+            stdout: paneListing(options),
+            stderr: "",
+            code: 0,
+            killed: false,
+            truncated: false,
+          };
         },
         (message) => delivered.push(message.content),
       );
@@ -2146,7 +2218,13 @@ describe("agent message reception", () => {
           async (_command, args) => {
             if (isPathsInspection(_command, args)) return execResult(pathsOutput());
             if (args.includes("display-message"))
-              return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
+              return {
+                stdout: managedPaneOutput(),
+                stderr: "",
+                code: 0,
+                killed: false,
+                truncated: false,
+              };
             const isListing = isPaneOptionListing(args);
             if (operation === "if-shell" && isListing)
               return {
@@ -2160,6 +2238,7 @@ describe("agent message reception", () => {
                 stderr: "",
                 code: 0,
                 killed: false,
+                truncated: false,
               };
             if (operation === "show-options") {
               assert.ok(isListing);
@@ -2178,6 +2257,7 @@ describe("agent message reception", () => {
               stderr: source === "stderr" ? reason : "",
               code: source === "successful command stdout" ? 0 : 1,
               killed: false,
+              truncated: false,
             };
           },
           (message) => {
@@ -2227,13 +2307,20 @@ describe("agent message reception", () => {
         async (_command, args) => {
           if (isPathsInspection(_command, args)) return execResult(pathsOutput());
           if (args.includes("display-message"))
-            return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
+            return {
+              stdout: managedPaneOutput(),
+              stderr: "",
+              code: 0,
+              killed: false,
+              truncated: false,
+            };
           assert.ok(isPaneOptionListing(args), "A replacement pane's options must not be removed");
           return {
             stdout: isReplaced ? replacementOptions : paneListing([]),
             stderr: "",
             code: 0,
             killed: false,
+            truncated: false,
           };
         },
         () => assert.fail("A replacement pane must not deliver messages"),
@@ -2269,7 +2356,13 @@ describe("agent message reception", () => {
           commands.push(args);
           if (isPathsInspection(_command, args)) return execResult(pathsOutput());
           if (args.includes("display-message"))
-            return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
+            return {
+              stdout: managedPaneOutput(),
+              stderr: "",
+              code: 0,
+              killed: false,
+              truncated: false,
+            };
           if (isPaneOptionListing(args))
             return {
               stdout: paneListing([
@@ -2286,8 +2379,9 @@ describe("agent message reception", () => {
               stderr: "",
               code: 0,
               killed: false,
+              truncated: false,
             };
-          return { stdout: "", stderr: "", code: 0, killed: false };
+          return { stdout: "", stderr: "", code: 0, killed: false, truncated: false };
         },
         sendMessage: (message: unknown, options: unknown) => {
           delivered.push({ message, options });
@@ -2384,7 +2478,13 @@ describe("agent message reception", () => {
           exec: async (_command, args) => {
             if (isPathsInspection(_command, args)) return execResult(pathsOutput());
             if (args.includes("display-message"))
-              return { stdout: managedPaneOutput(), stderr: "", code: 0, killed: false };
+              return {
+                stdout: managedPaneOutput(),
+                stderr: "",
+                code: 0,
+                killed: false,
+                truncated: false,
+              };
             if (isPaneOptionListing(args))
               return {
                 stdout: paneListing(
@@ -2393,13 +2493,20 @@ describe("agent message reception", () => {
                 stderr: "",
                 code: 0,
                 killed: false,
+                truncated: false,
               };
             assert.ok(args.includes("if-shell"));
             const name = String(parse(args.at(-1)!).at(-1));
             if (name === failedOption && isFailureActive && failure !== "message injection")
-              return { stdout: "", stderr: "pane option unset denied", code: 1, killed: false };
+              return {
+                stdout: "",
+                stderr: "pane option unset denied",
+                code: 1,
+                killed: false,
+                truncated: false,
+              };
             assert.ok(pendingOptions.delete(name));
-            return { stdout: "", stderr: "", code: 0, killed: false };
+            return { stdout: "", stderr: "", code: 0, killed: false, truncated: false };
           },
           sendMessage(message) {
             const { optionName } = message.details as { optionName: string };

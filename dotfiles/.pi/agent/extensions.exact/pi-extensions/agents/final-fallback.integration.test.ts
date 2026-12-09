@@ -136,7 +136,6 @@ async function promptAfterQuota(
       images: { autoResize: false },
       retry: { ...retry, baseDelayMs: duringWait ? 10 : 0, provider: { maxRetries: 0 } },
       cacheWarming: "off",
-      enableInstallTelemetry: false,
       defaultTools: [],
     });
     const triggers: string[] = [];

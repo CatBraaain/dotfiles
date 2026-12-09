@@ -120,7 +120,7 @@ class FakeTmuxServer {
 }
 
 function completedResult(stdout: string, code = 0, stderr = ""): ExecResult {
-  return { stdout, stderr, code, killed: false };
+  return { stdout, stderr, code, killed: false, truncated: false };
 }
 
 function interruptedResult(): ExecResult {

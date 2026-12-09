@@ -104,7 +104,7 @@ function userMessage(
   return component;
 }
 
-function renderWithoutBox(component: MessageComponent, width: number): string[] {
+function renderWithoutBox(component: MessageComponent, width: number): readonly string[] {
   if (component instanceof UserMessageComponent) return originalUserRender.call(component, width);
   return originalAssistantRender.call(component, width);
 }

@@ -26,7 +26,7 @@ function pathsOutput(paths: TmuxPaths = PATHS): string {
 }
 
 function completedResult(stdout: string, code = 0, stderr = ""): ExecResult {
-  return { stdout, stderr, code, killed: false };
+  return { stdout, stderr, code, killed: false, truncated: false };
 }
 
 describe("dedicated tmux paths from pi-mux", () => {
@@ -163,6 +163,7 @@ describe("dedicated tmux paths from pi-mux", () => {
       stderr: "",
       code: 0,
       killed: false,
+      truncated: false,
     });
   }
 

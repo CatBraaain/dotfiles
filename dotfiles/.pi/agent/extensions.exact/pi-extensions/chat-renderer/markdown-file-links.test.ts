@@ -94,7 +94,7 @@ describe("Markdown file links", () => {
 
   it("does not rewrite links that Pi displays as plain text inside math", () => {
     for (const text of [
-      "Price is $5 (USD). See [budget](./budget.md).",
+      "See $a [b](./c.md)$ end.",
       String.raw`Use \[ to escape; see [docs](./docs.md)`,
     ]) {
       const markdown = `${text}\n\n[real](./real.md)`;

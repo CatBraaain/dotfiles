@@ -111,7 +111,7 @@ export function installAssistantProseCopy(): () => void {
   const nativeCopy = clipboard.copyTextToClipboard;
   let active = true;
 
-  function renderMarkdown(this: Markdown, width: number): string[] {
+  function renderMarkdown(this: Markdown, width: number): readonly string[] {
     const lines = nativeRender.call(this, width);
     if (!active) return lines;
     const host = this as unknown as MarkdownHost;

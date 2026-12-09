@@ -32,7 +32,7 @@ function startupEvent(reason: SessionStartEvent["reason"] = "startup"): SessionS
 }
 
 function execResult(stdout: string, code = 0): ExecResult {
-  return { stdout, stderr: "", code, killed: false };
+  return { stdout, stderr: "", code, killed: false, truncated: false };
 }
 
 function gcJson(movedCount: number, ...errors: string[]): string {

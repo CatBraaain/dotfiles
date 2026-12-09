@@ -23,9 +23,9 @@ export function installMessageStamps(
   images?: {
     withContent(
       parts: NonNullable<AssistantPart["lastMessage"]>["content"],
-      render: () => string[],
-    ): string[];
-    render(lines: string[], width: number): string[];
+      render: () => readonly string[],
+    ): readonly string[];
+    render(lines: readonly string[], width: number): readonly string[];
   },
 ): () => void {
   displayTheme = theme;
@@ -33,7 +33,7 @@ export function installMessageStamps(
   const assistantRender = AssistantMessageComponent.prototype.render;
   const userRender = UserMessageComponent.prototype.render;
 
-  function renderAssistant(this: AssistantMessageComponent, width: number): string[] {
+  function renderAssistant(this: AssistantMessageComponent, width: number): readonly string[] {
     const part = this as unknown as AssistantPart;
     const render = () => assistantRender.call(this, width);
     const lines = images
@@ -46,7 +46,7 @@ export function installMessageStamps(
     return [...lines, displayTheme.fg("dim", stampSuffix("", time, width))];
   }
 
-  function renderUser(this: UserMessageComponent, width: number): string[] {
+  function renderUser(this: UserMessageComponent, width: number): readonly string[] {
     const lines = userRender.call(this, width);
     if (!active || lines.length === 0) return lines;
     const part = this as unknown as UserPart;
@@ -84,11 +84,11 @@ export function recordMessageStart(message: { role: string; timestamp?: number }
 }
 
 function renderMessageBox(
-  lines: string[],
+  lines: readonly string[],
   width: number,
   stamp: string,
   padding: MessagePadding,
-): string[] {
+): readonly string[] {
   const theme = displayTheme;
   if (!theme) return lines;
   const bodyEnd = lines.length - padding.bottom;
@@ -154,7 +154,7 @@ function resetsBackground(parameters: string): boolean {
   return resets;
 }
 
-function protectedImageRows(lines: string[]): Set<number> {
+function protectedImageRows(lines: readonly string[]): Set<number> {
   const protectedRows = new Set<number>();
   lines.forEach((line, index) => {
     if (!isImageLine(line)) return;

@@ -57,7 +57,7 @@ function createCallHarness(formatCode?: (source: string) => Promise<string>) {
   };
 }
 
-function componentText(component: { render(width: number): string[] }): string {
+function componentText(component: { render(width: number): readonly string[] }): string {
   return component
     .render(120)
     .map((line) => stripTerminalSequences(line).trimEnd())

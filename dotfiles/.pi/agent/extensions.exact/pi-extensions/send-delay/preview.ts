@@ -199,7 +199,7 @@ function terminalSafeText(text: string): string {
   });
 }
 
-function fitBody(lines: string[], width: number, maxRows: number): string[] {
+function fitBody(lines: readonly string[], width: number, maxRows: number): string[] {
   let visibleLines = lines;
   if (lines.length > maxRows) {
     if (maxRows === 1) {

@@ -32,7 +32,12 @@ import {
   type ToolResultLike,
 } from "../shared/tool-text.ts";
 
-import { installToolRowFolding, isPermissionDenied, type ToolRowState } from "./tool-rows.ts";
+import {
+  installToolRowFolding,
+  invalidateCollapsedToolRowStamps,
+  isPermissionDenied,
+  type ToolRowState,
+} from "./tool-rows.ts";
 
 export type ToolTheme = Pick<Theme, "fg" | "bold">;
 export type ToolRenderers = {
@@ -200,6 +205,7 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on?.("tool_execution_end", (event) => {
     executionEndedAtMsByCallId.set(event.toolCallId, Date.now());
+    invalidateCollapsedToolRowStamps();
   });
   pi.on?.("message_start", (event) => {
     recordMessageStart(event.message);

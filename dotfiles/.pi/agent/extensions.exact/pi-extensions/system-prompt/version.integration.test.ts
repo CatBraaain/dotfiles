@@ -50,7 +50,6 @@ async function fixture({ tool = "managed" }: { tool?: "managed" | "unmanaged" } 
     compaction: { enabled: false },
     retry: { enabled: false },
     cacheWarming: "off",
-    enableInstallTelemetry: false,
   });
   const runtime = await memoryRuntime();
   const first = fakeProvider("prompt-version-first", {

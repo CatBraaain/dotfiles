@@ -88,6 +88,8 @@ function renderContext(overrides: Partial<ToolRenderContext> = {}): ToolRenderCo
     expanded: false,
     showImages: false,
     isError: false,
+    keyText: () => "",
+    keyHint: () => "",
     ...overrides,
   };
 }
@@ -459,7 +461,7 @@ describe("codemode standard execution delegation", () => {
     let modelReads = 0;
     const context = {
       tools: [fake],
-      sessionManager: { getBranch: () => entries },
+      sessionManager: { getBranch: () => entries, getSessionId: () => "test-session" },
       modelRegistry: {
         getModelsOfType: () => {
           modelReads++;

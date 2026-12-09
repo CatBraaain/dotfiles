@@ -74,7 +74,6 @@ async function fixture(options: FixtureOptions = {}) {
     compaction: { enabled: false, keepRecentTokens: 1_000, reserveTokens: 512 },
     retry: { enabled: false },
     cacheWarming: options.warming ? "streaming" : "off",
-    enableInstallTelemetry: false,
     defaultTools: [],
   });
   const notices: string[] = [];

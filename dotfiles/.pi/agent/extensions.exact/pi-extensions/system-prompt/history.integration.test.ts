@@ -47,7 +47,6 @@ async function historyFixture(systemPromptFirst: boolean) {
       compaction: { enabled: false },
       retry: { enabled: false },
       cacheWarming: "off",
-      enableInstallTelemetry: false,
       defaultTools: [],
     });
     let short = 100;

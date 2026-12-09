@@ -28,7 +28,7 @@ function isSummaryBox(component: Component | undefined): component is SummaryBox
 
 function isStandardNotification(
   row: CustomMessageComponent,
-  lines: string[],
+  lines: readonly string[],
   width: number,
   theme: RowTheme,
 ): boolean {
@@ -45,7 +45,7 @@ function isStandardNotification(
   );
 }
 
-function compactLine(lines: string[], width: number, theme: RowTheme): string {
+function compactLine(lines: readonly string[], width: number, theme: RowTheme): string {
   const parts: string[] = [];
   for (const line of lines) {
     const plain = stripTerminalSequences(line).trimEnd();
@@ -80,7 +80,7 @@ export function installMessageRowFolding(theme: RowTheme) {
       originalSetExpanded.call(this, value);
     }
 
-    function render(this: MessageRow, width: number): string[] {
+    function render(this: MessageRow, width: number): readonly string[] {
       const lines = originalRender.call(this, width);
       if (!active) return lines;
       if (

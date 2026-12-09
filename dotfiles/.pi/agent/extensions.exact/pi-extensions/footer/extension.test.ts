@@ -227,6 +227,7 @@ function createFooterHarness(
           killed: false,
           stdout: JSON.stringify(response),
           stderr: "",
+          truncated: false,
         });
       }
     },
@@ -446,7 +447,13 @@ describe("extension lifecycle", () => {
     harness.poll();
     harness.queries[2]!.complete(metadata);
     await setImmediate();
-    harness.queries[3]!.resolve({ code: 1, killed: false, stdout: "", stderr: "ticket not found" });
+    harness.queries[3]!.resolve({
+      code: 1,
+      killed: false,
+      stdout: "",
+      stderr: "ticket not found",
+      truncated: false,
+    });
     await setImmediate();
     assert.equal(harness.render()?.[1], `worktree: assigned  ${TICKET_LABEL}`);
     assert.equal(harness.renderRequests(), 3);
@@ -550,8 +557,10 @@ describe("extension lifecycle", () => {
     await setImmediate();
 
     const failures: Array<(query: (typeof harness.queries)[number]) => void> = [
-      (query) => query.resolve({ code: 1, killed: false, stdout: "", stderr: "error" }),
-      (query) => query.resolve({ code: 0, killed: false, stdout: "{", stderr: "" }),
+      (query) =>
+        query.resolve({ code: 1, killed: false, stdout: "", stderr: "error", truncated: false }),
+      (query) =>
+        query.resolve({ code: 0, killed: false, stdout: "{", stderr: "", truncated: false }),
       (query) => query.complete({ worktrees: [], ticket: { project: "project", id: 12 } }),
       (query) => query.complete({ worktrees: ["relative/path"], ticket: null }),
     ];
@@ -603,7 +612,9 @@ describe("startup model", () => {
       harness.emit("session_start");
 
       const model =
-        sessionId === SESSION_ID ? /🧬 model: prepared\/prepared-model$/ : /gpt-5\.6-luna \(high\)$/;
+        sessionId === SESSION_ID
+          ? /🧬 model: prepared\/prepared-model$/
+          : /gpt-5\.6-luna \(high\)$/;
       assert.match(harness.render()!.at(-1)!, model);
     },
   );

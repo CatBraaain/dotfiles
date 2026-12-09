@@ -1496,7 +1496,7 @@ describe("tool rendering", () => {
     } as never;
   }
 
-  function renderedText(component: { render(width: number): string[] }): string {
+  function renderedText(component: { render(width: number): readonly string[] }): string {
     return component.render(80).join("\n");
   }
 
