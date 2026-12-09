@@ -139,13 +139,10 @@ Definitions:
               old_value: <NotExist>
     HideWidgets:
       description: Hide Widgets button on the Taskbar, which provides Weather and News information.
-      registries:
-        - path: HKLM\Software\Policies\Microsoft\Dsh
-          entries:
-            - name: AllowNewsAndInterests
-              type: DWord
-              new_value: "0"
-              old_value: <NotExist>
+      script:
+        apply: |-
+          Get-Process *Widget* -ErrorAction SilentlyContinue | Stop-Process -Force
+          Get-AppxPackage | ? { $_.Name -in "MicrosoftWindows.Client.WebExperience", "Microsoft.WidgetsPlatformRuntime" } | Remove-AppxPackage
     ShowClockSeconds:
       description: Show seconds in the Taskbar clock.
       registries:

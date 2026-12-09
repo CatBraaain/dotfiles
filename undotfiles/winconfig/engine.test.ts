@@ -763,7 +763,7 @@ describe("repository config", () => {
   });
 
   it("selects every tasked definition with user-scope operations except the skipped ones", () => {
-    assert.equal(userSelection.runnables.length, 53);
+    assert.equal(userSelection.runnables.length, 54);
     assert.ok(userSelection.notices.includes("Skipped: Personalization > HideVisualStudio[skip]"));
     assert.ok(
       userSelection.notices.includes("Skipped: Windows > EnableWindowsRestoreLastSession[skip]"),
@@ -778,7 +778,6 @@ describe("repository config", () => {
         "Windows > DisableWindowsSuggestions",
         "Taskbar > HideSearch",
         "Taskbar > HideTaskView",
-        "Taskbar > HideWidgets",
         "StartMenu > DisableBingSearch",
         "StartMenu > HideRecommendations",
         "FileExplorer > HideHome",
