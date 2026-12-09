@@ -20,7 +20,7 @@ import { InitialRequestFiles } from "../initial-request-files";
 import { type ReleaseLock, tryAcquireLock, windowsClaimLock, withLock } from "../locks";
 import {
   findFirstInput,
-  launchHasInitialRequest,
+  launchRequiresInputDrain,
   matchesLaunch,
   RELOAD_COMPLETION_OPTION,
 } from "../pane-inventory";
@@ -374,7 +374,7 @@ export function planWindowsReload(
       replaced.push(id);
       continue;
     }
-    if (launchHasInitialRequest(entry.launch, entry.pi) && entry.pi.reloadReadiness === undefined) {
+    if (windowsReloadRequiresInputDrain(entry) && entry.pi.reloadReadiness === undefined) {
       rejected.set(id, "Missing or invalid proof that pi drained its startup input");
       continue;
     }
@@ -608,10 +608,14 @@ function windowsReloadOwnershipConflict(entry: PublishedEntry): string | undefin
     return "The Windows pane launch record does not identify the published pi";
 }
 
+function windowsReloadRequiresInputDrain({ pi, role, launch }: WindowsLifecycleEntry): boolean {
+  return pi !== undefined && launchRequiresInputDrain(launch, pi, role === "pi");
+}
+
 export function windowsReloadIsWaiting(config: TmuxConfig, entry: WindowsLifecycleEntry): boolean {
   const pane = entry.pi;
   if (!pane) return false;
-  const ready = launchHasInitialRequest(entry.launch, pane)
+  const ready = windowsReloadRequiresInputDrain(entry)
     ? pane.reloadReadiness === "drained"
     : pane.startup === "ready";
   return (
@@ -627,9 +631,7 @@ function selectWindowsReloadTarget(
 ): WindowsReloadTarget | undefined {
   const pane = entry.pi!;
   if (progress.failed.has(pane.id)) return;
-  if (!launchHasInitialRequest(entry.launch, pane)) {
-    if (pane.startup !== "ready") return;
-  } else if (pane.reloadReadiness === "pending") {
+  if (pane.reloadReadiness === "pending" && windowsReloadRequiresInputDrain(entry)) {
     if (!progress.waitingForInputDrain.has(pane.id)) {
       progress.waitingForInputDrain.add(pane.id);
       console.error(`pi-mux: reload ${pane.id}: waiting for pi to drain its startup input`);

@@ -270,6 +270,16 @@ export function launchHasInitialRequest(
   }
 }
 
+export function launchRequiresInputDrain(
+  encoded: string | undefined,
+  pane: Pick<Pane, "id" | "panePid" | "metadata" | "startup">,
+  isTicketDispatch: boolean,
+): boolean {
+  return (
+    (isTicketDispatch && pane.startup === "accepted") || launchHasInitialRequest(encoded, pane)
+  );
+}
+
 export function hasDrainedStartupInput(
   pane: Pick<Pane, "launchRequest" | "reloadReadiness">,
 ): boolean {

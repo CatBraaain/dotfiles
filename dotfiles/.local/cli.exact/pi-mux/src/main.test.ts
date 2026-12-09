@@ -9218,37 +9218,51 @@ fi`);
     }, 20000);
   }
 
-  for (const startup of ["ready", "accepted"]) {
-    it(`waits for startup input proof even with waiting-user and startup ${startup} when the launch carried an initial request`, async () => {
+  for (const { startup, launch } of [
+    { startup: "ready", launch: "managed" },
+    { startup: "accepted", launch: "managed" },
+    { startup: "accepted", launch: "ticket dispatch" },
+  ]) {
+    it(`waits for startup input proof even with waiting-user and startup ${startup} for ${launch} with an initial request`, async () => {
       const fixture = new SessionFixture();
       let child: ReturnType<typeof startReload> | undefined;
       try {
         prepareManagedPi(fixture);
-        const id = addManagedSession(fixture, "target", "waiting-user");
-        const pid = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_pid}"]);
+        const id =
+          launch === "managed"
+            ? addManagedSession(fixture, "target", "waiting-user")
+            : addUnmanagedSession(fixture, "target", "waiting-user");
+        const [pane, pid, serverPid] = fixture
+          .tmux(["display-message", "-p", "-t", "target", "#{pane_id}:#{pane_pid}:#{pid}"])
+          .split(":");
         const raw = fixture.tmux(["show-options", "-pqv", "-t", "target", "@pi-tmux-session"]);
         const metadata = JSON.parse(Buffer.from(raw, "base64").toString());
-        fixture.tmux([
-          "set-option",
-          "-p",
-          "-t",
-          "target",
-          "@pi-mux-launch",
-          JSON.stringify({ id, pid: Number(pid), token: metadata.token, request: true }),
-        ]);
-        function publishReadiness(reloadReadiness: "pending" | "drained") {
+        if (launch === "managed") {
           fixture.tmux([
             "set-option",
             "-p",
             "-t",
             "target",
-            "@pi-tmux-session",
-            Buffer.from(JSON.stringify({ ...metadata, startup, reloadReadiness })).toString(
-              "base64",
-            ),
+            "@pi-mux-launch",
+            JSON.stringify({ id, pid: Number(pid), token: metadata.token, request: true }),
           ]);
+        } else {
+          fixture.tmux(["set-environment", "-t", "target", "TICKET_DISPATCH_ROLE", "pi"]);
+          assert.equal(
+            fixture.tmux(["show-options", "-pqv", "-t", "target", "@pi-mux-launch"]),
+            "",
+          );
         }
-        publishReadiness("pending");
+        fixture.tmux([
+          "set-option",
+          "-p",
+          "-t",
+          "target",
+          "@pi-tmux-session",
+          Buffer.from(
+            JSON.stringify({ ...metadata, startup, reloadReadiness: "pending" }),
+          ).toString("base64"),
+        ]);
         const before = readFileSync(restoreFile(fixture), "utf8");
         const scans = join(fixture.directory, "reload-scans");
         writeFileSync(scans, "");
@@ -9263,14 +9277,30 @@ esac`);
         assert.equal(readFileSync(restoreFile(fixture), "utf8"), before);
         assert.equal(existsSync(join(fixture.directory, "launches.jsonl")), false);
 
-        publishReadiness("drained");
+        const notification = fixture.run([
+          "state",
+          id,
+          "--startup-input-drained",
+          "--source",
+          JSON.stringify({
+            socket: fixture.socket,
+            serverPid: Number(serverPid),
+            pane,
+            pid: Number(pid),
+            token: metadata.token,
+          }),
+        ]);
+        assert.equal(notification.status, 0, notification.stderr);
+        assert.equal(notification.stdout.trim(), "PI_MUX_STARTUP_INPUT_DRAINED");
+        await waitUntil(() => child?.exitCode !== null);
         const result = await finishReload(child);
         assert.equal(result.status, 0, result.stderr);
         assert.equal(result.stdout.trim(), `reloaded ${id}`);
-        assert.notEqual(
-          fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_pid}"]),
-          pid,
-        );
+        const [nextPane, nextPid] = fixture
+          .tmux(["display-message", "-p", "-t", "target", "#{pane_id}:#{pane_pid}"])
+          .split(":");
+        assert.equal(nextPane, pane);
+        assert.notEqual(nextPid, pid);
       } finally {
         child?.kill();
         await child?.exited;

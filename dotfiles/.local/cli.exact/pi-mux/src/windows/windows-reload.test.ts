@@ -614,14 +614,54 @@ describe("Windows reload readiness", () => {
     },
   );
 
-  it("accepts a missing reload proof without an initial request and waits until startup is ready", async () => {
+  it.each([
+    { name: "pending proof", reloadReadiness: "pending", outcome: "wait" },
+    { name: "drained proof", reloadReadiness: "drained", outcome: "eligible" },
+    {
+      name: "drained proof with a launch record but no request flag",
+      reloadReadiness: "drained",
+      hasLaunchRecord: true,
+      outcome: "eligible",
+    },
+    { name: "missing proof", reloadReadiness: undefined, outcome: "reject" },
+    { name: "invalid proof", reloadReadiness: "unknown", outcome: "reject" },
+  ])("handles $name for an accepted ticket dispatch", async (scenario) => {
+    const test = fixture();
+    const id = dispatched.metadata!.id;
+    const { reloadReadiness, outcome } = scenario;
+    test.add("alpha", 11, [
+      {
+        ...dispatched,
+        ...(scenario.hasLaunchRecord ? { launch: { id, pid: 57 } } : {}),
+        metadata: { id, startup: "accepted", reloadReadiness },
+      },
+    ]);
+    const audit = await test.audit();
+    const entry = entryOf(audit, "alpha");
+    const plan = planWindowsReload(audit, progress(), id);
+    assert.deepEqual(plan.candidates, outcome === "reject" ? [] : [entry]);
+    assert.deepEqual(
+      plan.rejected,
+      outcome === "reject"
+        ? [{ id, reason: "Missing or invalid proof that pi drained its startup input" }]
+        : [],
+    );
+    assert.equal(windowsReloadIsWaiting(test.config, entry), outcome === "eligible");
+  });
+
+  it("allows ready startup without an initial request proof even if the dispatch role remains", async () => {
     const test = fixture();
     const id = managed.managedId!;
     test.add("alpha", 11, [
       { ...managed, metadata: { id, startup: "ready", reloadReadiness: "unknown" } },
     ]);
+    const dispatchedId = dispatched.metadata!.id;
     test.add("beta", 12, [
-      { ...dispatched, metadata: { id: dispatched.metadata!.id, startup: "accepted" } },
+      {
+        ...dispatched,
+        launch: { id: dispatchedId, pid: 57 },
+        metadata: { id: dispatchedId, startup: "ready" },
+      },
     ]);
     const audit = await test.audit();
     const alpha = entryOf(audit, "alpha");
@@ -630,7 +670,7 @@ describe("Windows reload readiness", () => {
     assert.deepEqual(plan.candidates, [alpha, beta]);
     assert.deepEqual(plan.rejected, []);
     assert.equal(windowsReloadIsWaiting(test.config, alpha), true);
-    assert.equal(windowsReloadIsWaiting(test.config, beta), false);
+    assert.equal(windowsReloadIsWaiting(test.config, beta), true);
   });
 
   it("requires waiting-user and no blocker even with drained reload proof", async () => {

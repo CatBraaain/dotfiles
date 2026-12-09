@@ -13,8 +13,8 @@ import { InitialRequestFiles } from "./initial-request-files";
 import { lockAddress, tryAcquireLock, withLock } from "./locks";
 import {
   findFirstInput,
-  launchHasInitialRequest,
   launchRecordToken,
+  launchRequiresInputDrain,
   matchesLaunch,
   PANE_FORMAT,
   parseLivePaneRows,
@@ -311,7 +311,7 @@ async function readReloadInventory(
   config: TmuxConfig,
   previous?: { lifetime: ServerLifetime; panes: readonly Pane[] },
 ): Promise<ReloadInventory> {
-  const format = `${PANE_FORMAT}\t#{@pi-mux-launch}\t#{${RELOAD_MANAGED_OPTION}}`;
+  const format = `${PANE_FORMAT}\t#{@pi-mux-launch}\t#{${RELOAD_MANAGED_OPTION}}\t#{==:#{TICKET_DISPATCH_ROLE},pi}`;
   const result = await tmux(config, ["list-panes", "-a", "-F", format], true);
   const inventory: ReloadInventory = { panes: [], starting: new Map(), replaced: new Set() };
   if (result.exitCode !== 0) {
@@ -320,12 +320,13 @@ async function readReloadInventory(
   }
   for (const line of result.stdout.split("\n").filter(Boolean)) {
     const fields = line.split("\t");
-    const [paneId, session = "", , metadata, pid, dead, , , launch, enrolled] = fields;
+    const [paneId, session = "", , metadata, pid, dead, , , launch, enrolled, dispatch] = fields;
     if (
-      fields.length !== 10 ||
+      fields.length !== 11 ||
       !/^%\d+$/.test(paneId ?? "") ||
       !/^\$\d+$/.test(session) ||
-      !["0", "1"].includes(dead ?? "")
+      !["0", "1"].includes(dead ?? "") ||
+      !["0", "1"].includes(dispatch ?? "")
     )
       throw new Error("Invalid reload pane inventory");
     if (dead !== "0") continue;
@@ -334,7 +335,7 @@ async function readReloadInventory(
       inventory.panes.push(pane);
       if (enrolled === pane.id && matchesReloadPane(pane, Number(pid), launch, metadata))
         inventory.replaced.add(pane.pane);
-      if (launchHasInitialRequest(launch, pane)) pane.launchRequest = true;
+      if (launchRequiresInputDrain(launch, pane, dispatch === "1")) pane.launchRequest = true;
     } else if (!metadata && launch && /^[1-9]\d*$/.test(pid ?? "")) {
       const panePid = Number(pid);
       const wasReplaced = previous?.panes.some(
@@ -555,6 +556,7 @@ async function respawnReloadTarget(
       next?.session !== pane.session ||
       next.pane !== pane.pane ||
       next.metadata !== pane.metadata ||
+      next.launchRequest !== pane.launchRequest ||
       findFirstInput(config, pane.id)
     )
       return;
