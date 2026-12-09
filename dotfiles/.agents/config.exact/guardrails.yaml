@@ -153,6 +153,8 @@ commands:
       - allow: ["(?i:query|compare)"]
   - '(?i:(?:.*/)?sc\.exe)':
       - ask: []
+      - allow: [&sc-read-commands "(?i:getdisplayname|getkeyname|enumdepend)"]
+      - ask: [['[\s\S]*', *sc-read-commands]]
       - allow: ["(?i:q.*|sdshow)"]
   - '(?i:(?:.*/)?schtasks\.exe)':
       - ask: []
@@ -166,9 +168,22 @@ commands:
           ]
   - '(?i:(?:.*/)?wevtutil\.exe)':
       - ask: []
+      - allow:
+          [
+            &wevtutil-read-commands "(?i:enum-logs|get-log|ep|enum-publishers|gp|get-publisher|gli|get-loginfo)",
+          ]
+      - ask: [['[\s\S]*', *wevtutil-read-commands]]
       - allow: ["(?i:qe|el|gl)"]
   - '(?i:(?:.*/)?net\.exe)':
       - ask: []
+      - allow: ["(?i:accounts|file|group|localgroup)"]
+      - allow: [["(?i:helpmsg)", '\d+']]
+      - ask: [['[\s\S]*', "(?i:accounts|file|group|helpmsg|localgroup)"]]
+      - ask:
+          [
+            "(?i:accounts|file|group|localgroup)",
+            '(?i:[/-](?!(?:domain|\?)$)[\s\S]*)',
+          ]
       - allow: ['(?i:view|session|statistics|help|/\?)']
   - '(?i:(?:.*/)?bcdedit\.exe)':
       - ask: []
