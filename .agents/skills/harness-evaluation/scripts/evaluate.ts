@@ -14,6 +14,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -138,10 +139,9 @@ function select(file: string, name: string) {
     : createHash("sha256").update(target.bytes).digest("hex");
   const searchPath = absoluteSearchPath();
   const pi = resolveExecutable(process.platform === "win32" ? "pi.exe" : "pi", searchPath);
-  const compareSkill = run.baseline === true && target.entries !== undefined;
-  const writeBoundary = selectWriteBoundary(run, searchPath, compareSkill);
-  if (writeBoundary?.plan.limitReads) {
-    assert(!run.discoverSkills, "Protected skill comparisons require skill_discovery: false");
+  const writeBoundary = selectWriteBoundary(run, searchPath);
+  if (writeBoundary) {
+    assert(!run.discoverSkills, "Protected trials require skill_discovery: false");
   }
   const plan = {
     scenarioPath,
@@ -203,7 +203,7 @@ async function execute(
     args: string[];
     env: NodeJS.ProcessEnv;
     readyPath?: string;
-    skills: string[];
+    visible: string[];
   }[] = [];
   try {
     const boundaryStage = writeBoundary ? stageWriteBoundary(staging, writeBoundary) : undefined;
@@ -233,6 +233,10 @@ async function execute(
           for (const file of plan.links)
             symlinkSync(join(plan.agentPath, file), join(agent, file), "file");
         }
+        const fixtureFiles = fixture.entries
+          .filter((entry) => entry.bytes && entry !== fixture.setup)
+          .map((entry) => join(cwd, entry.relative))
+          .filter((path) => statSync(path, { throwIfNoEntry: false })?.isFile());
         mkdirSync(result, { recursive: true });
         cpSync(cwd, join(result, "before"), { recursive: true, verbatimSymlinks: true });
         const args = [
@@ -266,10 +270,15 @@ async function execute(
                 inputs,
               )
             : undefined;
-        trials.push({ run, result, args, env, readyPath, skills: skillPaths });
+        const visible = [
+          ...(withTarget && target.bytes ? [join(cwd, "AGENTS.md")] : []),
+          ...skillPaths.map((path) => join(path, "SKILL.md")),
+          ...fixtureFiles,
+        ];
+        trials.push({ run, result, args, env, readyPath, visible });
       }
     }
-    for (const { run, result, args, env, readyPath, skills } of trials) {
+    for (const { run, result, args, env, readyPath, visible } of trials) {
       const logs: number[] = [];
       const stderrPath = join(result, "stderr.log");
       try {
@@ -288,22 +297,20 @@ async function execute(
             boundaryStage && readyPath,
             "Missing staged evaluation entrypoint or readiness path",
           );
-          const { launchPrefix, piArgs, mode, limitReads } = plan.writeBoundary;
+          const { launchPrefix, piArgs, mode } = plan.writeBoundary;
           const skillName = basename(plan.targetPath);
-          const readProbes = limitReads
-            ? {
-                hidden: [
-                  plan.scenarioPath,
-                  join(plan.targetPath, "SKILL.md"),
-                  join(homedir(), ".agents", "skills", skillName, "SKILL.md"),
-                  join(plan.agentPath, "skills", skillName, "SKILL.md"),
-                  ...trials
-                    .filter((trial) => trial.run !== run)
-                    .map((trial) => join(trial.run, targetSkill, "SKILL.md")),
-                ].filter((path) => existsSync(path)),
-                visible: skills.map((path) => join(path, "SKILL.md")),
-              }
-            : undefined;
+          const readProbes = {
+            hidden: [
+              plan.scenarioPath,
+              join(plan.targetPath, "SKILL.md"),
+              join(homedir(), ".agents", "skills", skillName, "SKILL.md"),
+              join(plan.agentPath, "skills", skillName, "SKILL.md"),
+              ...trials
+                .filter((trial) => trial.run !== run)
+                .map((trial) => join(trial.run, targetSkill, "SKILL.md")),
+            ].filter((path) => existsSync(path)),
+            visible,
+          };
           const child = await runGuardedTrial({
             command: [
               ...launchPrefix,
@@ -318,9 +325,7 @@ async function execute(
               boundaryStage.entrypoint,
             ],
             ...options,
-            env: limitReads
-              ? { ...options.env, PATH: [boundaryStage.bin, searchPath].join(delimiter) }
-              : options.env,
+            env: { ...options.env, PATH: [boundaryStage.bin, searchPath].join(delimiter) },
             readProbes,
             stdout,
             stderr,

@@ -25,8 +25,6 @@ const agentSource = fileURLToPath(new URL("../../../../dotfiles/.pi/agent/", imp
 const extensionDirectory = "extensions.exact/pi-extensions";
 const entrypoint = `${extensionDirectory}/tools/evaluation.ts`;
 type WriteBoundaryMode = "cwd-only" | "cwd-only-no-windows-interop";
-const policy =
-  'read:\n  - allow: "*"\nwrite:\n  - deny: "/"\n  - allow: "."\ncommands:\n  - ".*":\n      - allow: []\n';
 
 export function absoluteSearchPath(): string {
   return (process.env.PATH ?? "").split(delimiter).filter(isAbsolute).join(delimiter);
@@ -55,7 +53,6 @@ function findExecutable(name: string, searchPath: string) {
 export function selectWriteBoundary(
   runtime: { agentDir: string; extensions: unknown },
   searchPath: string,
-  limitReads = false,
 ) {
   if (
     process.platform !== "linux" ||
@@ -68,7 +65,7 @@ export function selectWriteBoundary(
     bwrap: resolveExecutable("bwrap", searchPath),
     bun: resolveExecutable("bun", searchPath),
     unshare: resolveExecutable("unshare", searchPath),
-    ticket: limitReads ? findExecutable("ticket", searchPath) : undefined,
+    ticket: findExecutable("ticket", searchPath),
   };
   const isWsl =
     process.env.WSL_INTEROP !== undefined ||
@@ -123,7 +120,7 @@ export function selectWriteBoundary(
     sourceFiles,
     plan: {
       mode,
-      readBoundary: "other-trials",
+      readBoundary: "trial-files",
       ticketHome: "cwd/.ticket-home",
       sourceRoot: agentSource,
       sourcePaths: sourceFiles.map(({ relative }) => relative),
@@ -131,8 +128,6 @@ export function selectWriteBoundary(
       entrypoint,
       launchPrefix,
       piArgs: ["--no-tools", "--tools", "read,bash,edit,write"],
-      policy: limitReads ? null : policy,
-      limitReads,
       executables,
       searchPath,
     },
@@ -171,12 +166,10 @@ export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary) {
   }
   symlinkSync(join(boundary.plan.sourceRoot, "node_modules"), join(stage, "node_modules"), "dir");
   const bin = join(stage, "bin");
-  if (boundary.plan.limitReads) {
-    mkdirSync(bin);
-    symlinkSync(boundary.plan.executables.bun.path, join(bin, "bun"), "file");
-    const ticket = boundary.plan.executables.ticket;
-    if (ticket) symlinkSync(ticket.path, join(bin, "ticket"), "file");
-  }
+  mkdirSync(bin);
+  symlinkSync(boundary.plan.executables.bun.path, join(bin, "bun"), "file");
+  const ticket = boundary.plan.executables.ticket;
+  if (ticket) symlinkSync(ticket.path, join(bin, "ticket"), "file");
   return { root: stage, entrypoint: join(stage, boundary.plan.entrypoint), bin };
 }
 
@@ -212,11 +205,10 @@ export function prepareWriteBoundary(
 ): string {
   const config = join(agentDir, "config");
   mkdirSync(config, { mode: 0o700 });
-  const policy = boundary.limitReads
-    ? restrictedReadPolicy(boundary, stage, inputs)
-    : boundary.policy;
-  assert(policy, "Missing evaluation Guardrails policy");
-  writeFileSync(join(config, "guardrails.yaml"), policy, { flag: "wx", mode: 0o600 });
+  writeFileSync(join(config, "guardrails.yaml"), restrictedReadPolicy(boundary, stage, inputs), {
+    flag: "wx",
+    mode: 0o600,
+  });
   return join(agentDir, `guardrails-ready-${randomUUID()}`);
 }
 

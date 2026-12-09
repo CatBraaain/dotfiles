@@ -91,7 +91,7 @@ let ancestorHasPlan = false;
 for (let dir = cwd; dir !== path.dirname(dir); dir = path.dirname(dir)) {
   if (fs.existsSync(path.join(dir, "plan.json"))) ancestorHasPlan = true;
 }
-fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env,protectedSource,cwd,ancestorHasPlan,trialView,resultView}));
+fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env,protectedSource,cwd,ancestorHasPlan,trialView,resultView,probes: process.env.EVAL_GUARD_READ_PROBES === undefined ? undefined : JSON.parse(process.env.EVAL_GUARD_READ_PROBES)}));
 console.log("fake answer");
 console.error("fake diagnostic");
 process.exit(process.env.FAKE_EXIT === "1" ? 1 : 0);
@@ -306,10 +306,13 @@ test.skipIf(process.platform !== "linux")(
     );
     const root = f.prepare();
     const trial = join(root, "target", "run-1");
-    assert.equal(
-      readFileSync(join(trial, "agent/config/guardrails.yaml"), "utf8"),
-      plan.writeBoundary.policy,
-    );
+    const readAllow = (
+      Bun.YAML.parse(readFileSync(join(trial, "agent/config/guardrails.yaml"), "utf8")) as {
+        read: { allow: string[] }[];
+      }
+    ).read[0]!.allow;
+    assert.equal(readAllow[0], ".");
+    assert.equal(readAllow.includes("*"), false);
     const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
     const stagedEntrypoint = session.args.at(-1);
     const protectedArgs = [...plan.writeBoundary.piArgs, "-e", stagedEntrypoint];
@@ -337,7 +340,7 @@ test.skipIf(process.platform !== "linux")(
     const env = { PATH: realBwrapPath(), FAKE_GUARD: "observe-trials" };
     const plan = f.preview(env);
     assert.equal(plan.pi.path, realpathSync(join(bin, executableName)));
-    assert.equal(plan.writeBoundary.readBoundary, "other-trials");
+    assert.equal(plan.writeBoundary.readBoundary, "trial-files");
     const result = f.run(plan.digest, env);
     assert.equal(result.status, 0, result.stderr);
     for (const variant of ["target", "baseline"]) {
@@ -400,7 +403,6 @@ test.skipIf(process.platform !== "linux")(
     );
     f.setScenarios({ ...f.example, env: "demo", runtime: { baseline: true, runs: 1 } });
     const plan = f.preview();
-    assert.equal(plan.writeBoundary.limitReads, true);
     const root = f.prepare();
     const readAllow = (variant: string) => {
       const trial = join(root, variant, "run-1");
@@ -429,6 +431,33 @@ test.skipIf(process.platform !== "linux")(
     assert(!baseline.paths.includes(target.skill));
     assert(!baseline.paths.includes(baseline.skill));
     assert(!baseline.paths.includes(target.gitConfig));
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "the guarded AGENTS.md trial reads only its own instructions, fixture and runtime",
+  () => {
+    const f = sandbox("AGENTS.md.data");
+    put(join(f.target, "AGENTS.md.data", "10.md"), "# Target\n");
+    put(join(f.envsDirectory, "demo", "input.txt"), "seed");
+    f.setScenarios({ ...f.example, env: "demo", runtime: { runs: 1 } });
+    const plan = f.preview();
+    const root = f.prepare();
+    const trial = join(root, "target", "run-1");
+    const readAllow = (
+      Bun.YAML.parse(readFileSync(join(trial, "agent/config/guardrails.yaml"), "utf8")) as {
+        read: { allow: string[] }[];
+      }
+    ).read[0]!.allow;
+    assert.equal(readAllow[0], ".");
+    assert.equal(readAllow.includes("*"), false);
+    assert.equal(readAllow.includes(f.target), false);
+    assert.equal(readAllow.includes(plan.scenarioPath), false);
+    const { cwd, probes } = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
+    assert.deepEqual(probes, {
+      hidden: [plan.scenarioPath],
+      visible: [join(cwd, "AGENTS.md"), join(cwd, "input.txt")],
+    });
   },
 );
 
