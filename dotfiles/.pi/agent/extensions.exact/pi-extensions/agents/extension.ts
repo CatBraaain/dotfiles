@@ -1621,6 +1621,15 @@ export default function agentsExtension(
     const activeTools = agentDefinition.tools.includes("*")
       ? pi
           .getAllTools()
+          .filter((tool) => {
+            const isBuiltinToolSearch =
+              tool.name === "tool_search" && tool.sourceInfo.source === "builtin";
+            return (
+              !isBuiltinToolSearch ||
+              included.includes(tool.name) ||
+              pi.getActiveTools().includes(tool.name)
+            );
+          })
           .map((tool) => tool.name)
           .filter((tool) => !excluded.has(tool))
       : [...new Set([...included, "subagent"])].filter((tool) => !excluded.has(tool));

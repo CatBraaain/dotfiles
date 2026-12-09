@@ -379,6 +379,8 @@ interface CaptureOptions {
   startupMode?: string;
   flags?: Record<string, string | boolean | undefined>;
   inheritedMode?: string;
+  additionalTools?: Array<{ name: string; sourceInfo: { source: "builtin" | "local" } }>;
+  initiallyActiveTools?: string[];
   findModel?: (
     provider: string,
     id: string,
@@ -491,7 +493,15 @@ function captureAgentsExtension(
             truncated: false,
           })),
         getAllTools() {
-          return [{ name: "read" }, { name: "bash" }, { name: "subagent" }];
+          return [
+            { name: "read" },
+            { name: "bash" },
+            { name: "subagent" },
+            ...(options.additionalTools ?? []),
+          ];
+        },
+        getActiveTools() {
+          return activeTools.at(-1) ?? options.initiallyActiveTools ?? [];
         },
         appendEntry(customType: string, data: Record<string, unknown>) {
           options.beforeAppendEntry?.(customType, data);
@@ -2365,6 +2375,71 @@ describe("拡張の接続", () => {
       extension.restore();
     }
   });
+
+  for (const { name, source, wasActive, tools, expectedActive } of [
+    {
+      name: "does not activate inactive built-in tool search via the wildcard",
+      source: "builtin",
+      wasActive: false,
+      tools: ["*"],
+      expectedActive: false,
+    },
+    {
+      name: "keeps active built-in tool search via the wildcard",
+      source: "builtin",
+      wasActive: true,
+      tools: ["*"],
+      expectedActive: true,
+    },
+    {
+      name: "activates built-in tool search explicitly named alongside the wildcard",
+      source: "builtin",
+      wasActive: false,
+      tools: ["*", "tool_search"],
+      expectedActive: true,
+    },
+    {
+      name: "excludes active built-in tool search explicitly denied alongside the wildcard",
+      source: "builtin",
+      wasActive: true,
+      tools: ["*", "!tool_search"],
+      expectedActive: false,
+    },
+    {
+      name: "activates a non-built-in tool search via the wildcard as before",
+      source: "local",
+      wasActive: false,
+      tools: ["*"],
+      expectedActive: true,
+    },
+  ] as const) {
+    it(name, async () => {
+      const extension = captureAgentsExtension(
+        {
+          config: {
+            ...config,
+            agents: { ...config.agents, manager: { ...config.agents.manager!, tools } },
+          },
+        },
+        {
+          additionalTools: [{ name: "tool_search", sourceInfo: { source } }],
+          initiallyActiveTools: wasActive ? ["tool_search"] : [],
+        },
+      );
+      const expectedTools = [
+        "read",
+        "bash",
+        "subagent",
+        ...(expectedActive ? ["tool_search"] : []),
+      ];
+      try {
+        await extension.sessionStart();
+        assert.deepEqual(extension.activeTools.at(-1), expectedTools);
+      } finally {
+        extension.restore();
+      }
+    });
+  }
 
   it("起動時に全候補が不成立でもモデルを維持し、UI の warning のみで通知する", async () => {
     const stderr: string[] = [];

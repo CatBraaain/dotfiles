@@ -87,7 +87,7 @@ agents:
 | `settings.<provider>.scoreRules` | provider の [採点ルール](model-routing.spec.md#settings-ルールprovider設定cron名前空間multiply)の配列。省略可 |
 | `settings.<provider>.concurrencyLimit` | [同じホストの pi が共有する同時実行枠](model-routing.spec.md#provider-ごとの同時実行枠)の上限。正の安全な整数。省略した provider は枠の対象外 |
 | `class` | agent の既定class。必須 |
-| `tools` | pi標準ツールと拡張機能の allowlist。指定したツールを実行し、未指定のツールを拒否してセッションを継続する。`["*"]` はすべてのツール、`[]` はツールなしを許可する。`"!<tool-name>"` は `"*"` を含んでもそのツールを除外する。`["*", "!<tool-name>"]` は有効である。 |
+| `tools` | pi標準ツールと拡張機能の allowlist。指定したツールを実行し、未指定のツールを拒否してセッションを継続する。`["*"]` はすべてのツールを許可する。ただし、組み込みの `tool_search` は、allowlist の適用直前に有効か、名前で明示指定されている場合だけ含める。`[]` はツールなしを許可する。`"!<tool-name>"` は `"*"` を含んでもそのツールを除外する。`["*", "!<tool-name>"]` は有効である。 |
 | `subagents` | subagentツールでの起動を許可する子agent の一覧。定義済みの agent が一覧に含まれる場合は起動し、含まれない場合や一覧が空の場合は起動せずセッションを継続する |
 | `systemPrompt` | agent 固有の指示文。空文字列を除いた配列要素を記載順に空行で結合する。YAML のアンカーとエイリアスで複数 agent 間で要素を共有できる |
 | `/agent:<name> [message]` | 指定したagent を即時に有効にする。モデルは切替先agent の既定class の候補を適用し、ツール・agent表示も切り替える。`message` を続けた場合は agent切り替え完了後にそのテキスト（前後の空白を除く）をユーザーメッセージとして送信し、切替先agent の設定で直ちにターンを開始する。`message` を省略した場合は切り替えのみ行う |
