@@ -11,6 +11,7 @@ import {
   main,
   normalizeRegistryPath,
   parseActions,
+  parseArgs,
   parseDefinitions,
   psDoubleQuoted,
   psQuotedRegistryPath,
@@ -20,6 +21,7 @@ import {
   type DefinitionBody,
   type Definitions,
   type ExecutableMode,
+  type Scope,
 } from "./engine.ts";
 
 function definitionsFromYaml(text: string): Definitions {
@@ -69,6 +71,22 @@ Definitions:
         revert: Write-Output revert-done
 `;
 
+const MACHINE_TASK_YAML = `
+Definitions:
+  Sample:
+    Task:
+      description: Sample machine-scope task.
+      scheduled_tasks:
+        - full_path: \\Microsoft\\Windows\\Sample
+          old_state: Enabled
+          new_state: Disabled
+          scope: machine
+      script:
+        scope: machine
+        apply: Write-Output apply-done
+        revert: Write-Output revert-done
+`;
+
 describe("normalizeRegistryPath", () => {
   it("converts long hive names and prefixes to the short form", () => {
     assert.equal(normalizeRegistryPath("HKEY_CURRENT_USER\\Software\\X"), "HKCU\\Software\\X");
@@ -95,7 +113,7 @@ Definitions:
     assert.ok(body !== undefined);
     assert.deepEqual(body.registries, []);
     assert.deepEqual(body.scheduled_tasks, []);
-    assert.deepEqual(body.script, { apply: "", revert: "" });
+    assert.deepEqual(body.script, { apply: "", revert: "", scope: "user" });
   });
 
   it("applies <Exist> as the default key existence", () => {
@@ -191,6 +209,100 @@ Definitions:
       /missing required key "description"/,
     );
   });
+
+  it("defaults the script and scheduled task scopes to user", () => {
+    const scriptScope = definitionsFromYaml(SCRIPT_TASK_YAML).Sample?.Task?.script.scope;
+    const schtaskScope =
+      definitionsFromYaml(SCHTASK_TASK_YAML).Sample?.Task?.scheduled_tasks[0]?.scope;
+    assert.equal(scriptScope, "user");
+    assert.equal(schtaskScope, "user");
+  });
+
+  it("keeps an explicit machine scope on scripts and scheduled tasks", () => {
+    const body = definitionsFromYaml(MACHINE_TASK_YAML).Sample?.Task;
+    assert.equal(body?.script.scope, "machine");
+    assert.equal(body?.scheduled_tasks[0]?.scope, "machine");
+  });
+
+  it("rejects a scope outside the allowed list on scripts and scheduled tasks", () => {
+    assert.throws(
+      () =>
+        definitionsFromYaml(`
+Definitions:
+  Sample:
+    Task:
+      description: Bad script scope.
+      script:
+        scope: system
+        apply: Write-Output done
+`),
+      /script\.scope: expected one of \[user, machine\], got "system"/,
+    );
+    assert.throws(
+      () =>
+        definitionsFromYaml(`
+Definitions:
+  Sample:
+    Task:
+      description: Bad scheduled task scope.
+      scheduled_tasks:
+        - full_path: \\Microsoft\\Windows\\Sample
+          old_state: Enabled
+          new_state: Disabled
+          scope: system
+`),
+      /scheduled_tasks\[0\]\.scope: expected one of \[user, machine\], got "system"/,
+    );
+  });
+
+  it("accepts HKCU and HKLM roots in every accepted notation", () => {
+    const paths = [
+      "HKCU\\Software\\Sample",
+      "HKCU:\\Software\\Sample",
+      "HKEY_CURRENT_USER\\Software\\Sample",
+      "HKLM\\Software\\Sample",
+      "Registry::HKEY_LOCAL_MACHINE\\Software\\Sample",
+    ];
+    for (const path of paths) {
+      assert.doesNotThrow(() =>
+        definitionsFromYaml(`
+Definitions:
+  Sample:
+    Task:
+      description: Supported hive.
+      registries:
+        - path: ${path}
+`),
+      );
+    }
+  });
+
+  it("rejects a registry path rooted outside HKCU and HKLM", () => {
+    const paths = [
+      "HKCR\\*\\shell",
+      "HKEY_CLASSES_ROOT\\*\\shell",
+      "HKU\\.DEFAULT\\Software",
+      "HKEY_USERS\\.DEFAULT\\Software",
+      "HKCC\\Software",
+      "HKEY_CURRENT_CONFIG\\Software",
+      "Software\\Sample",
+    ];
+    for (const path of paths) {
+      assert.throws(
+        () =>
+          definitionsFromYaml(`
+Definitions:
+  Sample:
+    Task:
+      description: Unsupported hive.
+      registries:
+        - path: ${path}
+`),
+        /registries\[0\]\.path: expected a path rooted at HKCU or HKLM/,
+        `path: ${path}`,
+      );
+    }
+  });
 });
 
 describe("parseActions", () => {
@@ -237,6 +349,57 @@ describe("validateActionReferences", () => {
   });
 });
 
+describe("parseArgs", () => {
+  it("defaults the scope to user", () => {
+    assert.deepEqual(parseArgs([]), { reverse: false, printOnly: false, scope: "user" });
+    assert.deepEqual(parseArgs(["revert", "--print"]), {
+      reverse: true,
+      printOnly: true,
+      scope: "user",
+    });
+  });
+
+  it("accepts --scope machine in any position", () => {
+    assert.deepEqual(parseArgs(["--scope", "machine"]), {
+      reverse: false,
+      printOnly: false,
+      scope: "machine",
+    });
+    assert.deepEqual(parseArgs(["revert", "--scope", "machine", "--print"]), {
+      reverse: true,
+      printOnly: true,
+      scope: "machine",
+    });
+  });
+
+  it("rejects a missing or invalid --scope value with the usage", () => {
+    for (const args of [
+      ["--scope"],
+      ["--scope", ""],
+      ["--scope", "foo"],
+      ["--scope", "revert"],
+      ["--print", "--scope"],
+    ]) {
+      assert.throws(
+        () => parseArgs(args),
+        /--scope expects user or machine, got ".*" \(usage: bun engine\.ts \[revert\] \[--scope user\|machine\] \[--print\]\)$/,
+        `args: ${JSON.stringify(args)}`,
+      );
+    }
+  });
+
+  it("rejects unknown arguments next to --scope", () => {
+    assert.throws(
+      () => parseArgs(["--scope", "user", "script"]),
+      /unknown arguments: script \(usage: /,
+    );
+    assert.throws(
+      () => parseArgs(["script", "--scope", "machine"]),
+      /unknown arguments: script \(usage: /,
+    );
+  });
+});
+
 describe("selectRunnableTasks", () => {
   const definitions = definitionsFromYaml(`
 Definitions:
@@ -263,13 +426,13 @@ Actions:
 `);
 
   it("defaults tasks without an action entry to skip", () => {
-    const selection = selectRunnableTasks(definitions, actions, false);
+    const selection = selectRunnableTasks(definitions, actions, false, "user");
     assert.ok(selection.notices.includes("Skipped: Sample > NoEntry[skip]"));
     assert.ok(selection.runnables.every((task) => task.name !== "NoEntry"));
   });
 
   it("defaults tasks in an unspecified action group to skip under reverse", () => {
-    const selection = selectRunnableTasks(definitions, {}, true);
+    const selection = selectRunnableTasks(definitions, {}, true, "user");
     assert.deepEqual(selection.runnables, []);
     assert.deepEqual(selection.notices, [
       "Skipped: Sample > Applied[skip]",
@@ -280,13 +443,13 @@ Actions:
   });
 
   it("excludes skip tasks with a Skipped notice", () => {
-    const selection = selectRunnableTasks(definitions, actions, false);
+    const selection = selectRunnableTasks(definitions, actions, false, "user");
     assert.ok(selection.notices.includes("Skipped: Sample > Skipped[skip]"));
     assert.ok(selection.runnables.every((task) => task.name !== "Skipped"));
   });
 
   it("flips apply and revert under reverse", () => {
-    const selection = selectRunnableTasks(definitions, actions, true);
+    const selection = selectRunnableTasks(definitions, actions, true, "user");
     const applied = selection.runnables.find((task) => task.name === "Applied");
     const reverted = selection.runnables.find((task) => task.name === "Reverted");
     assert.equal(applied?.mode, "revert");
@@ -294,8 +457,145 @@ Actions:
   });
 
   it("keeps skip skipped under reverse", () => {
-    const selection = selectRunnableTasks(definitions, actions, true);
+    const selection = selectRunnableTasks(definitions, actions, true, "user");
     assert.ok(selection.notices.includes("Skipped: Sample > Skipped[skip]"));
+  });
+});
+
+describe("selectRunnableTasks scope", () => {
+  const definitions = definitionsFromYaml(`
+Definitions:
+  Sample:
+    MixedRegistries:
+      description: HKCU and HKLM keys.
+      registries:
+        - path: HKCU\\Software\\Sample
+          entries:
+            - name: Enabled
+              type: DWord
+              old_value: "1"
+              new_value: "0"
+        - path: HKLM\\Software\\Policies\\Sample
+          entries:
+            - name: Enabled
+              type: DWord
+              old_value: "1"
+              new_value: "0"
+    MachineScript:
+      description: Machine script.
+      script:
+        scope: machine
+        apply: powercfg /setactive SCHEME_MIN
+        revert: powercfg /setactive SCHEME_BALANCED
+    UserScript:
+      description: User script.
+      script:
+        apply: Write-Output user
+        revert: Write-Output user
+    MixedTasks:
+      description: User and machine scheduled tasks.
+      scheduled_tasks:
+        - full_path: \\Microsoft\\Windows\\User
+          old_state: Enabled
+          new_state: Disabled
+        - full_path: \\Microsoft\\Windows\\Machine
+          old_state: Enabled
+          new_state: Disabled
+          scope: machine
+    SkippedMixed:
+      description: Skipped by action and without user-scope operations.
+      script:
+        scope: machine
+        apply: Write-Output machine
+    NoOperations:
+      description: No operations in any scope.
+`);
+  const actions = actionsFromYaml(`
+Actions:
+  Sample:
+    MixedRegistries: apply
+    MachineScript: apply
+    UserScript: apply
+    MixedTasks: apply
+    SkippedMixed: skip
+    NoOperations: apply
+`);
+
+  function scopedBodyOf(scope: Scope, name: string): DefinitionBody | undefined {
+    return selectRunnableTasks(definitions, actions, false, scope).runnables.find(
+      (task) => task.name === name,
+    )?.body;
+  }
+
+  it("keeps only the registries whose root matches the scope", () => {
+    const userRegistries = scopedBodyOf("user", "MixedRegistries")?.registries.map(
+      (registry) => registry.path,
+    );
+    const machineRegistries = scopedBodyOf("machine", "MixedRegistries")?.registries.map(
+      (registry) => registry.path,
+    );
+    assert.deepEqual(userRegistries, ["HKCU\\Software\\Sample"]);
+    assert.deepEqual(machineRegistries, ["HKLM\\Software\\Policies\\Sample"]);
+  });
+
+  it("keeps a script only when its scope matches", () => {
+    assert.deepEqual(scopedBodyOf("user", "MachineScript"), undefined);
+    assert.equal(
+      scopedBodyOf("machine", "MachineScript")?.script.apply,
+      "powercfg /setactive SCHEME_MIN",
+    );
+    assert.deepEqual(scopedBodyOf("machine", "UserScript"), undefined);
+    assert.equal(scopedBodyOf("user", "UserScript")?.script.apply, "Write-Output user");
+  });
+
+  it("keeps only the scheduled tasks whose scope matches", () => {
+    const userPaths = scopedBodyOf("user", "MixedTasks")?.scheduled_tasks.map(
+      (schtask) => schtask.full_path,
+    );
+    const machinePaths = scopedBodyOf("machine", "MixedTasks")?.scheduled_tasks.map(
+      (schtask) => schtask.full_path,
+    );
+    assert.deepEqual(userPaths, ["\\Microsoft\\Windows\\User"]);
+    assert.deepEqual(machinePaths, ["\\Microsoft\\Windows\\Machine"]);
+  });
+
+  it("notifies a task skipped by both the action and the scope only once", () => {
+    const userNotices = selectRunnableTasks(definitions, actions, false, "user").notices;
+    const machineNotices = selectRunnableTasks(definitions, actions, false, "machine").notices;
+    assert.equal(
+      userNotices.filter((notice) => notice === "Skipped: Sample > SkippedMixed[skip]").length,
+      1,
+    );
+    assert.equal(
+      machineNotices.filter((notice) => notice === "Skipped: Sample > SkippedMixed[skip]").length,
+      1,
+    );
+  });
+
+  it("notifies a task without operations in the scope with the skip notice", () => {
+    const { notices } = selectRunnableTasks(definitions, actions, false, "machine");
+    assert.ok(notices.includes("Skipped: Sample > UserScript[skip]"));
+    assert.equal(notices.includes("Skipped: Sample > MachineScript[skip]"), false);
+  });
+
+  it("skips a task without any operation in both scopes", () => {
+    for (const scope of ["user", "machine"] as const) {
+      const { runnables, notices } = selectRunnableTasks(definitions, actions, false, scope);
+      assert.ok(notices.includes("Skipped: Sample > NoOperations[skip]"), `scope: ${scope}`);
+      assert.equal(
+        runnables.some((task) => task.name === "NoOperations"),
+        false,
+        `scope: ${scope}`,
+      );
+    }
+  });
+
+  it("flips apply and revert only inside the selected scope", () => {
+    const user = selectRunnableTasks(definitions, actions, true, "user");
+    const machine = selectRunnableTasks(definitions, actions, true, "machine");
+    assert.ok(user.notices.includes("Skipped: Sample > MachineScript[skip]"));
+    assert.equal(user.runnables.find((task) => task.name === "UserScript")?.mode, "revert");
+    assert.equal(machine.runnables.find((task) => task.name === "MachineScript")?.mode, "revert");
   });
 });
 
@@ -428,7 +728,7 @@ describe("generateScript", () => {
   const actions = actionsFromYaml("Actions:\n  Sample:\n    Task: apply\n");
 
   it("places helpers, task banners, and the summary in order", () => {
-    const { runnables } = selectRunnableTasks(definitions, actions, false);
+    const { runnables } = selectRunnableTasks(definitions, actions, false, "user");
     const script = generateScript(runnables);
     const helperIndex = script.indexOf("function Invoke-WinconfigTask");
     const bannerIndex = script.indexOf("# Sample > Task - [apply]");
@@ -439,7 +739,7 @@ describe("generateScript", () => {
   });
 
   it("starts with ErrorActionPreference and ends with the summary and a newline", () => {
-    const { runnables } = selectRunnableTasks(definitions, actions, false);
+    const { runnables } = selectRunnableTasks(definitions, actions, false, "user");
     const script = generateScript(runnables);
     assert.ok(script.startsWith("$ErrorActionPreference = 'Stop'"));
     assert.ok(script.endsWith("Write-WinconfigSummary\n"));
@@ -448,7 +748,13 @@ describe("generateScript", () => {
 
 describe("repository config", () => {
   const config = loadConfig(import.meta.dir);
-  const selection = selectRunnableTasks(config.definitions, config.actions, false);
+  const userSelection = selectRunnableTasks(config.definitions, config.actions, false, "user");
+  const machineSelection = selectRunnableTasks(
+    config.definitions,
+    config.actions,
+    false,
+    "machine",
+  );
 
   it("loads all definition groups including the user Personalization group", () => {
     const groups = Object.keys(config.definitions);
@@ -456,22 +762,61 @@ describe("repository config", () => {
     assert.equal(groups.at(-1), "Personalization");
   });
 
-  it("selects every tasked definition except the unlisted and skipped ones", () => {
-    assert.equal(selection.runnables.length, 65);
-    assert.ok(selection.notices.includes("Skipped: Personalization > HideVisualStudio[skip]"));
+  it("selects every tasked definition with user-scope operations except the skipped ones", () => {
+    assert.equal(userSelection.runnables.length, 54);
+    assert.ok(userSelection.notices.includes("Skipped: Personalization > HideVisualStudio[skip]"));
     assert.ok(
-      selection.notices.includes("Skipped: Windows > EnableWindowsRestoreLastSession[skip]"),
+      userSelection.notices.includes("Skipped: Windows > EnableWindowsRestoreLastSession[skip]"),
+    );
+    assert.ok(userSelection.notices.includes("Skipped: PowerPlan > HighPerformancePlan[skip]"));
+  });
+
+  it("selects only the definitions with machine-scope operations under the machine scope", () => {
+    assert.deepEqual(
+      machineSelection.runnables.map((task) => `${task.groupName} > ${task.name}`),
+      [
+        "Windows > DisableWindowsSuggestions",
+        "Taskbar > HideSearch",
+        "Taskbar > HideTaskView",
+        "StartMenu > DisableBingSearch",
+        "StartMenu > HideRecommendations",
+        "FileExplorer > HideHome",
+        "FileExplorer > HideGallery",
+        "FileExplorer > DisableOneDrive",
+        "Security > DisableSmartAppControl",
+        "ContextMenu > HideEditWithPaint",
+        "ContextMenu > HideExtractAll",
+        "ContextMenu > HideOpenInWindowsTerminal",
+        "ContextMenu > HidePrint",
+        "ContextMenu > HideCompressedFolder",
+        "ContextMenu > HideSearchMsStore",
+        "ContextMenu > HideShare",
+        "ContextMenu > HideAddToFavorites",
+        "ContextMenu > HideSendTo",
+        "ContextMenu > HideAddToLibrary",
+        "ContextMenu > HidePinToStartScreen",
+        "Background > DisableAutoDeleteTemp",
+        "PowerPlan > HighPerformancePlan",
+        "PowerPlan > DisableAutoSleep",
+        "Personalization > HideTortoiseGit",
+        "Personalization > BrowserifyExplorerContextMenu",
+      ],
     );
   });
 
-  it("generates a banner for every runnable task", () => {
-    const script = generateScript(selection.runnables);
-    const bannerCount = [...script.matchAll(/^# .+ - \[(apply|revert)\]$/gm)].length;
-    assert.equal(bannerCount, selection.runnables.length);
+  it("generates a banner for every runnable task in each scope", () => {
+    for (const [scope, { runnables }] of [
+      ["user", userSelection],
+      ["machine", machineSelection],
+    ] as const) {
+      const script = generateScript(runnables);
+      const bannerCount = [...script.matchAll(/^# .+ - \[(apply|revert)\]$/gm)].length;
+      assert.equal(bannerCount, runnables.length, `scope: ${scope}`);
+    }
   });
 
   it("flips the revert-mode FileExplorer task to apply under reverse", () => {
-    const reversed = selectRunnableTasks(config.definitions, config.actions, true);
+    const reversed = selectRunnableTasks(config.definitions, config.actions, true, "user");
     const task = reversed.runnables.find(
       (candidate) =>
         candidate.groupName === "FileExplorer" && candidate.name === "EnableRestoreLastSession",
@@ -480,15 +825,18 @@ describe("repository config", () => {
   });
 
   it("emits existing asterisk paths unescaped as literal targets", () => {
-    const script = generateScript(selection.runnables);
-    assert.ok(script.includes('"Registry::HKCR\\*\\shell\\pintohomefile"'));
-    assert.ok(script.includes('"Registry::HKCR\\*\\shell\\VSCode"'));
-    assert.ok(script.includes('"Registry::HKCU\\Software\\Classes\\*\\shell\\ShareX"'));
-    assert.ok(!script.includes("``*"));
+    const userScript = generateScript(userSelection.runnables);
+    const machineScript = generateScript(machineSelection.runnables);
+    assert.ok(userScript.includes('"Registry::HKCU\\Software\\Classes\\*\\shell\\VSCode"'));
+    assert.ok(userScript.includes('"Registry::HKCU\\Software\\Classes\\*\\shell\\ShareX"'));
+    assert.ok(
+      machineScript.includes('"Registry::HKLM\\Software\\Classes\\*\\shell\\pintohomefile"'),
+    );
+    assert.equal(userScript.includes("``*") || machineScript.includes("``*"), false);
   });
 
   it("resolves and creates registry paths without wildcard interpretation", () => {
-    const script = generateScript(selection.runnables);
+    const script = generateScript(userSelection.runnables);
     assert.ok(script.includes("Test-Path -LiteralPath $Path"));
     assert.ok(script.includes("Remove-Item -LiteralPath $Path"));
     assert.ok(script.includes("Set-ItemProperty -LiteralPath $Path"));
@@ -523,11 +871,11 @@ describe("print CLI", () => {
 
   for (const reverse of [false, true]) {
     const direction = reverse ? ["revert"] : [];
-    const selection = selectRunnableTasks(config.definitions, config.actions, reverse);
+    const selection = selectRunnableTasks(config.definitions, config.actions, reverse, "user");
     const expectedScript = generateScript(selection.runnables);
     const expectedNotices = selection.notices.join("\n") + "\n";
 
-    it(`prints the ${reverse ? "reversed" : "Actions"} selection without PowerShell`, () => {
+    it(`prints the ${reverse ? "reversed" : "Actions"} user-scope selection without PowerShell`, () => {
       const result = runCli([...direction, "--print"]);
       assert.equal(result.exitCode, 0);
       assert.equal(result.stdout.toString(), expectedScript);
@@ -543,12 +891,52 @@ describe("print CLI", () => {
     });
   }
 
-  for (const args of [["script"], ["script", "revert"], ["--output", "a.ps1"]]) {
+  it("prints only user-scope operations without HKLM by default", () => {
+    const script = runCli(["--print"]).stdout.toString();
+    assert.equal(script.includes("HKLM"), false);
+    assert.equal(script.includes("powercfg"), false);
+    assert.ok(script.includes("# StartMenu > CreateGodModeFolder - [apply]"));
+  });
+
+  it("prints only machine-scope operations without HKCU or user scripts for --scope machine", () => {
+    const result = runCli(["--print", "--scope", "machine"]);
+    const script = result.stdout.toString();
+    assert.equal(result.exitCode, 0);
+    assert.equal(
+      script,
+      generateScript(
+        selectRunnableTasks(config.definitions, config.actions, false, "machine").runnables,
+      ),
+    );
+    assert.equal(script.includes("HKCU"), false);
+    assert.equal(script.includes("WScript.Shell"), false);
+    assert.ok(script.includes("# PowerPlan > HighPerformancePlan - [apply]"));
+  });
+
+  for (const args of [
+    ["script"],
+    ["script", "revert"],
+    ["--output", "a.ps1"],
+    ["--scope=user"],
+    ["--scope", "user", "--scope", "machine"],
+  ]) {
     it(`rejects unknown arguments ${JSON.stringify(args)}`, () => {
       const result = runCli(args);
       assert.equal(result.exitCode, 1);
       assert.equal(result.stdout.toString(), "");
       assert.match(result.stderr.toString(), /unknown arguments:.*usage:/);
+    });
+  }
+
+  for (const args of [["--scope"], ["--scope", "foo"], ["--scope", "revert"]]) {
+    it(`rejects an invalid --scope value ${JSON.stringify(args)} with the usage`, () => {
+      const result = runCli(args);
+      assert.equal(result.exitCode, 1);
+      assert.equal(result.stdout.toString(), "");
+      assert.match(
+        result.stderr.toString(),
+        /--scope expects user or machine, got ".*" \(usage: bun engine\.ts \[revert\] \[--scope user\|machine\] \[--print\]\)/,
+      );
     });
   }
 });
@@ -566,47 +954,53 @@ describe("CLI execution boundary", () => {
     else Reflect.deleteProperty(process.stderr, "isTTY");
   });
 
-  for (const reverse of [false, true]) {
-    for (const powershell of ["pwsh", "powershell"]) {
-      it(`elevates ${reverse ? "revert" : "normal"} execution with ${powershell} and preserves the exit code`, async () => {
-        const gsudoPath = "C:\\Program Files\\gsudo\\gsudo.exe";
-        const powershellPath = `C:\\Program Files\\${powershell}\\${powershell}.exe`;
-        const lookedUp: string[] = [];
-        let scriptPath = "";
-        const expectedScript =
-          "\uFEFF" +
-          generateScript(
-            selectRunnableTasks(config.definitions, config.actions, reverse).runnables,
-          );
-        const result = await main(reverse ? ["revert"] : [], {
-          platform: "win32",
-          which(command) {
-            lookedUp.push(command);
-            if (command === "gsudo") return gsudoPath;
-            return command === powershell ? powershellPath : null;
-          },
-          async execute(command) {
-            scriptPath = command.at(-1)!;
-            assert.deepEqual(command, [
-              gsudoPath,
-              powershellPath,
-              "-NoProfile",
-              "-ExecutionPolicy",
-              "Bypass",
-              "-File",
-              scriptPath,
-            ]);
-            assert.equal(readFileSync(scriptPath, "utf8"), expectedScript);
-            return 7;
-          },
+  for (const scope of ["user", "machine"] as const) {
+    const scopeArgs = scope === "machine" ? ["--scope", "machine"] : [];
+    for (const reverse of [false, true]) {
+      for (const powershell of ["pwsh", "powershell"]) {
+        it(`${scope === "machine" ? "elevates" : "runs directly"} ${scope}-scope ${reverse ? "revert" : "normal"} execution with ${powershell} and preserves the exit code`, async () => {
+          const gsudoPath = "C:\\Program Files\\gsudo\\gsudo.exe";
+          const powershellPath = `C:\\Program Files\\${powershell}\\${powershell}.exe`;
+          const launcher = scope === "machine" ? [gsudoPath] : [];
+          const lookups = [
+            ...(scope === "machine" ? ["gsudo"] : []),
+            "pwsh",
+            ...(powershell === "powershell" ? ["powershell"] : []),
+          ];
+          const lookedUp: string[] = [];
+          let scriptPath = "";
+          const expectedScript =
+            "\uFEFF" +
+            generateScript(
+              selectRunnableTasks(config.definitions, config.actions, reverse, scope).runnables,
+            );
+          const result = await main([...(reverse ? ["revert"] : []), ...scopeArgs], {
+            platform: "win32",
+            which(command) {
+              lookedUp.push(command);
+              if (command === "gsudo") return gsudoPath;
+              return command === powershell ? powershellPath : null;
+            },
+            async execute(command) {
+              scriptPath = command.at(-1)!;
+              assert.deepEqual(command, [
+                ...launcher,
+                powershellPath,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                scriptPath,
+              ]);
+              assert.equal(readFileSync(scriptPath, "utf8"), expectedScript);
+              return 7;
+            },
+          });
+          assert.equal(result, 7);
+          assert.equal(existsSync(scriptPath), false);
+          assert.deepEqual(lookedUp, lookups);
         });
-        assert.equal(result, 7);
-        assert.equal(existsSync(scriptPath), false);
-        assert.deepEqual(
-          lookedUp,
-          powershell === "pwsh" ? ["gsudo", "pwsh"] : ["gsudo", "pwsh", "powershell"],
-        );
-      });
+      }
     }
   }
 
@@ -623,12 +1017,25 @@ describe("CLI execution boundary", () => {
     assert.equal(result, 1);
   });
 
-  for (const missing of ["gsudo", "PowerShell"]) {
-    it(`rejects execution when ${missing} is missing`, async () => {
-      const result = await main([], {
+  it("rejects machine-scope execution when gsudo is missing", async () => {
+    const result = await main(["--scope", "machine"], {
+      platform: "win32",
+      which(command) {
+        return command === "pwsh" ? "pwsh.exe" : null;
+      },
+      async execute() {
+        throw new Error("unexpected process execution");
+      },
+    });
+    assert.equal(result, 1);
+  });
+
+  for (const scope of ["user", "machine"] as const) {
+    it(`rejects ${scope}-scope execution when PowerShell is missing`, async () => {
+      const result = await main(scope === "machine" ? ["--scope", "machine"] : [], {
         platform: "win32",
         which(command) {
-          return missing === "PowerShell" && command === "gsudo" ? "gsudo.exe" : null;
+          return scope === "machine" && command === "gsudo" ? "gsudo.exe" : null;
         },
         async execute() {
           throw new Error("unexpected process execution");
@@ -658,7 +1065,7 @@ describe("CLI execution boundary", () => {
     assert.equal(existsSync(scriptPath), false);
   });
 
-  for (const args of [["--print"], ["revert", "--print"]]) {
+  for (const args of [["--print"], ["revert", "--print"], ["--print", "--scope", "machine"]]) {
     it(`generates ${JSON.stringify(args)} without command lookup on Windows`, async () => {
       const stdout = spyOn(process.stdout, "write").mockImplementation(() => true);
       try {
@@ -672,8 +1079,9 @@ describe("CLI execution boundary", () => {
           },
         });
         assert.equal(result, 0);
+        const scope = args.includes("machine") ? "machine" : "user";
         const expected = generateScript(
-          selectRunnableTasks(config.definitions, config.actions, args.includes("revert"))
+          selectRunnableTasks(config.definitions, config.actions, args.includes("revert"), scope)
             .runnables,
         );
         assert.equal(stdout.mock.calls[0]?.[0], expected);
@@ -699,12 +1107,29 @@ describe("CLI execution boundary", () => {
       );
     });
   }
+
+  for (const args of [["--scope"], ["--scope", "foo"]]) {
+    it(`rejects ${JSON.stringify(args)} before command lookup or elevation`, async () => {
+      await assert.rejects(
+        main(args, {
+          platform: "win32",
+          which() {
+            throw new Error("unexpected command lookup");
+          },
+          async execute() {
+            throw new Error("unexpected process execution");
+          },
+        }),
+        /--scope expects user or machine, got ".*" \(usage: /,
+      );
+    });
+  }
 });
 
 describe("CLI log compatibility", () => {
   for (const isTTY of [true, false, undefined]) {
     for (const noColor of [undefined, "", "1"]) {
-      it(`uses parent stderr TTY=${isTTY} and NO_COLOR=${JSON.stringify(noColor)} for notices and elevated reports`, async () => {
+      it(`uses parent stderr TTY=${isTTY} and NO_COLOR=${JSON.stringify(noColor)} for notices and task reports`, async () => {
         const ttyDescriptor = Object.getOwnPropertyDescriptor(process.stderr, "isTTY");
         const previousNoColor = process.env.NO_COLOR;
         const stderr = spyOn(process.stderr, "write").mockImplementation(() => true);
@@ -726,7 +1151,12 @@ describe("CLI log compatibility", () => {
           });
           assert.equal(result, 0);
           const config = loadConfig(import.meta.dir);
-          const { notices } = selectRunnableTasks(config.definitions, config.actions, false);
+          const { notices } = selectRunnableTasks(
+            config.definitions,
+            config.actions,
+            false,
+            "user",
+          );
           const actualLines = stderr.mock.calls.map(([chunk]) => String(chunk));
           assert.equal(actualLines.length, notices.length);
           for (const [index, line] of actualLines.entries()) {
@@ -795,7 +1225,7 @@ Actions:
       `reports exact labels and reasons to timed stderr with color=${colorEnabled}`,
       () => {
         withTemporaryDirectory((directory) => {
-          const { runnables } = selectRunnableTasks(definitions, actions, false);
+          const { runnables } = selectRunnableTasks(definitions, actions, false, "user");
           const scriptPath = join(directory, "safe-logging.ps1");
           writeFileSync(scriptPath, "\uFEFF" + generateScript(runnables, { colorEnabled }));
           const result = Bun.spawnSync([pwsh!, "-NoProfile", "-File", scriptPath], {
@@ -809,8 +1239,8 @@ Actions:
             "<PermissionDenied> is raw output",
           ]);
           const reportLines = result.stderr.toString().trimEnd().split(/\r?\n/);
-          const taskReportLines = reportLines.slice(0, 4);
-          const summaryLines = reportLines.slice(4);
+          const taskReportLines = reportLines.slice(0, 3);
+          const summaryLines = reportLines.slice(3);
           for (const line of taskReportLines) {
             assert.match(line, /^\d{2}:\d{2}:\d{2}\.\d{3} \| /);
           }
@@ -822,13 +1252,11 @@ Actions:
             ? [
                 "\x1b[31mTaskError\x1b[0m: Sample > Denied[apply] - \x1b[31mpermission denied (administrator privileges are required)\x1b[0m",
                 "\x1b[32mSuccess\x1b[0m: Sample > Success[apply]",
-                "\x1b[33mSkipped\x1b[0m: Sample > Empty[apply] - \x1b[33mno operations\x1b[0m",
                 "\x1b[33mSkipped\x1b[0m: Sample > Unchanged[apply] - \x1b[33mno operations\x1b[0m",
               ]
             : [
                 "TaskError: Sample > Denied[apply] - permission denied (administrator privileges are required)",
                 "Success: Sample > Success[apply]",
-                "Skipped: Sample > Empty[apply] - no operations",
                 "Skipped: Sample > Unchanged[apply] - no operations",
               ];
           assert.deepEqual(messages, expectedReports);
@@ -836,7 +1264,7 @@ Actions:
           assert.deepEqual(summaryLines, [
             "",
             "─".repeat(40),
-            `Summary: success=1 failed=${failedCount} skipped=2`,
+            `Summary: success=1 failed=${failedCount} skipped=1`,
           ]);
         });
       },
@@ -847,7 +1275,7 @@ Actions:
     "keeps the zero exit code and empty counts when all actions are skipped",
     () => {
       withTemporaryDirectory((directory) => {
-        const { runnables } = selectRunnableTasks(definitions, {}, false);
+        const { runnables } = selectRunnableTasks(definitions, {}, false, "user");
         const scriptPath = join(directory, "empty-logging.ps1");
         writeFileSync(scriptPath, "\uFEFF" + generateScript(runnables));
         const result = Bun.spawnSync([pwsh!, "-NoProfile", "-File", scriptPath], {
@@ -877,7 +1305,7 @@ Definitions:
         apply: Write-Output ok
 `);
       const okActions = actionsFromYaml("Actions:\n  Sample:\n    Success: apply\n");
-      const { runnables } = selectRunnableTasks(okDefinitions, okActions, false);
+      const { runnables } = selectRunnableTasks(okDefinitions, okActions, false, "user");
       const scriptPath = join(directory, "success-logging.ps1");
       writeFileSync(scriptPath, "\uFEFF" + generateScript(runnables, { colorEnabled: true }));
       const result = Bun.spawnSync([pwsh!, "-NoProfile", "-File", scriptPath], {
@@ -1000,7 +1428,7 @@ describe("just argument forwarding", () => {
     .map((section) => section.split("\n\n")[0]!);
 
   it.skipIf(just === null || pwsh === null)(
-    "forwards revert and --print and propagates CLI errors through the Windows recipe",
+    "forwards revert, --scope, and --print and propagates CLI errors through the Windows recipe",
     () => {
       withTemporaryDirectory((directory) => {
         const recipe = recipes.find(
@@ -1010,16 +1438,22 @@ describe("just argument forwarding", () => {
         const recipePath = join(directory, "justfile");
         writeFileSync(recipePath, "[positional-arguments]\n" + recipe.replace("[windows]\n", ""));
         const command = [just!, "--justfile", recipePath, "--working-directory", root, "winconfig"];
-        const result = Bun.spawnSync([...command, "revert", "--print"], {
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        assert.equal(result.exitCode, 0, result.stderr.toString());
         const config = loadConfig(import.meta.dir);
-        const expected = generateScript(
-          selectRunnableTasks(config.definitions, config.actions, true).runnables,
-        );
-        assert.equal(result.stdout.toString(), expected);
+        const forwarded = [
+          { args: ["revert", "--print"], reverse: true, scope: "user" },
+          { args: ["--scope", "machine", "--print"], reverse: false, scope: "machine" },
+        ] as const;
+        for (const { args, reverse, scope } of forwarded) {
+          const result = Bun.spawnSync([...command, ...args], {
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          assert.equal(result.exitCode, 0, result.stderr.toString());
+          const expected = generateScript(
+            selectRunnableTasks(config.definitions, config.actions, reverse, scope).runnables,
+          );
+          assert.equal(result.stdout.toString(), expected, args.join(" "));
+        }
         for (const argument of ["invalid", "日本語 with space"]) {
           const invalid = Bun.spawnSync([...command, argument], {
             stdout: "pipe",
@@ -1030,7 +1464,9 @@ describe("just argument forwarding", () => {
           assert.ok(
             invalid.stderr
               .toString()
-              .includes(`unknown arguments: ${argument} (usage: bun engine.ts [revert] [--print])`),
+              .includes(
+                `unknown arguments: ${argument} (usage: bun engine.ts [revert] [--scope user|machine] [--print])`,
+              ),
           );
         }
       });

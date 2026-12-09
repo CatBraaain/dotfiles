@@ -7,6 +7,13 @@ const EXIST = "<Exist>";
 const NOT_EXIST = "<NotExist>";
 const NOT_CHANGE = "<NotChange>";
 const EXISTENCE = [EXIST, NOT_EXIST, NOT_CHANGE] as const;
+const SCOPES = ["user", "machine"] as const;
+
+const REGISTRY_ROOT_SCOPES: ReadonlyMap<string, Scope> = new Map([
+  ["HKCU", "user"],
+  ["HKLM", "machine"],
+]);
+const DEFAULT_SCOPE: Scope = "user";
 
 const REGISTRY_VALUE_KINDS = [
   "String",
@@ -24,6 +31,7 @@ type RegistryValueKind = (typeof REGISTRY_VALUE_KINDS)[number];
 type SchtaskState = (typeof SCHTASK_STATES)[number];
 type ActionMode = (typeof ACTION_MODES)[number];
 export type ExecutableMode = Exclude<ActionMode, "skip">;
+export type Scope = (typeof SCOPES)[number];
 
 export interface RegistryEntryDefinition {
   name: string;
@@ -43,11 +51,13 @@ export interface SchtaskDefinition {
   full_path: string;
   old_state: SchtaskState;
   new_state: SchtaskState;
+  scope: Scope;
 }
 
 export interface ScriptDefinition {
   apply: string;
   revert: string;
+  scope: Scope;
 }
 
 export interface DefinitionBody {
@@ -91,6 +101,10 @@ export function normalizeRegistryPath(path: string): string {
     result = result.replace(pattern, replacement);
   }
   return result;
+}
+
+function registryScope(path: string): Scope | undefined {
+  return REGISTRY_ROOT_SCOPES.get(path.split("\\")[0] ?? "");
 }
 
 function invalid(at: string, problem: string): never {
@@ -145,6 +159,10 @@ function optionalValue(mapping: Record<string, unknown>, key: string): unknown {
   return key in mapping ? mapping[key] : undefined;
 }
 
+function parseScope(value: unknown, at: string): Scope {
+  return oneOf(value ?? DEFAULT_SCOPE, SCOPES, at);
+}
+
 function parseDefinitionBody(value: unknown, at: string): DefinitionBody {
   const body = asMapping(value, at);
   checkKeys(body, ["description", "registries", "scheduled_tasks", "script"], at);
@@ -169,8 +187,12 @@ function parseRegistryPath(value: unknown, at: string): RegistryPathDefinition {
   const entries = asArray(optionalValue(item, "entries") ?? [], `${at}.entries`).map(
     (entry, index) => parseRegistryEntry(entry, `${at}.entries[${index}]`),
   );
+  const path = normalizeRegistryPath(asString(requiredValue(item, "path", at), `${at}.path`));
+  if (registryScope(path) === undefined) {
+    invalid(`${at}.path`, `expected a path rooted at HKCU or HKLM, got "${path}"`);
+  }
   return {
-    path: normalizeRegistryPath(asString(requiredValue(item, "path", at), `${at}.path`)),
+    path,
     old_existence: oneOf(
       optionalValue(item, "old_existence") ?? EXIST,
       EXISTENCE,
@@ -198,23 +220,25 @@ function parseRegistryEntry(value: unknown, at: string): RegistryEntryDefinition
 
 function parseSchtask(value: unknown, at: string): SchtaskDefinition {
   const item = asMapping(value, at);
-  checkKeys(item, ["full_path", "old_state", "new_state"], at);
+  checkKeys(item, ["full_path", "old_state", "new_state", "scope"], at);
   return {
     full_path: asString(requiredValue(item, "full_path", at), `${at}.full_path`),
     old_state: oneOf(requiredValue(item, "old_state", at), SCHTASK_STATES, `${at}.old_state`),
     new_state: oneOf(requiredValue(item, "new_state", at), SCHTASK_STATES, `${at}.new_state`),
+    scope: parseScope(optionalValue(item, "scope"), `${at}.scope`),
   };
 }
 
 function parseScriptDefinition(value: unknown, at: string): ScriptDefinition {
   if (value === undefined) {
-    return { apply: "", revert: "" };
+    return { apply: "", revert: "", scope: DEFAULT_SCOPE };
   }
   const item = asMapping(value, at);
-  checkKeys(item, ["apply", "revert"], at);
+  checkKeys(item, ["apply", "revert", "scope"], at);
   return {
     apply: asString(optionalValue(item, "apply") ?? "", `${at}.apply`),
     revert: asString(optionalValue(item, "revert") ?? "", `${at}.revert`),
+    scope: parseScope(optionalValue(item, "scope"), `${at}.scope`),
   };
 }
 
@@ -269,17 +293,33 @@ function flipMode(mode: ActionMode): ActionMode {
   return mode;
 }
 
+function scopedBody(body: DefinitionBody, scope: Scope): DefinitionBody {
+  return {
+    ...body,
+    registries: body.registries.filter((registry) => registryScope(registry.path) === scope),
+    scheduled_tasks: body.scheduled_tasks.filter((schtask) => schtask.scope === scope),
+    script: body.script.scope === scope ? body.script : { apply: "", revert: "", scope },
+  };
+}
+
+function isEmptyBody(body: DefinitionBody): boolean {
+  const hasScript = body.script.apply.trim() !== "" || body.script.revert.trim() !== "";
+  return body.registries.length === 0 && body.scheduled_tasks.length === 0 && !hasScript;
+}
+
 export function selectRunnableTasks(
   definitions: Definitions,
   actions: Actions,
   reverse: boolean,
+  scope: Scope,
 ): TaskSelection {
   const selection: TaskSelection = { runnables: [], notices: [] };
   for (const [groupName, tasks] of Object.entries(definitions)) {
-    for (const [name, body] of Object.entries(tasks)) {
+    for (const [name, definition] of Object.entries(tasks)) {
       const mode = actions[groupName]?.[name] ?? "skip";
       const resolvedMode = reverse ? flipMode(mode) : mode;
-      if (resolvedMode === "skip") {
+      const body = scopedBody(definition, scope);
+      if (resolvedMode === "skip" || isEmptyBody(body)) {
         selection.notices.push(`Skipped: ${groupName} > ${name}[skip]`);
         continue;
       }
@@ -621,15 +661,23 @@ const EXECUTION_RUNTIME: ExecutionRuntime = {
   execute: executeCommand,
 };
 
-async function executeScript(script: string, runtime: ExecutionRuntime): Promise<number> {
+async function executeScript(
+  script: string,
+  scope: Scope,
+  runtime: ExecutionRuntime,
+): Promise<number> {
   if (runtime.platform !== "win32") {
     writeLog("winconfig: execution requires Windows");
     return 1;
   }
-  const gsudoPath = runtime.which("gsudo");
-  if (gsudoPath === null) {
-    writeLog("winconfig: gsudo was not found in PATH");
-    return 1;
+  let launcher: string[] = [];
+  if (scope === "machine") {
+    const gsudoPath = runtime.which("gsudo");
+    if (gsudoPath === null) {
+      writeLog("winconfig: gsudo was not found in PATH");
+      return 1;
+    }
+    launcher = [gsudoPath];
   }
   const powershellPath = runtime.which("pwsh") ?? runtime.which("powershell");
   if (powershellPath === null) {
@@ -640,7 +688,7 @@ async function executeScript(script: string, runtime: ExecutionRuntime): Promise
   writeFileSync(scriptPath, "\uFEFF" + script, "utf8");
   try {
     return await runtime.execute([
-      gsudoPath,
+      ...launcher,
       powershellPath,
       "-NoProfile",
       "-ExecutionPolicy",
@@ -653,19 +701,27 @@ async function executeScript(script: string, runtime: ExecutionRuntime): Promise
   }
 }
 
+const USAGE = "usage: bun engine.ts [revert] [--scope user|machine] [--print]";
+
 interface CliOptions {
   reverse: boolean;
   printOnly: boolean;
+  scope: Scope;
 }
 
-function parseArgs(argv: string[]): CliOptions {
-  const unknownArgs = argv.filter((arg) => arg !== "revert" && arg !== "--print");
+export function parseArgs(argv: string[]): CliOptions {
+  const scopeIndex = argv.indexOf("--scope");
+  const scopeText = scopeIndex === -1 ? DEFAULT_SCOPE : (argv[scopeIndex + 1] ?? "");
+  const remaining = scopeIndex === -1 ? argv : argv.toSpliced(scopeIndex, 2);
+  const unknownArgs = remaining.filter((arg) => arg !== "revert" && arg !== "--print");
   if (unknownArgs.length > 0) {
-    throw new Error(
-      `unknown arguments: ${unknownArgs.join(" ")} (usage: bun engine.ts [revert] [--print])`,
-    );
+    throw new Error(`unknown arguments: ${unknownArgs.join(" ")} (${USAGE})`);
   }
-  return { reverse: argv.includes("revert"), printOnly: argv.includes("--print") };
+  const scope = SCOPES.find((candidate) => candidate === scopeText);
+  if (scope === undefined) {
+    throw new Error(`--scope expects user or machine, got "${scopeText}" (${USAGE})`);
+  }
+  return { reverse: remaining.includes("revert"), printOnly: remaining.includes("--print"), scope };
 }
 
 function writeLog(message: string): void {
@@ -682,7 +738,12 @@ export async function main(
   const options = parseArgs(argv);
   const colorEnabled = process.stderr.isTTY === true && process.env.NO_COLOR === undefined;
   const { definitions, actions } = loadConfig(import.meta.dir);
-  const { runnables, notices } = selectRunnableTasks(definitions, actions, options.reverse);
+  const { runnables, notices } = selectRunnableTasks(
+    definitions,
+    actions,
+    options.reverse,
+    options.scope,
+  );
   for (const notice of notices) {
     const message = colorEnabled ? notice.replace("Skipped", "\x1b[33mSkipped\x1b[0m") : notice;
     writeLog(message);
@@ -692,7 +753,7 @@ export async function main(
     process.stdout.write(script);
     return 0;
   }
-  return executeScript(script, runtime);
+  return executeScript(script, options.scope, runtime);
 }
 
 if (import.meta.main) {

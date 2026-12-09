@@ -6,6 +6,7 @@
 
 - タスク: 定義の1単位。グループ名とタスク名で識別し、`apply`と`revert`の2方向の操作を持つ
 - ActionMode: タスクごとの実行指定。`apply` / `revert` / `skip`
+- スコープ: 操作の適用単位。`user`(現在のユーザー) / `machine`(システム全体。管理者権限が必要)
 - 存在指定: 目標状態を表す文字列。`<Exist>` / `<NotExist>` / `<NotChange>`。実行結果の分類とは別である
 - raw本文: スクリプト定義の`apply`または`revert`に書かれたPowerShell本文
 - タスク結果: `success`(成功) / `failed`(失敗) / `skipped`(スキップ)の3分類
@@ -13,19 +14,21 @@
 ## コマンド
 
 ```
-bun undotfiles/winconfig/engine.ts [revert] [--print]
+bun undotfiles/winconfig/engine.ts [revert] [--scope user|machine] [--print]
 ```
 
 | 条件 | 動作 |
 | --- | --- |
-| 引数なし | Actionsのモードどおりに全タスクを実行する |
+| 引数なし | Actionsのモードどおりに、スコープ`user`の操作だけを実行する |
 | `revert` | Actionsの`apply`を`revert`へ、`revert`を`apply`へ反転して実行する |
-| `--print` | Actions選択・`skip`・`revert`反転に従って生成したPowerShellスクリプトを、実行せずBOMなしで標準出力へ出力する。gsudo・PowerShellの検索・起動は行わない |
+| `--scope user` / `--scope machine` | 実行するスコープ。省略時は `user`。選択規則は「スコープ」の節に従う |
+| `--print` | Actions選択・`skip`・`revert`反転・スコープ選択に従って生成したPowerShellスクリプトを、実行せずBOMなしで標準出力へ出力する。gsudo・PowerShellの検索・起動は行わない |
 
-未知の引数は、外部コマンドを検索・起動する前に終了コード1になる。
+未知の引数、および`--scope`の値が無い・`user` / `machine`以外の場合は、外部コマンドを検索・起動する前に終了コード1になる。
 
 - CLIは引数を検証した後、`--print` なしの実行をWindowsでのみ受け付ける。Windows以外では実行前に終了コード1で止める
-- 実行は生成スクリプトをUTF-8 BOM付きの一時ファイルへ書き出し、gsudo経由で `pwsh`(無ければ`powershell`)の`-NoProfile` `-ExecutionPolicy Bypass` `-File`へ渡す。一時ファイルは子プロセス終了・起動失敗の後に削除する。gsudo・PowerShellが見つからない場合は終了コード1で止める
+- 実行は生成スクリプトをUTF-8 BOM付きの一時ファイルへ書き出し、`pwsh`(無ければ`powershell`)の`-NoProfile` `-ExecutionPolicy Bypass` `-File`へ渡す。一時ファイルは子プロセス終了・起動失敗の後に削除する。PowerShellが見つからない場合は終了コード1で止める
+- `--scope user`はPowerShellを直接起動し、gsudoを検索しない。`--scope machine`はgsudo経由で起動し、gsudoが見つからない場合は終了コード1で止める
 - 終了コードはPowerShellの終了コードを引き継ぐ(失敗1件以上で1)。定義・Actionsの検証エラーも終了コード1
 
 ## 定義 definitions.yaml
@@ -39,7 +42,7 @@ Definitions:
       description: <説明（文字列）。人向けで、生成スクリプトには出ない>
       registries: <レジストリ操作のリスト。省略時 []。形式は下記>
       scheduled_tasks: <スケジュールタスク操作のリスト。省略時 []。形式は下記>
-      script: <apply・revert の PowerShell本文。省略時は両方向とも空本文。形式は下記>
+      script: <apply・revert の PowerShell本文と scope。省略時は両方向とも空本文で scope は user。形式は下記>
 ```
 
 すべての層で、ここに挙げないキーは検証エラーになる。サービス定義(`services`)には対応しない。
@@ -48,7 +51,7 @@ Definitions:
 
 ```yaml
 registries:
-  - path: <レジストリキーパス。HKCR / HKCU / HKLM / HKU / HKCC で始める>
+  - path: <レジストリキーパス。HKCU / HKLM で始める>
     old_existence: <revert時のキー目標。下記の存在指定。省略時 <Exist>>
     new_existence: <apply時のキー目標。下記の存在指定。省略時 <Exist>>
     entries:
@@ -58,7 +61,7 @@ registries:
         new_value: <apply時の値目標（文字列）。<NotExist> は削除、それ以外は設定>
 ```
 
-`entries` はキー配下の値の操作リストで、省略時は `[]`。`path` は `HKEY_CURRENT_USER\` や `HKCU:\`、`Registry::` 付きも正規化して受け付ける。
+`entries` はキー配下の値の操作リストで、省略時は `[]`。`path` は `HKEY_CURRENT_USER\` や `HKCU:\`、`Registry::` 付きも正規化して受け付ける。ルートは正規化後に `HKCU` か `HKLM` のみで、`HKCR` / `HKU` / `HKCC` は検証エラーになる。
 
 存在指定と扱い:
 
@@ -68,11 +71,12 @@ registries:
 | `<NotExist>` | キーが削除済みの状態。存在すれば削除する |
 | `<NotChange>` | キー自体を操作しない。エントリの操作は指定に従う |
 
+- `old_existence`の`<Exist>`は既定値なので省略できる。明記するのは`<NotExist>`のときだけ
 - エントリの `<NotChange>` は文字列として設定され、キーの存在指定とは意味が異なる
 - エントリの値は YAML上で文字列として書く（`"0"` など）。`Binary` は `"80 75 5 6"` のようにバイト列をスペース区切りで書く
 - エントリの値にはレジストリへ設定される最終値をそのまま書く。PowerShell文字列への埋め込み時に必要なエスケープ(`"`・`$`・バックネット)はエンジンが行う
 
-パスはPowerShellのワイルドカード(`*`・`?`・`[`・`]`)として解釈せず、文字どおりのキー名として解決する。`HKCR\*` の `*` は名前が `*` のキー(すべてのファイル種別)を指す。レジストリ操作は、操作時点でのキー・値の状態に応じて結果判定される。
+パスはPowerShellのワイルドカード(`*`・`?`・`[`・`]`)として解釈せず、文字どおりのキー名として解決する。`HKLM\Software\Classes\*` の `*` は名前が `*` のキー(すべてのファイル種別)を指す。レジストリ操作は、操作時点でのキー・値の状態に応じて結果判定される。
 
 ### scheduled_tasks
 
@@ -81,6 +85,7 @@ scheduled_tasks:
   - full_path: <タスクのフルパス（ルートフォルダは \）>
     old_state: <revert時の状態。Enabled / Disabled>
     new_state: <apply時の状態。Enabled / Disabled>
+    scope: <user / machine。省略時 user>
 ```
 
 既存タスクの有効・無効だけを切り替える。存在しないタスクは失敗(対象未存在)になり、新規作成はしない。
@@ -89,6 +94,7 @@ scheduled_tasks:
 
 ```yaml
 script:
+  scope: <user / machine。省略時 user>
   apply: |-
     <apply時の PowerShell本文（文字列）。省略時は空本文で操作なし>
   revert: |-
@@ -115,6 +121,21 @@ Actions:
 
 未指定Actionの`skip`補完は、[元CLIの設定ロード処理](https://github.com/CatBraaain/winconfig/blob/bdcf66eafeb63d5e39af513f5261a1be4d9d9844/src/config.ts#L68-L95)に準拠する。通知の出力形式は「結果の集約と表示」に従う。
 
+## スコープ
+
+`--scope`は、実行する操作の範囲を`user` / `machine`から選ぶ。スコープはこの指定だけから決まる。
+
+| 操作 | 属するスコープ |
+| --- | --- |
+| レジストリ(`path`のルートが`HKCU`) | `user` |
+| レジストリ(`path`のルートが`HKLM`) | `machine` |
+| `script` | `scope`の値。省略時は`user` |
+| `scheduled_tasks`の各項目 | 項目の`scope`の値。省略時は`user` |
+
+- 選んだスコープに一致する操作だけを残し、残った操作だけでタスクを生成する。タスク内の操作順と生成形式はスコープによらない
+- 選んだスコープに操作が1件も無いタスクは実行しない。Actionsの`skip`と同じ `Skipped: <group> > <task>[skip]` を出力する。`skip`と重なったときも通知は1回だけである
+- `revert`の反転は、選んだスコープに残った操作にだけ効く
+
 ## 生成されるPowerShell
 
 - スクリプトは先頭に`$ErrorActionPreference = 'Stop'`とヘルパー関数定義を置き、タスク定義順に各タスクを逐次実行し、最後に集計行と終了コードを出力する
@@ -132,7 +153,7 @@ Actions:
 | 権限を拒否される | failed(権限不足。管理者権限が必要) |
 | 通常のPowerShellエラー | failed(エラーの理由) |
 | 同じ値・状態が既に設定されている | success(実際の変更の有無を成功条件にしない) |
-| 実行する操作が無い、または`<NotChange>`のみ | skipped |
+| 選択後に残った操作が無い(片方向だけのraw本文を逆方向で実行した場合など)、または`<NotChange>`のみ | skipped |
 | 上記のいずれにも該当せず操作が完了する | success |
 
 失敗条件は成功条件より優先し、タスク内で最初の失敗が起きた時点で残りの操作を止める。実行済みの変更は戻さない。
@@ -143,7 +164,7 @@ Actions:
 | --- | --- | --- |
 | 1つ以上の操作が失敗 | `failed` | `TaskError: <group> > <task>[<mode>] - <最初の失敗理由>` |
 | 失敗がなく成功した操作が1つ以上ある | `success` | `Success: <group> > <task>[<mode>]`(理由は出さない) |
-| 失敗も成功もなく、空または`<NotChange>`のみ | `skipped` | `Skipped: <group> > <task>[<mode>] - <理由>` |
+| 失敗も成功もなく、選択後に残った操作が無いか、空または`<NotChange>`のみ | `skipped` | `Skipped: <group> > <task>[<mode>] - <理由>` |
 
 全タスクの出力後、標準エラーへ次の順で出力する。
 

@@ -40,6 +40,21 @@ Definitions:
               type: DWord
               new_value: "0"
               old_value: "1"
+            - name: SubscribedContent-338388Enabled
+              type: DWord
+              new_value: "0"
+              old_value: "1"
+            - name: SubscribedContent-338389Enabled
+              type: DWord
+              new_value: "0"
+              old_value: "1"
+        - path: HKCU\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement
+          entries:
+            # Windows SCOOBE experience
+            - name: ScoobeSystemSettingEnabled
+              type: DWord
+              new_value: "0"
+              old_value: "1"
         - path: HKLM\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager
           entries:
             # Windows tips
@@ -49,13 +64,6 @@ Definitions:
               old_value: "1"
             # Windows tips
             - name: SubscribedContent-338389Enabled
-              type: DWord
-              new_value: "0"
-              old_value: "1"
-        - path: HKCU\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement
-          entries:
-            # Windows SCOOBE experience
-            - name: ScoobeSystemSettingEnabled
               type: DWord
               new_value: "0"
               old_value: "1"
@@ -108,6 +116,12 @@ Definitions:
               type: DWord
               new_value: "0"
               old_value: "1"
+        - path: HKLM\Software\Policies\Microsoft\Windows\Windows Search
+          entries:
+            - name: SearchOnTaskbarMode
+              type: DWord
+              new_value: "0"
+              old_value: <NotExist>
     HideTaskView:
       description: Hide Task View button on the Taskbar. You can use Alt+Tab or Win+Tab instead.
       registries:
@@ -117,6 +131,12 @@ Definitions:
               type: DWord
               new_value: "0"
               old_value: "1"
+        - path: HKLM\Software\Policies\Microsoft\Windows\Explorer
+          entries:
+            - name: HideTaskViewButton
+              type: DWord
+              new_value: "1"
+              old_value: <NotExist>
     HideWidgets:
       description: Hide Widgets button on the Taskbar, which provides Weather and News information.
       registries:
@@ -206,6 +226,12 @@ Definitions:
               type: DWord
               new_value: "0"
               old_value: "1"
+        - path: HKLM\Software\Policies\Microsoft\Windows\Windows Search
+          entries:
+            - name: ConnectedSearchUseWeb
+              type: DWord
+              new_value: "0"
+              old_value: <NotExist>
     HideRecommendations:
       description: Hide recommendations in Start menu.
       registries:
@@ -216,6 +242,12 @@ Definitions:
               new_value: <NotExist>
               old_value: "1"
         - path: HKCU\Software\Policies\Microsoft\Windows\Explorer
+          entries:
+            - name: HideRecommendedSection
+              type: DWord
+              new_value: "1"
+              old_value: <NotExist>
+        - path: HKLM\Software\Policies\Microsoft\Windows\Explorer
           entries:
             - name: HideRecommendedSection
               type: DWord
@@ -268,6 +300,22 @@ Definitions:
     HideHome:
       description: Hide Home on File Explorer and set This PC as default.
       registries:
+        - path: HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced
+          entries:
+            - name: LaunchTo
+              type: DWord
+              new_value: "1"
+              old_value: <NotExist>
+        - path: HKCU\Software\Classes\CLSID\{f874310e-b6b7-47dc-bc84-b9e6b38f5903}
+          entries:
+            - name: (default)
+              type: String
+              new_value: CLSID_MSGraphHomeFolder
+              old_value: CLSID_MSGraphHomeFolder
+            - name: System.IsPinnedToNameSpaceTree
+              type: DWord
+              new_value: "0"
+              old_value: "1"
         - path: HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{f874310e-b6b7-47dc-bc84-b9e6b38f5903}
           new_existence: <NotExist>
           old_existence: <Exist>
@@ -276,15 +324,21 @@ Definitions:
               type: String
               new_value: <NotExist>
               old_value: CLSID_MSGraphHomeFolder
+    HideGallery:
+      description: Hide Gallery on File Explorer and set This PC as default.
+      registries:
         - path: HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced
           entries:
             - name: LaunchTo
               type: DWord
               new_value: "1"
               old_value: <NotExist>
-    HideGallery:
-      description: Hide Gallery on File Explorer and set This PC as default.
-      registries:
+        - path: HKCU\Software\Classes\CLSID\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}
+          entries:
+            - name: System.IsPinnedToNameSpaceTree
+              type: DWord
+              new_value: "0"
+              old_value: "1"
         - path: HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}
           new_existence: <NotExist>
           old_existence: <Exist>
@@ -293,12 +347,6 @@ Definitions:
               type: String
               new_value: <NotExist>
               old_value: "{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}"
-        - path: HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced
-          entries:
-            - name: LaunchTo
-              type: DWord
-              new_value: "1"
-              old_value: <NotExist>
     DisableOneDrive:
       description: Disable OneDrive and hide it on File Explorer.
       registries:
@@ -380,6 +428,7 @@ Definitions:
               new_value: "0"
               old_value: <NotExist>
       script:
+        scope: machine
         apply: "CiTool --refresh --json | Out-Null"
         revert: "CiTool --refresh --json | Out-Null"
 
@@ -431,6 +480,12 @@ Definitions:
               type: String
               new_value: ""
               old_value: <NotExist>
+        - path: HKLM\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked
+          entries:
+            - name: "{2430F218-B743-4FD6-97BF-5C76541B4AE9}"
+              type: String
+              new_value: ""
+              old_value: <NotExist>
     HideEditWithNotepad:
       description: Hide "Edit with Notepad" item in Context menu.
       registries:
@@ -453,6 +508,16 @@ Definitions:
               type: String
               new_value: ""
               old_value: <NotExist>
+        - path: HKLM\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked
+          entries:
+            - name: "{b8cdcb65-b1bf-4b42-9428-1dfdb7ee92af}"
+              type: String
+              new_value: ""
+              old_value: <NotExist>
+            - name: "{EE07CEF5-3441-4CFB-870A-4002C724783A}"
+              type: String
+              new_value: ""
+              old_value: <NotExist>
     HideOpenInWindowsTerminal:
       description: Hide "Open in Windows Terminal" item in Context menu.
       registries:
@@ -462,70 +527,76 @@ Definitions:
               type: String
               new_value: ""
               old_value: <NotExist>
+        - path: HKLM\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked
+          entries:
+            - name: "{9F156763-7844-4DC4-B2B1-901F640F5155}"
+              type: String
+              new_value: ""
+              old_value: <NotExist>
     HidePrint:
       description: Hide "Print" item in Context menu for script files.
       registries:
-        - path: HKCR\batfile\shell\print
+        - path: HKLM\Software\Classes\batfile\shell\print
           entries:
             - name: ProgrammaticAccessOnly
               type: String
               new_value: ""
               old_value: <NotExist>
-        - path: HKCR\cmdfile\shell\print
+        - path: HKLM\Software\Classes\cmdfile\shell\print
           entries:
             - name: ProgrammaticAccessOnly
               type: String
               new_value: ""
               old_value: <NotExist>
-        - path: HKCR\fonfile\shell\print
+        - path: HKLM\Software\Classes\fonfile\shell\print
           entries:
             - name: ProgrammaticAccessOnly
               type: String
               new_value: ""
               old_value: <NotExist>
-        - path: HKCR\htmlfile\shell\print
+        - path: HKLM\Software\Classes\htmlfile\shell\print
           entries:
             - name: ProgrammaticAccessOnly
               type: String
               new_value: ""
               old_value: <NotExist>
-        - path: HKCR\JSEFile\shell\print
+        - path: HKLM\Software\Classes\JSEFile\shell\print
           entries:
             - name: ProgrammaticAccessOnly
               type: String
               new_value: ""
               old_value: <NotExist>
-        - path: HKCR\JSFile\shell\print
+        - path: HKLM\Software\Classes\JSFile\shell\print
           entries:
             - name: ProgrammaticAccessOnly
               type: String
               new_value: ""
               old_value: <NotExist>
-        - path: HKCR\regfile\shell\print
+        - path: HKLM\Software\Classes\regfile\shell\print
           entries:
             - name: ProgrammaticAccessOnly
               type: String
               new_value: ""
               old_value: <NotExist>
-        - path: HKCR\VBEFile\shell\print
+        - path: HKLM\Software\Classes\VBEFile\shell\print
           entries:
             - name: ProgrammaticAccessOnly
               type: String
               new_value: ""
               old_value: <NotExist>
-        - path: HKCR\VBSFile\shell\print
+        - path: HKLM\Software\Classes\VBSFile\shell\print
           entries:
             - name: ProgrammaticAccessOnly
               type: String
               new_value: ""
               old_value: <NotExist>
-        - path: HKCR\xhtmlfile\shell\print
+        - path: HKLM\Software\Classes\xhtmlfile\shell\print
           entries:
             - name: ProgrammaticAccessOnly
               type: String
               new_value: ""
               old_value: <NotExist>
-        - path: HKCR\zapfile\shell\print
+        - path: HKLM\Software\Classes\zapfile\shell\print
           entries:
             - name: ProgrammaticAccessOnly
               type: String
@@ -534,7 +605,7 @@ Definitions:
     HideCompressedFolder:
       description: Hide "Compressed (zipped) Folder" item in the "New" Context menu.
       registries:
-        - path: HKCR\.zip\CompressedFolder\ShellNew
+        - path: HKLM\Software\Classes\.zip\CompressedFolder\ShellNew
           entries:
             - name: Data
               type: Binary
@@ -547,6 +618,12 @@ Definitions:
     HideSearchMsStore:
       description: Hide "Look for an app in the Microsoft Store" item in the "Open with" dialog.
       registries:
+        - path: HKCU\Software\Policies\Microsoft\Windows\Explorer
+          entries:
+            - name: NoUseStoreOpenWith
+              type: DWord
+              new_value: "1"
+              old_value: <NotExist>
         - path: HKLM\Software\Policies\Microsoft\Windows\Explorer
           entries:
             - name: NoUseStoreOpenWith
@@ -556,34 +633,34 @@ Definitions:
     HideShare:
       description: Hide "Share" item in Context menu.
       registries:
-        - path: HKCR\AllFilesystemObjects\ShellEx\ContextMenuHandlers\ModernSharing
-          entries:
-            - name: (default)
-              type: String
-              new_value: ""
-              old_value: "{e2bf9676-5f8f-435c-97eb-11607a5bedf7}"
         - path: HKCU\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked
           entries:
             - name: "{e2bf9676-5f8f-435c-97eb-11607a5bedf7}"
               type: String
               new_value: Share
               old_value: <NotExist>
+        - path: HKLM\Software\Classes\AllFilesystemObjects\ShellEx\ContextMenuHandlers\ModernSharing
+          entries:
+            - name: (default)
+              type: String
+              new_value: ""
+              old_value: "{e2bf9676-5f8f-435c-97eb-11607a5bedf7}"
     HideAddToFavorites:
       description: Hide "Add to Favorites" item in Context menu.
       registries:
-        - path: HKCR\*\shell\pintohomefile
+        - path: HKLM\Software\Classes\*\shell\pintohomefile
           entries:
             - name: ProgrammaticAccessOnly
               type: String
               new_value: ""
               old_value: <NotExist>
-        - path: HKCR\Folder\shell\pintohome
+        - path: HKLM\Software\Classes\Folder\shell\pintohome
           entries:
             - name: ProgrammaticAccessOnly
               type: String
               new_value: ""
               old_value: <NotExist>
-        - path: HKCR\Drive\shell\pintohome
+        - path: HKLM\Software\Classes\Drive\shell\pintohome
           entries:
             - name: ProgrammaticAccessOnly
               type: String
@@ -607,13 +684,20 @@ Definitions:
     HideSendTo:
       description: Hide "Send To" item in Context menu.
       registries:
-        - path: HKCR\AllFilesystemObjects\ShellEx\ContextMenuHandlers\SendTo
+        - path: HKLM\Software\Classes\AllFilesystemObjects\ShellEx\ContextMenuHandlers\SendTo
           new_existence: <NotExist>
           old_existence: <Exist>
     HideAddToLibrary:
       description: Hide "Add to Library" item in Context menu.
       registries:
-        - path: HKCR\Folder\ShellEx\ContextMenuHandlers\Library Location
+        - path: HKCU\Software\Classes\Folder\ShellEx\ContextMenuHandlers\Library Location
+          old_existence: <NotExist>
+          entries:
+            - name: (default)
+              type: String
+              new_value: ""
+              old_value: <NotExist>
+        - path: HKLM\Software\Classes\Folder\ShellEx\ContextMenuHandlers\Library Location
           entries:
             - name: (default)
               type: String
@@ -622,7 +706,7 @@ Definitions:
     HideGiveAccessTo:
       description: Hide "Give access to" item in Context menu.
       registries:
-        - path: HKCR\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked
+        - path: HKCU\Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked
           entries:
             - name: "{f81e9010-6ea4-11ce-a7ff-00aa003ca9f6}"
               type: String
@@ -631,7 +715,7 @@ Definitions:
     HidePinToStartScreen:
       description: Hide "Pin to Start Screen" item in Context menu.
       registries:
-        - path: HKCR\Folder\ShellEx\ContextMenuHandlers\PintoStartScreen
+        - path: HKLM\Software\Classes\Folder\ShellEx\ContextMenuHandlers\PintoStartScreen
           entries:
             - name: "(default)"
               type: String
@@ -744,6 +828,12 @@ Definitions:
               type: DWord
               new_value: "0"
               old_value: "1"
+        - path: HKLM\Software\Policies\Microsoft\Windows\StorageSense
+          entries:
+            - name: AllowStorageSenseTemporaryFilesCleanup
+              type: DWord
+              new_value: "0"
+              old_value: <NotExist>
     DisableXboxGameBar:
       description: Disable Xbox Game Bar.
       registries:
@@ -770,11 +860,13 @@ Definitions:
     HighPerformancePlan:
       description: Set power plan to "High performance".
       script:
+        scope: machine
         apply: powercfg /setactive SCHEME_MIN
         revert: powercfg /setactive SCHEME_BALANCED
     DisableAutoSleep:
       description: Prevent system and monitor from going to sleep automatically.
       script:
+        scope: machine
         apply: |-
           powercfg /change monitor-timeout-ac 0
           powercfg /change monitor-timeout-dc 0
@@ -790,7 +882,7 @@ Definitions:
     OpenWithCode:
       description: Add the "Open with Code" item to context menu.
       registries:
-        - path: HKCR\*\shell\VSCode
+        - path: HKCU\Software\Classes\*\shell\VSCode
           new_existence: <Exist>
           old_existence: <NotExist>
           entries:
@@ -802,7 +894,7 @@ Definitions:
               type: ExpandString
               new_value: "%LocalAppData%\\Programs\\Microsoft VS Code\\Code.exe"
               old_value: <NotExist>
-        - path: HKCR\*\shell\VSCode\command
+        - path: HKCU\Software\Classes\*\shell\VSCode\command
           new_existence: <Exist>
           old_existence: <NotExist>
           entries:
@@ -811,7 +903,7 @@ Definitions:
               new_value: 'wsl bash -lc "code $(wslpath ''%V'')"'
               old_value: <NotExist>
 
-        - path: HKCR\directory\shell\VSCode
+        - path: HKCU\Software\Classes\directory\shell\VSCode
           new_existence: <Exist>
           old_existence: <NotExist>
           entries:
@@ -823,7 +915,7 @@ Definitions:
               type: ExpandString
               new_value: "%LocalAppData%\\Programs\\Microsoft VS Code\\Code.exe"
               old_value: <NotExist>
-        - path: HKCR\directory\shell\VSCode\command
+        - path: HKCU\Software\Classes\directory\shell\VSCode\command
           new_existence: <Exist>
           old_existence: <NotExist>
           entries:
@@ -832,7 +924,7 @@ Definitions:
               new_value: wsl --cd "%V" bash -lc "code ."
               old_value: <NotExist>
 
-        - path: HKCR\directory\background\shell\VSCode
+        - path: HKCU\Software\Classes\directory\background\shell\VSCode
           new_existence: <Exist>
           old_existence: <NotExist>
           entries:
@@ -844,7 +936,7 @@ Definitions:
               type: ExpandString
               new_value: "%LocalAppData%\\Programs\\Microsoft VS Code\\Code.exe"
               old_value: <NotExist>
-        - path: HKCR\directory\background\shell\VSCode\command
+        - path: HKCU\Software\Classes\directory\background\shell\VSCode\command
           new_existence: <Exist>
           old_existence: <NotExist>
           entries:
@@ -853,7 +945,7 @@ Definitions:
               new_value: wsl --cd "%V" bash -lc "code ."
               old_value: <NotExist>
 
-        - path: HKCR\drive\shell\VSCode
+        - path: HKCU\Software\Classes\drive\shell\VSCode
           new_existence: <Exist>
           old_existence: <NotExist>
           entries:
@@ -865,7 +957,7 @@ Definitions:
               type: ExpandString
               new_value: "%LocalAppData%\\Programs\\Microsoft VS Code\\Code.exe"
               old_value: <NotExist>
-        - path: HKCR\drive\shell\VSCode\command
+        - path: HKCU\Software\Classes\drive\shell\VSCode\command
           new_existence: <Exist>
           old_existence: <NotExist>
           entries:
@@ -1010,25 +1102,25 @@ Definitions:
     HideTortoiseGit:
       description: Hide TortoiseGit
       registries:
-        - path: HKCR\Directory\Background\shellex\ContextMenuHandlers\TortoiseGit
+        - path: HKLM\Software\Classes\Directory\Background\shellex\ContextMenuHandlers\TortoiseGit
           entries:
             - name: (default)
               type: String
               new_value: "-{10A0FDD2-B0C0-4CD4-A7AE-E594CE3B91C8}"
               old_value: "{10A0FDD2-B0C0-4CD4-A7AE-E594CE3B91C8}"
-        - path: HKCR\Drive\ShellEx\ContextMenuHandlers\TortoiseGit
+        - path: HKLM\Software\Classes\Drive\ShellEx\ContextMenuHandlers\TortoiseGit
           entries:
             - name: (default)
               type: String
               new_value: "-{10A0FDD2-B0C0-4CD4-A7AE-E594CE3B91C8}"
               old_value: "{10A0FDD2-B0C0-4CD4-A7AE-E594CE3B91C8}"
-        - path: HKCR\Directory\ShellEx\ContextMenuHandlers\TortoiseGit
+        - path: HKLM\Software\Classes\Directory\ShellEx\ContextMenuHandlers\TortoiseGit
           entries:
             - name: (default)
               type: String
               new_value: "-{10A0FDD2-B0C0-4CD4-A7AE-E594CE3B91C8}"
               old_value: "{10A0FDD2-B0C0-4CD4-A7AE-E594CE3B91C8}"
-        - path: HKCR\Folder\ShellEx\ContextMenuHandlers\TortoiseGit
+        - path: HKLM\Software\Classes\Folder\ShellEx\ContextMenuHandlers\TortoiseGit
           entries:
             - name: (default)
               type: String
@@ -1037,7 +1129,7 @@ Definitions:
     HideVisualStudio:
       description: Hide VisualStudio
       registries:
-        - path: HKCR\Directory\Background\shell\AnyCode
+        - path: HKLM\Software\Classes\Directory\Background\shell\AnyCode
           entries:
             - name: (default)
               type: String
@@ -1046,13 +1138,13 @@ Definitions:
     BrowserifyExplorerContextMenu:
       description: Set File Explorer contextmenu hotkeys like in browser.
       registries:
-        - path: HKCR\Folder\shell\opennewtab
+        - path: HKLM\Software\Classes\Folder\shell\opennewtab
           entries:
             - name: "MUIVerb"
               type: String
               new_value: Open in new tab (&T)
               old_value: "@windows.storage.dll,-8519"
-        - path: HKCR\Folder\shell\opennewwindow
+        - path: HKLM\Software\Classes\Folder\shell\opennewwindow
           entries:
             - name: "MUIVerb"
               type: String
