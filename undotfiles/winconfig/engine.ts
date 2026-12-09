@@ -661,23 +661,10 @@ const EXECUTION_RUNTIME: ExecutionRuntime = {
   execute: executeCommand,
 };
 
-async function executeScript(
-  script: string,
-  scope: Scope,
-  runtime: ExecutionRuntime,
-): Promise<number> {
+async function executeScript(script: string, runtime: ExecutionRuntime): Promise<number> {
   if (runtime.platform !== "win32") {
     writeLog("winconfig: execution requires Windows");
     return 1;
-  }
-  let launcher: string[] = [];
-  if (scope === "machine") {
-    const gsudoPath = runtime.which("gsudo");
-    if (gsudoPath === null) {
-      writeLog("winconfig: gsudo was not found in PATH");
-      return 1;
-    }
-    launcher = [gsudoPath];
   }
   const powershellPath = runtime.which("pwsh") ?? runtime.which("powershell");
   if (powershellPath === null) {
@@ -688,7 +675,6 @@ async function executeScript(
   writeFileSync(scriptPath, "\uFEFF" + script, "utf8");
   try {
     return await runtime.execute([
-      ...launcher,
       powershellPath,
       "-NoProfile",
       "-ExecutionPolicy",
@@ -753,7 +739,7 @@ export async function main(
     process.stdout.write(script);
     return 0;
   }
-  return executeScript(script, options.scope, runtime);
+  return executeScript(script, runtime);
 }
 
 if (import.meta.main) {

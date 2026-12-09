@@ -22,13 +22,13 @@ bun undotfiles/winconfig/engine.ts [revert] [--scope user|machine] [--print]
 | 引数なし | Actionsのモードどおりに、スコープ`user`の操作だけを実行する |
 | `revert` | Actionsの`apply`を`revert`へ、`revert`を`apply`へ反転して実行する |
 | `--scope user` / `--scope machine` | 実行するスコープ。省略時は `user`。選択規則は「スコープ」の節に従う |
-| `--print` | Actions選択・`skip`・`revert`反転・スコープ選択に従って生成したPowerShellスクリプトを、実行せずBOMなしで標準出力へ出力する。gsudo・PowerShellの検索・起動は行わない |
+| `--print` | Actions選択・`skip`・`revert`反転・スコープ選択に従って生成したPowerShellスクリプトを、実行せずBOMなしで標準出力へ出力する。PowerShellの検索・起動は行わない |
 
 未知の引数、および`--scope`の値が無い・`user` / `machine`以外の場合は、外部コマンドを検索・起動する前に終了コード1になる。
 
 - CLIは引数を検証した後、`--print` なしの実行をWindowsでのみ受け付ける。Windows以外では実行前に終了コード1で止める
 - 実行は生成スクリプトをUTF-8 BOM付きの一時ファイルへ書き出し、`pwsh`(無ければ`powershell`)の`-NoProfile` `-ExecutionPolicy Bypass` `-File`へ渡す。一時ファイルは子プロセス終了・起動失敗の後に削除する。PowerShellが見つからない場合は終了コード1で止める
-- `--scope user`はPowerShellを直接起動し、gsudoを検索しない。`--scope machine`はgsudo経由で起動し、gsudoが見つからない場合は終了コード1で止める
+- 実行は呼び出し元の権限で行い、昇格はしない。`--scope machine`と、`HKCU`の`Policies`配下など管理者権限が要る書き込みを含む`--scope user`は、呼び出し側で昇格して起動する
 - 終了コードはPowerShellの終了コードを引き継ぐ(失敗1件以上で1)。定義・Actionsの検証エラーも終了コード1
 
 ## 定義 definitions.yaml

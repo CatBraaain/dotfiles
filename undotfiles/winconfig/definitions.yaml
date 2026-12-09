@@ -140,12 +140,12 @@ Definitions:
     HideWidgets:
       description: Hide Widgets button on the Taskbar, which provides Weather and News information.
       registries:
-        - path: HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced
+        - path: HKLM\Software\Policies\Microsoft\Dsh
           entries:
-            - name: TaskbarDa
+            - name: AllowNewsAndInterests
               type: DWord
               new_value: "0"
-              old_value: "1"
+              old_value: <NotExist>
     ShowClockSeconds:
       description: Show seconds in the Taskbar clock.
       registries:

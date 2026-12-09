@@ -763,7 +763,7 @@ describe("repository config", () => {
   });
 
   it("selects every tasked definition with user-scope operations except the skipped ones", () => {
-    assert.equal(userSelection.runnables.length, 54);
+    assert.equal(userSelection.runnables.length, 53);
     assert.ok(userSelection.notices.includes("Skipped: Personalization > HideVisualStudio[skip]"));
     assert.ok(
       userSelection.notices.includes("Skipped: Windows > EnableWindowsRestoreLastSession[skip]"),
@@ -778,6 +778,7 @@ describe("repository config", () => {
         "Windows > DisableWindowsSuggestions",
         "Taskbar > HideSearch",
         "Taskbar > HideTaskView",
+        "Taskbar > HideWidgets",
         "StartMenu > DisableBingSearch",
         "StartMenu > HideRecommendations",
         "FileExplorer > HideHome",
@@ -893,7 +894,9 @@ describe("print CLI", () => {
 
   it("prints only user-scope operations without HKLM by default", () => {
     const script = runCli(["--print"]).stdout.toString();
-    assert.equal(script.includes("HKLM"), false);
+    const machineRegistryOperation =
+      /^ {4}(?:New|Remove)-Registry(?:Path|Entry) -Path "Registry::HKLM/m;
+    assert.equal(machineRegistryOperation.test(script), false);
     assert.equal(script.includes("powercfg"), false);
     assert.ok(script.includes("# StartMenu > CreateGodModeFolder - [apply]"));
   });
@@ -908,7 +911,9 @@ describe("print CLI", () => {
         selectRunnableTasks(config.definitions, config.actions, false, "machine").runnables,
       ),
     );
-    assert.equal(script.includes("HKCU"), false);
+    const userRegistryOperation =
+      /^ {4}(?:New|Remove)-Registry(?:Path|Entry) -Path "Registry::HKCU/m;
+    assert.equal(userRegistryOperation.test(script), false);
     assert.equal(script.includes("WScript.Shell"), false);
     assert.ok(script.includes("# PowerPlan > HighPerformancePlan - [apply]"));
   });
@@ -958,15 +963,9 @@ describe("CLI execution boundary", () => {
     const scopeArgs = scope === "machine" ? ["--scope", "machine"] : [];
     for (const reverse of [false, true]) {
       for (const powershell of ["pwsh", "powershell"]) {
-        it(`${scope === "machine" ? "elevates" : "runs directly"} ${scope}-scope ${reverse ? "revert" : "normal"} execution with ${powershell} and preserves the exit code`, async () => {
-          const gsudoPath = "C:\\Program Files\\gsudo\\gsudo.exe";
+        it(`runs directly ${scope}-scope ${reverse ? "revert" : "normal"} execution with ${powershell} and preserves the exit code`, async () => {
           const powershellPath = `C:\\Program Files\\${powershell}\\${powershell}.exe`;
-          const launcher = scope === "machine" ? [gsudoPath] : [];
-          const lookups = [
-            ...(scope === "machine" ? ["gsudo"] : []),
-            "pwsh",
-            ...(powershell === "powershell" ? ["powershell"] : []),
-          ];
+          const lookups = ["pwsh", ...(powershell === "powershell" ? ["powershell"] : [])];
           const lookedUp: string[] = [];
           let scriptPath = "";
           const expectedScript =
@@ -978,13 +977,11 @@ describe("CLI execution boundary", () => {
             platform: "win32",
             which(command) {
               lookedUp.push(command);
-              if (command === "gsudo") return gsudoPath;
               return command === powershell ? powershellPath : null;
             },
             async execute(command) {
               scriptPath = command.at(-1)!;
               assert.deepEqual(command, [
-                ...launcher,
                 powershellPath,
                 "-NoProfile",
                 "-ExecutionPolicy",
@@ -1017,25 +1014,12 @@ describe("CLI execution boundary", () => {
     assert.equal(result, 1);
   });
 
-  it("rejects machine-scope execution when gsudo is missing", async () => {
-    const result = await main(["--scope", "machine"], {
-      platform: "win32",
-      which(command) {
-        return command === "pwsh" ? "pwsh.exe" : null;
-      },
-      async execute() {
-        throw new Error("unexpected process execution");
-      },
-    });
-    assert.equal(result, 1);
-  });
-
   for (const scope of ["user", "machine"] as const) {
     it(`rejects ${scope}-scope execution when PowerShell is missing`, async () => {
       const result = await main(scope === "machine" ? ["--scope", "machine"] : [], {
         platform: "win32",
-        which(command) {
-          return scope === "machine" && command === "gsudo" ? "gsudo.exe" : null;
+        which() {
+          return null;
         },
         async execute() {
           throw new Error("unexpected process execution");
