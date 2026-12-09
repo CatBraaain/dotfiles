@@ -43,7 +43,6 @@ type InstallEntry =
   | ({ key: "custom"; name: string } & CustomInstaller);
 
 const configPath = join(import.meta.dir, "windows.install.yaml");
-const bunRepo = "oven-sh/bun";
 const bunExe = "bun.exe";
 const gsudoRepo = "gerardog/gsudo";
 const gsudoExe = "gsudo.exe";
@@ -55,6 +54,7 @@ const npmPackageSpec =
 const npmArchiveSuffix = /\.(?:tgz|tar\.gz|tar)$/;
 const wingetVersionFlag = "--version";
 const customInstallers = new Map<string, CustomInstaller>([
+  ["bun", { install: upgradeBun }],
   ["camoufox", { install: installCamoufox }],
   ["openserp", { install: installOpenSerp }],
   ["pi", { install: installPi, required: true }],
@@ -80,14 +80,32 @@ export async function prepareWindowsBootstrap(
   readConfig = () => Bun.file(configPath).text(),
 ): Promise<void> {
   const necessary = parseNecessary(parseInstallConfig(await readConfig()));
-  const bun = bootstrapPackage(necessary, bunRepo, bunExe, "bunx.exe");
   const gsudo = bootstrapPackage(necessary, gsudoRepo, gsudoExe);
-  const userHome = windowsUserHome();
-  const installedBun = statSync(join(userHome, ".local", "bin", bunExe), {
-    throwIfNoEntry: false,
-  });
-  if (!installedBun?.isFile()) await installGitHubPackage(bun, userHome);
-  await installGitHubPackage(gsudo, userHome);
+  requireNativeBun();
+  await installGitHubPackage(gsudo, windowsUserHome());
+}
+
+function upgradeBun(): void {
+  const nativeBun = nativeBunExe();
+  if (normalizePathEntry(process.execPath) !== normalizePathEntry(nativeBun)) return;
+  // bun upgrade renames the running bun.exe to bun.exe.outdated, which stays locked until exit
+  // https://github.com/oven-sh/bun/blob/main/src/runtime/cli/upgrade_command.rs
+  rmSync(`${nativeBun}.outdated`, { force: true });
+  run([nativeBun, "upgrade"]);
+}
+
+function nativeBunExe(): string {
+  const bunInstallDir = process.env.BUN_INSTALL ?? join(windowsUserHome(), ".bun");
+  return join(bunInstallDir, "bin", bunExe);
+}
+
+function requireNativeBun(): void {
+  const bunPath = nativeBunExe();
+  if (!statSync(bunPath, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(
+      `Bun is not installed at ${bunPath}; install it with: irm bun.sh/install.ps1 | iex`,
+    );
+  }
 }
 
 function bootstrapPackage(entries: InstallEntry[], repo: string, ...executables: string[]) {

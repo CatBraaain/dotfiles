@@ -133,14 +133,6 @@ const komacInstall = githubInstaller({
 });
 const necessaryInstall = [
   githubInstaller({
-    repo: "oven-sh/bun",
-    asset: String.raw`^bun-windows-x64\.zip$`,
-    hardlinks: {
-      "~/.local/bin/bun.exe": "bun-windows-x64/bun.exe",
-      "~/.local/bin/bunx.exe": "bun-windows-x64/bun.exe",
-    },
-  }),
-  githubInstaller({
     repo: "casey/just",
     asset: String.raw`^just-{{VERSION}}-x86_64-pc-windows-msvc\.zip$`,
     hardlinks: { "~/.local/bin/just.exe": "just.exe" },
@@ -148,8 +140,9 @@ const necessaryInstall = [
 ];
 
 function windowsFixture(configText?: string, refreshedPath = "machine;user") {
-  const appData = mkdtempSync(join(tmpdir(), "windows-installer-test-"));
-  const desktop = join(appData, "Desktop");
+  const userProfile = mkdtempSync(join(tmpdir(), "windows-installer-test-"));
+  const appData = join(userProfile, "AppData", "Local");
+  const desktop = join(userProfile, "Desktop");
   const winget = join(appData, "Microsoft", "WinGet");
   const packages = join(winget, "Packages");
   const links = join(winget, "Links");
@@ -181,6 +174,7 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
     profile: InstallProfile,
     ...failingCommands: (
       | "winget"
+      | "bun"
       | "pi"
       | "pi-build"
       | "playwright"
@@ -192,6 +186,7 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
   ) {
     const previousPath = process.env.Path;
     const previousAppData = process.env.LOCALAPPDATA;
+    const previousUserProfile = process.env.USERPROFILE;
     const commandPaths: (string | undefined)[] = [];
     const npmPaths: (string | undefined)[] = [];
     const errors: string[] = [];
@@ -238,6 +233,9 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
         const fails =
           (failingCommands.includes("pi-build") && compilesLauncher) ||
           (failingCommands.includes("winget") && command === "winget") ||
+          (failingCommands.includes("bun") &&
+            command?.endsWith("bun.exe") &&
+            args[1] === "upgrade") ||
           (failingCommands.includes("pi") && args.at(-1) === piInstall.at(-1)) ||
           (failingCommands.includes("playwright") && args.at(-1) === playwrightInstall.at(-1)) ||
           (failingCommands.includes("chromium") && args[2] === "playwright-cli") ||
@@ -262,6 +260,7 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
       errors.push(String(error)),
     );
     process.env.LOCALAPPDATA = appData;
+    process.env.USERPROFILE = userProfile;
     try {
       const readConfig = configText === undefined ? undefined : async () => configText;
       await installWindows(profile, desktop, readConfig);
@@ -281,6 +280,8 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
       spawn.mockRestore();
       if (previousAppData === undefined) delete process.env.LOCALAPPDATA;
       else process.env.LOCALAPPDATA = previousAppData;
+      if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = previousUserProfile;
       if (previousPath === undefined) delete process.env.Path;
       else process.env.Path = previousPath;
     }
@@ -295,7 +296,8 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
     packageExe,
     seedCamoufox,
     run,
-    dispose: () => rmSync(appData, { recursive: true }),
+    userProfile,
+    dispose: () => rmSync(userProfile, { recursive: true }),
   };
 }
 
@@ -830,72 +832,160 @@ test("prune CLI lists an empty cache and refuses an untracked deletion without i
   }
 });
 
-const bootstrapBun = {
-  repo: "oven-sh/bun",
-  asset: String.raw`^bun-windows-x64\.zip$`,
-  hardlinks: {
-    "~/.local/bin/bun.exe": "bun-windows-x64/bun.exe",
-    "~/.local/bin/bunx.exe": "bun-windows-x64/bun.exe",
-  },
-};
 const bootstrapGsudo = {
   repo: "gerardog/gsudo",
   asset: String.raw`^gsudo\.portable\.zip$`,
   hardlinks: { "~/.local/bin/gsudo.exe": "x64/gsudo.exe" },
 };
-
-test.each([false, true])(
-  "prepares Bun and gsudo only (Bun already installed: %s)",
-  async (hasBun) => {
-    const install = spyOn(githubReleaseInstaller, "installGitHubPackage").mockResolvedValue(
-      undefined,
-    );
-    const previousUserProfile = process.env.USERPROFILE;
-    const userProfile = mkdtempSync(join(tmpdir(), "windows-bootstrap-"));
-    process.env.USERPROFILE = userProfile;
-    try {
-      if (hasBun) {
-        const bin = join(userProfile, ".local", "bin");
-        mkdirSync(bin, { recursive: true });
-        writeFileSync(join(bin, "bun.exe"), "existing executable");
-      }
-      await prepareWindowsBootstrap(
-        async () => `necessary:
-  - github: {repo: example/prerequisite, asset: '^prerequisite[.]exe$'}
+const bootstrapConfig = `necessary:
   - github: ${JSON.stringify(bootstrapGsudo)}
   - npm: next-tool
-  - github: ${JSON.stringify(bootstrapBun)}
-`,
-      );
-      assert.deepEqual(
-        install.mock.calls,
-        (hasBun ? [bootstrapGsudo] : [bootstrapBun, bootstrapGsudo]).map((entry) => [
-          entry,
-          userProfile,
-        ]),
-      );
-    } finally {
+`;
+
+function userProfileFixture() {
+  const previousUserProfile = process.env.USERPROFILE;
+  const userProfile = mkdtempSync(join(tmpdir(), "windows-bootstrap-"));
+  process.env.USERPROFILE = userProfile;
+  return {
+    userProfile,
+    restore: () => {
       if (previousUserProfile === undefined) delete process.env.USERPROFILE;
       else process.env.USERPROFILE = previousUserProfile;
-      install.mockRestore();
       rmSync(userProfile, { recursive: true, force: true });
-    }
-  },
-);
+    },
+  };
+}
+
+function seedNativeBun(binDir: string): string {
+  mkdirSync(binDir, { recursive: true });
+  const bunExe = join(binDir, "bun.exe");
+  writeFileSync(bunExe, "native bun");
+  return bunExe;
+}
+
+test("prepares gsudo only, requiring the native Bun under the user profile", async () => {
+  const install = spyOn(githubReleaseInstaller, "installGitHubPackage").mockResolvedValue(
+    undefined,
+  );
+  const fixture = userProfileFixture();
+  try {
+    seedNativeBun(join(fixture.userProfile, ".bun", "bin"));
+    await prepareWindowsBootstrap(async () => bootstrapConfig);
+    assert.deepEqual(install.mock.calls, [[bootstrapGsudo, fixture.userProfile]]);
+  } finally {
+    install.mockRestore();
+    fixture.restore();
+  }
+});
+
+test("rejects a missing native Bun before installing gsudo", async () => {
+  const install = spyOn(githubReleaseInstaller, "installGitHubPackage").mockResolvedValue(
+    undefined,
+  );
+  const fixture = userProfileFixture();
+  try {
+    await assert.rejects(
+      prepareWindowsBootstrap(async () => bootstrapConfig),
+      /Bun is not installed at .*\.bun[\\/]bin[\\/]bun\.exe/,
+    );
+    assert.equal(install.mock.calls.length, 0);
+  } finally {
+    install.mockRestore();
+    fixture.restore();
+  }
+});
+
+const onlyBun = `necessary:
+  - custom: bun
+dev: []
+work: []
+personal: []`;
+
+test("upgrades the native Bun after elevation, removing its outdated binary and matching the running path case-insensitively", async () => {
+  const fixture = windowsFixture(onlyBun);
+  const bunExe = seedNativeBun(join(fixture.userProfile, ".bun", "bin"));
+  writeFileSync(`${bunExe}.outdated`, "previous bun");
+  const previousExecPath = process.execPath;
+  process.execPath = bunExe.toUpperCase();
+  try {
+    const { commands, errors } = await fixture.run("dev");
+    assert.deepEqual(commands, [elevationCheck, [bunExe, "upgrade"], refreshPath]);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(readdirSync(dirname(bunExe)), ["bun.exe"]);
+  } finally {
+    process.execPath = previousExecPath;
+    fixture.dispose();
+  }
+});
+
+test("skips the Bun upgrade when Bun runs from outside the native install", async () => {
+  const fixture = windowsFixture(onlyBun);
+  const bunExe = seedNativeBun(join(fixture.userProfile, ".bun", "bin"));
+  writeFileSync(`${bunExe}.outdated`, "previous bun");
+  try {
+    const { commands, errors } = await fixture.run("dev");
+    assert.deepEqual(commands, [elevationCheck, refreshPath]);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(readdirSync(dirname(bunExe)).sort(), ["bun.exe", "bun.exe.outdated"]);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("reports a failed Bun upgrade and continues installing", async () => {
+  const fixture = windowsFixture(`necessary:
+  - custom: bun
+  - npm: next-tool
+dev: []
+work: []
+personal: []`);
+  const bunExe = seedNativeBun(join(fixture.userProfile, ".bun", "bin"));
+  const previousExecPath = process.execPath;
+  process.execPath = bunExe;
+  try {
+    const { commands, errors } = await fixture.run("dev", "bun");
+    assert.deepEqual(commands, [
+      elevationCheck,
+      [bunExe, "upgrade"],
+      [...npmInstall, "next-tool"],
+      refreshPath,
+    ]);
+    assert.deepEqual(errors, [
+      `bun install failed: command failed with exit code 1: ${bunExe} upgrade`,
+    ]);
+  } finally {
+    process.execPath = previousExecPath;
+    fixture.dispose();
+  }
+});
+
+test("locates the native Bun under BUN_INSTALL when set", async () => {
+  const fixture = windowsFixture(onlyBun);
+  const previousBunInstall = process.env.BUN_INSTALL;
+  const bunInstall = mkdtempSync(join(tmpdir(), "windows-bun-install-"));
+  process.env.BUN_INSTALL = bunInstall;
+  const bunExe = seedNativeBun(join(bunInstall, "bin"));
+  writeFileSync(`${bunExe}.outdated`, "previous bun");
+  const previousExecPath = process.execPath;
+  process.execPath = bunExe;
+  try {
+    const { commands } = await fixture.run("dev");
+    assert.deepEqual(commands, [elevationCheck, [bunExe, "upgrade"], refreshPath]);
+    assert.deepEqual(readdirSync(dirname(bunExe)), ["bun.exe"]);
+  } finally {
+    process.execPath = previousExecPath;
+    if (previousBunInstall === undefined) delete process.env.BUN_INSTALL;
+    else process.env.BUN_INSTALL = previousBunInstall;
+    rmSync(bunInstall, { recursive: true, force: true });
+    fixture.dispose();
+  }
+});
 
 test.each([
-  [[bootstrapGsudo], /necessary must contain exactly one oven-sh\/bun entry/],
+  [[], /necessary must contain exactly one gerardog\/gsudo entry/],
+  [[bootstrapGsudo, bootstrapGsudo], /necessary must contain exactly one gerardog\/gsudo entry/],
   [
-    [bootstrapBun, bootstrapBun, bootstrapGsudo],
-    /necessary must contain exactly one oven-sh\/bun entry/,
-  ],
-  [[bootstrapBun], /necessary must contain exactly one gerardog\/gsudo entry/],
-  [
-    [{ ...bootstrapBun, hardlinks: { "~/.local/bin/bun.exe": "bun.exe" } }, bootstrapGsudo],
-    /oven-sh\/bun\.hardlinks must include ~\/\.local\/bin\/bunx\.exe/,
-  ],
-  [
-    [bootstrapBun, { ...bootstrapGsudo, hardlinks: { "~/.local/bin/other.exe": "fixture.exe" } }],
+    [{ ...bootstrapGsudo, hardlinks: { "~/.local/bin/other.exe": "fixture.exe" } }],
     /gerardog\/gsudo\.hardlinks must include ~\/\.local\/bin\/gsudo\.exe/,
   ],
 ] as const)(

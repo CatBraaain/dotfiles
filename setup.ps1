@@ -1,5 +1,5 @@
 # In pwsh, PATH changes from winget install take effect immediately.
-# No manual PATH refresh is needed after installation.
+# But not in powershell and this script is for powershell.
 
 winget install Microsoft.PowerShell --source winget
 
@@ -8,8 +8,7 @@ $pathSources = @(
     [Environment]::GetEnvironmentVariable('Path', 'Machine')
     [Environment]::GetEnvironmentVariable('Path', 'User')
 )
-$userBin = Join-Path $env:USERPROFILE '.local\bin'
-$env:Path = ($pathSources -split ';' | ? { $_ -and $_ -ne $userBin } | Select-Object -Unique) -join ';'
+$env:Path = ($pathSources -split ';' | ? { $_ } | Select-Object -Unique) -join ';'
 
 & pwsh -c {
     winget install Git.Git --source winget
@@ -20,25 +19,20 @@ $env:Path = ($pathSources -split ';' | ? { $_ -and $_ -ne $userBin } | Select-Ob
         git clone https://github.com/CatBraaain/dotfiles.git $dotfilesDir
     }
 
-    $userBin = Join-Path $env:USERPROFILE '.local\bin'
-    $installBun = -not (Get-Command bun.exe -CommandType Application -ErrorAction SilentlyContinue)
-    if ($installBun) {
-        winget install --id Oven-sh.Bun --exact --source winget --scope user --no-upgrade
+    $userBin = Join-Path $env:USERPROFILE '.local/bin'
+    if (-not (Get-Command bun.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+        irm bun.sh/install.ps1 | iex
     }
 
-    bun.exe (Join-Path $dotfilesDir 'undotfiles\install\windows.ts') --prepare-bootstrap
+    bun.exe (Join-Path $dotfilesDir 'undotfiles/install/windows.ts') --prepare-bootstrap
 
     & (Join-Path $userBin 'gsudo.exe') {
-        Set-Location -LiteralPath ~/projects/dotfiles -ErrorAction Stop
-        $userBin = Join-Path $env:USERPROFILE '.local\bin'
+        Set-Location -LiteralPath "$HOME/projects/dotfiles" -ErrorAction Stop
+        bun.exe undotfiles/install/windows.ts
+        $userBin = Join-Path $env:USERPROFILE '.local/bin'
         $env:Path = "$userBin;$env:Path"
-        & (Join-Path $userBin 'bun.exe') undotfiles/install/windows.ts
         just winconfig
         just msime
         just apply
-    }
-
-    if ($installBun) {
-        winget uninstall --id Oven-sh.Bun --exact --source winget --scope user
     }
 }

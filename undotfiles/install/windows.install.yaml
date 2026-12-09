@@ -1,10 +1,5 @@
 necessary:
-  - github:
-      repo: oven-sh/bun
-      asset: '^bun-windows-x64\.zip$'
-      hardlinks:
-        ~/.local/bin/bun.exe: bun-windows-x64/bun.exe
-        ~/.local/bin/bunx.exe: bun-windows-x64/bun.exe
+  - custom: bun
   - github:
       repo: casey/just
       asset: '^just-{{VERSION}}-x86_64-pc-windows-msvc\.zip$'
