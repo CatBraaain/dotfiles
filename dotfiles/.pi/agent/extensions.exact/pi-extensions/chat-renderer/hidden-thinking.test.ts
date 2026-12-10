@@ -81,7 +81,7 @@ try {
   assert.equal(expanded.at(-1), "");
   assert.ok(expanded.length > 1);
   let codemode;
-  host.createCodemodeExtension()({ registerTool(tool) { codemode = tool; } });
+  host.createCodemodeExtension()({ on() {}, registerTool(tool) { codemode = tool; } });
   for (const name of ["read", "codemode", "recontext"]) {
     const row = new host.ToolExecutionComponent(name, name, { code: "text(1)", path: "/project/file" }, {}, extension.renderersOf(name, () => name === "codemode" ? codemode : undefined), mode.ui, "/project");
     row.updateResult({ content: [{ type: "text", text: "details" }], details: { reason: "reason", handoff: "handoff" }, isError: false });
