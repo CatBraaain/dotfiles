@@ -95,7 +95,7 @@ const workAfterFirefox = `DuongDieuPhap.ImageGlass LocalSend.LocalSend MPC-BE.MP
   ZedIndustries.Zed`;
 const personalAfterDiscord = `Rem0o.FanControl GIMP.GIMP.3 HaraldBoegeholz.h2testw ch.LosslessCut
   Mojang.MinecraftLauncher OBSProject.OBSStudio Guru3D.RTSS Meltytech.Shotcut Valve.Steam
-  Devolutions.UniGetUI`;
+  Devolutions.UniGetUI Anki.Anki`;
 const devGitHubInstalls = [
   githubInstaller({
     repo: "psmux/psmux",
