@@ -866,32 +866,14 @@ function seedNativeBun(binDir: string): string {
   return bunExe;
 }
 
-test("prepares gsudo only, requiring the native Bun under the user profile", async () => {
+test("prepares gsudo only, without requiring a native Bun", async () => {
   const install = spyOn(githubReleaseInstaller, "installGitHubPackage").mockResolvedValue(
     undefined,
   );
   const fixture = userProfileFixture();
   try {
-    seedNativeBun(join(fixture.userProfile, ".bun", "bin"));
     await prepareWindowsBootstrap(async () => bootstrapConfig);
     assert.deepEqual(install.mock.calls, [[bootstrapGsudo, fixture.userProfile]]);
-  } finally {
-    install.mockRestore();
-    fixture.restore();
-  }
-});
-
-test("rejects a missing native Bun before installing gsudo", async () => {
-  const install = spyOn(githubReleaseInstaller, "installGitHubPackage").mockResolvedValue(
-    undefined,
-  );
-  const fixture = userProfileFixture();
-  try {
-    await assert.rejects(
-      prepareWindowsBootstrap(async () => bootstrapConfig),
-      /Bun is not installed at .*\.bun[\\/]bin[\\/]bun\.exe/,
-    );
-    assert.equal(install.mock.calls.length, 0);
   } finally {
     install.mockRestore();
     fixture.restore();

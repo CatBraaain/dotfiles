@@ -20,7 +20,6 @@ import {
   readdirSync,
   renameSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -81,7 +80,6 @@ export async function prepareWindowsBootstrap(
 ): Promise<void> {
   const necessary = parseNecessary(parseInstallConfig(await readConfig()));
   const gsudo = bootstrapPackage(necessary, gsudoRepo, gsudoExe);
-  requireNativeBun();
   await installGitHubPackage(gsudo, windowsUserHome());
 }
 
@@ -100,15 +98,6 @@ function upgradeBun(): void {
 function nativeBunExe(): string {
   const bunInstallDir = process.env.BUN_INSTALL ?? join(windowsUserHome(), ".bun");
   return join(bunInstallDir, "bin", bunExe);
-}
-
-function requireNativeBun(): void {
-  const bunPath = nativeBunExe();
-  if (!statSync(bunPath, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error(
-      `Bun is not installed at ${bunPath}; install it with: irm bun.sh/install.ps1 | iex`,
-    );
-  }
 }
 
 function bootstrapPackage(entries: InstallEntry[], repo: string, ...executables: string[]) {
