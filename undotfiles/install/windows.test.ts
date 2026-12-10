@@ -91,8 +91,7 @@ const devWinget = `Microsoft.coreutils Git.Git OpenJS.NodeJS.LTS Microsoft.Power
   Microsoft.VisualStudioCode`;
 const workWinget = `Microsoft.Sysinternals.Autologon sordum.EasyContextMenu w4po.ExplorerTabUtility
   AdrienAllard.FileConverter DuongDieuPhap.ImageGlass.MSI LocalSend.LocalSend MPC-BE.MPC-BE
-  M2Team.NanaZip OpenWhispr.OpenWhispr ShareX.ShareX Rime.Weasel Microsoft.WindowsTerminal
-  ZedIndustries.Zed`;
+  M2Team.NanaZip OpenWhispr.OpenWhispr ShareX.ShareX Rime.Weasel Microsoft.WindowsTerminal`;
 const personalWinget = `Guru3D.Afterburner CPUID.CPU-Z Rem0o.FanControl GIMP.GIMP.3 HaraldBoegeholz.h2testw
   Mojang.MinecraftLauncher OBSProject.OBSStudio Guru3D.RTSS Meltytech.Shotcut Valve.Steam
   Devolutions.UniGetUI Anki.Anki`;
