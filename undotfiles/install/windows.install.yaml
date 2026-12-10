@@ -77,7 +77,6 @@ work:
   - winget: ShareX.ShareX
   - winget: Rime.Weasel
   - winget: Microsoft.WindowsTerminal
-  - winget: ZedIndustries.Zed
 
   - github:
       repo: windirstat/windirstat
