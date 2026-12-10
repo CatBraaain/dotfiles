@@ -44,7 +44,7 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 | E2E-16 | 稼働 Pi の list.title と非表示中の workspace 追加を自動反映する | [データソース](#データソース)・[実行フェーズの表示](#実行フェーズの表示)どおりの一覧反映 | なし | 保存 E2E（隔離環境の公開 CLI） |
 | E2E-17 | 本体リポジトリの worktree を作成・削除すると `workspaceFolders` に反映する | [workspaceFolders 同期](#workspacefolders-同期)どおりの管理フォルダの追加・削除 | Worktree added／Worktree removed | 保存 E2E（隔離環境の公開 CLI と git） |
 | E2E-18 | 閲覧用フォルダで起動し、Agent Kit 用ワークスペースへの開き直しを断るか承諾する | [起動時のワークスペース遷移](#起動時のワークスペース遷移)どおりの閲覧状態の保持と、承諾後の遷移・タイトルバーの書き込み | After promotion | 保存 E2E |
-| E2E-19 | Sessions 本体で dispatch を開始・停止し、設定を変更する | [Ticket Dispatch アクション](#ticket-dispatch-アクション)どおりの切替、CLI から起動した設定の反映、変更していない設定と起動済み Pi の保持 | Dispatch stopped／Dispatch running／Dispatch settings | 保存 E2E（隔離環境の公開 CLI） |
+| E2E-19 | Sessions 本体で dispatch を開始・停止し、設定を変更する | [Ticket Dispatch アクション](#ticket-dispatch-アクション)どおりの切替、起動・設定変更が15秒を超えても処理中を維持、CLI から起動した設定の反映、変更していない設定と起動済み Pi の保持 | Dispatch stopped／Dispatch running／Dispatch settings | 保存 E2E（隔離環境の公開 CLI） |
 
 保存 E2E 以外の振る舞いは、unit が workspace 登録 CLI・セッション読み取り・表示名・グルーピング・Webview の描画・グループの開閉・行の選択表示（共有 Terminal の表示先への追従）・メッセージプロトコル・Activate と Deactivate・実行フェーズ表示・Terminal 対応付け・New Session と New Workspace の各契約、worktree の検出・管理フォルダの同期・タイトルバーの書き込みの各契約を検証し、Storybook 静的カタログの smoke が Webview の表示と操作を検証する。各契約の詳細は後続の定義節に従う。
 
@@ -507,6 +507,8 @@ Sessions 本体のアイコンは、選択中のセッションやワークス�
 | 稼働中 | `Stop New Ticket Dispatch (Running Agents Continue)`：`ticket dispatch stop` を実行する |
 | 確認中・操作中 | 処理中を示し、重ねて開始・停止しない |
 | 確認できない | 開始・停止を無効にする。設定を開く操作で再確認できる |
+
+起動と設定変更では、拡張側の期限で `ticket dispatch start` を打ち切らず、CLI が結果を返すまで処理中の表示を続ける。
 
 主操作の直前に、表示していた状態と最新の状態が異なれば、操作せず表示を更新する。アイコンの右クリックで設定を開閉する。キーボードのコンテキストメニュー操作で設定を開ける。右クリックまたは `Escape` で閉じたときは、アイコンにフォーカスを戻す。
 

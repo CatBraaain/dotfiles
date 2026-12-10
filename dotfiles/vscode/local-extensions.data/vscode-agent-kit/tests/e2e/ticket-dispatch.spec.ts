@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { expect, test } from "../support/vscode";
 
 test.use({ withTicketCli: true });
@@ -65,6 +66,52 @@ test(
       await testInfo.attach(name, { path, contentType: "image/png" });
     }
 
+    const piMux = join(host.directory, "bin/pi-mux");
+    renameSync(piMux, `${piMux}.real`);
+    writeFileSync(
+      piMux,
+      `#!/bin/sh
+case "$1:$2" in
+  inspect:--create-dispatch-worker|inspect:--stop-dispatch-worker)
+    pause="$0.$2.pause"
+    if [ -f "$pause" ]; then
+      : > "$pause.waiting"
+      polls=0
+      while [ -f "$pause" ] && [ "$polls" -lt 300 ]; do
+        sleep 0.1
+        polls=$((polls + 1))
+      done
+      [ ! -f "$pause" ] || exit 1
+    fi
+    ;;
+esac
+exec "$0.real" "$@"
+`,
+      { mode: 0o700 },
+    );
+    const updating = frame
+      .getByRole("button", { name: "Updating Ticket Dispatch…", exact: true })
+      .describe("Ticket Dispatch in progress");
+    const startError = host.page.getByRole("dialog", { name: /Could not start ticket dispatch/ });
+
+    async function pauseWorkerOperation(
+      operation: "create" | "stop",
+      trigger: () => Promise<void>,
+    ) {
+      const pause = `${piMux}.--${operation}-dispatch-worker.pause`;
+      const beyondPreviousTimeoutMs = 16_000;
+      writeFileSync(pause, "");
+      try {
+        await trigger();
+        await expect.poll(() => existsSync(`${pause}.waiting`)).toBe(true);
+        await delay(beyondPreviousTimeoutMs);
+        await expect(updating).toBeDisabled({ timeout: 1_000 });
+        await expect(startError).toHaveCount(0);
+      } finally {
+        rmSync(pause, { force: true });
+      }
+    }
+
     await test.step("Keep the view title free of actions and place reload right of dispatch", async () => {
       const title = host.page.locator(".part.sidebar .composite.title");
       await expect(
@@ -83,12 +130,16 @@ test(
       await capture("Dispatch stopped", "dispatch-stopped.png");
     });
 
-    await test.step("Start and stop with the keyboard without stopping an active ticket", async () => {
-      await start.press("Enter");
+    await test.step("Wait for dispatcher creation when starting with the keyboard", async () => {
+      await pauseWorkerOperation("create", () => start.press("Enter"));
       await expect(stop).toBeEnabled();
+      await expect(startError).toHaveCount(0);
       expect(await stop.evaluate(color)).toBe(await reload.evaluate(color));
       await expect.poll(listTmuxSessions).toContain("ticket_dispatch_all");
       await capture("Dispatch running", "dispatch-running.png");
+    });
+
+    await test.step("Stop with the keyboard without stopping an active ticket", async () => {
       await stop.press("Enter");
       await expect(start).toBeEnabled();
       expect(listTmuxSessions()).not.toContain("ticket_dispatch_all");
@@ -127,7 +178,7 @@ test(
       await expect(concurrent).toHaveValue("4");
       await expect(settings.getByText(/Include rule.*Included/)).toBeVisible();
       await expect(settings.getByText(/Exclude rule.*Excluded/)).toBeVisible();
-      await concurrent.press("ArrowRight");
+      await pauseWorkerOperation("stop", () => concurrent.press("ArrowRight"));
       await expect.poll(status).toMatchObject({
         running: true,
         max: 5,
@@ -138,6 +189,7 @@ test(
       expect(dispatcherId()).not.toBe(original);
       expect(listTmuxSessions()).toContain("handle_existing");
       await expect(stop).toBeEnabled();
+      await expect(startError).toHaveCount(0);
       await concurrent.press("Escape");
       await expect(settings).toBeHidden();
       await expect(stop).toBeFocused();

@@ -149,7 +149,11 @@ export function activate(context: vscode.ExtensionContext): void {
   let disposed = false;
   const historyWatchers = new Map<string, vscode.FileSystemWatcher>();
   const dispatchTicket = createTicketDispatch(
-    (args) => execFile("ticket", args, { cwd: homeDir, timeout: TICKET_DISPATCH_TIMEOUT_MS }),
+    (args) =>
+      execFile("ticket", args, {
+        cwd: homeDir,
+        timeout: args[1] === "start" ? undefined : TICKET_DISPATCH_TIMEOUT_MS,
+      }),
     (error, operation, notify) => {
       const message = `Could not ${operation}: ${errorMessage(error)}`;
       log.error(message);
