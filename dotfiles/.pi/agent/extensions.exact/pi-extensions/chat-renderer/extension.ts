@@ -197,7 +197,6 @@ export default function (pi: ExtensionAPI) {
         {
           transcript,
           getTuiMode: () => terminalUI?.mode,
-          getToolsExpanded: () => ctx.ui.getToolsExpanded?.() ?? false,
         },
       );
       if (typeof pi.registerMarkdownTransformer === "function")

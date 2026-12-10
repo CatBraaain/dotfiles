@@ -61,6 +61,7 @@ type IndexedTool = { component: ToolExecutionComponent; index: number };
 
 type ToolRowPlacement = {
   groupHeadingRow?: number;
+  groupKey?: ToolExecutionComponent;
   toolOffset: number;
   toolHeight: number;
 };
@@ -94,17 +95,14 @@ export function installToolRowFolding(
   {
     transcript,
     getTuiMode = () => undefined,
-    getToolsExpanded = () => false,
   }: {
     transcript?: Container;
     getTuiMode?: () => TUI["mode"] | undefined;
-    getToolsExpanded?: () => boolean;
   } = {},
 ): () => void {
   const prototype = ToolExecutionComponent.prototype;
   const originalRender = prototype.render;
   const originalUpdateResult = prototype.updateResult;
-  const originalSetExpanded = prototype.setExpanded;
   const originalHandleMouse = prototype.handleMouse;
   const originalContainerRender = Container.prototype.render;
   const originalContainerHandleMouse = Container.prototype.handleMouse;
@@ -112,8 +110,7 @@ export function installToolRowFolding(
   let transcriptLayout: ChildLinesLayout | undefined;
   const headerRows = new WeakMap<ToolExecutionComponent, number>();
   const rowPlacements = new WeakMap<ToolExecutionComponent, ToolRowPlacement>();
-  let openGroups = new WeakSet<ToolExecutionComponent>();
-  let wasBulkExpanded = getToolsExpanded();
+  const openGroups = new WeakSet<ToolExecutionComponent>();
   const summaries = new WeakMap<ToolExecutionComponent, SummaryCache>();
   const positions = new WeakMap<Component, { parent: Container; index: number }>();
   const drawnSpinners = new Map<
@@ -196,21 +193,8 @@ export function installToolRowFolding(
     return originalContainerHandleMouse.call(this, event);
   }
 
-  function syncBulkExpansion(): boolean {
-    const isBulkExpanded = getToolsExpanded();
-    if (wasBulkExpanded && !isBulkExpanded) openGroups = new WeakSet();
-    wasBulkExpanded = isBulkExpanded;
-    return isBulkExpanded;
-  }
-
-  function setExpanded(this: ToolExecutionComponent, expanded: boolean): void {
-    if (active) syncBulkExpansion();
-    originalSetExpanded.call(this, expanded);
-  }
-
   function renderToolEntries(container: Container, width: number): string[] {
-    const canGroup =
-      container === transcript && getTuiMode() === "fullscreen" && !syncBulkExpansion();
+    const canGroup = container === transcript && getTuiMode() === "fullscreen";
     const { children } = container;
     const parts = children.map((child) =>
       child instanceof ToolExecutionComponent ? EMPTY_LINES : child.render(width),
@@ -284,6 +268,7 @@ export function installToolRowFolding(
       parts[tool.index] = prefix.length || suffix.length ? prefix.concat(lines, suffix) : lines;
       rowPlacements.set(tool.component, {
         groupHeadingRow: group && tool === first ? leadingLines.length : undefined,
+        groupKey: group ? first.component : undefined,
         toolOffset: prefix.length,
         toolHeight: lines.length,
       });
@@ -518,7 +503,10 @@ export function installToolRowFolding(
     if (toolY < 0 || toolY >= toolHeight) return undefined;
 
     if (isLeftClick && toolY === (headerRows.get(this) ?? 0)) {
-      this.setExpanded(!row.expanded);
+      const groupKey = placement?.groupKey;
+      const isOpenGroupRow = groupKey !== undefined && openGroups.has(groupKey);
+      if (isOpenGroupRow) openGroups.delete(groupKey);
+      else this.setExpanded(!row.expanded);
       row.ui.requestRender();
       return handledClick(this, event);
     }
@@ -559,7 +547,6 @@ export function installToolRowFolding(
   Spacer.prototype.render = renderSpacer;
   prototype.render = render;
   prototype.updateResult = updateResult;
-  prototype.setExpanded = setExpanded;
   prototype.handleMouse = handleMouse;
   registerSpinner = markSpinnerDrawn;
   return function dispose() {
@@ -575,7 +562,6 @@ export function installToolRowFolding(
       Container.prototype.handleMouse = originalContainerHandleMouse;
     if (prototype.render === render) prototype.render = originalRender;
     if (prototype.updateResult === updateResult) prototype.updateResult = originalUpdateResult;
-    if (prototype.setExpanded === setExpanded) prototype.setExpanded = originalSetExpanded;
     if (prototype.handleMouse === handleMouse) prototype.handleMouse = originalHandleMouse;
   };
 }

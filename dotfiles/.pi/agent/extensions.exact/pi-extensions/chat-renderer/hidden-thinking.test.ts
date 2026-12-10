@@ -134,14 +134,15 @@ try {
 
   toggleBulkExpansion();
   const bulk = lines(chat);
-  assert.ok(bulk.every((line) => !line.includes("2 tools")));
+  assert.equal(bulk[0], " ▾ 2 tools · 2 steps · Done");
   assert.match(bulk.join("\n"), /stored details/);
   assert.match(bulk.join("\n"), /final process error/);
   toggleBulkExpansion();
-  assert.deepEqual(lines(chat), [" ▸ 2 tools · 2 steps · Done"]);
-  clickChatRow();
   assert.deepEqual(lines(chat), open);
+  clickChatRow(1);
+  assert.deepEqual(lines(chat), [" ▸ 2 tools · 2 steps · Done"]);
   toggleBulkExpansion();
+  assert.deepEqual(lines(chat), [" ▸ 2 tools · 2 steps · Done"]);
   toggleBulkExpansion();
   assert.deepEqual(lines(chat), [" ▸ 2 tools · 2 steps · Done"]);
 
@@ -178,7 +179,7 @@ function verifyModeSwitch(first, second) {
   chat.children = [first, second];
   second.setExpanded(false);
   clickChatRow();
-  clickChatRow(1);
+  first.setExpanded(true);
   const fullscreen = lines(chat);
   assert.equal(fullscreen[0], " ▾ 2 tools · Done");
   assert.match(fullscreen.join("\n"), /stored details/);

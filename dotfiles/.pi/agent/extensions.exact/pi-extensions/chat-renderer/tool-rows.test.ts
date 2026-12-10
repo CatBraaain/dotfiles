@@ -617,10 +617,10 @@ describe("collapsed tool entry boundaries", () => {
         ]);
         chat.render(width);
         chat.handleMouse(clickEvent(2, width, 3));
-        assert.equal((second as unknown as { expanded: boolean }).expanded, true);
-        second.setExpanded(false);
-        const open = chat.render(width);
-        chat.handleMouse(clickEvent(0, width, open.length));
+        assert.deepEqual(
+          chat.render(width).map((line) => line.trimEnd()),
+          [" ▸ 2 tools"],
+        );
       }
     });
   }
@@ -817,7 +817,7 @@ describe("consecutive tool groups", () => {
     assert.equal(open[0], " ▾ 3 tools");
     assert.equal(renders, 1);
     chat.handleMouse(clickEvent(1, 24, open.length));
-    assert.equal((read as unknown as { expanded: boolean }).expanded, true);
+    assert.deepEqual(plainLines(chat, 24), [" ▸ 3 tools"]);
   });
 
   it("shows pending, running and done groups as tools start, report progress and finish", () => {
@@ -984,6 +984,48 @@ describe("consecutive tool groups", () => {
     chat.handleMouse(clickEvent(0, 80, closed.length));
     assert.equal(plainLines(chat)[0], " ▾ 3 tools · 2 running");
   });
+
+  it("closes an open group from a tool row and keeps each tool's expansion", () => {
+    const { chat, read, grep } = toolGroup();
+    assert.deepEqual(plainLines(chat), [" ▸ 3 tools"]);
+    chat.handleMouse(clickEvent(0));
+    const open = plainLines(chat);
+    assert.equal(open[0], " ▾ 3 tools");
+    chat.handleMouse(clickEvent(2, 80, open.length));
+    assert.deepEqual(plainLines(chat), [" ▸ 3 tools"]);
+    assert.equal((grep as unknown as { expanded: boolean }).expanded, false);
+
+    read.setExpanded(true);
+    chat.handleMouse(clickEvent(0));
+    const withDetail = plainLines(chat);
+    assert.equal(withDetail[0], " ▾ 3 tools");
+    const header = withDetail.findIndex((line, index) => index > 0 && line.trim() !== "");
+    assert.match(withDetail[header]!, /^ read /);
+    chat.handleMouse(clickEvent(header, 80, withDetail.length));
+    assert.deepEqual(plainLines(chat), [" ▸ 3 tools"]);
+    assert.equal((read as unknown as { expanded: boolean }).expanded, true);
+    chat.handleMouse(clickEvent(0));
+    assert.deepEqual(plainLines(chat), withDetail);
+  });
+
+  it("keeps the group heading and state when every tool expands or folds together", () => {
+    const { chat, read, grep, ls } = toolGroup();
+    const tools = [read, grep, ls];
+    assert.deepEqual(plainLines(chat), [" ▸ 3 tools"]);
+    for (const tool of tools) tool.setExpanded(true);
+    assert.deepEqual(plainLines(chat), [" ▸ 3 tools"]);
+    chat.handleMouse(clickEvent(0));
+    const withDetail = plainLines(chat);
+    assert.equal(withDetail[0], " ▾ 3 tools");
+    for (const tool of tools) tool.setExpanded(false);
+    const folded = plainLines(chat);
+    assert.equal(folded[0], " ▾ 3 tools");
+    assert.match(folded[1]!, /^ read /);
+    assert.match(folded[2]!, /^ grep /);
+    assert.match(folded[3]!, /^ ls /);
+    assert.equal(folded.length, 4);
+    assert.ok(withDetail.length > folded.length);
+  });
 });
 
 describe("collapsed row summary cache", () => {
@@ -1116,12 +1158,15 @@ describe("expanded tool outer spacing", () => {
             );
           }
           chat.handleMouse(clickEvent(expanded.length + 1, width, rendered.length));
-          assert.equal((next as unknown as { expanded: boolean }).expanded, true);
-          next.setExpanded(false);
-          const restored = chat.render(width);
-          chat.handleMouse(clickEvent(header + 1, width, restored.length));
-          assert.equal(row.render(width).length, 1);
-          assert.equal(chat.render(width).length, 3);
+          assert.match(plainLines(chat, width)[0]!, /^ *▸ 2 tools$/);
+          chat.handleMouse(clickEvent(0, width));
+          const reopened = chat.render(width);
+          assert.deepEqual(reopened, rendered);
+          chat.handleMouse(clickEvent(header + 1, width, reopened.length));
+          assert.match(plainLines(chat, width)[0]!, /^ *▸ 2 tools$/);
+          chat.handleMouse(clickEvent(0, width));
+          assert.match(plainLines(chat, width)[0]!, /^ *▾ 2 tools$/);
+          assert.equal(row.render(width).length, expanded.length);
         }
       }
     });
@@ -1657,26 +1702,30 @@ describe("headless fullscreen layout", () => {
       const screen = () => tui.getScreenLines().map(stripTerminalSequences);
       const groupY = screen().findIndex((line) => line.startsWith(" ▸ 2 tools · Done"));
       assert.ok(groupY >= 0);
+      const heading = () => screen()[groupY]!;
       terminalClick(terminal, groupY);
       await renderFrame(tui);
       const firstY = groupY + 1;
       assert.match(screen()[firstY]!, /^ read /);
       terminalClick(terminal, firstY);
       await renderFrame(tui);
+      assert.match(heading(), /^ ▸ 2 tools/);
+      terminalClick(terminal, groupY);
+      await renderFrame(tui);
+      first.setExpanded(true);
+      second.setExpanded(true);
+      await renderFrame(tui);
       assert.match(screen().join("\n"), /last file detail/);
-      assert.doesNotMatch(screen().join("\n"), /\n shell details/);
+      assert.match(screen().join("\n"), /\n shell details/);
       const secondY = screen().findIndex((line) => line.startsWith(" $ "));
       assert.ok(secondY > firstY + 1);
       terminalClick(terminal, secondY);
       await renderFrame(tui);
-      assert.match(screen().join("\n"), /\n shell details/);
-      assert.match(screen().join("\n"), /last file detail/);
+      assert.match(heading(), /^ ▸ 2 tools/);
+      assert.doesNotMatch(screen().join("\n"), /last file detail|shell details/);
       terminal.input!("y");
       assert.equal(editor.getValue(), "y");
       assert.equal(editor.focused, true);
-      terminalClick(terminal, groupY);
-      await renderFrame(tui);
-      assert.doesNotMatch(screen().join("\n"), /last file detail|shell details/);
       terminalClick(terminal, groupY);
       await renderFrame(tui);
       assert.match(screen().join("\n"), /last file detail/);
@@ -1688,8 +1737,8 @@ describe("headless fullscreen layout", () => {
       assert.ok(expandedFirstY > groupY);
       terminalClick(terminal, expandedFirstY);
       await renderFrame(tui);
-      assert.doesNotMatch(screen().join("\n"), /last file detail/);
-      assert.match(screen().join("\n"), /\n shell details/);
+      assert.match(heading(), /^ ▸ 2 tools/);
+      assert.doesNotMatch(screen().join("\n"), /last file detail|shell details/);
     } finally {
       tui.stop();
     }
