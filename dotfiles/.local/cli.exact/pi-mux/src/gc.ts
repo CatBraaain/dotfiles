@@ -2,6 +2,7 @@ import { lstatSync, mkdirSync, renameSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { type TmuxConfig } from "./configuration";
 import { HistorySummaryCache } from "./history-summary";
+import { readSnapshot } from "./restore-state";
 import { type ListedWorkspace, listWorkspaces } from "./session-list";
 import { errorMessage } from "./session-model";
 import { configuredSessionRoot, type HistoryEntry, historySessions } from "./saved-sessions";
@@ -45,9 +46,11 @@ export async function archiveStaleSessions(
   const summaries = new HistorySummaryCache();
   const workspaces = await listWorkspaces(config, summaries, "include-reload", "read");
   const { entries, defaultGroups } = await historySessions(config, summaries, { scope: "gc" });
+  const activeIds = activeSessionIds(workspaces);
+  for (const { id } of readSnapshot(config)?.sessions ?? []) activeIds.add(id);
   const targets = selectArchiveTargets(
     entries,
-    activeSessionIds(workspaces),
+    activeIds,
     new Set(excludes),
     new Set(defaultGroups),
   );

@@ -3224,6 +3224,58 @@ describe("gc arguments", () => {
   });
 });
 
+describe("gc", () => {
+  it.skipIf(process.platform !== "linux" || !realTmux)(
+    "keeps a session held by the restore record while its reloaded pi has not published metadata",
+    async () => {
+      const fixture = new SessionFixture();
+      try {
+        const keptSessionCount = 50;
+        const newestActivityMs = Date.parse("2026-01-02T00:00:00.000Z");
+        function savedSession(position: number) {
+          const id = randomUUID();
+          const activity = new Date(newestActivityMs - position * 1000).toISOString();
+          return { id, file: conversationFile(fixture.agentDir, fixture.cwd, id, { activity }) };
+        }
+        function archivedPath(file: string): string {
+          return join(dirname(file), "archive", basename(file));
+        }
+        const sessions = Array.from({ length: keptSessionCount + 2 }, (_, position) =>
+          savedSession(position),
+        );
+        const target = sessions[keptSessionCount]!;
+        const control = sessions[keptSessionCount + 1]!;
+        writeFileSync(
+          restoreFile(fixture),
+          JSON.stringify({
+            version: 1,
+            generation: "reloading",
+            workspaces: [{ cwd: fixture.cwd, sessions: [target.id] }],
+          }),
+        );
+        fixture.piSession("reloading", { id: target.id, file: target.file });
+        const pane = fixture.tmux(["display-message", "-p", "-t", "reloading", "#{pane_id}"]);
+        fixture.tmux(["set-option", "-pu", "-t", pane, "@pi-tmux-session"]);
+        assert.equal(fixture.tmux(["show-options", "-pqv", "-t", pane, "@pi-tmux-session"]), "");
+
+        const result = fixture.run(["gc", "--json"]);
+
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stderr, "");
+        assert.deepEqual(JSON.parse(result.stdout), {
+          moved: [{ from: control.file, to: archivedPath(control.file) }],
+          failed: [],
+        });
+        assert.equal(existsSync(target.file), true);
+        assert.equal(existsSync(archivedPath(target.file)), false);
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    20_000,
+  );
+});
+
 type RestoreDocument = {
   version: 1;
   generation: string;

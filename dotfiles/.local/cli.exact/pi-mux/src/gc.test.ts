@@ -49,18 +49,22 @@ class GcFixture {
       "other-workspace",
     ])
       mkdirSync(join(this.directory, directory), { recursive: true, mode: 0o700 });
+    this.writeRestoreState([]);
+    this.writeTmuxMock();
+  }
+
+  writeRestoreState(sessions: readonly string[]): void {
     writeFileSync(
       this.restoreState,
       JSON.stringify({
         version: 1,
-        generation: "",
+        generation: sessions.length > 0 ? "generation" : "",
         workspaces: [
-          { cwd: this.cwd, sessions: [] },
+          { cwd: this.cwd, sessions: [...sessions] },
           { cwd: this.otherCwd, sessions: [] },
         ],
       }),
     );
-    this.writeTmuxMock();
   }
 
   groupDirectory(cwd: string): string {
@@ -391,6 +395,30 @@ describe("gc", () => {
   });
 
   it.skipIf(process.platform === "win32")(
+    "keeps sessions held by the restore record beyond the 50 kept",
+    () => {
+      const fixture = new GcFixture();
+      try {
+        const kept = fixture.writeSessions(fixture.cwd, KEEP_COUNT);
+        const held = fixture.writeSession(fixture.cwd, KEEP_COUNT);
+        const archived = fixture.writeSession(fixture.cwd, KEEP_COUNT + 1);
+        fixture.writeRestoreState([held.id]);
+
+        const result = fixture.run(["--json"]);
+
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(result.stdout), { moved: moves([archived]), failed: [] });
+        assert.deepEqual(storedCopies([...kept, held, archived]), {
+          original: [...kept, held],
+          archived: [archived],
+        });
+      } finally {
+        fixture.cleanup();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
     "keeps sessions whose ID appears in a running pi that has not saved a file",
     () => {
       const fixture = new GcFixture();
@@ -613,6 +641,26 @@ describe("gc", () => {
 
         assert.equal(result.status, 1, result.stderr);
         assert.match(result.stderr, /mock pane query failure/);
+        assert.equal(result.stdout, "");
+        assert.deepEqual(storedCopies(sessions), { original: sessions, archived: [] });
+      } finally {
+        fixture.cleanup();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "fails without moving sessions when the restore record is invalid",
+    () => {
+      const fixture = new GcFixture();
+      try {
+        const sessions = fixture.writeSessions(fixture.cwd, KEEP_COUNT + 1);
+        writeFileSync(fixture.restoreState, "not json");
+
+        const result = fixture.run(["--json"]);
+
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(result.stderr, /Cannot read snapshot/);
         assert.equal(result.stdout, "");
         assert.deepEqual(storedCopies(sessions), { original: sessions, archived: [] });
       } finally {
