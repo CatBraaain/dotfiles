@@ -112,7 +112,10 @@ function createPendingPreview(
   function handleKey(data: string) {
     const isWaiting = performance.now() - startedAtMs < SEND_DELAY_MS;
     if (!isWaiting || isKeyRelease(data)) return;
-    if (matchesKey(data, "enter")) return { consume: true };
+    if (matchesKey(data, "enter")) {
+      finish("send");
+      return { consume: true };
+    }
     if (!matchesKey(data, "escape")) return;
     try {
       finish("discard");
@@ -177,7 +180,12 @@ function createPendingPreview(
 
 function formatCountdown(seconds: string, width: number): string {
   const time = `${seconds}s`;
-  const labels = [`Sending in ${time} · Esc to cancel`, `${time} Esc`, time];
+  const labels = [
+    `Sending in ${time} · Esc to cancel · Enter to send now`,
+    `${time} · Esc cancel · Enter send`,
+    `${time} Esc`,
+    time,
+  ];
   const label = labels.find((candidate) => visibleWidth(candidate) <= width);
   return label ?? stripTerminalSequences(truncateToWidth(time, width, "…"));
 }

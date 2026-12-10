@@ -13,6 +13,8 @@ import { SEND_DELAY_STATUS_EVENT } from "./status.ts";
 
 const ESC = "\x1b";
 const ESC_RELEASE = "\x1b[27;1:3u";
+const ENTER = "\r";
+const ENTER_RELEASE = "\x1b[13;1:3u";
 const DELAY_MS = 2500;
 const USER_MESSAGE_BG = "\x1b[44m";
 const RESET_BG = "\x1b[49m";
@@ -224,9 +226,10 @@ describe("send-delay", () => {
   it("animates the spinner with a space before the label and a blank row below", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
-    assert.deepEqual(harness.render(40)?.slice(-3), ["", " ⠋ Sending in 2.5s · Esc to cancel", ""]);
+    const label = "Sending in 2.5s · Esc to cancel · Enter to send now";
+    assert.deepEqual(harness.render(80)?.slice(-3), ["", ` ⠋ ${label}`, ""]);
     jest.advanceTimersByTime(80);
-    assert.deepEqual(harness.render(40)?.slice(-3), ["", " ⠙ Sending in 2.5s · Esc to cancel", ""]);
+    assert.deepEqual(harness.render(80)?.slice(-3), ["", ` ⠙ ${label}`, ""]);
     harness.press(ESC);
     await pending;
   });
@@ -309,9 +312,11 @@ describe("send-delay", () => {
     await pending;
   });
 
-  it("prioritizes the remaining time and key in narrow previews", async () => {
+  it("shortens key hints and gives Escape priority in narrow previews", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
+    assert.deepEqual(harness.render(30)?.slice(-2), ["2.5s · Esc cancel · Enter send", ""]);
+    assert.deepEqual(harness.render(28)?.slice(-2), [" ⠋ 2.5s Esc", ""]);
     assert.deepEqual(harness.render(8)?.slice(-2), ["2.5s Esc", ""]);
     assert.deepEqual(harness.render(7)?.slice(-2), ["2.5s", ""]);
     assert.deepEqual(harness.render(1)?.slice(-2), ["…", ""]);
@@ -325,7 +330,7 @@ describe("send-delay", () => {
     const secondsByStep = ["2.5", "2.0", "1.5", "1.0", "0.5"];
 
     for (const [step, seconds] of secondsByStep.entries()) {
-      const status = `Sending in ${seconds}s · Esc to cancel`;
+      const status = `${seconds}s · Esc cancel · Enter send`;
       const displayedStatus = () => harness.render(40)?.at(-2)?.slice(3);
       assert.equal(displayedStatus(), status, `start of step ${step}`);
 
@@ -352,7 +357,7 @@ describe("send-delay", () => {
     assert.ok(harness.foregroundCalls.some(([color, text]) => color === "accent" && text === "⠋"));
     assert.ok(
       harness.foregroundCalls.some(
-        ([color, text]) => color === "muted" && text === "Sending in 1.5s · Esc to cancel",
+        ([color, text]) => color === "muted" && text === "1.5s · Esc cancel · Enter send",
       ),
     );
   });
@@ -424,24 +429,35 @@ describe("send-delay", () => {
     assert.equal(harness.redrawCount(), redrawCount);
   });
 
-  it("does not consume other keys or the Escape release event", async () => {
+  it("does not consume other keys or release events", async () => {
     const harness = createHarness();
     const pending = harness.start("prompt");
     assert.equal(harness.press("q"), undefined);
     assert.equal(harness.press(ESC_RELEASE), undefined);
+    assert.equal(harness.press(ENTER_RELEASE), undefined);
     jest.advanceTimersByTime(DELAY_MS);
     assert.equal(harness.press(ESC), undefined);
     assert.equal(await pending, "send");
   });
 
-  it("does not allow Enter to submit a second prompt during the preview", async () => {
+  it("sends immediately on Enter without submitting the next draft", async () => {
     const harness = createHarness();
     const pending = harness.start("first prompt");
-    assert.deepEqual(harness.press("\r"), { consume: true });
-    assert.equal(harness.press("n"), undefined);
-    harness.press(ESC);
-    assert.equal(await pending, "discard");
-    assert.equal(harness.press("\r"), undefined);
+    harness.ctx.ui.setEditorText("/next-command");
+
+    assert.deepEqual(harness.press(ENTER), { consume: true });
+    assert.deepEqual(harness.render(10), []);
+    assert.equal(await pending, "send");
+    assert.equal(harness.ctx.ui.getEditorText(), "/next-command");
+    assert.equal(harness.press(ENTER), undefined);
+
+    jest.advanceTimersByTime(DELAY_MS);
+    assert.deepEqual(harness.statusEvents.slice(1), [
+      {
+        channel: SEND_DELAY_STATUS_EVENT,
+        data: { sessionId: harness.sessionId, deadlineMs: null, outcome: "send" },
+      },
+    ]);
   });
 
   it("discards the pending prompt if the widget is removed by the host", async () => {
