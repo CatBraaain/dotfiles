@@ -180,7 +180,10 @@ try {
     assert.deepEqual(row.render(80), raw);
   }
   chat.children = [first, speech, second];
-  assert.deepEqual(lines(chat), [...lines(first), ...speechBefore, ...expanded]);
+  const separated = lines(chat);
+  const lastHeading = separated.at(-1);
+  assert.ok(endedStamps.some(stamp => lastHeading === heading("▸", "1 tool · Done", stamp)), lastHeading);
+  assert.deepEqual(separated.slice(0, -1), [heading("▸", "1 tool · Done", "21:30:03"), ...speechBefore, ""]);
   verifyModeSwitch(first, second);
   verifyRegularRedraw();
 } finally {

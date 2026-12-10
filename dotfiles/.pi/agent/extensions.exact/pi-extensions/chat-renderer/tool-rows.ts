@@ -204,22 +204,21 @@ export function installToolRowFolding(
     );
     let run: IndexedTool[] = [];
     let precedingLine: string | undefined;
-    let stepBoundaries = 0;
     let stepSizes: number[] = [];
     let currentStepSize = 0;
 
     function finishRun(followingLine: string | undefined): void {
       if (run.length === 0) return;
-      const completedSteps = [...stepSizes, currentStepSize];
+      const stepSizesInRun = [...stepSizes, currentStepSize];
+      const stepCount = stepSizesInRun.findLastIndex((size) => size > 0) + 1;
       renderRun(run, parts, width, {
-        group: canGroup && run.length > 1,
+        group: canGroup,
         leading: needsSeparator(precedingLine),
         trailing: needsSeparator(followingLine),
-        steps: stepBoundaries + 1,
-        stepSizes: completedSteps,
+        steps: stepCount,
+        stepSizes: stepSizesInRun,
       });
       run = [];
-      stepBoundaries = 0;
       stepSizes = [];
       currentStepSize = 0;
     }
@@ -233,7 +232,6 @@ export function installToolRowFolding(
       const part = parts[index]!;
       if (part.length === 0) {
         if (run.length > 0 && child instanceof AssistantMessageComponent) {
-          stepBoundaries++;
           stepSizes.push(currentStepSize);
           currentStepSize = 0;
         }
@@ -322,7 +320,7 @@ export function installToolRowFolding(
       if (row.result && !row.isPartial) finishedCount++;
       else if (row.executionStarted || row.result) running.push(row);
     }
-    const count = `${run.length} tools`;
+    const count = run.length === 1 ? "1 tool" : `${run.length} tools`;
     const firstRunning = running[0];
     const stepsLabel = steps > 1 ? `${steps} steps` : undefined;
     const status = firstRunning

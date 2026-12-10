@@ -645,8 +645,7 @@ describe("collapsed tool entry boundaries", () => {
       .render(80)
       .map(stripTerminalSequences)
       .map((line) => line.trimEnd());
-    assert.match(visible.join("\n"), /read [^\n]+\n\n[^\n]*hidden thought\n\n \$ /);
-    assert.ok(visible.every((line) => !line.includes("2 tools")));
+    assert.match(visible.join("\n"), /▸ 1 tool\n\n[^\n]*hidden thought\n\n[^\n]*▸ 1 tool/);
   });
 
   it("reuses explicit spacers and leaves non-tool containers unchanged", () => {
@@ -842,6 +841,35 @@ describe("consecutive tool groups", () => {
     assert.deepEqual(plainLines(chat), [" ▸ 3 tools · 1 running  ·  grep  Running"]);
     grep.updateResult(textResult("grep details"));
     assert.deepEqual(plainLines(chat), [" ▸ 3 tools · Done"]);
+  });
+
+  it("groups a lone tool with a singular count and opens it from the heading", () => {
+    const chat = transcript;
+    const read = createRow("read");
+    chat.addChild(read);
+    assert.deepEqual(plainLines(chat), [" ▸ 1 tool"]);
+
+    read.markExecutionStarted();
+    assert.deepEqual(plainLines(chat), [" ▸ 1 tool · 1 running  ·  read  Running"]);
+    read.updateResult(textResult("read details"));
+    assert.deepEqual(plainLines(chat), [" ▸ 1 tool · Done"]);
+
+    chat.handleMouse(clickEvent(0));
+    const open = plainLines(chat);
+    assert.equal(open[0], " ▾ 1 tool · Done");
+    assert.match(open[1]!, /^ {3}read /);
+    assert.equal(open.length, 2);
+    chat.handleMouse(clickEvent(1, 80, open.length));
+    assert.deepEqual(plainLines(chat), [" ▸ 1 tool · Done"]);
+  });
+
+  it("does not count an empty assistant message after the last tool as a step", () => {
+    const chat = transcript;
+    chat.addChild(createRow("read"));
+    chat.addChild(createAssistant([]));
+    assert.deepEqual(plainLines(chat), [" ▸ 1 tool"]);
+    chat.addChild(createRow("grep"));
+    assert.deepEqual(plainLines(chat), [" ▸ 2 steps · 2 tools"]);
   });
 
   it("counts the assistant messages spanned by a group as steps", () => {
