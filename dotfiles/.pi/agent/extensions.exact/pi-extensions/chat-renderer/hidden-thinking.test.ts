@@ -102,7 +102,7 @@ try {
   const second = new host.ToolExecutionComponent("read", "second", { path: "/project/file" }, {}, extension.renderersOf("read"), mode.ui, "/project");
   first.updateResult({ content: [{ type: "text", text: "stored details" }], isError: false, timestamp: new Date(2025, 0, 1, 21, 30, 3).getTime() });
   second.markExecutionStarted();
-  const expected = [" ▸ read  Running  ·  2 tools · 1 running"];
+  const expected = [" ▸ 2 tools · 2 steps · 1 running  ·  read  Running"];
   for (const content of [[], [call], [thinking], [thinking, call]]) {
     const middle = assistant(content);
     chat.children = [first, middle, second];
@@ -123,10 +123,10 @@ try {
   handlers.get("tool_execution_end")({ toolCallId: "second" });
   const afterEndMs = Date.now();
   second.updateResult({ content: [{ type: "text", text: "final process error" }], isError: true });
-  assert.deepEqual(lines(chat), [" ▸ 2 tools · Done"]);
+  assert.deepEqual(lines(chat), [" ▸ 2 tools · 2 steps · Done"]);
   clickChatRow();
   const open = lines(chat);
-  assert.equal(open[0], " ▾ 2 tools · Done");
+  assert.equal(open[0], " ▾ 2 tools · 2 steps · Done");
   assert.match(open[1], /1 lines\s+21:30:03$/);
   const endTime = (ms) => new Date(ms).toTimeString().slice(0, 8);
   assert.ok([endTime(beforeEndMs), endTime(afterEndMs)].some((stamp) => open[2].endsWith(stamp)));
@@ -138,12 +138,12 @@ try {
   assert.match(bulk.join("\n"), /stored details/);
   assert.match(bulk.join("\n"), /final process error/);
   toggleBulkExpansion();
-  assert.deepEqual(lines(chat), [" ▸ 2 tools · Done"]);
+  assert.deepEqual(lines(chat), [" ▸ 2 tools · 2 steps · Done"]);
   clickChatRow();
   assert.deepEqual(lines(chat), open);
   toggleBulkExpansion();
   toggleBulkExpansion();
-  assert.deepEqual(lines(chat), [" ▸ 2 tools · Done"]);
+  assert.deepEqual(lines(chat), [" ▸ 2 tools · 2 steps · Done"]);
 
   second.setExpanded(true);
   const expanded = lines(second);

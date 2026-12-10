@@ -565,7 +565,7 @@ describe("collapsed tool entry boundaries", () => {
     for (const width of [80, 24, 120]) {
       assert.deepEqual(
         chat.render(width).map((line) => line.trimEnd()),
-        [" ▸ 2 tools"],
+        [" ▸ 2 tools · 3 steps"],
       );
     }
   });
@@ -636,7 +636,7 @@ describe("collapsed tool entry boundaries", () => {
     for (const width of [80, 24, 120]) {
       assert.deepEqual(
         chat.render(width).map((line) => line.trimEnd()),
-        [" ▸ 2 tools"],
+        [" ▸ 2 tools · 2 steps"],
       );
     }
     hidden.setHideThinkingBlock(false);
@@ -825,21 +825,43 @@ describe("consecutive tool groups", () => {
     assert.deepEqual(plainLines(chat), [" ▸ 3 tools"]);
 
     grep.markExecutionStarted();
-    assert.deepEqual(plainLines(chat), [" ▸ grep  Running  ·  3 tools · 1 running"]);
+    assert.deepEqual(plainLines(chat), [" ▸ 3 tools · 1 running  ·  grep  Running"]);
     read.markExecutionStarted();
     read.updateResult(textResult("partial details"), true);
     ls.markExecutionStarted();
     assert.deepEqual(plainLines(chat), [
-      " ▸ read  Running  ·  3 tools · 3 running",
+      " ▸ 3 tools · 3 running  ·  read  Running",
       "   grep  Running",
       "   ls  Running",
     ]);
 
     read.updateResult(textResult("error details", true));
     ls.updateResult(textResult("ls details"));
-    assert.deepEqual(plainLines(chat), [" ▸ grep  Running  ·  3 tools · 1 running"]);
+    assert.deepEqual(plainLines(chat), [" ▸ 3 tools · 1 running  ·  grep  Running"]);
     grep.updateResult(textResult("grep details"));
     assert.deepEqual(plainLines(chat), [" ▸ 3 tools · Done"]);
+  });
+
+  it("counts the assistant messages spanned by a group as steps", () => {
+    const { chat, read, grep, ls } = toolGroup();
+    const bash = createRow("bash");
+    chat.addChild(createAssistant([{ type: "toolCall", id: "call", name: "bash", arguments: {} }]));
+    chat.addChild(bash);
+    assert.deepEqual(plainLines(chat), [" ▸ 4 tools · 2 steps"]);
+    grep.markExecutionStarted();
+    bash.markExecutionStarted();
+    assert.deepEqual(plainLines(chat), [
+      " ▸ 4 tools · 2 steps · 2 running  ·  grep  Running",
+      "   bash  Running",
+    ]);
+    grep.updateResult(textResult("grep details"));
+    assert.deepEqual(plainLines(chat), [" ▸ 4 tools · 2 steps · 1 running  ·  bash  Running"]);
+    chat.handleMouse(clickEvent(0));
+    assert.equal(plainLines(chat)[0], " ▾ 4 tools · 2 steps · 1 running");
+    for (const tool of [read, ls, bash]) tool.updateResult(textResult("done"));
+    assert.equal(plainLines(chat)[0], " ▾ 4 tools · 2 steps · Done");
+    chat.handleMouse(clickEvent(0));
+    assert.equal(plainLines(chat)[0], " ▸ 4 tools · 2 steps · Done");
   });
 
   it("reuses the group state when an open group gains new calls and results", () => {
@@ -892,7 +914,9 @@ describe("consecutive tool groups", () => {
         if (width === 1) assert.deepEqual(plainLines(chat, 1)[0], "▸");
         if (width === 80) {
           assert.ok(
-            stripTerminalSequences(lines[0]!).startsWith(`${" ".repeat(outputPad)}▸ 日本語😀-tool`),
+            stripTerminalSequences(lines[0]!).startsWith(
+              `${" ".repeat(outputPad)}▸ 2 tools · 2 running  ·  日本語😀-tool`,
+            ),
           );
         }
       }
@@ -913,7 +937,7 @@ describe("consecutive tool groups", () => {
     }
     tools[0]!.setExpanded(true);
     tools[1]!.markExecutionStarted();
-    assert.match(plainLines(chat)[0]!, /64 tools · 1 running$/);
+    assert.match(plainLines(chat)[0]!, /▸ 64 tools · 1 running  ·  read  Running$/);
     assert.equal(renders, 0);
     chat.handleMouse(clickEvent(0));
     chat.render(80);

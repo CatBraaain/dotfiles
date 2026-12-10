@@ -1,4 +1,9 @@
-import { ToolExecutionComponent, type Theme, type ThemeBg } from "@earendil-works/pi-coding-agent";
+import {
+  AssistantMessageComponent,
+  ToolExecutionComponent,
+  type Theme,
+  type ThemeBg,
+} from "@earendil-works/pi-coding-agent";
 import {
   Container,
   Spacer,
@@ -212,6 +217,7 @@ export function installToolRowFolding(
     );
     let run: IndexedTool[] = [];
     let precedingLine: string | undefined;
+    let stepBoundaries = 0;
 
     function finishRun(followingLine: string | undefined): void {
       if (run.length === 0) return;
@@ -219,8 +225,10 @@ export function installToolRowFolding(
         group: canGroup && run.length > 1,
         leading: needsSeparator(precedingLine),
         trailing: needsSeparator(followingLine),
+        steps: stepBoundaries + 1,
       });
       run = [];
+      stepBoundaries = 0;
     }
 
     for (const [index, child] of children.entries()) {
@@ -229,7 +237,10 @@ export function installToolRowFolding(
         continue;
       }
       const part = parts[index]!;
-      if (part.length === 0) continue;
+      if (part.length === 0) {
+        if (run.length > 0 && child instanceof AssistantMessageComponent) stepBoundaries++;
+        continue;
+      }
       finishRun(part[0]);
       precedingLine = part.at(-1);
     }
@@ -241,11 +252,16 @@ export function installToolRowFolding(
     run: IndexedTool[],
     parts: (readonly string[])[],
     width: number,
-    { group, leading, trailing }: { group: boolean; leading: boolean; trailing: boolean },
+    {
+      group,
+      leading,
+      trailing,
+      steps,
+    }: { group: boolean; leading: boolean; trailing: boolean; steps: number },
   ): void {
     const first = run[0]!;
     const isGroupOpen = group && openGroups.has(first.component);
-    const groupLines = group ? renderGroupLines(run, width, isGroupOpen) : EMPTY_LINES;
+    const groupLines = group ? renderGroupLines(run, width, isGroupOpen, steps) : EMPTY_LINES;
     const leadingLines = leading ? [""] : [];
 
     if (group && !isGroupOpen) {
@@ -274,7 +290,12 @@ export function installToolRowFolding(
     }
   }
 
-  function renderGroupLines(run: IndexedTool[], width: number, isOpen: boolean): readonly string[] {
+  function renderGroupLines(
+    run: IndexedTool[],
+    width: number,
+    isOpen: boolean,
+    steps: number,
+  ): readonly string[] {
     const running: ToolRowState[] = [];
     let finishedCount = 0;
     for (const { component } of run) {
@@ -284,6 +305,13 @@ export function installToolRowFolding(
     }
     const count = `${run.length} tools`;
     const firstRunning = running[0];
+    const stepLabel = steps > 1 ? ` · ${steps} steps` : "";
+    const status = firstRunning
+      ? ` · ${running.length} running`
+      : finishedCount === run.length
+        ? " · Done"
+        : "";
+    const heading = ` ${count}${theme.fg("muted", `${stepLabel}${status}`)}`;
     const padding = rowPadding(toolRowState(run[0]!.component), width);
     const marker = width === 0 ? "" : isOpen ? "▾" : "▸";
 
@@ -303,19 +331,14 @@ export function installToolRowFolding(
     }
 
     if (!isOpen && firstRunning) {
-      const counts = theme.fg("muted", `  ·  ${count} · ${running.length} running`);
+      const firstRunningLabel = theme.fg("muted", "  ·  ") + runningLabel(firstRunning);
       return [
-        paintGroupLine(` ${runningLabel(firstRunning)}${counts}`, marker),
+        paintGroupLine(`${heading}${firstRunningLabel}`, marker),
         ...running.slice(1).map((row) => paintGroupLine(`  ${runningLabel(row)}`)),
       ];
     }
 
-    const status = firstRunning
-      ? ` · ${running.length} running`
-      : finishedCount === run.length
-        ? " · Done"
-        : "";
-    return [paintGroupLine(` ${count}${theme.fg("muted", status)}`, marker)];
+    return [paintGroupLine(heading, marker)];
   }
 
   function updateChildLines(
