@@ -821,7 +821,7 @@ Definitions:
       registries:
         - path: HKCU\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy
           entries:
-            - name: "01"
+            - name: "04"
               type: DWord
               new_value: "0"
               old_value: "1"
