@@ -19,8 +19,8 @@ export class RestartWaitStatus {
 
   report({ busy, total }: RestartReadiness): boolean {
     if (busy.length === 0) return false;
-    const reasons = busy.map(({ id, state }) => `${id || "?"} (${state})`).join(", ");
-    const text = `pi-mux: ${this.operation}: waiting for waiting-user: ${busy.length}/${total} busy: ${reasons}`;
+    const reasons = busy.map(({ id, state }) => `  ${id || "?"} (${state})`).join("\n");
+    const text = `pi-mux: ${this.operation}: waiting for waiting-user: ${busy.length}/${total} busy:\n${reasons}`;
     if (process.stderr.isTTY) {
       const render = (this.render ??= createLogUpdate(process.stderr, { showCursor: true }));
       if (text !== this.text) render(text);

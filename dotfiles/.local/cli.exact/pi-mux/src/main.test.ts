@@ -6479,7 +6479,7 @@ describe("stop", () => {
         assert.equal(result.status, 0, result.stderr);
         assert.equal(
           result.stderr,
-          `pi-mux: stop: waiting for waiting-user: 1/2 busy: ${id} (blocked)\n`,
+          `pi-mux: stop: waiting for waiting-user: 1/2 busy:\n  ${id} (blocked)\n`,
         );
       } finally {
         await fixture.cleanup();
@@ -6507,7 +6507,7 @@ describe("stop", () => {
         assert.equal(result.status, 0, result.stderr);
         assert.equal(
           result.stderr,
-          `pi-mux: stop: waiting for waiting-user: 1/1 busy: ${id} (waiting-approval)\n`,
+          `pi-mux: stop: waiting for waiting-user: 1/1 busy:\n  ${id} (waiting-approval)\n`,
         );
       } finally {
         await fixture.cleanup();
@@ -6532,7 +6532,7 @@ describe("stop", () => {
         child = startLifecycleCommand(fixture, ["stop"]);
         const stderr = lifecycleStderr(child);
         await stderr.waitFor(
-          `pi-mux: stop: waiting for waiting-user: 1/1 busy: ${id} (compacting)`,
+          `pi-mux: stop: waiting for waiting-user: 1/1 busy:\n  ${id} (compacting)`,
         );
         assert.ok(existsSync(`/proc/${pid}`));
         restartState(fixture, "target", id, "waiting-user");
@@ -6564,12 +6564,12 @@ describe("stop", () => {
         const pid = fixture.tmux(["display-message", "-p", "-t", "target", "#{pane_pid}"]);
         child = startLifecycleCommand(fixture, ["stop"]);
         const stderr = lifecycleStderr(child);
-        const running = `pi-mux: stop: waiting for waiting-user: 1/1 busy: ${id} (running)`;
-        await stderr.waitFor(running);
+        const running = [`pi-mux: stop: waiting for waiting-user: 1/1 busy:`, `  ${id} (running)`];
+        await stderr.waitFor(running.join("\n"));
         assert.equal(child.exitCode, null);
         assert.equal(existsSync(`/proc/${pid}`), true);
         restartState(fixture, "target", id, "waiting-user");
-        assert.deepEqual(await stderr.finish(), [running]);
+        assert.deepEqual(await stderr.finish(), running);
         assert.equal(fixtureProcessIsAlive(Number(pid)), false);
         const server = spawnSync(realTmux!, [
           "-N",
@@ -6861,9 +6861,12 @@ describe("restart", () => {
         }
         child = startRestart(fixture);
         const stderr = lifecycleStderr(child);
-        const prefix = `pi-mux: restart: waiting for waiting-user: 1/2 busy: ${id}`;
-        const initial = `${prefix} (${state === "unknown" ? "unpublished" : state})`;
-        await stderr.waitFor(initial);
+        const header = `pi-mux: restart: waiting for waiting-user: 1/2 busy:`;
+        function entry(phase: string) {
+          return `  ${id} (${phase})`;
+        }
+        const initialState = state === "unknown" ? "unpublished" : state;
+        await stderr.waitFor(`${header}\n${entry(initialState)}`);
         assert.equal(child.exitCode, null);
         assert.equal(existsSync(`/proc/${pid}`), true);
         const serverPid = Number(fixture.tmux(["display-message", "-p", "#{pid}"]));
@@ -6900,7 +6903,7 @@ describe("restart", () => {
           }
           assert.equal(notified.status, 0, notified.stderr);
           if (phase === "running") {
-            await stderr.waitFor(`${prefix} (running)`);
+            await stderr.waitFor(`${header}\n${entry("running")}`);
             assert.equal(child.exitCode, null);
             assert.equal(existsSync(`/proc/${pid}`), true);
           }
@@ -6918,15 +6921,21 @@ describe("restart", () => {
           ]);
         }
         const lines = await stderr.finish();
+        const entries: string[] = [];
+        for (let index = 0; index < lines.length; index += 2) {
+          assert.equal(lines[index], header);
+          assert.ok(lines[index + 1], `no entry after: ${lines[index]}`);
+          entries.push(lines[index + 1]!);
+        }
         if (state === "waiting-approval") {
-          assert.equal(lines[0], initial);
-          assert.ok(lines.includes(`${prefix} (running)`));
-          for (let index = 1; index < lines.length; index++) {
-            assert.ok([`${prefix} (blocked)`, `${prefix} (running)`].includes(lines[index]!));
-            assert.notEqual(lines[index], lines[index - 1]);
+          assert.equal(entries[0], entry(initialState));
+          assert.ok(entries.includes(entry("running")));
+          for (let index = 1; index < entries.length; index++) {
+            assert.ok([entry("blocked"), entry("running")].includes(entries[index]!));
+            assert.notEqual(entries[index], entries[index - 1]);
           }
         } else {
-          assert.deepEqual(lines, [initial]);
+          assert.deepEqual(lines, [header, entry(initialState)]);
         }
       } finally {
         child?.kill();
@@ -6996,7 +7005,7 @@ describe("restart", () => {
       publishRequestedStartupMetadata(fixture, pane, id, "pending");
       child = startRestart(fixture);
       const stderr = lifecycleStderr(child);
-      const prefix = `pi-mux: restart: waiting for waiting-user: 1/2 busy: ${id}`;
+      const prefix = `pi-mux: restart: waiting for waiting-user: 1/2 busy:\n  ${id}`;
       await stderr.waitFor(`${prefix} (startup)`);
       assert.equal(child.exitCode, null);
       publishRequestedStartupMetadata(fixture, pane, id, "drained");
@@ -7052,9 +7061,9 @@ describe("restart", () => {
         );
         child = startLifecycleCommand(fixture, ["stop"]);
         const stderr = lifecycleStderr(child);
-        const prefix = `pi-mux: stop: waiting for waiting-user: 2/2 busy: ${published}`;
+        const prefix = `pi-mux: stop: waiting for waiting-user: 2/2 busy:\n  ${published}`;
         await stderr.waitFor(
-          `${prefix} (${failure === "blocker" ? "running" : "startup"}), ${missing} (unpublished)`,
+          `${prefix} (${failure === "blocker" ? "running" : "startup"})\n  ${missing} (unpublished)`,
         );
         if (failure === "blocker") {
           fixture.tmux([
@@ -7066,7 +7075,7 @@ describe("restart", () => {
             "1",
           ]);
           writeFileSync(allowRetry, "");
-          await stderr.waitFor(`${prefix} (blocked), ${missing} (unpublished)`);
+          await stderr.waitFor(`${prefix} (blocked)\n  ${missing} (unpublished)`);
         }
       } finally {
         child?.kill();
@@ -7100,7 +7109,7 @@ describe("restart", () => {
       esac`);
       child = startLifecycleCommand(fixture, ["stop"]);
       const stderr = lifecycleStderr(child);
-      const prefix = `pi-mux: stop: waiting for waiting-user: 1/2 busy: ${id}`;
+      const prefix = `pi-mux: stop: waiting for waiting-user: 1/2 busy:\n  ${id}`;
       await stderr.waitFor(`${prefix} (startup)`);
       fixture.tmux(["set-option", "-p", "-t", "starting", "@pi-mux-pending-restart-blocker", "1"]);
       await stderr.waitFor(`${prefix} (blocked)`);
@@ -7324,7 +7333,8 @@ describe("restart safety", () => {
         const lines = await stderr.finish();
         if (transient)
           assert.deepEqual(lines, [
-            `pi-mux: restart: waiting for waiting-user: 1/1 busy: ${id} (waiting-approval)`,
+            `pi-mux: restart: waiting for waiting-user: 1/1 busy:`,
+            `  ${id} (waiting-approval)`,
           ]);
         assert.equal(fixtureProcessIsAlive(pid), false);
         assert.deepEqual(restoreDocument(fixture).workspaces, [

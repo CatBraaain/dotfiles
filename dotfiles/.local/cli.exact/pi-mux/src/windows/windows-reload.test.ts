@@ -525,7 +525,7 @@ it("reports panes and live starts together without fencing or finalizing on a re
     if (!process.stderr.isTTY)
       assert.deepEqual(lines.mock.calls, [
         [
-          `pi-mux: stop: waiting for waiting-user: 3/3 busy: ${managed.managedId} (running), AbC (startup), ? (startup)`,
+          `pi-mux: stop: waiting for waiting-user: 3/3 busy:\n  ${managed.managedId} (running)\n  AbC (startup)\n  ? (startup)`,
         ],
       ]);
     assert.equal(read.mock.calls.length, 3);
