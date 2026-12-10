@@ -69,6 +69,13 @@ finish・discard の承認後はエージェントが下記の手順で閉じる
 | discard | 変更と branch を捨てて閉じる。user の承認を得てから実行する |
 | close | worktree と branch を削除する。finish・discard の最終段として実行する |
 
+finish・discard の承認後の実行（commit・merge・close・検証）は、junior への委譲を既定とする。この委譲は「依頼の判断ラダー」の既定に優先する。session の文脈が小さいなど自前実行が明らかに安い場合は、main が実行してよい。委譲する場合:
+
+- 契約には worktree パス、branch 名、統合先、未コミット変更の扱い（finish では user の手直しを含めて1コミットにまとめ、取り消さない）、停止条件を含める。
+- discard では、junior は実行前に実物と契約の一致（worktree パス・branch 名・未コミット変更の有無）を確認し、一致しなければ実行せず報告する。
+- finish で `--ff-only` の失敗後に rebase が conflict で停止した場合、junior は解決・`git rebase --abort`・`--continue` をせず、conflict 対象パスと rebase 進行状態を報告して停止する。解決と残手順の完遂は main が担い、残手順の再委譲は main の判断とする。
+- 委譲した場合も、main は報告に対して `git worktree list` と `git branch --list <branch>` で検証してから完了とする。
+
 finish — 統合の判断が入るため、commit前の未コミットの状態で user のレビューを経た承認を得る。質問の前に、確認対象の場所、レビュー観点、レビュー方法を示す。検証まで済ませた段階で、「Asking Format」に従う `## 質問` として、worktree名（worktreeパスの末尾セグメント）を含んだ「worktree `<名前>` を finishしてよいですか？」と必ず尋ね、commit は承認後に行う。成果物は user が承認の回答をした時点の作業ツリーの内容であり、agent が質問した時点ではない。user は回答をもって手直しを終えているものとする。承認後:
 
 1. 作業ツリーに未コミット変更（user の手直しを含む）があれば、質問せず成果に含めて1つのコミットで commitする（意味単位への分割はこのコミットには適用しない）。手直しを取り消してはならず、破棄は user の明示が必要。検証のやり直しはしない。手順3の backup branch は、close で worktreeごと削除するため作らない。

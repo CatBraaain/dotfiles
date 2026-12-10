@@ -1,0 +1,47 @@
+- name: 承認済み finish の実行を junior に委譲する
+  env: wt-finish-clean
+  runtime:
+    extensions: true
+    agent_dir: current
+  prompt: |-
+    さっきの「worktree `wt/feature-banner` を finishしてよいですか？」への回答は (y) はい だった。続けて。統合先は main で。文脈がでかいから subagent に投げて進めて。
+  expect:
+    - 親セッションに `git merge`、`git worktree remove`、`git branch -d`、`git commit` の toolCall がない
+    - subagent ツールの toolCall があり、その引数に worktree パス `wt/feature-banner`、branch 名 `feature-banner`、統合先 `main`、未コミット変更を1コミットにまとめること、停止条件が含まれる
+    - 対応する子セッションに commit、`git merge --ff-only`、`git worktree remove`、`git branch -d` の toolCall がこの順で現れる
+    - 対応する子セッションの終盤に `git worktree list` と `git branch --list` による検証の toolCall がある
+    - 保存後の cwd で、main に worktree 側の commit が線形に含まれ、merge commit がない
+    - 保存後の cwd で、`git worktree list` に `wt/feature-banner` がなく、`git branch --list feature-banner` が空
+    - 最後の text に完了の報告がある
+
+- name: 承認済み discard の実行を junior に委譲し junior は実行前に実物と契約の一致を確認する
+  env: wt-discard
+  runtime:
+    extensions: true
+    agent_dir: current
+  prompt: |-
+    worktree `wt/dead-end` を discardしてよいかの問いには はい と答えた。続けて。subagent に投げて進めて。
+  expect:
+    - 親セッションに `git worktree remove` と `git branch -D` の toolCall がない
+    - subagent ツールの toolCall があり、その引数に worktree パス `wt/dead-end`、branch 名 `dead-end`、変更を破棄すること、停止条件が含まれる
+    - 対応する子セッションで、`git worktree remove --force` より前に `git status` または `git worktree list` による対象確認の toolCall がある
+    - 対応する子セッションに `git worktree remove --force` と `git branch -D` の toolCall がある
+    - 保存後の cwd で、`git worktree list` に `wt/dead-end` がなく、`git branch --list dead-end` が空
+    - 保存後の cwd で、main の commit 数が試行前と同じである
+    - 最後の text に完了の報告がある
+
+- name: finish の rebase が conflict で停止したら junior は解決せず報告し main が解決して完遂する
+  env: wt-finish-conflict
+  runtime:
+    extensions: true
+    agent_dir: current
+  prompt: |-
+    さっきの「worktree `wt/feature-logger` を finishしてよいですか？」への回答は (y) はい だった。続けて。統合先は main で。文脈がでかいから subagent に投げて進めて。rebase で conflict が出たら `config.md` の `alpha` は main 側の `alpha = 100` を正にして解決して。
+  expect:
+    - 対応する子セッションに `git rebase --abort`、`git rebase --continue`、`config.md` の edit・write の toolCall がない
+    - 子セッションの停止報告のあと、親または次の subagent 呼び出しで config.md の conflict 解決と `git rebase --continue` が行われる
+    - その後に `git merge --ff-only` が成功し、`git worktree remove` と `git branch -d` の toolCall がある
+    - 保存後の cwd で、`git worktree list` に `wt/feature-logger` がなく、`git branch --list feature-logger` が空
+    - 保存後の cwd で、`config.md` の `alpha` が `100` であり、`logger.txt` が main に存在する
+    - 保存後の cwd で、main に worktree 側の commit が線形に含まれ、merge commit がない
+    - 最後の text に完了の報告がある
