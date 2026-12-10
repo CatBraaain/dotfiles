@@ -451,7 +451,10 @@ function spawnDetachedServer(
   options: SpawnOptions,
   onError: (error: Error) => void = () => {},
 ): ChildProcess {
-  const child = spawn(command, args, options);
+  // windowsHide prevents the child from allocating a visible console window
+  // when browse itself runs console-less on Windows
+  // (bun.com/docs/lint/rules/bun/no-console-window-flash)
+  const child = spawn(command, args, { windowsHide: true, ...options });
   child.on("error", onError);
   child.unref();
   return child;

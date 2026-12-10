@@ -109,6 +109,7 @@ describe("server startup contract", () => {
     assert.equal(launches[0]?.[2].at(-2), "__server");
     assert.equal(launches[0]?.[2].at(-1), "9378");
     assert.equal(launches[0]?.[3].detached, true);
+    assert.equal(launches[0]?.[3].windowsHide, true);
     assert.equal(launches[0]?.[3].stdio[0], "ignore");
     assert.equal(typeof launches[0]?.[3].stdio[1], "number");
     assert.equal(launches[0]?.[3].stdio[1], launches[0]?.[3].stdio[2]);
@@ -295,6 +296,8 @@ describe("server group start contract", () => {
     assert.equal(launches.length, 2);
     assert.deepEqual(launches[0]?.[2].slice(-2), ["__server", "9378"]);
     assert.equal(launches[1]?.[1], "openserp");
+    assert.equal(launches[0]?.[3].windowsHide, true);
+    assert.equal(launches[1]?.[3].windowsHide, true);
     assert.deepEqual(launches[1]?.[2], [
       "serve",
       "-a",
