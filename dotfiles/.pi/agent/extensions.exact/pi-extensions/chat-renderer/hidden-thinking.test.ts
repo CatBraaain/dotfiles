@@ -217,8 +217,11 @@ function verifyModeSwitch(first, second) {
   assert.equal(mode.switchTuiMode("regular", false), true);
   mode.renderer.renderNow();
   assert.equal(mode.renderer.getFocusedComponent(), editor);
-  const regular = lines(chat);
-  assert.deepEqual(regular, fullscreen.slice(1));
+  const regular = lines(chat).map(line => line.trim()).filter(Boolean);
+  assert.deepEqual(regular.slice(0, -1), ["read ./file", "stored details"]);
+  const collapsedRow = regular.at(-1) ?? "";
+  assert.match(collapsedRow, /^read \.\/file — final process error\s+\d{2}:\d{2}:\d{2}$/);
+  assert.ok(endedStamps.some(stamp => collapsedRow.endsWith(stamp)), collapsedRow);
   terminal.input("b");
 
   assert.equal(mode.switchTuiMode("fullscreen", false), true);
