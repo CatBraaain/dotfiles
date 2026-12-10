@@ -205,27 +205,38 @@ export function installToolRowFolding(
     let run: IndexedTool[] = [];
     let precedingLine: string | undefined;
     let stepBoundaries = 0;
+    let stepSizes: number[] = [];
+    let currentStepSize = 0;
 
     function finishRun(followingLine: string | undefined): void {
       if (run.length === 0) return;
+      const completedSteps = [...stepSizes, currentStepSize];
       renderRun(run, parts, width, {
         group: canGroup && run.length > 1,
         leading: needsSeparator(precedingLine),
         trailing: needsSeparator(followingLine),
         steps: stepBoundaries + 1,
+        stepSizes: completedSteps,
       });
       run = [];
       stepBoundaries = 0;
+      stepSizes = [];
+      currentStepSize = 0;
     }
 
     for (const [index, child] of children.entries()) {
       if (child instanceof ToolExecutionComponent) {
         run.push({ component: child, index });
+        currentStepSize++;
         continue;
       }
       const part = parts[index]!;
       if (part.length === 0) {
-        if (run.length > 0 && child instanceof AssistantMessageComponent) stepBoundaries++;
+        if (run.length > 0 && child instanceof AssistantMessageComponent) {
+          stepBoundaries++;
+          stepSizes.push(currentStepSize);
+          currentStepSize = 0;
+        }
         continue;
       }
       finishRun(part[0]);
@@ -244,7 +255,14 @@ export function installToolRowFolding(
       leading,
       trailing,
       steps,
-    }: { group: boolean; leading: boolean; trailing: boolean; steps: number },
+      stepSizes,
+    }: {
+      group: boolean;
+      leading: boolean;
+      trailing: boolean;
+      steps: number;
+      stepSizes: number[];
+    },
   ): void {
     const first = run[0]!;
     const isGroupOpen = group && openGroups.has(first.component);
@@ -262,9 +280,22 @@ export function installToolRowFolding(
     }
 
     const last = run.at(-1)!;
-    for (const tool of run) {
+    const stepMarkers = stepMarkersFor(stepSizes);
+    for (const [toolIndex, tool] of run.entries()) {
       const row = toolRowState(tool.component);
-      const lines = tool.component.render(width);
+      let lines = tool.component.render(width);
+      if (group) {
+        const marker = stepMarkers[toolIndex]!;
+        if (row.expanded) {
+          const headerRow = headerRows.get(tool.component) ?? 0;
+          if (headerRow < lines.length)
+            lines = lines.map((line, index) =>
+              index === headerRow ? addStepMarker(line, marker, width) : line,
+            );
+        } else {
+          lines = renderSummary(row, width, marker);
+        }
+      }
       const prefix =
         tool === first && (group || !row.expanded) ? leadingLines.concat(groupLines) : EMPTY_LINES;
       const suffix = tool === last && trailing && !row.expanded ? [""] : EMPTY_LINES;
@@ -478,15 +509,17 @@ export function installToolRowFolding(
     return Math.min(row.outputPad, Math.max(0, width - 1));
   }
 
-  function renderSummary(row: ToolRowState, width: number): string[] {
+  function renderSummary(row: ToolRowState, width: number, stepMarker?: string): string[] {
     const padding = rowPadding(row, width);
-    const contentWidth = width - padding;
+    const gutterWidth = stepMarker === undefined ? 0 : 2;
+    const contentWidth = Math.max(0, width - padding - gutterWidth);
     let content: string;
     try {
       content = compose(row, contentWidth);
     } catch {
       content = truncateToWidth(`${row.toolName} — [render error]`, contentWidth);
     }
+    if (stepMarker !== undefined) content = `${stepMarker} ${content}`;
     const background: ThemeBg =
       !row.result || row.isPartial
         ? "toolPendingBg"
@@ -494,6 +527,37 @@ export function installToolRowFolding(
           ? "toolErrorBg"
           : "toolSuccessBg";
     return [paintLine(content, width, padding, background)];
+  }
+
+  function stepMarkersFor(stepSizes: number[]): string[] {
+    const markers: string[] = [];
+    for (const size of stepSizes) {
+      for (let index = 0; index < size; index++) {
+        markers.push(size === 1 ? " " : index === 0 ? "┌" : index === size - 1 ? "└" : "├");
+      }
+    }
+    return markers;
+  }
+
+  function addStepMarker(line: string, marker: string, width: number): string {
+    const targetColumn = stripTerminalSequences(line).match(/^ */)![0].length;
+    let visibleColumn = 0;
+    let index = 0;
+    while (index < line.length) {
+      if (line.charCodeAt(index) === 27 && line[index + 1] === "[") {
+        index += 2;
+        while (index < line.length) {
+          const code = line.charCodeAt(index++);
+          if (code >= 0x40 && code <= 0x7e) break;
+        }
+        continue;
+      }
+      if (visibleColumn >= targetColumn) break;
+      const character = String.fromCodePoint(line.codePointAt(index)!);
+      visibleColumn += visibleWidth(character);
+      index += character.length;
+    }
+    return truncateToWidth(`${line.slice(0, index)}${marker} ${line.slice(index)}`, width);
   }
 
   function paintLine(content: string, width: number, padding: number, background: ThemeBg): string {

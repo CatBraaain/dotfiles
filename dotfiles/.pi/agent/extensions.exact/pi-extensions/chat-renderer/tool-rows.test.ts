@@ -612,10 +612,10 @@ describe("collapsed tool entry boundaries", () => {
         chat.invalidate();
         assert.deepEqual(chat.render(width), closed);
         chat.handleMouse(clickEvent(0, width, 1));
-        assert.deepEqual(chat.render(width).slice(1), [
-          ...first.render(width),
-          ...second.render(width),
-        ]);
+        const openRows = chat.render(width).slice(1);
+        assert.equal(openRows.length, first.render(width).length + second.render(width).length);
+        assert.match(stripTerminalSequences(openRows[0]!), /^ ┌ /);
+        assert.match(stripTerminalSequences(openRows.at(-1)!), /^ └ /);
         chat.render(width);
         chat.handleMouse(clickEvent(2, width, 3));
         assert.deepEqual(
@@ -665,18 +665,15 @@ describe("collapsed tool entry boundaries", () => {
       ["before", "", " ▸ 2 tools", "", "after"],
     );
     chat.handleMouse(clickEvent(2, 80, rendered.length));
-    assert.deepEqual(
-      chat.render(80).map((line) => line.trimEnd()),
-      [
-        "before",
-        "",
-        " ▾ 2 tools",
-        first.render(80)[0]!.trimEnd(),
-        second.render(80)[0]!.trimEnd(),
-        "",
-        "after",
-      ],
-    );
+    assert.deepEqual(withoutStepMarkers(plainLines(chat)), [
+      "before",
+      "",
+      " ▾ 2 tools",
+      ...plainLines(first),
+      ...plainLines(second),
+      "",
+      "after",
+    ]);
     const other = new Container();
     other.addChild(new Text("one", 0, 0));
     other.addChild(new Text("two", 0, 0));
@@ -763,6 +760,10 @@ function toolGroup() {
 
 function plainLines(component: Container, width = 80): string[] {
   return component.render(width).map((line) => stripTerminalSequences(line).trimEnd());
+}
+
+function withoutStepMarkers(lines: string[]): string[] {
+  return lines.map((line) => line.replace(/^( *)[┌├└] /, "$1"));
 }
 
 function textResult(text: string, isError = false) {
@@ -865,6 +866,57 @@ describe("consecutive tool groups", () => {
     assert.equal(plainLines(chat)[0], " ▸ 2 steps · 4 tools · Done");
   });
 
+  it("marks tool rows by step without adding rows or changing expanded details", () => {
+    const chat = transcript;
+    const tools = ["read", "grep", "ls", "bash", "write", "edit"].map((name) => createRow(name));
+    chat.addChild(tools[0]!);
+    chat.addChild(
+      createAssistant([{ type: "toolCall", id: "step-2", name: "grep", arguments: {} }]),
+    );
+    chat.addChild(tools[1]!);
+    chat.addChild(tools[2]!);
+    chat.addChild(
+      createAssistant([{ type: "toolCall", id: "step-3", name: "bash", arguments: {} }]),
+    );
+    chat.addChild(tools[3]!);
+    chat.addChild(tools[4]!);
+    chat.addChild(tools[5]!);
+
+    assert.deepEqual(plainLines(chat), [" ▸ 3 steps · 6 tools"]);
+    chat.handleMouse(clickEvent(0));
+    const opened = plainLines(chat);
+    assert.equal(opened.length, 7);
+    assert.equal(opened[0], " ▾ 3 steps · 6 tools");
+    assert.match(opened[1]!, /^   read /);
+    assert.match(opened[2]!, /^ ┌ grep /);
+    assert.match(opened[3]!, /^ └ ls /);
+    assert.match(opened[4]!, /^ ┌ \$ /);
+    assert.match(opened[5]!, /^ ├ write /);
+    assert.match(opened[6]!, /^ └ edit /);
+    for (const outputPad of [0, 2]) {
+      for (const tool of tools) tool.setOutputPad(outputPad);
+      const padded = plainLines(chat);
+      const padding = " ".repeat(outputPad);
+      assert.ok(padded[0]!.startsWith(`${padding}▾`));
+      assert.ok(padded[1]!.startsWith(`${padding}  read `));
+      assert.ok(padded[2]!.startsWith(`${padding}┌ grep `));
+    }
+
+    tools[1]!.updateResult(textResult("grep details"));
+    tools[1]!.setExpanded(true);
+    const expanded = plainLines(chat);
+    const headerIndex = expanded.findIndex((line) => line.includes("grep"));
+    assert.match(expanded[headerIndex]!, /^  ┌ grep /);
+    const directLines = tools[1]!.render(80).map((line) => stripTerminalSequences(line).trimEnd());
+    const directHeaderIndex = directLines.findIndex((line) => line.trim() !== "");
+    const groupLines = expanded.slice(2, 2 + directLines.length);
+    assert.deepEqual(
+      groupLines.filter((_, index) => index !== directHeaderIndex),
+      directLines.filter((_, index) => index !== directHeaderIndex),
+    );
+    assert.equal(expanded.length, opened.length + tools[1]!.render(80).length - 1);
+  });
+
   it("reuses the group state when an open group gains new calls and results", () => {
     const { chat, read, grep, ls } = toolGroup();
     chat.removeChild(ls);
@@ -879,9 +931,9 @@ describe("consecutive tool groups", () => {
     ls.updateResult(textResult("ls details"));
     const finished = plainLines(chat);
     assert.equal(finished[0], " ▾ 3 tools · Done");
-    assert.match(finished[1]!, /^ read /);
-    assert.match(finished[2]!, /^ grep .*grep error$/);
-    assert.match(finished[3]!, /^ ls /);
+    assert.match(finished[1]!, /^ ┌ read /);
+    assert.match(finished[2]!, /^ ├ grep .*grep error$/);
+    assert.match(finished[3]!, /^ └ ls /);
   });
 
   it("keeps running and heading styles within the output width", () => {
@@ -1167,7 +1219,7 @@ describe("consecutive tool groups", () => {
     const withDetail = plainLines(chat);
     assert.equal(withDetail[0], " ▾ 3 tools");
     const header = withDetail.findIndex((line, index) => index > 0 && line.trim() !== "");
-    assert.match(withDetail[header]!, /^ read /);
+    assert.match(withDetail[header]!, /^ ┌ read /);
     chat.handleMouse(clickEvent(header, 80, withDetail.length));
     assert.deepEqual(plainLines(chat), [" ▸ 3 tools"]);
     assert.equal((read as unknown as { expanded: boolean }).expanded, true);
@@ -1187,9 +1239,9 @@ describe("consecutive tool groups", () => {
     for (const tool of tools) tool.setExpanded(false);
     const folded = plainLines(chat);
     assert.equal(folded[0], " ▾ 3 tools");
-    assert.match(folded[1]!, /^ read /);
-    assert.match(folded[2]!, /^ grep /);
-    assert.match(folded[3]!, /^ ls /);
+    assert.match(folded[1]!, /^ ┌ read /);
+    assert.match(folded[2]!, /^ ├ grep /);
+    assert.match(folded[3]!, /^ └ ls /);
     assert.equal(folded.length, 4);
     assert.ok(withDetail.length > folded.length);
   });
@@ -1316,7 +1368,12 @@ describe("expanded tool outer spacing", () => {
           assert.deepEqual(row.render(width), expanded);
           const header = expanded.findIndex((line) => stripTerminalSequences(line).trim());
           const rendered = chat.render(width);
-          assert.deepEqual(rendered.slice(1, 1 + expanded.length), expanded);
+          const renderedToolLines = rendered.slice(1, 1 + expanded.length);
+          assert.equal(renderedToolLines.length, expanded.length);
+          assert.match(stripTerminalSequences(renderedToolLines[header]!), /^ *┌ /);
+          for (let index = 0; index < expanded.length; index++) {
+            if (index !== header) assert.equal(renderedToolLines[index], expanded[index]);
+          }
           assert.equal(chat.handleMouse(clickEvent(1, width, rendered.length)), undefined);
           if (original.at(-1) !== "") {
             assert.equal(
@@ -1832,8 +1889,8 @@ describe("headless fullscreen layout", () => {
         await renderFrame(tui);
         lines = tui.getScreenLines().map(stripTerminalSequences);
         assert.match(lines[groupY]!, /▾ 2 tools/);
-        assert.match(lines[groupY + 1]!, /^ read /);
-        assert.match(lines[groupY + 2]!, /^ \$ /);
+        assert.match(lines[groupY + 1]!, /^ ┌ read /);
+        assert.match(lines[groupY + 2]!, /^ └ \$ /);
         terminalClick(terminal, groupY);
         await renderFrame(tui);
         assert.match(stripTerminalSequences(tui.getScreenLines()[groupY]!), /▸ 2 tools/);
@@ -1873,7 +1930,7 @@ describe("headless fullscreen layout", () => {
       terminalClick(terminal, groupY);
       await renderFrame(tui);
       const firstY = groupY + 1;
-      assert.match(screen()[firstY]!, /^ read /);
+      assert.match(screen()[firstY]!, /^ ┌ read /);
       terminalClick(terminal, firstY);
       await renderFrame(tui);
       assert.match(heading(), /^ ▸ 2 tools/);
@@ -1884,7 +1941,7 @@ describe("headless fullscreen layout", () => {
       await renderFrame(tui);
       assert.match(screen().join("\n"), /last file detail/);
       assert.match(screen().join("\n"), /\n shell details/);
-      const secondY = screen().findIndex((line) => line.startsWith(" $ "));
+      const secondY = screen().findIndex((line) => line.startsWith(" └ $ "));
       assert.ok(secondY > firstY + 1);
       terminalClick(terminal, secondY);
       await renderFrame(tui);
@@ -1900,7 +1957,7 @@ describe("headless fullscreen layout", () => {
       terminal.columns = 24;
       terminal.resize!();
       await renderFrame(tui);
-      const expandedFirstY = screen().findIndex((line) => line.startsWith(" read "));
+      const expandedFirstY = screen().findIndex((line) => line.startsWith(" ┌ read "));
       assert.ok(expandedFirstY > groupY);
       terminalClick(terminal, expandedFirstY);
       await renderFrame(tui);
