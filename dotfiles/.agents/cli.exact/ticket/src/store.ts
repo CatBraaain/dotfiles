@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { dlopen, read as nativeRead } from "bun:ffi";
 import {
   closeSync,
@@ -9,6 +10,8 @@ import {
   readSync,
   realpathSync,
   renameSync,
+  unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, toNamespacedPath } from "node:path";
@@ -396,5 +399,44 @@ export function renameStoreFile(
     const message = `rename without replacement failed: ${destinationPath}: ${errno}`;
     if (errno === 17) throw systemError(message, "EEXIST");
     throw new Error(message);
+  }
+}
+
+export function removeFile(dir: StoreDirectory, name: string): void {
+  try {
+    unlinkSync(dir.path(name));
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+  }
+}
+
+export function writeTemporaryFile(dir: StoreDirectory, content: string): string {
+  const name = ".ticket-tmp-" + process.pid + "-" + randomUUID();
+  const fd = openSync(dir.path(name), "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, content);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    removeFile(dir, name);
+    throw error;
+  }
+  return name;
+}
+
+export function publishFile(
+  dir: StoreDirectory,
+  name: string,
+  content: string,
+  replace: boolean,
+): void {
+  const temporary = writeTemporaryFile(dir, content);
+  try {
+    if (replace) validateStoreFile(dir, name);
+    renameStoreFile(dir, temporary, name, replace);
+  } finally {
+    removeFile(dir, temporary);
   }
 }

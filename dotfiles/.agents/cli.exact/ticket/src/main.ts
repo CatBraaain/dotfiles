@@ -3,19 +3,14 @@
 // Deployed as a single compiled executable at `~/.agents/cli/ticket`
 // (cli.build.ts), so no runtime dependencies are required.
 
-import { randomUUID } from "node:crypto";
 import {
   accessSync,
-  closeSync,
   constants,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   rmdirSync,
   statSync,
-  unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { open } from "node:fs/promises";
 import { basename, delimiter, isAbsolute, join, relative } from "node:path";
@@ -38,12 +33,15 @@ import {
   isCollision,
   isMissing,
   isStoreName,
+  publishFile,
   readStoreFile,
+  removeFile,
   renameStoreFile,
   StoreDirectory,
   storeHome,
   storeRoot,
   validateStoreFile,
+  writeTemporaryFile,
 } from "./store";
 
 const MAX_PROJECT_LOOKUP_BYTES = 1_048_576;
@@ -570,40 +568,6 @@ async function acquireProjectLock(dir: StoreDirectory): Promise<void> {
         fail("timed out waiting for ticket store lock: " + dir.displayPath);
     }
     await Bun.sleep(LOCK_POLL_MS);
-  }
-}
-
-function removeFile(dir: StoreDirectory, name: string): void {
-  try {
-    unlinkSync(dir.path(name));
-  } catch (error) {
-    if (!isMissing(error)) throw error;
-  }
-}
-
-function writeTemporaryFile(dir: StoreDirectory, content: string): string {
-  const name = ".ticket-tmp-" + process.pid + "-" + randomUUID();
-  const fd = openSync(dir.path(name), "wx", 0o600);
-  try {
-    try {
-      writeFileSync(fd, content);
-    } finally {
-      closeSync(fd);
-    }
-  } catch (error) {
-    removeFile(dir, name);
-    throw error;
-  }
-  return name;
-}
-
-function publishFile(dir: StoreDirectory, name: string, content: string, replace: boolean): void {
-  const temporary = writeTemporaryFile(dir, content);
-  try {
-    if (replace) validateStoreFile(dir, name);
-    renameStoreFile(dir, temporary, name, replace);
-  } finally {
-    removeFile(dir, temporary);
   }
 }
 

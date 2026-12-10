@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, mkdirSync } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -8,7 +8,14 @@ import { Database, SQLiteError } from "bun:sqlite";
 import dispatchPromptPath from "../dispatch-prompt.md" with { type: "file" };
 import lockedPromptPath from "../dispatch-locked-prompt.md" with { type: "file" };
 import { LockHistory, type LockHistoryOwner, type LockHistoryTarget } from "./lock-history";
-import { storeRoot } from "./store";
+import {
+  isMissing,
+  publishFile,
+  readStoreFile,
+  StoreDirectory,
+  storeHome,
+  storeRoot,
+} from "./store";
 import { runPiMuxInspection } from "./pi-mux";
 
 const START_OPTIONS = ["--max", "--status", "--include", "--exclude"];
@@ -322,7 +329,7 @@ function parseInspectionObject(stdout: string): Record<string, unknown> | undefi
   }
 }
 
-interface DispatchTarget {
+export interface DispatchTarget {
   socket: string;
   lockRoot: string | null;
   lockKey: string;
@@ -412,6 +419,50 @@ export async function withDispatcherLock<T>(
   } finally {
     database.close();
   }
+}
+
+const MAX_DIAGNOSTIC_ENTRIES = 200;
+const DIAGNOSTIC_LOG_ID_HEX_LENGTH = 16;
+
+export type DispatchDiagnosticReason =
+  | "launched"
+  | "existing-session"
+  | "name-collision"
+  | "launch-unconfirmed"
+  | "session-ended-open";
+
+export interface DispatchDiagnostic {
+  time: string;
+  run: string;
+  project: string;
+  ticketId: string;
+  reason: DispatchDiagnosticReason;
+}
+
+export function dispatchDiagnosticLogName({ lockRoot, lockKey }: DispatchTarget): string {
+  const digest = createHash("sha256")
+    .update(JSON.stringify([lockRoot, lockKey]))
+    .digest("hex");
+  return `.ticket-dispatch-${digest.slice(0, DIAGNOSTIC_LOG_ID_HEX_LENGTH)}.jsonl`;
+}
+
+export function appendDispatchDiagnostic(target: DispatchTarget, entry: DispatchDiagnostic): void {
+  using home = StoreDirectory.trustedHome(storeHome());
+  using agents = home.child(".agents", false);
+  using root = agents.child("tickets", false);
+  const name = dispatchDiagnosticLogName(target);
+  let entries: string[] = [];
+  let replace = true;
+  try {
+    entries = readStoreFile(root, name)
+      .split("\n")
+      .filter((line) => line !== "");
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+    replace = false;
+  }
+  const kept = [...entries, JSON.stringify(entry)].slice(-MAX_DIAGNOSTIC_ENTRIES);
+  publishFile(root, name, kept.map((line) => `${line}\n`).join(""), replace);
 }
 
 function serializeSettings(options: DispatchOptions): string {
@@ -774,7 +825,12 @@ type OwnerScan = {
   initial?: { lookup: InitialLookup; revisions: ReadonlyMap<string, CandidateRevision> };
 };
 
-type LaunchResult = string | false | { retry: string } | { unconfirmed: true };
+type LaunchResult =
+  | string
+  | { present: true }
+  | { collision: true }
+  | { retry: string }
+  | { unconfirmed: true };
 
 export interface RunDeps {
   options: DispatchOptions;
@@ -794,6 +850,7 @@ export interface RunDeps {
     prompt: string,
     assignment?: LockedAssignment,
   ): LaunchResult | Promise<LaunchResult>;
+  recordDiagnostic?(entry: DispatchDiagnostic): void;
   sleepMs(ms: number): Promise<void>;
 }
 
@@ -810,6 +867,7 @@ export async function run(deps: RunDeps): Promise<void> {
   const unconfirmedOpen = new Set<string>();
   const started = new Set<string>();
   const seenSessions = new Set<string>();
+  const presentLaunches = new Set<string>();
   const lockedLaunchAttempts = new Map<string, number>();
   const busyProbes = new Map<string, { ownerId: string; revision: string; attempts: number }>();
   const skippedLockReasons = new Map<string, string>();
@@ -834,6 +892,24 @@ export async function run(deps: RunDeps): Promise<void> {
   function retryLockedLaunch(id: string, reason: string): void {
     skipLock(id, reason);
     lockedLaunchAttempts.set(id, (lockedLaunchAttempts.get(id) ?? 0) + 1);
+  }
+
+  const runId = randomUUID();
+  function recordDiagnostic(id: string, reason: DispatchDiagnosticReason): void {
+    if (!deps.recordDiagnostic) return;
+    const scoped: [string, string] = deps.all ? splitTicketKey(id) : [deps.project ?? "", id];
+    const entry: DispatchDiagnostic = {
+      time: new Date().toISOString(),
+      run: runId,
+      project: scoped[0],
+      ticketId: scoped[1],
+      reason,
+    };
+    try {
+      deps.recordDiagnostic(entry);
+    } catch (error) {
+      deps.log(`cannot save dispatch diagnostic log: ${(error as Error).message}`);
+    }
   }
 
   async function scanOwners(): Promise<OwnerScan> {
@@ -939,11 +1015,17 @@ export async function run(deps: RunDeps): Promise<void> {
     const liveSessions = await deps.readPiSessions(snapshot);
     for (const id of unconfirmedOpen) started.add(id);
     unconfirmedOpen.clear();
+    const openIds = new Set(
+      snapshot.filter((ticket) => ticket.status === "open").map((ticket) => ticket.id),
+    );
     for (const [session, id] of liveSessions) {
       if (seenSessions.has(session)) continue;
       seenSessions.add(session);
       started.add(id);
       running.set(session, id);
+      if (presentLaunches.delete(id)) continue;
+      if (!openIds.has(id)) continue;
+      recordDiagnostic(id, "existing-session");
     }
 
     const skipped = deps.all
@@ -1025,6 +1107,7 @@ export async function run(deps: RunDeps): Promise<void> {
         `incomplete ${entry.id} status=${entry.status ?? "none"} session exited without close`,
       );
       running.delete(entry.session);
+      if (entry.status === "open") recordDiagnostic(entry.id, "session-ended-open");
     }
     for (const id of plan.launches) {
       const name = sessionName(SESSION_NAME_PREFIX, id, deps.all);
@@ -1049,17 +1132,31 @@ export async function run(deps: RunDeps): Promise<void> {
       } else {
         prompt = buildPrompt(openTemplate!, promptId);
       }
+      const isOpenTicket = assignment === undefined;
       const result = await deps.launch(id, name, prompt, assignment);
-      if (typeof result === "object") {
-        if ("retry" in result) retryLockedLaunch(id, result.retry);
-        else unconfirmedOpen.add(id);
+      if (typeof result === "string") {
+        started.add(id);
+        running.set(result, id);
+        seenSessions.add(result);
+        deps.log(`launched ${id} as ${name}`);
+        if (isOpenTicket) recordDiagnostic(id, "launched");
         continue;
       }
-      started.add(id);
-      if (result === false) continue;
-      running.set(result, id);
-      seenSessions.add(result);
-      deps.log(`launched ${id} as ${name}`);
+      if ("retry" in result) {
+        retryLockedLaunch(id, result.retry);
+      } else if ("unconfirmed" in result) {
+        unconfirmedOpen.add(id);
+        if (isOpenTicket) recordDiagnostic(id, "launch-unconfirmed");
+      } else {
+        started.add(id);
+        if (!isOpenTicket) continue;
+        if ("collision" in result) {
+          recordDiagnostic(id, "name-collision");
+        } else {
+          presentLaunches.add(id);
+          recordDiagnostic(id, "existing-session");
+        }
+      }
     }
     return plan.finished && !needsAnotherTick;
   }
@@ -1172,9 +1269,9 @@ export async function dispatchWorker(
       throw new DispatchInventoryUnavailable((error as Error).message);
     }
   }
-  let resolvedSocket: string | undefined;
+  let resolvedTarget: DispatchTarget | undefined;
   async function getSocket(): Promise<string> {
-    return (resolvedSocket ??= (await resolveTarget()).socket);
+    return (resolvedTarget ??= await resolveTarget()).socket;
   }
   function log(line: string): void {
     const stamped = `[${timestamp()}] ${line}`;
@@ -1202,10 +1299,11 @@ export async function dispatchWorker(
       ownerId: assignment?.ownerId,
     });
     if (result.state === "launched") return result.instanceId;
-    if (result.state === "present") return assignment ? { retry: "lock owner present" } : false;
+    if (result.state === "present")
+      return assignment ? { retry: "lock owner present" } : { present: true };
     if (result.state === "collision") {
       reportSessionFailure(name, `duplicate session: ${name}`);
-      return false;
+      return { collision: true };
     }
     if (!assignment) {
       reportSessionFailure(name, result.detail);
@@ -1224,7 +1322,7 @@ export async function dispatchWorker(
       log,
       withTickLock: async (tick) => {
         const target = await resolveTarget();
-        resolvedSocket = target.socket;
+        resolvedTarget = target;
         return withDispatcherLock(target, tick);
       },
       readPiSessions: async (snapshot) => readDispatchSessions(await getSocket(), snapshot),
@@ -1236,6 +1334,10 @@ export async function dispatchWorker(
           }
         : undefined,
       launch,
+      recordDiagnostic(entry) {
+        if (resolvedTarget === undefined) throw new Error("dispatch target unresolved");
+        appendDispatchDiagnostic(resolvedTarget, entry);
+      },
       sleepMs: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     });
   } catch (error) {
