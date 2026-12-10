@@ -9,9 +9,6 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { SPINNER_INTERVAL_MS } from "../titlebar/extension.ts";
-import { spinnerTimers as __spinnerTimers } from "../shared/spinner-timers.ts";
-export { spinnerTimers as __spinnerTimers } from "../shared/spinner-timers.ts";
 
 import { parse as parseYaml } from "yaml";
 import {
@@ -561,9 +558,6 @@ export function createThrottledEmitter(emit: () => void): {
   };
 }
 
-let spinnerTimer: ReturnType<typeof setInterval> | undefined;
-let pendingChildren = 0;
-
 const MAX_CONCURRENT_CHILDREN = 2;
 let runningChildren = 0;
 const childWaiters: Array<() => void> = [];
@@ -604,18 +598,6 @@ function waitChildSlot(signal: AbortSignal | undefined): Promise<boolean> {
 function releaseChildSlot(): void {
   runningChildren--;
   childWaiters.shift()?.();
-}
-
-function startSpinnerTimer(requestRender: () => void): void {
-  if (spinnerTimer !== undefined) return;
-  spinnerTimer = __spinnerTimers.set(requestRender, SPINNER_INTERVAL_MS);
-}
-
-function stopSpinnerTimerIfIdle(): void {
-  if (pendingChildren <= 0 && spinnerTimer !== undefined) {
-    __spinnerTimers.clear(spinnerTimer);
-    spinnerTimer = undefined;
-  }
 }
 
 type ToolResultLike = {
@@ -1263,46 +1245,39 @@ export default function agentsExtension(
         session = { path: resolved.path, fork: params.fork === true };
       }
 
-      pendingChildren++;
-      if (ctx.mode === "tui") startSpinnerTimer(() => publishAgentStatus(ctx));
+      if (!tryAcquireChildSlot()) {
+        onUpdate?.({
+          content: [textPart("(waiting for a free subagent slot...)")],
+          details: { results: [] },
+        });
+        if (!(await waitChildSlot(signal))) {
+          return {
+            content: [textPart("Subagent was aborted while waiting for a free slot.")],
+            details: { results: [] },
+            isError: true,
+          };
+        }
+      }
       let result: ChildRun;
       try {
-        if (!tryAcquireChildSlot()) {
-          onUpdate?.({
-            content: [textPart("(waiting for a free subagent slot...)")],
-            details: { results: [] },
-          });
-          if (!(await waitChildSlot(signal))) {
-            return {
-              content: [textPart("Subagent was aborted while waiting for a free slot.")],
-              details: { results: [] },
-              isError: true,
-            };
-          }
-        }
-        try {
-          result = await runChild(
-            ctx.cwd,
-            params.task,
-            params.agent,
-            agentMode,
-            params.cwd,
-            session,
-            signal,
-            onUpdate,
-            {
-              invocationId: toolCallId,
-              appendEntry: pi.appendEntry.bind(pi),
-              events: pi.events,
-              parentIpc: parentIpcChannel(),
-            },
-          );
-        } finally {
-          releaseChildSlot();
-        }
+        result = await runChild(
+          ctx.cwd,
+          params.task,
+          params.agent,
+          agentMode,
+          params.cwd,
+          session,
+          signal,
+          onUpdate,
+          {
+            invocationId: toolCallId,
+            appendEntry: pi.appendEntry.bind(pi),
+            events: pi.events,
+            parentIpc: parentIpcChannel(),
+          },
+        );
       } finally {
-        pendingChildren--;
-        stopSpinnerTimerIfIdle();
+        releaseChildSlot();
       }
       if (isFailedResult(result)) {
         return {

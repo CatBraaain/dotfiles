@@ -9,6 +9,8 @@ import {
   type TUI,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
+import { spinnerTimers } from "../shared/spinner-timers.ts";
+import { SPINNER_INTERVAL_MS } from "../titlebar/extension.ts";
 import { installMessageRowFolding } from "./message-rows.ts";
 
 export type ToolRowState = {
@@ -50,6 +52,11 @@ type ChildLinesLayout = {
 type ContainerWithChildLines = { childLines?: ChildLinesLayout };
 
 let stampGeneration = 0;
+let registerSpinner: ((isPending: () => boolean) => void) | undefined;
+
+export function requestSpinnerFrame(isPending: () => boolean): void {
+  registerSpinner?.(isPending);
+}
 
 export function invalidateCollapsedToolRowStamps(): void {
   stampGeneration++;
@@ -78,7 +85,37 @@ export function installToolRowFolding(
   const headerRows = new WeakMap<ToolExecutionComponent, number>();
   const summaries = new WeakMap<ToolExecutionComponent, SummaryCache>();
   const positions = new WeakMap<Component, { parent: Container; index: number }>();
+  const drawnSpinners = new Map<
+    ToolRowState,
+    { result: ToolRowState["result"]; isPending(): boolean }
+  >();
+  let renderingTool: ToolRowState | undefined;
+  let spinnerTimer: ReturnType<typeof setInterval> | undefined;
   let active = true;
+
+  function markSpinnerDrawn(isPending: () => boolean): void {
+    if (!renderingTool) return;
+    drawnSpinners.set(renderingTool, { result: renderingTool.result, isPending });
+    spinnerTimer ??= spinnerTimers.set(redrawSpinner, SPINNER_INTERVAL_MS);
+  }
+
+  function redrawSpinner(): void {
+    let ui: TUI | undefined;
+    for (const [row, spinner] of drawnSpinners) {
+      if (!row.expanded || row.result !== spinner.result || !spinner.isPending()) continue;
+      ui = row.ui;
+      break;
+    }
+    drawnSpinners.clear();
+    if (ui) ui.requestRender();
+    else stopSpinnerTimer();
+  }
+
+  function stopSpinnerTimer(): void {
+    if (spinnerTimer === undefined) return;
+    spinnerTimers.clear(spinnerTimer);
+    spinnerTimer = undefined;
+  }
 
   function renderContainer(this: Container, width: number): readonly string[] {
     const containsTools = this.children.some((child) => child instanceof ToolExecutionComponent);
@@ -173,8 +210,16 @@ export function installToolRowFolding(
   function render(this: ToolExecutionComponent, width: number): readonly string[] {
     if (!active) return originalRender.call(this, width);
     const row = this as unknown as ToolRowState;
+    drawnSpinners.delete(row);
     if (!row.expanded) return foldedLines(this, row, width);
-    const lines = originalRender.call(this, width);
+    const previousTool = renderingTool;
+    renderingTool = row;
+    let lines: readonly string[];
+    try {
+      lines = originalRender.call(this, width);
+    } finally {
+      renderingTool = previousTool;
+    }
     const headerRow = lines.findIndex((line) => stripTerminalSequences(line).trim() !== "");
     headerRows.set(this, headerRow < 0 ? 0 : headerRow);
     if (headerRow < 0) return renderSummary(row, width);
@@ -293,8 +338,12 @@ export function installToolRowFolding(
   prototype.render = render;
   prototype.updateResult = updateResult;
   prototype.handleMouse = handleMouse;
+  registerSpinner = markSpinnerDrawn;
   return function dispose() {
     active = false;
+    if (registerSpinner === markSpinnerDrawn) registerSpinner = undefined;
+    stopSpinnerTimer();
+    drawnSpinners.clear();
     messageRows.dispose();
     if (Spacer.prototype.render === renderSpacer) Spacer.prototype.render = originalSpacerRender;
     if (Container.prototype.render === renderContainer)

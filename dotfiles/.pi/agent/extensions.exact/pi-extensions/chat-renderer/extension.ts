@@ -36,6 +36,7 @@ import {
   installToolRowFolding,
   invalidateCollapsedToolRowStamps,
   isPermissionDenied,
+  requestSpinnerFrame,
   type ToolRowState,
 } from "./tool-rows.ts";
 
@@ -733,11 +734,15 @@ function subagentRenderers(): ToolRenderers {
         container.addChild(new Text(theme.fg("muted", `session: ${childResult.sessionId}`), 0, 0));
       }
       if (childResult.pending) {
+        function isPending(): boolean {
+          return childResult?.pending === true;
+        }
         container.addChild({
-          render: () =>
-            childResult.pending
-              ? [theme.fg("muted", `${spinnerFrame(spinnerTimers.now())} ${childResult.agent}`)]
-              : [],
+          render() {
+            if (!isPending()) return [];
+            requestSpinnerFrame(isPending);
+            return [theme.fg("muted", `${spinnerFrame(spinnerTimers.now())} ${childResult.agent}`)];
+          },
           invalidate: () => {},
         });
       }

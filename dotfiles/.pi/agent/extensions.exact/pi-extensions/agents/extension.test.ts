@@ -22,7 +22,6 @@ import agentsExtension, {
   __abortTimer,
   __resetRoutingState,
   __spawn,
-  __spinnerTimers,
   __updateTimers,
   createThrottledEmitter,
   agentConfigPath,
@@ -44,6 +43,7 @@ import agentsExtension, {
 } from "./extension";
 import { SPINNER_FRAMES, spinnerFrame } from "../titlebar/extension.ts";
 import { ERROR_OUTPUT_PREVIEW_LIMIT } from "../shared/tool-text.ts";
+import { spinnerTimers as __spinnerTimers } from "../shared/spinner-timers.ts";
 import { renderersOf } from "../chat-renderer/extension.ts";
 import { CLASS_CHANGE_EVENT, requestClassChange } from "./class-change.ts";
 import { requestMaxHandoff } from "./max-handoff.ts";
@@ -6399,40 +6399,6 @@ emit({ type: "message_end", message: { role: "assistant", content: [{ type: "tex
       succeedChild(extension.children[1]!);
       await Promise.all([first, second]);
     } finally {
-      extension.restore();
-    }
-  });
-
-  it("実行中は 80 ミリ秒ごとに TUI の再描画を要求する", async () => {
-    const extension = captureAgentsExtension();
-    const originalTimers = { ...__spinnerTimers };
-    let spinnerCallback: (() => void) | undefined;
-    let spinnerIntervalMs: number | undefined;
-    __spinnerTimers.set = (callback, intervalMs) => {
-      spinnerCallback = callback;
-      spinnerIntervalMs = intervalMs;
-      return callback as unknown as ReturnType<typeof setInterval>;
-    };
-    __spinnerTimers.clear = () => {};
-    try {
-      await extension.sessionStart();
-      const execution = extension.executeSubagent({ agent: "worker", task: "work" });
-      const statusCount = extension.agentStatusUpdates.length;
-      spinnerCallback?.();
-
-      assert.equal(spinnerIntervalMs, 80);
-      assert.deepEqual(extension.agentStatusUpdates.slice(statusCount), [
-        {
-          sessionId: extension.context.sessionManager.getSessionId(),
-          text: "🤖 agent: manager | 💎 class: middle (auto)",
-        },
-      ]);
-      assert.deepEqual(extension.statuses, []);
-
-      extension.children[0]?.emit("close", 0);
-      await execution;
-    } finally {
-      Object.assign(__spinnerTimers, originalTimers);
       extension.restore();
     }
   });

@@ -1,8 +1,3 @@
-/**
- * Time seam shared by the agents animation loop and the chat-renderer pending
- * row. Tests replace members of this object to make spinner frames
- * deterministic; both consumers must observe the same stubbed instance.
- */
 export const spinnerTimers: {
   set: (callback: () => void, intervalMs: number) => ReturnType<typeof setInterval>;
   clear: (timer: ReturnType<typeof setInterval>) => void;

@@ -26,6 +26,7 @@ import {
   type TUI,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
+import { spinnerTimers } from "../shared/spinner-timers.ts";
 import toolRendererExtension, {
   formatCollapsedToolRow,
   renderersOf,
@@ -158,6 +159,125 @@ beforeEach(() => {
 afterEach(() => {
   dispose();
   resetCapabilitiesCache();
+});
+
+describe("subagent spinner redraws", () => {
+  const originalTimers = { ...spinnerTimers };
+  let tick: (() => void) | undefined;
+  let intervalMs: number | undefined;
+  let redraws: number;
+
+  beforeEach(() => {
+    tick = undefined;
+    intervalMs = undefined;
+    redraws = 0;
+    spinnerTimers.set = (callback, interval) => {
+      assert.equal(tick, undefined);
+      tick = callback;
+      intervalMs = interval;
+      return callback as unknown as ReturnType<typeof setInterval>;
+    };
+    spinnerTimers.clear = () => {
+      tick = undefined;
+    };
+  });
+
+  afterEach(() => {
+    dispose();
+    Object.assign(spinnerTimers, originalTimers);
+  });
+
+  function createPendingRow() {
+    const row = createRow("subagent", {
+      requestRender() {
+        redraws++;
+      },
+    } as unknown as TUI);
+    const child = { agent: "junior", task: "child task", pending: true, actions: [], messages: [] };
+    row.updateResult({ content: [], details: { results: [child] }, isError: false }, true);
+    return { child, row };
+  }
+
+  it("does not schedule a redraw for a folded pending row", () => {
+    const { row } = createPendingRow();
+    assert.doesNotMatch(renderedText(row), /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/);
+    assert.equal(tick, undefined);
+  });
+
+  it("requests one redraw every 80 ms for rendered expanded spinners", () => {
+    const { row: first } = createPendingRow();
+    const { row: second } = createPendingRow();
+    first.setExpanded(true);
+    second.setExpanded(true);
+
+    spinnerTimers.now = () => 0;
+    assert.match(renderedText(first), /⠋ junior/);
+    renderedText(second);
+    assert.equal(intervalMs, 80);
+    spinnerTimers.now = () => 80;
+    assert.ok(tick);
+    tick();
+
+    assert.equal(redraws, 1);
+    assert.match(renderedText(first), /⠙ junior/);
+    tick();
+    assert.equal(redraws, 2);
+  });
+
+  it("does not request a redraw if the previously drawn row is folded before the tick", () => {
+    const { row } = createPendingRow();
+    row.setExpanded(true);
+    row.render(80);
+    assert.ok(tick);
+
+    row.setExpanded(false);
+    tick();
+
+    assert.equal(redraws, 0);
+    assert.equal(tick, undefined);
+  });
+
+  it("does not request a redraw once the child finishes", () => {
+    const { row, child } = createPendingRow();
+    row.setExpanded(true);
+    row.render(80);
+    assert.ok(tick);
+
+    child.pending = false;
+    tick();
+
+    assert.equal(redraws, 0);
+    assert.equal(tick, undefined);
+  });
+
+  it("waits for the replacement result to render before requesting its next frame", () => {
+    const { row, child } = createPendingRow();
+    row.setExpanded(true);
+    row.render(80);
+    assert.ok(tick);
+
+    row.updateResult({ content: [], details: { results: [{ ...child }] }, isError: false }, true);
+    tick();
+
+    assert.equal(redraws, 0);
+    assert.equal(Boolean(tick), false);
+
+    row.render(80);
+    assert.ok(tick);
+    tick();
+    assert.equal(redraws, 1);
+  });
+
+  it("cancels the animation timer on dispose", () => {
+    const { row } = createPendingRow();
+    row.setExpanded(true);
+    row.render(80);
+    assert.ok(tick);
+
+    dispose();
+
+    assert.equal(tick, undefined);
+  });
 });
 
 describe("collapsed row left alignment", () => {

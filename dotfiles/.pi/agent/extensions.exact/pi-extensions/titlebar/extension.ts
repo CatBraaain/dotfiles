@@ -3,7 +3,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-// agents 拡張の待機スピナーもこの間隔を使う。pi-tui の Loader の既定間隔（80 ミリ秒）に揃える。
 export const SPINNER_INTERVAL_MS = 80;
 const WAITING_FRAME = "⏸";
 
