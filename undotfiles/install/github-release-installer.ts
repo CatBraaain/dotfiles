@@ -6,11 +6,13 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readFileSync,
   readSync,
   readdirSync,
   realpathSync,
   renameSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -32,6 +34,7 @@ type GitHubPackage = {
 };
 
 type Release = { tag: string; assets: unknown[]; prerelease: boolean; publishedAtMs: number };
+type ReleaseQuery = "latest" | "list";
 type Asset = { name: string; downloadUrl: string; size: number; digest?: string };
 type Hardlink = { destination: string; member: string };
 
@@ -43,7 +46,9 @@ const latestTagVariable =
   /^LATEST(?:_MAJOR(\d+)(?:_MINOR(\d+)(?:_PATCH(\d+))?)?)?_(STABLE|UNSTABLE)$/;
 const numericVersionPattern = /^\d+(?:\.\d+)*(?=[+-]|$)/;
 const metadataTimeoutMs = 30_000;
+const metadataLifetimeMs = 60 * 60 * 1000;
 const installTimeoutMs = 120_000;
+const millisecondsPerSecond = 1000;
 
 export function parseGitHubPackage(raw: unknown, label: string): GitHubPackage {
   if (!isRecord(raw)) throw new Error(`${label} must be a map`);
@@ -70,9 +75,20 @@ export function parseGitHubPackage(raw: unknown, label: string): GitHubPackage {
   return raw as GitHubPackage;
 }
 
-export async function installGitHubPackage(config: GitHubPackage, userHome: string): Promise<void> {
+export async function installGitHubPackage(
+  config: GitHubPackage,
+  userHome: string,
+  { cacheMetadata = false }: { cacheMetadata?: boolean } = {},
+): Promise<void> {
   const store = githubStore(userHome);
-  const { release, asset, repoDirectory, directory } = await resolvePackage(config, store);
+  const metadataCache = cacheMetadata
+    ? join(userHome, ".cache", "dotfiles", "github-releases")
+    : undefined;
+  const { release, asset, repoDirectory, directory } = await resolvePackage(
+    config,
+    store,
+    metadataCache,
+  );
   const links = resolveHardlinks(config, asset, release.tag, userHome);
   assertLinkDestinations(links, store);
   const stored = await storeAsset(asset, directory);
@@ -146,8 +162,8 @@ function packageSource(config: GitHubPackage): string {
   return JSON.stringify([config.asset, config.tag ?? null, config.tag_regex ?? null]);
 }
 
-async function resolvePackage(config: GitHubPackage, store: string) {
-  const release = await resolveRelease(config);
+async function resolvePackage(config: GitHubPackage, store: string, metadataCache?: string) {
+  const release = await resolveRelease(config, metadataCache);
   const asset = selectAsset(config, release);
   const releaseDirectory = release.tag.replaceAll("%", "%25").replaceAll("/", "%2F");
   assertDirectoryName(releaseDirectory, "release tag");
@@ -407,18 +423,11 @@ function versionOf(tag: string): string {
   return tag.replace(/^v/, "");
 }
 
-async function resolveRelease(config: GitHubPackage): Promise<Release> {
-  const releasesUrl = `https://api.github.com/repos/${config.repo}/releases`;
-  const { tag, tag_regex: tagRegex } = config;
-  if (tag === undefined && tagRegex === undefined) {
-    const response = await fetchReleaseFile(`${releasesUrl}/latest`, metadataTimeoutMs);
-    const release = publishedRelease(await response.json());
-    if (!release || release.prerelease)
-      throw new Error(`No stable release found for ${config.repo}`);
-    return release;
-  }
-
-  const releases = await listPublishedReleases(releasesUrl, config.repo);
+async function resolveRelease(config: GitHubPackage, metadataCache?: string): Promise<Release> {
+  const { repo, tag, tag_regex: tagRegex } = config;
+  const query = tag === undefined && tagRegex === undefined ? "latest" : "list";
+  const releases = await loadPublishedReleases(repo, query, metadataCache);
+  if (query === "latest") return releases[0]!;
   releases.sort((left, right) => right.publishedAtMs - left.publishedAtMs);
   if (tagRegex === undefined) {
     const release = releases.find((release) => release.tag === tag);
@@ -431,8 +440,46 @@ async function resolveRelease(config: GitHubPackage): Promise<Release> {
   throw new Error(`No published release matches tag_regex ${tagRegex} for ${config.repo}`);
 }
 
-async function listPublishedReleases(releasesUrl: string, repo: string): Promise<Release[]> {
+async function loadPublishedReleases(
+  repo: string,
+  query: ReleaseQuery,
+  metadataCache?: string,
+): Promise<Release[]> {
+  const cachePath =
+    metadataCache && join(metadataCache, `${repo.toLowerCase().replace("/", "+")}.${query}.json`);
+  if (cachePath) {
+    const cached = parseReleaseMetadata(readReleaseMetadata(cachePath), query);
+    if (cached) return cached;
+  }
+
+  const releasesUrl = `https://api.github.com/repos/${repo}/releases`;
+  const raw =
+    query === "latest"
+      ? [await (await fetchReleaseFile(`${releasesUrl}/latest`, metadataTimeoutMs)).json()]
+      : await fetchReleaseList(releasesUrl, repo);
+  const releases = parseReleaseMetadata(raw, query);
+  if (!releases) throw new Error(`No stable release found for ${repo}`);
+  if (cachePath) saveReleaseMetadata(cachePath, raw);
+  return releases;
+}
+
+function parseReleaseMetadata(raw: unknown, query: ReleaseQuery): Release[] | undefined {
+  if (!Array.isArray(raw)) return;
+  if (query === "latest") {
+    const release = publishedRelease(raw[0]);
+    return raw.length === 1 && release && !release.prerelease ? [release] : undefined;
+  }
   const releases: Release[] = [];
+  for (const entry of raw) {
+    const release = publishedRelease(entry);
+    if (!release) return;
+    releases.push(release);
+  }
+  return releases;
+}
+
+async function fetchReleaseList(releasesUrl: string, repo: string): Promise<unknown[]> {
+  const releases: unknown[] = [];
   for (let page = 1; ; page += 1) {
     const response = await fetchReleaseFile(
       `${releasesUrl}?per_page=100&page=${page}`,
@@ -440,11 +487,39 @@ async function listPublishedReleases(releasesUrl: string, repo: string): Promise
     );
     const pageReleases: unknown = await response.json();
     if (!Array.isArray(pageReleases)) throw new Error(`Invalid release list for ${repo}`);
-    for (const raw of pageReleases) {
-      const release = publishedRelease(raw);
-      if (release) releases.push(release);
-    }
+    releases.push(...pageReleases.filter(publishedRelease));
     if (!response.headers.get("link")?.includes('rel="next"')) return releases;
+  }
+}
+
+function readReleaseMetadata(cachePath: string): unknown {
+  try {
+    const stat = lstatSync(cachePath, { throwIfNoEntry: false });
+    if (!stat?.isFile()) return;
+    const ageMs = Date.now() - Math.floor(stat.mtimeMs);
+    if (ageMs >= 0 && ageMs < metadataLifetimeMs) {
+      return JSON.parse(readFileSync(cachePath, "utf8"));
+    }
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return;
+    console.warn(`Could not read GitHub release metadata cache ${cachePath}: ${error}`);
+  }
+}
+
+function saveReleaseMetadata(cachePath: string, releases: unknown[]): void {
+  try {
+    const directory = dirname(cachePath);
+    mkdirSync(directory, { recursive: true });
+    const stagingDirectory = mkdtempSync(join(directory, ".metadata-"));
+    try {
+      const staged = join(stagingDirectory, "releases.json");
+      writeFileSync(staged, JSON.stringify(releases));
+      renameSync(staged, cachePath);
+    } finally {
+      rmSync(stagingDirectory, { recursive: true, force: true });
+    }
+  } catch (error) {
+    console.warn(`Could not save GitHub release metadata cache ${cachePath}: ${error}`);
   }
 }
 
@@ -510,11 +585,35 @@ async function hashFile(file: string): Promise<string> {
   return Bun.SHA256.hash(await Bun.file(file).arrayBuffer(), "hex");
 }
 
-async function fetchReleaseFile(url: string, timeout: number): Promise<Response> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(timeout) });
-  if (!response.ok)
-    throw new Error(`GitHub release request failed: HTTP ${response.status} (${url})`);
-  return response;
+async function fetchReleaseFile(url: string, timeoutMs: number): Promise<Response> {
+  const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  if (response.ok) return response;
+  const failure = `GitHub release request failed: HTTP ${response.status} (${url})`;
+  const retry =
+    new URL(url).hostname === "api.github.com" ? await rateLimitRetry(response) : undefined;
+  throw new Error(retry ? `${failure}: GitHub API rate limit reached. ${retry}` : failure);
+}
+
+async function rateLimitRetry(response: Response): Promise<string | undefined> {
+  const { status, headers } = response;
+  if (status !== 403 && status !== 429) return;
+  const retryAfter = headers.get("retry-after");
+  const quotaExhausted = headers.get("x-ratelimit-remaining") === "0";
+  if (status === 403 && retryAfter === null && !quotaExhausted) {
+    const body: unknown = await response.json().catch(() => undefined);
+    const message = isRecord(body) ? body.message : undefined;
+    if (typeof message !== "string" || !message.toLowerCase().includes("secondary rate limit"))
+      return;
+  }
+  const retryAfterMs = Number(retryAfter) * millisecondsPerSecond;
+  const resetMs = quotaExhausted
+    ? Number(headers.get("x-ratelimit-reset")) * millisecondsPerSecond
+    : 0;
+  const retryAt = new Date(retryAfterMs > 0 ? Date.now() + retryAfterMs : resetMs);
+  if (retryAt.getTime() > 0) {
+    return `Retry after ${retryAt.toLocaleString(undefined, { timeZoneName: "short" })}.`;
+  }
+  return "Wait at least one minute before retrying.";
 }
 
 async function downloadAsset(asset: Asset, path: string): Promise<void> {
@@ -631,5 +730,5 @@ if (import.meta.main) {
     throw new Error("environment variable USERPROFILE must be an absolute path");
   }
   const raw: unknown = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-  await installGitHubPackage(parseGitHubPackage(raw, "github"), userHome);
+  await installGitHubPackage(parseGitHubPackage(raw, "github"), userHome, { cacheMetadata: true });
 }

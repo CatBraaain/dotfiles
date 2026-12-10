@@ -11,6 +11,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -179,7 +180,8 @@ function fixture(
 
   return {
     requests,
-    install: (raw: unknown) => installGitHubPackage(parseGitHubPackage(raw, "github"), userHome),
+    install: (raw: unknown, options = { cacheMetadata: true }) =>
+      installGitHubPackage(parseGitHubPackage(raw, "github"), userHome, options),
     prune: (configs: unknown[], deleteId?: string) =>
       pruneGitHubPackages(
         configs.map((config) => parseGitHubPackage(config, "github")),
@@ -201,6 +203,18 @@ function seed(path: string, content: string): void {
 }
 
 const defaultToolPath = `.local/bin/${directAsset.name}`;
+const metadataLifetimeMs = 60 * 60 * 1000;
+
+function latestMetadataPath(env: ReturnType<typeof fixture>, repo: string): string {
+  return env.path(
+    `.cache/dotfiles/github-releases/${repo.toLowerCase().replace("/", "+")}.latest.json`,
+  );
+}
+
+function ageLatestMetadata(env: ReturnType<typeof fixture>, repo: string, ageMs: number): void {
+  const mtime = new Date(Date.now() - ageMs);
+  utimesSync(latestMetadataPath(env, repo), mtime, mtime);
+}
 
 test("defaults to an executable named after the asset under .local/bin", async () => {
   const env = fixture();
@@ -262,6 +276,9 @@ function pruneFixture() {
     select(index: number) {
       current = index;
     },
+    expireMetadata() {
+      ageLatestMetadata(env, pruneRepo, metadataLifetimeMs);
+    },
     directory(index: number) {
       return env.path(`.local/opt/github/${versionIds[index]}`);
     },
@@ -269,10 +286,12 @@ function pruneFixture() {
 }
 
 test("lists tracked older versions and deletes only the selected ID", async () => {
-  const { env, select, directory, versionIds } = pruneFixture();
+  const { env, select, expireMetadata, directory, versionIds } = pruneFixture();
   try {
-    for (const index of [0, 1, 2]) {
+    await env.install(pruneConfig);
+    for (const index of [1, 2]) {
       select(index);
+      expireMetadata();
       await env.install(pruneConfig);
     }
     const [oldest, older, current] = versionIds;
@@ -285,6 +304,23 @@ test("lists tracked older versions and deletes only the selected ID", async () =
     assert.ok(fs.existsSync(directory(1)));
     assert.ok(fs.existsSync(directory(2)));
     assert.deepEqual(await env.prune([pruneConfig]), [older]);
+  } finally {
+    env.dispose();
+  }
+});
+
+test("protects a release that becomes current again while install metadata is still fresh", async () => {
+  const { env, select, expireMetadata, directory, versionIds } = pruneFixture();
+  try {
+    await env.install(pruneConfig);
+    select(2);
+    expireMetadata();
+    await env.install(pruneConfig);
+    assert.deepEqual(await env.prune([pruneConfig]), [versionIds[0]]);
+
+    select(0);
+    await assert.rejects(() => env.prune([pruneConfig], versionIds[0]!), /not eligible/);
+    assert.ok(fs.existsSync(directory(0)));
   } finally {
     env.dispose();
   }
@@ -304,10 +340,11 @@ test("does not prune a cache before a newer version is installed", async () => {
 });
 
 test("protects a tracked version if any definition starts selecting it after listing", async () => {
-  const { env, select, versionIds } = pruneFixture();
+  const { env, select, expireMetadata, versionIds } = pruneFixture();
   try {
     await env.install(pruneConfig);
     select(2);
+    expireMetadata();
     await env.install(pruneConfig);
     assert.deepEqual(await env.prune([pruneConfig]), [versionIds[0]]);
 
@@ -322,7 +359,7 @@ test("protects a tracked version if any definition starts selecting it after lis
 test.each(["untracked", "no hardlinks", "later used without hardlinks"])(
   "leaves an old release untouched when %s",
   async (reason) => {
-    const { env, select, directory, versionIds } = pruneFixture();
+    const { env, select, expireMetadata, directory, versionIds } = pruneFixture();
     try {
       if (reason === "untracked") {
         seed(join(directory(0), "support.dll"), "legacy cache");
@@ -335,6 +372,7 @@ test.each(["untracked", "no hardlinks", "later used without hardlinks"])(
         await env.install(pruneWithoutLinks);
       }
       select(2);
+      expireMetadata();
       await env.install(pruneConfig);
       assert.deepEqual(await env.prune([pruneConfig]), []);
       await assert.rejects(() => env.prune([pruneConfig], versionIds[0]!), /not eligible/);
@@ -346,10 +384,11 @@ test.each(["untracked", "no hardlinks", "later used without hardlinks"])(
 );
 
 test("rechecks the target before deleting and preserves active or redirected contents", async () => {
-  const { env, select, directory, versionIds } = pruneFixture();
+  const { env, select, expireMetadata, directory, versionIds } = pruneFixture();
   try {
     await env.install(pruneConfig);
     select(2);
+    expireMetadata();
     await env.install(pruneConfig);
     assert.deepEqual(await env.prune([pruneConfig]), [versionIds[0]]);
 
@@ -371,10 +410,11 @@ test("rechecks the target before deleting and preserves active or redirected con
 });
 
 test("keeps a removal failure visible and lets the operator retry the same entry", async () => {
-  const { env, select, directory, versionIds } = pruneFixture();
+  const { env, select, expireMetadata, directory, versionIds } = pruneFixture();
   try {
     await env.install(pruneConfig);
     select(2);
+    expireMetadata();
     await env.install(pruneConfig);
     const remove = fs.rmSync;
     const failsPartway = spyOn(fs, "rmSync").mockImplementation((path, options) => {
@@ -422,7 +462,7 @@ test("installs to a home-relative path and links an absolute alias in a differen
   }
 });
 
-test("recreates a missing alias without downloading the executable again", async () => {
+test("recreates a missing alias without making another HTTP request", async () => {
   const env = fixture();
   try {
     const alias = env.path(aliasPath);
@@ -431,7 +471,7 @@ test("recreates a missing alias without downloading the executable again", async
     env.requests.length = 0;
     await env.install(aliasedTool);
     assertLinkedTo(alias, env.path(stored(direct.repo, "v3.0.0", directAsset.name)));
-    assert.deepEqual(env.requests, [directLatest]);
+    assert.deepEqual(env.requests, []);
   } finally {
     env.dispose();
   }
@@ -449,7 +489,7 @@ test.each([aliasPath, toolPath])("does not overwrite an unrelated file at %s", a
     assert.equal(statSync(existing).nlink, 1);
     const other = path === aliasPath ? toolPath : aliasPath;
     assert.equal(fs.existsSync(env.path(other)), false);
-    assert.deepEqual(env.requests, [directLatest]);
+    assert.deepEqual(env.requests, []);
   } finally {
     env.dispose();
   }
@@ -528,6 +568,11 @@ test("switches both links to the new release and retains the previous one", asyn
     assertLinkedTo(alias, env.path(stored(direct.repo, "v2.0.0", oldAsset.name)));
 
     latest = release("v3.0.0", [directAsset]);
+    ageLatestMetadata(env, direct.repo, metadataLifetimeMs - 60_000);
+    await env.install(aliasedTool);
+    assertLinkedTo(alias, env.path(stored(direct.repo, "v2.0.0", oldAsset.name)));
+
+    ageLatestMetadata(env, direct.repo, metadataLifetimeMs);
     await env.install(aliasedTool);
     const executable = env.path(stored(direct.repo, "v3.0.0", directAsset.name));
     assertLinkedTo(link, executable);
@@ -575,7 +620,7 @@ test("retains and reuses the current archive release when its tag contains a sla
 
     env.requests.length = 0;
     await env.install(packageConfig);
-    assert.deepEqual(env.requests, [latestUrl]);
+    assert.deepEqual(env.requests, []);
   } finally {
     env.dispose();
   }
@@ -600,17 +645,106 @@ test.each([
   }
 });
 
-test("skips fetching when the link already points at the stored release", async () => {
-  const env = fixture();
+test("reuses latest metadata while GitHub is rate-limited", async () => {
+  let rateLimited = false;
+  const env = fixture({
+    [directLatest]: () =>
+      rateLimited
+        ? new Response(null, { status: 403 })
+        : Response.json(release("v3.0.0", [directAsset])),
+  });
   try {
     await env.install(direct);
+    rateLimited = true;
     env.requests.length = 0;
     await env.install(direct);
-    assert.deepEqual(env.requests, [directLatest]);
+    assert.deepEqual(env.requests, []);
   } finally {
     env.dispose();
   }
 });
+
+test("fetches fresh metadata when the cached file is corrupt", async () => {
+  const env = fixture();
+  try {
+    seed(latestMetadataPath(env, direct.repo), "{ broken JSON");
+    await env.install(direct);
+    assert.deepEqual(env.requests, [directLatest, directAsset.browser_download_url]);
+  } finally {
+    env.dispose();
+  }
+});
+
+test("refetches the release list if cached JSON contains invalid entries", async () => {
+  const env = fixture();
+  try {
+    seed(env.path(".cache/dotfiles/github-releases/autohotkey+autohotkey.list.json"), "[null]");
+    await env.install(ahk2);
+    assert.deepEqual(env.requests, [v2FirstPage, v2SecondPage, assetV2.browser_download_url]);
+  } finally {
+    env.dispose();
+  }
+});
+
+test("bootstrap installs do not read or update the user metadata cache", async () => {
+  const env = fixture();
+  try {
+    const cachePath = latestMetadataPath(env, direct.repo);
+    const cachedMetadata = JSON.stringify([release("v1.0.0")]);
+    seed(cachePath, cachedMetadata);
+    await env.install(direct, { cacheMetadata: false });
+    assert.deepEqual(env.requests, [directLatest, directAsset.browser_download_url]);
+    assert.equal(readFileSync(cachePath, "utf8"), cachedMetadata);
+  } finally {
+    env.dispose();
+  }
+});
+
+test("reports the GitHub rate limit reset time without caching the failure", async () => {
+  const resetSeconds = 1_796_884_174;
+  const resetTime = new Date(resetSeconds * 1000).toLocaleString(undefined, {
+    timeZoneName: "short",
+  });
+  let rateLimited = true;
+  const env = fixture({
+    [directLatest]: () =>
+      rateLimited
+        ? new Response(null, {
+            status: 403,
+            headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSeconds) },
+          })
+        : Response.json(release("v3.0.0", [directAsset])),
+  });
+  try {
+    await assert.rejects(() => env.install(direct), {
+      message: `GitHub release request failed: HTTP 403 (${directLatest}): GitHub API rate limit reached. Retry after ${resetTime}.`,
+    });
+    rateLimited = false;
+    await env.install(direct);
+    assert.deepEqual(env.requests, [directLatest, directLatest, directAsset.browser_download_url]);
+  } finally {
+    env.dispose();
+  }
+});
+
+test.each([
+  { message: "You have exceeded a secondary rate limit.", isRateLimited: true },
+  { message: "Forbidden", isRateLimited: false },
+])(
+  "distinguishes a secondary rate limit from an ordinary 403: $message",
+  async ({ message, isRateLimited }) => {
+    const env = fixture({ [directLatest]: () => Response.json({ message }, { status: 403 }) });
+    try {
+      const failure = `GitHub release request failed: HTTP 403 (${directLatest})`;
+      const expected = isRateLimited
+        ? `${failure}: GitHub API rate limit reached. Wait at least one minute before retrying.`
+        : failure;
+      await assert.rejects(() => env.install(direct), { message: expected });
+    } finally {
+      env.dispose();
+    }
+  },
+);
 
 test("leaves the link path untouched and no staged link behind when the replacement is refused", async () => {
   const env = fixture();
@@ -793,13 +927,13 @@ test.each(["LATEST_MAJOR4_STABLE", "LATEST_MAJOR2_MINOR10_UNSTABLE"])(
   },
 );
 
-test("does not fetch the archive when the link already points at the selected release", async () => {
+test("does not make HTTP requests when the link already points at the cached release", async () => {
   const env = fixture();
   try {
     await env.install(ahk2);
     env.requests.length = 0;
     await env.install(ahk2);
-    assert.deepEqual(env.requests, [v2FirstPage, v2SecondPage]);
+    assert.deepEqual(env.requests, []);
   } finally {
     env.dispose();
   }
@@ -819,13 +953,13 @@ test("installs the exact release selected by the literal tag", async () => {
   }
 });
 
-test("does not fetch the archive again for a stored pinned release", async () => {
+test("shares the complete paginated release list between a pinned tag and a tag pattern", async () => {
   const env = fixture();
   try {
     await env.install(ahk1);
     env.requests.length = 0;
-    await env.install(ahk1);
-    assert.deepEqual(env.requests, [v2FirstPage, v2SecondPage]);
+    await env.install(ahk2);
+    assert.deepEqual(env.requests, [assetV2.browser_download_url]);
   } finally {
     env.dispose();
   }
