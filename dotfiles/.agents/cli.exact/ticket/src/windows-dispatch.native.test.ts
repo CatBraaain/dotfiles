@@ -448,7 +448,7 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
         ["start", "--project", firstProject],
         ["stop", "--all"],
         ["stop", "--project", firstProject],
-        ["status"],
+        ["status", "--max", "1"],
         ["status", "--json", "--include", firstProject],
       ]) {
         const rejected = await ticket(...args);
@@ -467,6 +467,16 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
           { name: secondProject, included: false },
         ],
       });
+      const [state, count, , , ...retainedRows] = successful(await ticket("status")).split(/\r?\n/);
+      assert.equal(state, "Dispatcher: running (max: 5)");
+      assert.equal(count, "Ticket sessions present: 2");
+      assert.deepEqual(
+        retainedRows.map((row) => row.replace(/ {2,}/g, " ")).sort(),
+        [
+          `${firstProject}/${ticketId} handle_retained_0`,
+          `${secondProject}/${ticketId} handle_retained_1`,
+        ].sort(),
+      );
 
       const replacement = successful(
         await ticket(

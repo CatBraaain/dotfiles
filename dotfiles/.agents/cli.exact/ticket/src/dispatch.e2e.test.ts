@@ -1686,6 +1686,64 @@ describe("global ticket dispatch", () => {
     TIMEOUT_MS + 5000,
   );
 
+  it("reports stopped with zero ticket sessions in text without reading the store", () => {
+    const fixture = setupGlobal();
+    const invalidStoreHome = join(fixture.root, "invalid-store-home");
+    writeFileSync(invalidStoreHome, "not a directory");
+    const env = { ...fixture.env, TICKET_HOME: invalidStoreHome };
+
+    const result = cli(fixture, ["dispatch", "status"], fixture.root, env);
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "Dispatcher: stopped\nTicket sessions present: 0\n");
+  });
+
+  it(
+    "lists retained sessions after slot release, outside the filter, and after stopping",
+    async () => {
+      const fixture = setupGlobal();
+      const alphaId = "20260101-000003";
+      const betaId = "20260101-000004";
+      writeTicket(fixture.store, alphaId, "open");
+      writeTicket(globalStore(fixture, "beta"), betaId, "open");
+      startServer(fixture);
+      const manual = cli(fixture, ["dispatch", "one", "--project", "beta", betaId]);
+      assert.equal(manual.status, 0, manual.stderr);
+      const start = cli(fixture, ["dispatch", "start", "--max", "6", "--include", "alpha"]);
+      assert.equal(start.status, 0, start.stderr);
+      await waitRecorded(fixture, `alpha/${alphaId}`);
+      await waitRecorded(fixture, `beta/${betaId}`);
+      const close = cli(fixture, ["set", alphaId, '{"status":"closed"}', "-p", "alpha"]);
+      assert.equal(close.status, 0, close.stderr);
+      await waitDispatchLog(fixture, DISPATCHER, `done alpha/${alphaId} status=closed`);
+
+      const running = cli(fixture, ["dispatch", "status"], fixture.root);
+      assert.equal(running.status, 0, running.stderr);
+      const [state, count, separator, header, ...rows] = running.stdout.trimEnd().split("\n");
+      assert.equal(state, "Dispatcher: running (max: 6)");
+      assert.equal(count, "Ticket sessions present: 2");
+      assert.equal(separator, "");
+      assert.match(header!, /^TICKET\s+SESSION$/);
+      assert.deepEqual(
+        rows.sort().map((row) => row.split(/\s+/)),
+        [
+          [`alpha/${alphaId}`, piName("alpha", alphaId)],
+          [`beta/${betaId}`, piName("beta", betaId)],
+        ],
+      );
+
+      const stop = cli(fixture, ["dispatch", "stop"], fixture.root);
+      assert.equal(stop.status, 0, stop.stderr);
+      const stopped = cli(fixture, ["dispatch", "status"], fixture.root);
+      assert.equal(stopped.status, 0, stopped.stderr);
+      const [stoppedState, stoppedCount, , , ...stoppedRows] = stopped.stdout.trimEnd().split("\n");
+      assert.equal(stoppedState, "Dispatcher: stopped");
+      assert.equal(stoppedCount, count);
+      assert.deepEqual(stoppedRows.sort(), rows);
+    },
+    TIMEOUT_MS + 5000,
+  );
+
   it(
     "reports all projects and raw filter settings without reading excluded tickets",
     async () => {

@@ -827,9 +827,16 @@ describe("parseDispatchArgs", () => {
     );
   });
 
-  it("parses only the JSON status action", () => {
-    assert.deepEqual(parseDispatchArgs(["status", "--json"]), { action: "status" });
-    for (const args of [["status"], ["status", "--json", "--include", "w"]])
+  it("defaults to text status and accepts the optional JSON flag", () => {
+    assert.deepEqual(parseDispatchArgs(["status"]), { action: "status", statusFormat: "text" });
+    assert.deepEqual(parseDispatchArgs(["status", "--json"]), {
+      action: "status",
+      statusFormat: "json",
+    });
+    for (const args of [
+      ["status", "--max"],
+      ["status", "--json", "--include", "w"],
+    ])
       assert.ok(parseDispatchArgs(args).error);
   });
 
@@ -1583,6 +1590,46 @@ esac
     assert.match(JSON.parse(result.stdout).error, /dispatch target/);
   });
 
+  it.skipIf(process.platform === "win32").each(["session row", "diagnostic"])(
+    "escapes terminal controls in a text status %s",
+    (source) => {
+      const { home, socket } = fixture();
+      const target = JSON.stringify({ socket, lockRoot: home, lockKey: "ab" });
+      const project = "project\u001b\u202e";
+      const inventory = JSON.stringify({
+        generation: "fixture",
+        sessions: [{ name: "handle_test", project, ticketId: "id", created: 1, instanceId: "pi" }],
+      });
+      const inventoryCommand =
+        source === "session row"
+          ? `printf '%s\\n' ${Bun.$.escape(inventory)}`
+          : `printf '%s\\n' ${Bun.$.escape(project)} >&2; exit 1`;
+      writeFileSync(
+        join(home, "pi-mux"),
+        `#!/bin/sh
+case "$2" in
+  --dispatch-target) printf '%s\\n' ${Bun.$.escape(target)} ;;
+  --dispatch-status) printf '%s\\n' '{"dispatchers":[]}' ;;
+  --dispatch-inventory) ${inventoryCommand} ;;
+  *) exit 99 ;;
+esac
+`,
+        { mode: 0o700 },
+      );
+
+      const result = invoke(home, ["status"]);
+
+      if (source === "session row") {
+        assert.equal(result.code, 0, result.stderr);
+        assert.match(result.stdout, /^project\\u001b\\u202e\/id\s+handle_test$/m);
+      } else {
+        assert.equal(result.code, 1);
+        assert.equal(result.stdout, "");
+        assert.match(result.stderr, /cannot verify dispatch inventory: project\\u001b\\u202e\n$/);
+      }
+    },
+  );
+
   it("prints dispatch help without a ticket store or tmux", () => {
     const { home, socket } = fixture();
     rmSync(join(home, ".agents", "tickets"), { recursive: true });
@@ -1591,7 +1638,11 @@ esac
 
     assert.equal(result.code, 0);
     assert.equal(result.stderr, "");
-    assert.match(result.stdout, /^usage: ticket dispatch status --json/m);
+    assert.match(result.stdout, /^usage: ticket dispatch status \[--json\]/m);
+    assert.match(
+      result.stdout,
+      /status shows the dispatcher state, its limit, and existing ticket sessions/,
+    );
     assert.match(result.stdout, /ticket dispatch --help/);
     assert.match(result.stdout, /start targets all projects by default/);
     assert.doesNotMatch(result.stdout, /--all|ticket dispatch list/);
@@ -1626,7 +1677,7 @@ esac
     for (const args of invalid) {
       const result = invoke(home, args);
       assert.equal(result.code, 2, JSON.stringify(args));
-      assert.match(result.stderr, /usage: ticket dispatch status --json/);
+      assert.match(result.stderr, /usage: ticket dispatch status \[--json\]/);
       assert.equal(result.stdout, "");
     }
   });

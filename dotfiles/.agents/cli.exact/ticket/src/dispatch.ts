@@ -44,7 +44,7 @@ export function includesProject(options: DispatchOptions, project: string): bool
 const START_USAGE =
   "[--include <project>]... [--exclude <project>]... [--max N] [--status <open|locked>]...";
 
-export const DISPATCH_USAGE = `ticket dispatch status --json
+export const DISPATCH_USAGE = `ticket dispatch status [--json]
        ticket dispatch ${START_USAGE}
        ticket dispatch start ${START_USAGE}
        ticket dispatch stop
@@ -183,6 +183,7 @@ export function planTick(input: PlanInput): Plan {
 
 export function parseDispatchArgs(argv: string[]): {
   action?: "start" | "stop" | "status" | "one";
+  statusFormat?: "text" | "json";
   project?: string;
   ticketId?: string;
   options?: DispatchOptions;
@@ -193,9 +194,11 @@ export function parseDispatchArgs(argv: string[]): {
     return argv.length === 1 ? { action: subcommand } : { error: `unknown option: ${argv[1]}` };
   }
   if (subcommand === "status") {
-    return argv.length === 2 && argv[1] === "--json"
-      ? { action: "status" }
-      : { error: "status requires --json" };
+    const [formatFlag, extra] = argv.slice(1);
+    if (formatFlag === undefined) return { action: "status", statusFormat: "text" };
+    if (formatFlag !== "--json") return { error: `unknown option: ${formatFlag}` };
+    if (extra !== undefined) return { error: `unknown option: ${extra}` };
+    return { action: "status", statusFormat: "json" };
   }
   if (subcommand === "one") return parseDispatchOneArgs(argv.slice(1));
   if (subcommand === "start") argv = argv.slice(1);
@@ -540,17 +543,26 @@ async function createDispatchWorker(
     throw new Error(`dispatcher start failed for ${launch.name}: ${result.stderr.trim()}`);
 }
 
+async function readLiveDispatcherSettings(socket: string): Promise<DispatcherSettings | undefined> {
+  const live = (await readDispatchWorkers(socket)).filter(({ live }) => live);
+  const [worker] = live;
+  if (worker === undefined) return undefined;
+  if (live.length !== 1 || worker.name !== dispatcherName(null) || worker.settings === null)
+    throw new Error("Cannot verify running dispatcher settings");
+  return parseSettings(worker.settings);
+}
+
 export async function readDispatcherSettings(): Promise<DispatcherSettings | undefined> {
   const target = await dispatchTarget();
+  return await withDispatcherLock(target, () => readLiveDispatcherSettings(target.socket));
+}
+
+export async function readDispatcherOverview() {
+  const target = await dispatchTarget();
   return await withDispatcherLock(target, async () => {
-    const { socket } = target;
-    const live = (await readDispatchWorkers(socket)).filter(({ live }) => live);
-    const [worker] = live;
-    if (worker === undefined) return undefined;
-    if (live.length !== 1 || worker.name !== dispatcherName(null))
-      throw new Error("Cannot verify running dispatcher settings");
-    if (worker.settings === null) throw new Error("Cannot verify running dispatcher settings");
-    return parseSettings(worker.settings);
+    const settings = await readLiveDispatcherSettings(target.socket);
+    const { sessions } = await readDispatchInventory(target.socket);
+    return { settings, sessions };
   });
 }
 

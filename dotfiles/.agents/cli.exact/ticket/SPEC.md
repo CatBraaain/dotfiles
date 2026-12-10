@@ -100,7 +100,8 @@ dispatcher は ticket store から起動可能な ticket を探してプロン�
 
 | コマンド | 動作 |
 | --- | --- |
-| `ticket dispatch status --json` | dispatcher の稼働状態・設定と、全project の対象区分を取得する |
+| `ticket dispatch status` | dispatcher の稼働状態と、チケットに割り当てられた現存セッションをテキストで表示する |
+| `ticket dispatch status --json` | dispatcher の稼働状態・設定と、全project の対象区分を JSON で取得する |
 | `ticket dispatch start [options]` | dispatcher を detached tmuxセッションで起動する。稼働中なら置き換える |
 | `ticket dispatch [options]` | `start` と同じ動作 |
 | `ticket dispatch stop` | dispatcher を停止する |
@@ -140,7 +141,11 @@ include・exclude の値は「ストアと安全境界」のproject名の制約�
 
 #### status
 
-`ticket dispatch status --json` は、呼出時の cwd にかかわらず、確認した dispatcher の状態を単一の JSON として返す。
+`ticket dispatch status` は呼出時の cwd にかかわらず同じ管理先を照会する。
+
+`--json` を省略すると、dispatcher の稼働・停止、稼働中の設定上限 `max`、チケットに割り当てられた現存セッション数をテキストで表示する。セッションがあれば `project/ID` とセッション名を1件ずつ並べる。件数は停止中も表示し、0件なら一覧を省略する。チケットの完了や dispatcher の停止後も残るセッションを含むため、この件数は使用中の稼働枠の数とは異なる。件数と一覧には、同じ管理先の `pi-mux inspect --dispatch-inventory <socket>` が返す全セッションを使う。dispatcher の include・exclude では絞らず、ticket store は読み取らない。状態・設定・一覧を確認できない場合は stderr に理由を表示し、終了コード1を返す。
+
+`--json` を指定すると、確認した dispatcher の状態を単一の JSON として返す。
 
 | 条件 | 標準出力 |
 | --- | --- |

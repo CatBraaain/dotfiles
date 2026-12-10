@@ -24,10 +24,11 @@ import {
   DISPATCH_USAGE,
   dispatchWorker,
   includesProject,
-  readDispatcherSettings,
   parseDispatchArgs,
   parseWindowsWorkerSettings,
   projectCwd,
+  readDispatcherOverview,
+  readDispatcherSettings,
   startDispatcher,
   stopDispatcher,
   type TicketSnapshot,
@@ -1073,6 +1074,36 @@ function hasJsonFlag(argv: string[]): boolean {
   return false;
 }
 
+function escapeTerminalControls(value: string): string {
+  return value.replace(
+    /[\p{Cc}\p{Bidi_Control}]/gu,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+async function printDispatcherOverview(): Promise<void> {
+  const { settings, sessions } = await readDispatcherOverview().catch((error: Error) => {
+    throw new Error(escapeTerminalControls(error.message));
+  });
+  const state = settings ? `running (max: ${settings.max})` : "stopped";
+  console.log(`Dispatcher: ${state}\nTicket sessions present: ${sessions.length}`);
+  if (sessions.length === 0) return;
+
+  const rows = [
+    ["TICKET", "SESSION"] as const,
+    ...sessions.map(
+      ({ project, ticketId, name }) =>
+        [escapeTerminalControls(`${project}/${ticketId}`), escapeTerminalControls(name)] as const,
+    ),
+  ];
+  const ticketWidth = rows.reduce((width, [ticket]) => Math.max(width, Bun.stringWidth(ticket)), 0);
+  console.log();
+  for (const [ticket, session] of rows) {
+    const padding = " ".repeat(ticketWidth - Bun.stringWidth(ticket) + 2);
+    console.log(`${ticket}${padding}${session}`);
+  }
+}
+
 async function main(): Promise<void> {
   const [command = "", ...rawArgs] = process.argv.slice(2);
   const dedicatedCommands = ["list", "show", "create", "set", "edit"];
@@ -1096,6 +1127,7 @@ async function main(): Promise<void> {
     console.log(`usage: ${DISPATCH_USAGE}
 
 start targets all projects by default.
+status shows the dispatcher state, its limit, and existing ticket sessions.
 status --json shows whether the dispatcher is running, its settings, and which projects are included.`);
     return;
   }
@@ -1114,6 +1146,7 @@ status --json shows whether the dispatcher is running, its settings, and which p
 
     switch (parsed.action) {
       case "status": {
+        if (parsed.statusFormat === "text") return printDispatcherOverview();
         const [settings, projects] = await Promise.all([
           readDispatcherSettings(),
           allProjects({ allowMissing: true }),
