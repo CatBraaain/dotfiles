@@ -90,7 +90,10 @@ function upgradeBun(): void {
   if (normalizePathEntry(process.execPath) !== normalizePathEntry(nativeBun)) return;
   // bun upgrade renames the running bun.exe to bun.exe.outdated, which stays locked until exit
   // https://github.com/oven-sh/bun/blob/main/src/runtime/cli/upgrade_command.rs
-  rmSync(`${nativeBun}.outdated`, { force: true });
+  // The unelevated parent of the elevated relaunch still holds it, so removal is best effort.
+  try {
+    rmSync(`${nativeBun}.outdated`, { force: true });
+  } catch {}
   run([nativeBun, "upgrade"]);
 }
 
@@ -158,8 +161,8 @@ export async function installWindows(
 ): Promise<void> {
   const { necessary, entries } = parseInstallEntries(await readConfig(), profile);
   if (process.env.Path !== undefined) process.env.Path = withoutUserBin(process.env.Path);
+  await installInOrder(necessary, installGitHubInProcess);
   if (!isElevated()) await selfElevate();
-  await installInOrder(necessary.filter((entry) => !isGsudoEntry(entry)));
   installWingetPackages(entries.filter((entry) => entry.key === "winget"));
   refreshProcessPath();
   await installInOrder(entries.filter((entry) => entry.key !== "winget"));
@@ -169,17 +172,18 @@ export async function installWindows(
   linkWingetPackageExes();
 }
 
-function isGsudoEntry(entry: InstallEntry): boolean {
-  return entry.key === "github" && entry.package.repo.toLowerCase() === gsudoRepo;
-}
-
-async function installInOrder(entries: readonly InstallEntry[]): Promise<void> {
+async function installInOrder(
+  entries: readonly InstallEntry[],
+  installGitHub: (
+    packageConfig: ReturnType<typeof parseGitHubPackage>,
+  ) => void | Promise<void> = installGitHubAsUser,
+): Promise<void> {
   for (const entry of entries) {
     if (entry.key === "winget") installWingetPackages([entry]);
     if (entry.key === "npm") installNpmPackage(entry.name);
     if (entry.key === "github") {
       try {
-        installGitHubAsUser(entry.package);
+        await installGitHub(entry.package);
       } catch (error) {
         console.error(`${entry.package.repo} install failed: ${message(error)}`);
       }
@@ -611,6 +615,12 @@ async function installOpenSerp(): Promise<void> {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+}
+
+async function installGitHubInProcess(
+  packageConfig: ReturnType<typeof parseGitHubPackage>,
+): Promise<void> {
+  await installGitHubPackage(packageConfig, windowsUserHome());
 }
 
 function installGitHubAsUser(packageConfig: ReturnType<typeof parseGitHubPackage>): void {

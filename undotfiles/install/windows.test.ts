@@ -132,11 +132,8 @@ const komacInstall = githubInstaller({
   hardlinks: { "~/.local/bin/komac.exe": "komac-{{VERSION}}-x86_64-pc-windows-msvc.exe" },
 });
 const necessaryInstall = [
-  githubInstaller({
-    repo: "casey/just",
-    asset: String.raw`^just-{{VERSION}}-x86_64-pc-windows-msvc\.zip$`,
-    hardlinks: { "~/.local/bin/just.exe": "just.exe" },
-  }),
+  ["installGitHubPackage", "casey/just"],
+  ["installGitHubPackage", "gerardog/gsudo"],
 ];
 
 function windowsFixture(configText?: string, refreshedPath = "machine;user") {
@@ -249,6 +246,11 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
         } as ReturnType<typeof Bun.spawnSync>;
       },
     );
+    const install = spyOn(githubReleaseInstaller, "installGitHubPackage").mockImplementation(
+      async (packageConfig) => {
+        commands.push(["installGitHubPackage", packageConfig.repo]);
+      },
+    );
     const relaunch = spyOn(Bun, "spawn").mockImplementation(() =>
       assert.fail("unexpected relaunch"),
     );
@@ -277,6 +279,7 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
       stderr.mockRestore();
       which.mockRestore();
       relaunch.mockRestore();
+      install.mockRestore();
       spawn.mockRestore();
       if (previousAppData === undefined) delete process.env.LOCALAPPDATA;
       else process.env.LOCALAPPDATA = previousAppData;
@@ -301,14 +304,14 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
   };
 }
 
-test("dev installs only its selected packages after the elevation check and refreshes PATH for npm", async () => {
+test("dev installs necessary entries before the elevation check, then only its selected packages, and refreshes PATH for npm", async () => {
   const fixture = windowsFixture();
   try {
     const camoufoxVersionFile = fixture.seedCamoufox();
     const { commands, npmPaths, errors, lookups } = await fixture.run("dev");
     assert.deepEqual(commands, [
-      elevationCheck,
       ...necessaryInstall,
+      elevationCheck,
       wingetInstall(devBeforeDocker),
       wingetInstall("Docker.DockerDesktop", "--no-upgrade"),
       wingetInstall(devAfterDocker),
@@ -661,8 +664,8 @@ test.each(["work", "personal"] as const)(
         );
       }
       const installerCommands = [
-        elevationCheck,
         ...necessaryInstall,
+        elevationCheck,
         ...wingetCommands,
         refreshPath,
         ...devGitHubInstalls,
@@ -773,7 +776,7 @@ personal: []
   },
 );
 
-test("installs necessary entries first, in order, before the profile's WinGet batch", async () => {
+test("installs necessary entries first, in order, before the elevation check and the profile's WinGet batch", async () => {
   const fixture = windowsFixture(`necessary:
   - npm: first-tool
   - winget: Test.Prerequisite
@@ -787,10 +790,10 @@ personal: []
   try {
     const { commands } = await fixture.run("dev");
     assert.deepEqual(commands, [
-      elevationCheck,
       [...npmInstall, "first-tool"],
       wingetInstall("Test.Prerequisite"),
       [...npmInstall, "second-tool"],
+      elevationCheck,
       wingetInstall("Test.App"),
       refreshPath,
       [...npmInstall, "next-tool"],
@@ -901,7 +904,7 @@ dev: []
 work: []
 personal: []`;
 
-test("upgrades the native Bun after elevation, removing its outdated binary and matching the running path case-insensitively", async () => {
+test("upgrades the native Bun before the elevation check, removing its outdated binary and matching the running path case-insensitively", async () => {
   const fixture = windowsFixture(onlyBun);
   const bunExe = seedNativeBun(join(fixture.userProfile, ".bun", "bin"));
   writeFileSync(`${bunExe}.outdated`, "previous bun");
@@ -909,7 +912,7 @@ test("upgrades the native Bun after elevation, removing its outdated binary and 
   process.execPath = bunExe.toUpperCase();
   try {
     const { commands, errors } = await fixture.run("dev");
-    assert.deepEqual(commands, [elevationCheck, [bunExe, "upgrade"], refreshPath]);
+    assert.deepEqual(commands, [[bunExe, "upgrade"], elevationCheck, refreshPath]);
     assert.deepEqual(errors, []);
     assert.deepEqual(readdirSync(dirname(bunExe)), ["bun.exe"]);
   } finally {
@@ -945,14 +948,33 @@ personal: []`);
   try {
     const { commands, errors } = await fixture.run("dev", "bun");
     assert.deepEqual(commands, [
-      elevationCheck,
       [bunExe, "upgrade"],
       [...npmInstall, "next-tool"],
+      elevationCheck,
       refreshPath,
     ]);
     assert.deepEqual(errors, [
       `bun install failed: command failed with exit code 1: ${bunExe} upgrade`,
     ]);
+  } finally {
+    process.execPath = previousExecPath;
+    fixture.dispose();
+  }
+});
+
+test("still upgrades the native Bun when its outdated binary cannot be removed", async () => {
+  const fixture = windowsFixture(onlyBun);
+  const bunExe = seedNativeBun(join(fixture.userProfile, ".bun", "bin"));
+  const outdatedDir = `${bunExe}.outdated`;
+  mkdirSync(outdatedDir);
+  writeFileSync(join(outdatedDir, "locked"), "held by the unelevated parent");
+  const previousExecPath = process.execPath;
+  process.execPath = bunExe;
+  try {
+    const { commands, errors } = await fixture.run("dev");
+    assert.deepEqual(commands, [[bunExe, "upgrade"], elevationCheck, refreshPath]);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(readdirSync(outdatedDir), ["locked"]);
   } finally {
     process.execPath = previousExecPath;
     fixture.dispose();
@@ -970,7 +992,7 @@ test("locates the native Bun under BUN_INSTALL when set", async () => {
   process.execPath = bunExe;
   try {
     const { commands } = await fixture.run("dev");
-    assert.deepEqual(commands, [elevationCheck, [bunExe, "upgrade"], refreshPath]);
+    assert.deepEqual(commands, [[bunExe, "upgrade"], elevationCheck, refreshPath]);
     assert.deepEqual(readdirSync(dirname(bunExe)), ["bun.exe"]);
   } finally {
     process.execPath = previousExecPath;
@@ -1007,8 +1029,12 @@ test.each([
   },
 );
 
-test("relaunches the same installer with gsudo before running any installs", async () => {
+test("relaunches the same installer with gsudo after the necessary entries and before any profile install", async () => {
   const stopped = new Error("parent process exited");
+  const fixture = userProfileFixture();
+  const install = spyOn(githubReleaseInstaller, "installGitHubPackage").mockResolvedValue(
+    undefined,
+  );
   const check = spyOn(Bun, "spawnSync").mockImplementation((args) => {
     assert.deepEqual(args, elevationCheck);
     return { exitCode: 1 } as ReturnType<typeof Bun.spawnSync>;
@@ -1023,12 +1049,18 @@ test("relaunches the same installer with gsudo before running any installs", asy
   });
   try {
     await assert.rejects(installWindows("dev"), stopped);
+    assert.deepEqual(
+      install.mock.calls.map(([packageConfig]) => packageConfig.repo),
+      ["casey/just", "gerardog/gsudo"],
+    );
     assert.equal(check.mock.calls.length, 1);
     assert.equal(relaunch.mock.calls.length, 1);
   } finally {
     exit.mockRestore();
     relaunch.mockRestore();
+    install.mockRestore();
     check.mockRestore();
+    fixture.restore();
   }
 });
 
