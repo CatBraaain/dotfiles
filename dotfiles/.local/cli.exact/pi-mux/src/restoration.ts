@@ -41,6 +41,51 @@ const MAX_RESTORE_READY_WAITS = 2;
 
 type RestoreWaitResult = { candidate: Candidate } & ({ pane: Pane } | { error: unknown });
 
+export type RestorePlanEntry =
+  | { id: string; cwd: string; action: "keep"; state: "running" | "starting" }
+  | { id: string; cwd: string; action: "start"; file: string }
+  | { id: string; cwd: string; action: "remove"; reason: string }
+  | { id: string; cwd: string; action: "fail"; reason: string };
+
+function confirmStartupReady(pane: Pane): void {
+  if (pane.startup !== "ready")
+    throw new Error("Running pi has not confirmed initialization completion");
+}
+
+export async function planRestore(config: TmuxConfig): Promise<RestorePlanEntry[]> {
+  const previous = readSnapshot(config);
+  const temporaryIds = new Set(
+    (await managedSessions(config)).filter(({ temporary }) => temporary).map(({ id }) => id),
+  );
+  const entries: RestorePlanEntry[] = [];
+  for (const { id, cwd } of uniqueCandidates(previous?.sessions ?? [])) {
+    const entry = { id, cwd };
+    if (temporaryIds.has(id)) {
+      entries.push({ ...entry, action: "remove", reason: "temporary session" });
+      continue;
+    }
+    try {
+      const { running, managed, saved } = await resolveSaved(config, id, cwd);
+      if (!saved)
+        entries.push({ ...entry, action: "remove", reason: "saved conversation not found" });
+      else if (running) {
+        confirmStartupReady(running);
+        entries.push({ ...entry, action: "keep", state: "running" });
+      } else if (managed) entries.push({ ...entry, action: "keep", state: "starting" });
+      else entries.push({ ...entry, action: "start", file: saved.file });
+    } catch (error) {
+      entries.push({ ...entry, action: "fail", reason: errorMessage(error) });
+    }
+  }
+  return entries;
+}
+
+export function restorePlanJson(entries: RestorePlanEntry[]) {
+  return entries.map((entry) =>
+    entry.action === "keep" ? { id: entry.id, cwd: entry.cwd, action: entry.action } : entry,
+  );
+}
+
 export async function bootstrapServer(
   config: Config,
   mode: WindowsBootstrap | "existing" = "start",
@@ -190,8 +235,7 @@ async function restoreSessions(
   }
 
   async function finishCandidate(candidate: Candidate, pane?: Pane): Promise<void> {
-    if (pane && pane.startup !== "ready")
-      throw new Error("Running pi has not confirmed initialization completion");
+    if (pane) confirmStartupReady(pane);
     if (!pane) {
       console.error(`pi-mux: restore ${candidate.id}: saved conversation not found; removed`);
       state = { ...state, sessions: state.sessions.filter((entry) => entry.id !== candidate.id) };

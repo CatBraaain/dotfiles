@@ -14,6 +14,7 @@ import {
   mergeSessionLists,
   renderActiveTable,
   renderHistoryTable,
+  renderRestorePlanTable,
   renderTable,
   renderUnifiedTable,
 } from "./list-output";
@@ -21,7 +22,7 @@ import { LockBusyError, withLock } from "./locks";
 import { platform } from "./platform";
 import { reloadPanes } from "./reload";
 import { claimLinuxReload } from "./reload-environment";
-import { snapshotSessions } from "./restoration";
+import { planRestore, restorePlanJson, snapshotSessions } from "./restoration";
 import { registerWorkspaces } from "./restore-state";
 import { historySessions, readSessionMetadata } from "./saved-sessions";
 import {
@@ -87,6 +88,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   pi-mux workspace unregister <cwd>
   pi-mux snapshot [server-generation]
   pi-mux restore
+  pi-mux restore --dry-run [--json]
   pi-mux stop [--force]
   pi-mux reload [<session-id>]
   pi-mux restart [--force]`);
@@ -307,6 +309,13 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         summaries.flush();
         console.log(operation.json ? JSON.stringify(unified) : renderUnifiedTable(unified));
       }
+      return 0;
+    }
+    if (operation.kind === "restore-dry-run") {
+      const entries = await planRestore({ ...tmuxConfiguration(), noStart: true });
+      console.log(
+        operation.json ? JSON.stringify(restorePlanJson(entries)) : renderRestorePlanTable(entries),
+      );
       return 0;
     }
     if (operation.kind === "gc") {

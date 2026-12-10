@@ -18,6 +18,8 @@ type ListOperation =
 
 type GcOperation = { kind: "gc"; excludes: string[]; json: boolean };
 
+type RestoreDryRunOperation = { kind: "restore-dry-run"; json: boolean };
+
 export type Operation =
   | { kind: "help" }
   | {
@@ -56,6 +58,7 @@ export type Operation =
   | { kind: "workspace"; action: "register" | "unregister"; cwd: string }
   | { kind: "snapshot"; generation?: string }
   | { kind: "restore" }
+  | RestoreDryRunOperation
   | { kind: "stop"; force: boolean }
   | { kind: "reload"; id?: string }
   | { kind: "restart"; force: boolean };
@@ -363,10 +366,14 @@ export function parseOperation(argv: string[]): Operation {
   )
     return { kind: lifecycleCommand, force: argv[1] === "--force" };
   if (argv.length === 1 && argv[0] === "restore") return { kind: "restore" };
+  if (argv[0] === "restore") {
+    const dryRun = parseRestoreDryRunOperation(argv.slice(1));
+    if (dryRun) return dryRun;
+  }
   if ((argv.length === 1 || argv.length === 2) && argv[0] === "snapshot")
     return { kind: "snapshot", generation: argv[1] };
   throw new Error(
-    "usage: pi-mux [new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [--group-id <group-id>] [initial-request] | open [--temporary] [--detached] <session-id> | open --detached --expect-file <absolute-jsonl-path> <session-id> | inspect <session-id> | inspect --paths | metadata <session-id> | state <session-id> <state> --source <JSON> --title <JSON> | state <session-id> --clear --source <JSON> | state <session-id> --send-delay <JSON> --source <JSON> | send [--wait <seconds>] <session-id> <text...> | close [--if-temporary | --force] <session-id> | list [--json] | list --active [--json] | list --all [--cwd <absolute-cwd>] [--json] | list --displayed [--client-pid <pid>] [--json] | gc [--exclude <session-id>]... [--json] | switch <session-id> [--client-pid <pid>] | workspace register|unregister <cwd> | snapshot [server-generation] | restore | stop [--force] | reload [<session-id>] | restart [--force]]",
+    "usage: pi-mux [new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [--group-id <group-id>] [initial-request] | open [--temporary] [--detached] <session-id> | open --detached --expect-file <absolute-jsonl-path> <session-id> | inspect <session-id> | inspect --paths | metadata <session-id> | state <session-id> <state> --source <JSON> --title <JSON> | state <session-id> --clear --source <JSON> | state <session-id> --send-delay <JSON> --source <JSON> | send [--wait <seconds>] <session-id> <text...> | close [--if-temporary | --force] <session-id> | list [--json] | list --active [--json] | list --all [--cwd <absolute-cwd>] [--json] | list --displayed [--client-pid <pid>] [--json] | gc [--exclude <session-id>]... [--json] | switch <session-id> [--client-pid <pid>] | workspace register|unregister <cwd> | snapshot [server-generation] | restore | restore --dry-run [--json] | stop [--force] | reload [<session-id>] | restart [--force]]",
   );
 }
 
@@ -420,6 +427,17 @@ function parseGcOperation(args: string[]): GcOperation | undefined {
     }
   }
   return { kind: "gc", excludes, json };
+}
+
+function parseRestoreDryRunOperation(args: string[]): RestoreDryRunOperation | undefined {
+  let dryRun = false;
+  let json = false;
+  for (const flag of args) {
+    if (flag === "--dry-run" && !dryRun) dryRun = true;
+    else if (flag === "--json" && !json) json = true;
+    else return;
+  }
+  return dryRun ? { kind: "restore-dry-run", json } : undefined;
 }
 
 function parseStateOperation(argv: string[]): Operation {

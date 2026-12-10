@@ -151,7 +151,7 @@ type SavedSessionResolution = {
 };
 
 export async function resolveSaved(
-  config: Config,
+  config: TmuxConfig,
   id: string,
   restoreCwd?: string,
   expected?: WindowsManagementBasis,

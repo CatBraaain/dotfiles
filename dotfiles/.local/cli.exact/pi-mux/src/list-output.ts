@@ -1,4 +1,5 @@
 import { WAITING_SEND_STATE } from "./pane-state";
+import type { RestorePlanEntry } from "./restoration";
 import type { HistoryEntry, LiveFileLookup } from "./saved-sessions";
 import type { ListedSession, ListedWorkspace } from "./session-list";
 
@@ -115,6 +116,24 @@ export function renderActiveTable(workspaces: ListedWorkspace[]): string {
 export function renderHistoryTable(history: HistoryEntry[]): string {
   const rows = history.map(({ cwd, id, mtime, title }) => [cwd, id, formatUpdatedAt(mtime), title]);
   return renderTable(["WORKSPACE", "SESSION ID", "UPDATED (UTC)", "TITLE"], rows);
+}
+
+export function renderRestorePlanTable(entries: RestorePlanEntry[]): string {
+  return renderTable(
+    ["id", "cwd", "action", "detail"],
+    entries.map((entry) => [entry.id, entry.cwd, entry.action, planDetail(entry)]),
+  );
+}
+
+function planDetail(entry: RestorePlanEntry): string {
+  switch (entry.action) {
+    case "keep":
+      return entry.state;
+    case "start":
+      return entry.file;
+    default:
+      return entry.reason;
+  }
 }
 
 function formatUpdatedAt(mtime: number | null): string | null {

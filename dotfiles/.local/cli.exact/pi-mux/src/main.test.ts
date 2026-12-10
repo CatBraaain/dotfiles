@@ -1266,7 +1266,12 @@ const historyTestRoot = "/tmp/work/dotfiles/pi-mux-history";
 type ClientSummary = { name: string; pid: number; session: string };
 
 type PaneIdentity = { session: string; pane: string; pid: string; childPid?: number };
-type FixturePi = { id: string; file: string; reloadReadiness?: Pane["reloadReadiness"] };
+type FixturePi = {
+  id: string;
+  file: string;
+  reloadReadiness?: Pane["reloadReadiness"];
+  startup?: Pane["startup"];
+};
 
 async function waitUntil(condition: () => boolean, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -1444,7 +1449,7 @@ exec ${JSON.stringify(realTmux)} "$@"
           cwd,
           file: entry.file,
           pid: Number(pid),
-          startup: "ready",
+          startup: entry.startup ?? "ready",
           reloadReadiness: entry.reloadReadiness,
           token,
           ...(processPid === undefined ? {} : { processPid }),
@@ -3221,6 +3226,48 @@ describe("gc arguments", () => {
     const help = spawnSync(process.execPath, ["run", source, "--help"], { encoding: "utf8" });
     assert.equal(help.status, 0, help.stderr);
     assert.match(help.stdout, /pi-mux gc \[--exclude <session-id>\]\.\.\. \[--json\]/);
+  });
+});
+
+describe("restore --dry-run arguments", () => {
+  it("accepts dry-run with json in any order and keeps plain restore unchanged", () => {
+    assert.deepEqual(parseOperation(["restore"]), { kind: "restore" });
+    assert.deepEqual(parseOperation(["restore", "--dry-run"]), {
+      kind: "restore-dry-run",
+      json: false,
+    });
+    assert.deepEqual(parseOperation(["restore", "--dry-run", "--json"]), {
+      kind: "restore-dry-run",
+      json: true,
+    });
+    assert.deepEqual(parseOperation(["restore", "--json", "--dry-run"]), {
+      kind: "restore-dry-run",
+      json: true,
+    });
+  });
+
+  it("rejects json without dry-run, repeated options, and extra arguments", () => {
+    for (const args of [
+      ["restore", "--json"],
+      ["restore", "--dry-run", "--dry-run"],
+      ["restore", "--dry-run", "--json", "--json"],
+      ["restore", "--dry-run", "extra"],
+      ["restore", "--dry-run", "--json", "extra"],
+      ["restore", "--dry-run", "--force"],
+      ["restore", "--dry-run", "-h"],
+    ])
+      assert.throws(() => parseOperation(args), /usage: pi-mux/, args.join(" "));
+  });
+
+  it("shows the dry-run form in top-level help and the usage error", () => {
+    const help = spawnSync(process.execPath, ["run", source, "--help"], { encoding: "utf8" });
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /pi-mux restore\n  pi-mux restore --dry-run \[--json\]\n/);
+    const rejected = spawnSync(process.execPath, ["run", source, "restore", "--json"], {
+      encoding: "utf8",
+    });
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /usage: pi-mux.*restore \| restore --dry-run \[--json\] \| stop/);
   });
 });
 
@@ -11331,4 +11378,364 @@ describe("restore failure exit codes", () => {
       await fixture.cleanup();
     }
   });
+});
+
+describe("restore --dry-run", () => {
+  function recordCandidates(
+    fixture: SessionFixture,
+    workspaces: { cwd: string; sessions: string[] }[],
+  ): string {
+    const record = JSON.stringify({ version: 1, generation: "previous", workspaces });
+    writeFileSync(restoreFile(fixture), record);
+    return record;
+  }
+
+  function planTable(cwd: string, rows: [string, string, string][]): string {
+    const line = (id: string, cwdCell: string, action: string, detail: string) =>
+      `${id.padEnd(36)}  ${cwdCell.padEnd(cwd.length)}  ${action.padEnd(6)}  ${detail}`;
+    return [
+      line("id", "cwd", "action", "detail"),
+      ...rows.map(([id, action, detail]) => line(id, cwd, action, detail)),
+    ].join("\n");
+  }
+
+  it("reports each action in record order without touching pi, the record, or tmux options", async () => {
+    const fixture = new SessionFixture();
+    try {
+      prepareManagedPi(fixture);
+      const [temporaryId, missingId, runningId, startId] = [
+        randomUUID(),
+        randomUUID(),
+        randomUUID(),
+        randomUUID(),
+      ];
+      const temporaryFile = conversationFile(fixture.agentDir, fixture.cwd, temporaryId);
+      const runningFile = conversationFile(fixture.agentDir, fixture.cwd, runningId);
+      const startFile = conversationFile(fixture.agentDir, fixture.cwd, startId);
+      fixture.piSession("temporary", { id: temporaryId, file: temporaryFile, temporary: true });
+      fixture.piSession("running", { id: runningId, file: runningFile });
+      const record = recordCandidates(fixture, [
+        { cwd: fixture.cwd, sessions: [temporaryId, missingId, runningId, startId] },
+      ]);
+      fixture.tmux(["set-option", "-g", `@pi-mux-restoring-${startId}`, "1"]);
+      const options = fixture.tmux(["show-options", "-g"]);
+      const paneFormat = "#{session_id}\t#{pane_id}\t#{pane_pid}";
+      const panes = fixture.tmux(["list-panes", "-a", "-F", paneFormat]);
+
+      const table = fixture.run(["restore", "--dry-run"]);
+      assert.equal(table.status, 0, table.stderr);
+      assert.equal(table.stderr, "");
+      assert.equal(
+        table.stdout,
+        planTable(fixture.cwd, [
+          [temporaryId, "remove", "temporary session"],
+          [missingId, "remove", "saved conversation not found"],
+          [runningId, "keep", "running"],
+          [startId, "start", startFile],
+        ]) + "\n",
+      );
+
+      const json = fixture.run(["restore", "--dry-run", "--json"]);
+      assert.equal(json.status, 0, json.stderr);
+      assert.equal(
+        json.stdout,
+        JSON.stringify([
+          { id: temporaryId, cwd: fixture.cwd, action: "remove", reason: "temporary session" },
+          {
+            id: missingId,
+            cwd: fixture.cwd,
+            action: "remove",
+            reason: "saved conversation not found",
+          },
+          { id: runningId, cwd: fixture.cwd, action: "keep" },
+          { id: startId, cwd: fixture.cwd, action: "start", file: startFile },
+        ]) + "\n",
+      );
+
+      assert.equal(readFileSync(restoreFile(fixture), "utf8"), record);
+      assert.equal(fixture.tmux(["show-options", "-g"]), options);
+      assert.equal(fixture.tmux(["show-options", "-gqv", `@pi-mux-restoring-${startId}`]), "1");
+      assert.equal(fixture.tmux(["list-panes", "-a", "-F", paneFormat]), panes);
+      assert.equal(existsSync(join(fixture.directory, "launches.jsonl")), false);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
+  it("keeps a managed session whose pane has not published metadata yet", async () => {
+    const fixture = new SessionFixture();
+    try {
+      const id = randomUUID();
+      conversationFile(fixture.agentDir, fixture.cwd, id);
+      const { session } = fixture.shellSession("starting");
+      fixture.tmux(["set-environment", "-t", session, "PI_TMUX_SESSION_ID", id]);
+      const record = recordCandidates(fixture, [{ cwd: fixture.cwd, sessions: [id] }]);
+      const result = fixture.run(["restore", "--dry-run", "--json"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(
+        result.stdout,
+        JSON.stringify([{ id, cwd: fixture.cwd, action: "keep" }]) + "\n",
+      );
+      const table = fixture.run(["restore", "--dry-run"]);
+      assert.equal(table.status, 0, table.stderr);
+      assert.equal(table.stdout, planTable(fixture.cwd, [[id, "keep", "starting"]]) + "\n");
+      assert.equal(readFileSync(restoreFile(fixture), "utf8"), record);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
+  it("keeps a ready pi running even when the saved working directory no longer exists", async () => {
+    const fixture = new SessionFixture();
+    try {
+      const id = randomUUID();
+      const otherCwd = join(fixture.directory, "vanished-workspace");
+      mkdirSync(otherCwd);
+      const file = conversationFile(fixture.agentDir, otherCwd, id);
+      fixture.piSessionIn("running", otherCwd, { id, file });
+      const record = recordCandidates(fixture, [{ cwd: otherCwd, sessions: [id] }]);
+      rmSync(otherCwd, { recursive: true });
+      function identity(): string {
+        return fixture.tmux([
+          "display-message",
+          "-p",
+          "-t",
+          "=running",
+          "#{session_id}\t#{pane_id}\t#{pane_pid}",
+        ]);
+      }
+      const before = identity();
+
+      const table = fixture.run(["restore", "--dry-run"]);
+      assert.equal(table.status, 0, table.stderr);
+      assert.equal(table.stdout, planTable(otherCwd, [[id, "keep", "running"]]) + "\n");
+      const json = fixture.run(["restore", "--dry-run", "--json"]);
+      assert.equal(json.status, 0, json.stderr);
+      assert.equal(json.stdout, JSON.stringify([{ id, cwd: otherCwd, action: "keep" }]) + "\n");
+
+      assert.equal(identity(), before);
+      assert.equal(readFileSync(restoreFile(fixture), "utf8"), record);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
+  const failureCases: readonly {
+    name: string;
+    arrange: (fixture: SessionFixture, id: string) => string;
+    detail: (fixture: SessionFixture, id: string) => string;
+  }[] = [
+    {
+      name: "a running pi that has not confirmed initialization",
+      arrange: (fixture, id) => {
+        const file = conversationFile(fixture.agentDir, fixture.cwd, id);
+        fixture.piSession("accepted", { id, file, startup: "accepted" });
+        return fixture.cwd;
+      },
+      detail: () => "Running pi has not confirmed initialization completion",
+    },
+    {
+      name: "multiple running pi processes for the same ID",
+      arrange: (fixture, id) => {
+        const file = conversationFile(fixture.agentDir, fixture.cwd, id);
+        fixture.piSession("duplicate-a", { id, file });
+        fixture.piSession("duplicate-b", { id, file });
+        return fixture.cwd;
+      },
+      detail: (_fixture, id) => `Multiple pi processes are running for session ${id}`,
+    },
+    {
+      name: "a saved cwd that differs from the record",
+      arrange: (fixture, id) => {
+        const other = join(fixture.directory, "other-workspace");
+        mkdirSync(other);
+        conversationFile(fixture.agentDir, other, id);
+        return fixture.cwd;
+      },
+      detail: (fixture) =>
+        `Saved working directory differs from snapshot: ${join(fixture.directory, "other-workspace")}`,
+    },
+    {
+      name: "an ambiguous saved conversation",
+      arrange: (fixture, id) => {
+        const file = conversationFile(fixture.agentDir, fixture.cwd, id);
+        writeFileSync(join(dirname(file), "copy.jsonl"), readFileSync(file));
+        return fixture.cwd;
+      },
+      detail: (_fixture, id) => `Ambiguous session ID: ${id} (2 files)`,
+    },
+    {
+      name: "a missing working directory",
+      arrange: (fixture, id) => {
+        const other = join(fixture.directory, "vanished-workspace");
+        mkdirSync(other);
+        conversationFile(fixture.agentDir, other, id);
+        rmSync(other, { recursive: true });
+        return other;
+      },
+      detail: (fixture) =>
+        `Session working directory does not exist: ${join(fixture.directory, "vanished-workspace")}`,
+    },
+  ];
+  it.each(failureCases)(
+    "reports $name as fail",
+    async ({ arrange, detail }) => {
+      const fixture = new SessionFixture();
+      try {
+        const id = randomUUID();
+        const cwd = arrange(fixture, id);
+        const record = recordCandidates(fixture, [{ cwd, sessions: [id] }]);
+        const result = fixture.run(["restore", "--dry-run", "--json"]);
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(
+          result.stdout,
+          JSON.stringify([{ id, cwd, action: "fail", reason: detail(fixture, id) }]) + "\n",
+        );
+        assert.equal(readFileSync(restoreFile(fixture), "utf8"), record);
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    20_000,
+  );
+
+  it("reports an invalid saved conversation header with its file path", async () => {
+    const fixture = new SessionFixture();
+    try {
+      const id = randomUUID();
+      const file = conversationFile(fixture.agentDir, fixture.cwd, id);
+      const broken = join(dirname(file), "other.jsonl");
+      writeFileSync(broken, "{}\n");
+      const record = recordCandidates(fixture, [{ cwd: fixture.cwd, sessions: [id] }]);
+      const result = fixture.run(["restore", "--dry-run", "--json"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(
+        result.stdout,
+        JSON.stringify([
+          { id, cwd: fixture.cwd, action: "fail", reason: `Invalid session header: ${broken}` },
+        ]) + "\n",
+      );
+      assert.equal(readFileSync(restoreFile(fixture), "utf8"), record);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
+  it("lists candidates in record order without duplicates", async () => {
+    const fixture = new SessionFixture();
+    try {
+      fixture.plainSession("anchor");
+      const [first, second, third] = [randomUUID(), randomUUID(), randomUUID()];
+      const otherCwd = join(fixture.directory, "other-workspace");
+      mkdirSync(otherCwd);
+      const firstFile = conversationFile(fixture.agentDir, fixture.cwd, first);
+      const secondFile = conversationFile(fixture.agentDir, fixture.cwd, second);
+      const thirdFile = conversationFile(fixture.agentDir, otherCwd, third);
+      const record = recordCandidates(fixture, [
+        { cwd: fixture.cwd, sessions: [first, second, first] },
+        { cwd: otherCwd, sessions: [third] },
+      ]);
+      const result = fixture.run(["restore", "--dry-run", "--json"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(
+        result.stdout,
+        JSON.stringify([
+          { id: first, cwd: fixture.cwd, action: "start", file: firstFile },
+          { id: second, cwd: fixture.cwd, action: "start", file: secondFile },
+          { id: third, cwd: otherCwd, action: "start", file: thirdFile },
+        ]) + "\n",
+      );
+      assert.equal(readFileSync(restoreFile(fixture), "utf8"), record);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
+  it("judges every candidate as not running when the dedicated server is absent", async () => {
+    const fixture = new SessionFixture();
+    try {
+      prepareManagedPi(fixture);
+      const ids = [randomUUID(), randomUUID()];
+      const files = ids.map((id) => conversationFile(fixture.agentDir, fixture.cwd, id));
+      recordCandidates(fixture, [{ cwd: fixture.cwd, sessions: ids }]);
+      const result = fixture.run(["restore", "--dry-run", "--json"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(
+        result.stdout,
+        JSON.stringify(
+          ids.map((id, index) => ({ id, cwd: fixture.cwd, action: "start", file: files[index] })),
+        ) + "\n",
+      );
+      assert.equal(existsSync(fixture.socket), false);
+      assert.equal(existsSync(join(fixture.directory, "launches.jsonl")), false);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
+  it("prints only the header for no candidates without the lifecycle lock, a server, or pi", async () => {
+    const fixture = new SessionFixture();
+    const lock = createServer((socket) => socket.destroy());
+    try {
+      fixture.env.PATH = join(fixture.directory, "bin");
+      await holdSharedLock(fixture, lock);
+      for (const workspaces of [[], [{ cwd: fixture.cwd, sessions: [] }]]) {
+        const record = recordCandidates(fixture, workspaces);
+        const table = fixture.run(["restore", "--dry-run"]);
+        assert.equal(table.status, 0, table.stderr);
+        assert.equal(table.stdout, "id  cwd  action  detail\n");
+        const json = fixture.run(["restore", "--dry-run", "--json"]);
+        assert.equal(json.status, 0, json.stderr);
+        assert.equal(json.stdout, "[]\n");
+        assert.equal(readFileSync(restoreFile(fixture), "utf8"), record);
+      }
+      rmSync(restoreFile(fixture));
+      const missing = fixture.run(["restore", "--dry-run"]);
+      assert.equal(missing.status, 0, missing.stderr);
+      assert.equal(missing.stdout, "id  cwd  action  detail\n");
+      assert.equal(existsSync(fixture.socket), false);
+    } finally {
+      await new Promise<void>((resolve) => lock.close(() => resolve()));
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
+  it("fails without a listing when the restore record cannot be read", async () => {
+    const fixture = new SessionFixture();
+    try {
+      for (const contents of ["{broken", '{"version":1,"generation":"saved","workspaces":{}}']) {
+        writeFileSync(restoreFile(fixture), contents);
+        const result = fixture.run(["restore", "--dry-run", "--json"]);
+        assert.equal(result.status, 1, result.stderr);
+        assert.equal(result.stdout, "");
+        assert.match(result.stderr, /^pi-mux: (Cannot read snapshot \S+: |Invalid snapshot: )/);
+        assert.equal(readFileSync(restoreFile(fixture), "utf8"), contents);
+      }
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20_000);
+
+  it("fails without a listing when managed sessions cannot be inspected", async () => {
+    const fixture = new SessionFixture();
+    try {
+      fixture.plainSession("anchor");
+      const id = randomUUID();
+      conversationFile(fixture.agentDir, fixture.cwd, id);
+      const record = recordCandidates(fixture, [{ cwd: fixture.cwd, sessions: [id] }]);
+      fixture.beforeCliTmux(`for argument in "$@"; do
+  if [ "$argument" = list-sessions ]; then echo "session inventory denied" >&2; exit 1; fi
+done`);
+      const result = fixture.run(["restore", "--dry-run"]);
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.equal(
+        result.stderr,
+        "pi-mux: Cannot inspect managed sessions: session inventory denied\n",
+      );
+      assert.equal(readFileSync(restoreFile(fixture), "utf8"), record);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 20_000);
 });

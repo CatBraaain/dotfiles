@@ -95,6 +95,7 @@ frontmatter に許可するキーは `cron` と `cwd` のみ。定期タスク�
 | `pi-mux workspace unregister <cwd>` | 対象workspaceの稼働piを終了し、登録と復元対象を除く。保存会話ファイルは保持する |
 | `pi-mux snapshot [server-generation]` | 稼働中の専用serverから通常の管理会話を採取して保存する。serverを起動せず、指定世代と異なるserverの記録は変更しない |
 | `pi-mux restore` | 専用serverを起動し、保存された会話集合を非接続で開く |
+| `pi-mux restore --dry-run [--json]` | 復元を実行せず、保存された会話集合の各候補について、[`restore` での扱い](#restore---dry-run)を一覧にする |
 | `pi-mux stop [--force]` | [定期実行](#定期実行)を止める。通常は全piの入力待ちを待って会話集合を保存し、専用serverを停止した後、piが使うmachine単位のserver群を `pi-servers stop` で止める。`--force` では待機を省略する |
 | `pi-mux reload [<session-id>]` | 稼働中のpiを、安全に置き換えられる状態になった順に新しいpiプロセスへ置き換え、専用serverを維持する。会話IDを指定すると、その会話だけを対象にする |
 | `pi-mux restart [--force]` | 通常は全piの待機を待って会話集合を保存し、専用serverと配下の全piを停止した後、machine単位のserver群を `pi-servers stop` で止めてから専用serverと保存会話を再起動する。`--force` では待機を省略する |
@@ -546,9 +547,9 @@ Windows では、Git for Windows の Bash で使う `/c/path` などのドライ
 
 ### 一覧系コマンドの出力形式
 
-`list` は既定でstdoutへ見出し付きのプレーンテキスト表を出力する。データが0件の表は見出しだけを表示する。欠損値は `-` とし、セル中の制御文字（Unicodeの `Cc` と `Bidi_Control`）と行・段落区切り文字は `\uXXXX` 表記にする。
+`list` と `restore --dry-run` は、既定でstdoutへ見出し付きのプレーンテキスト表を出力する。データが0件の表は見出しだけを表示する。欠損値は `-` とし、セル中の制御文字（Unicodeの `Cc` と `Bidi_Control`）と行・段落区切り文字は `\uXXXX` 表記にする。
 
-`--json` を付けると、表の代わりに各一覧で定めるJSONと末尾改行をstdoutへ出力する。オプションの順序は問わない。
+`--json` を付けると、表の代わりに各コマンドで定めるJSONと末尾改行をstdoutへ出力する。オプションの順序は問わない。
 
 ### list
 
@@ -814,6 +815,53 @@ snapshotと復元候補の更新は、登録workspaceを保持したまま `sess
 
 復元は保存会話を開いた入力待ち状態にする。初期入力・LLM再送信・tool再実行・自動続行は行わない。window/paneの配置は復元しない。復元保証の基準は最後に保存完了した集合であり、保存完了前の書込みと未保存の会話内容は保証しない。
 
+#### restore --dry-run
+
+`restore --dry-run [--json]` は、復元を実行せずに、復元記録の各候補について、今すぐ `restore` を実行した場合の扱いを一覧にする。`--dry-run` と `--json` は各1回まで指定できる。`--json` は `--dry-run` とだけ組み合わせる。それ以外の引数はエラーにする。
+
+専用serverとスケジューラを起動しない。専用serverが稼働していないときは全候補を稼働なしとして判定する。piの起動、復元記録・復元中の目印 (`@pi-mux-restoring-<id>`)・tmuxのoptionの変更は行わない。
+
+| action | 本番の `restore` での扱い |
+| --- | --- |
+| `keep` | そのまま。再起動しない |
+| `start` | 解決した保存ファイルで起動する |
+| `remove` | 復元記録から除外する |
+| `fail` | 復元記録に残したままエラーを報告する |
+
+判定は `restore` が候補ごとに行う保存会話の解決・稼働検査・起動準備と同じ条件で行い、候補ごとに次の表の上から順に最初に一致した行の `action` と `detail` を採用する。保存会話は[保存会話の探索範囲](#保存会話の探索範囲)で解決する。候補の並びは復元記録の順（`workspaces` の順、各 `sessions` の順）とする。
+
+| 条件 | action | detail |
+| --- | --- | --- |
+| 同じIDの管理会話が一時再開中 | `remove` | `temporary session` |
+| 保存会話が見つからない | `remove` | `saved conversation not found` |
+| 保存会話の解決に失敗した（保存先の重複、保存先へのアクセス失敗、不正なヘッダー） | `fail` | `Ambiguous session ID: <id> (<n> files)`、`Invalid session header: <file>` など |
+| 保存会話のcwdが記録のcwdと一致しない | `fail` | `Saved working directory differs from snapshot: <保存会話のcwd>` |
+| 稼働検査に失敗した（同じIDの稼働実体が複数、paneのmetadataの不正など） | `fail` | `Multiple pi processes are running for session <id>` など |
+| 同じIDのpi実体が稼働中で、初期化完了（`startup` が `ready`）を確認している | `keep` | `running` |
+| 同じIDのpi実体が稼働中で、初期化完了を確認していない（作成受付だけ確認済み） | `fail` | `Running pi has not confirmed initialization completion` |
+| 同じIDの管理会話が起動中で、paneのmetadataが未公開（拡張初期化中） | `keep` | `starting` |
+| 保存会話のcwdのディレクトリが存在しない | `fail` | `Session working directory does not exist: <cwd>` |
+| 上記のどれにも当てはまらない | `start` | 解決した保存ファイルの絶対パス |
+
+`fail` の `detail` は、`restore` が同じ候補について `pi-mux: restore <id>: ` に続けてstderrへ出すエラーメッセージとする。`fail` は pi を起動する前に判定できる失敗だけとし、`start`・`keep` と判定した候補が本番の `restore` で起動や初期化に失敗した場合は、その候補は `restore` の失敗として報告され、復元記録に残る。
+
+既定では[一覧系コマンドの出力形式](#一覧系コマンドの出力形式)の表を、`id`・`cwd`・`action`・`detail` の順で候補ごとに1行出力する。`id`・`cwd` は復元記録の値、`detail` は上表の値とする。
+
+```text
+id                                    cwd                           action  detail
+1e6f08ef-c73b-44f3-9480-fd2e2b3ae723  /home/user/projects/dotfiles  keep    running
+9b789e05-8514-4d6c-bdce-d3650496e7d5  /home/user/projects/dotfiles  remove  saved conversation not found
+```
+
+`--json` では `[{id,cwd,action,file?,reason?}]` の配列と末尾改行をstdoutへ出力する。
+
+| 項目 | 値 |
+| --- | --- |
+| `id`・`cwd` | 復元記録の会話IDとcwd |
+| `action` | `keep`・`start`・`remove`・`fail` のいずれか |
+| `file` | `action` が `start` のときだけ含める。解決した保存ファイルの絶対パス |
+| `reason` | `action` が `remove`・`fail` のときだけ含める。表の `detail` と同じ値 |
+
 ### reload
 
 `reload [<session-id>]` は、専用tmux外の端末から実行し、専用serverを止めずに、稼働中のpiを同じ会話ID・cwdの新しいpiプロセスへ順次置き換える。pi・拡張・pi-mux・`pi.conf` の更新を、稼働中の会話と接続クライアントを壊さずに反映するための操作である。`<session-id>` には `open` と同じ形式の完全一致の会話IDを指定でき、指定時は対象をその会話のpiに絞り、他のpiは実行フェーズによらず変更しない。専用tmux内からの実行、引数の過剰・不正な形式は、置き換えや記録更新を行わずエラーにする。
@@ -1035,4 +1083,4 @@ Windows での `inspect`、保存ファイル指定の再開、チケットデ�
 
 ## エラー
 
-引数の不足・過剰、未知の操作、依存コマンドの欠落、保存会話の解決失敗、専用先の準備・pi起動・接続の失敗では、理由をstderrへ表示して非0で終了する。成功した接続後の終了はtmux標準の動作に従う。`restore` は全候補の処理を完了すると0、候補または記録の復元に失敗すると2で終了する。起動準備自体の失敗は1で終了する。
+引数の不足・過剰、未知の操作、依存コマンドの欠落、保存会話の解決失敗、専用先の準備・pi起動・接続の失敗では、理由をstderrへ表示して非0で終了する。成功した接続後の終了はtmux標準の動作に従う。`restore` は全候補の処理を完了すると0、候補または記録の復元に失敗すると2で終了する。起動準備自体の失敗は1で終了する。`restore --dry-run` は一覧を出力すると0で終了する。復元記録の読取・検証に失敗した、または専用tmuxの管理会話を参照できない場合は、一覧を出力せず理由をstderrへ表示して非0で終了する。
