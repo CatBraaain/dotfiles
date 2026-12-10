@@ -11,6 +11,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -36,19 +37,66 @@ const EXTENSION_DIR = dirname(fileURLToPath(import.meta.url));
 const CLI = process.env.PI_MUX_TEST_CLI ?? fileURLToPath(import.meta.resolve("pi-mux-cli"));
 const CLI_COMMAND = CLI.endsWith(".ts") ? [process.execPath, CLI] : [CLI];
 const TIMEOUT_MS = 60_000;
+const FIXTURE_EXIT_TIMEOUT_MS = 5_000;
+const FIXTURE_STOP_MARKER = "teardown-started";
 
-async function fixture(test: (f: Awaited<ReturnType<typeof createFixture>>) => Promise<void>) {
+async function fixture(test: (f: MuxFixture) => Promise<void>) {
   const f = await createFixture();
+  let failure: { error: unknown } | undefined;
   try {
     await test(f);
-  } finally {
-    writeFileSync(join(f.root, "has-released"), "");
-    writeFileSync(join(f.root, "create-released"), "");
-    writeFileSync(join(f.root, "startup-released"), "");
-    writeFileSync(join(f.root, "command-released"), "");
-    await f.tmux(["kill-server"]);
-    await f.tmux(["kill-server"], f.outer);
+  } catch (error) {
+    failure = { error };
   }
+  try {
+    await stopFixture(f);
+    if (!failure) rmSync(f.root, { recursive: true, force: true });
+  } catch (error) {
+    console.error(`Could not clean up fixture at ${f.root}`, error);
+    if (!failure) throw error;
+  }
+  if (failure) {
+    console.error(`Kept failed fixture at ${f.root}`);
+    throw failure.error;
+  }
+}
+
+async function stopFixture(f: MuxFixture): Promise<void> {
+  writeFileSync(join(f.root, FIXTURE_STOP_MARKER), "");
+  writeFileSync(join(f.root, "has-released"), "");
+  writeFileSync(join(f.root, "create-released"), "");
+  writeFileSync(join(f.root, "startup-released"), "");
+  writeFileSync(join(f.root, "command-released"), "");
+  await f.tmux(["kill-server"]);
+  await f.tmux(["kill-server"], f.outer);
+  const stopped = await f.run(["stop", "--force"], f.cwdB, {}, FIXTURE_EXIT_TIMEOUT_MS);
+  assert.equal(stopped.code, 0, stopped.err);
+  await waitFor(
+    () => (fixtureProcessesExited(f.env.HOME) ? true : undefined),
+    FIXTURE_EXIT_TIMEOUT_MS,
+  );
+}
+
+function fixtureProcessesExited(home: string): boolean {
+  const lastAllocatedPid = "/proc/sys/kernel/ns_last_pid";
+  const pidBeforeScan = readFileSync(lastAllocatedPid, "utf8");
+  const fixtureHome = `HOME=${home}`;
+  const hasFixtureProcesses = readdirSync("/proc").some((name) => {
+    if (!/^\d+$/.test(name)) return false;
+    try {
+      return processEnvironment(Number(name)).includes(fixtureHome);
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code === "ENOENT" || code === "ESRCH") return false;
+      if (code === "EACCES" || code === "EPERM") {
+        const owner = statSync(`/proc/${name}`, { throwIfNoEntry: false })?.uid;
+        return owner === process.getuid?.();
+      }
+      throw error;
+    }
+  });
+  const noProcessStartedDuringScan = readFileSync(lastAllocatedPid, "utf8") === pidBeforeScan;
+  return !hasFixtureProcesses && noProcessStartedDuringScan;
 }
 
 async function createFixture() {
@@ -218,6 +266,7 @@ case "$*" in
       while ! test -f ${quote([join(root, "create-released")])}; do sleep 0.02; done
     fi ;;
 esac
+if test -f ${quote([join(root, FIXTURE_STOP_MARKER)])}; then set -- -N "$@"; fi
 exec ${quote([realTmux])} "$@"
 `,
   );
@@ -240,8 +289,9 @@ exec ${quote([realTmux])} "$@"
     args: string[],
     cwd = cwdB,
     extra: Record<string, string> = {},
+    timeoutMs?: number,
   ): Promise<Outcome> {
-    const child = launch(args, cwd, extra);
+    const child = launch(args, cwd, extra, timeoutMs);
     const [out, err, code] = await Promise.all([
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
@@ -250,13 +300,19 @@ exec ${quote([realTmux])} "$@"
     return { out, err, code };
   }
 
-  function launch(args: string[], cwd = cwdB, extra: Record<string, string> = {}) {
+  function launch(
+    args: string[],
+    cwd = cwdB,
+    extra: Record<string, string> = {},
+    timeoutMs?: number,
+  ) {
     return Bun.spawn([...CLI_COMMAND, ...args], {
       cwd,
       env: { ...env, ...extra },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      timeout: timeoutMs,
     });
   }
 
@@ -634,6 +690,35 @@ async function publishedIdlePane(
   assert.equal(published.code, 0, published.err);
   return { pane, metadata };
 }
+
+describe("pi-mux test fixture", () => {
+  it("removes its temporary directory after a late writer exits", async () => {
+    let root: string | undefined;
+    let writerExited: Promise<number> | undefined;
+    await fixture(async (f) => {
+      root = f.root;
+      const writer = Bun.spawn(
+        [
+          process.execPath,
+          "-e",
+          `import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+const [root, release] = process.argv.slice(1);
+while (existsSync(root) && !existsSync(release)) await Bun.sleep(10);
+await Bun.sleep(500);
+mkdirSync(root, { recursive: true });
+writeFileSync(root + "/late-write", "");`,
+          f.root,
+          join(f.root, "startup-released"),
+        ],
+        { env: f.env },
+      );
+      writerExited = writer.exited;
+    });
+    assert.ok(root);
+    assert.equal(await writerExited, 0);
+    assert.equal(existsSync(root), false, root);
+  });
+});
 
 describe("pi-mux dedicated tmux settings", () => {
   const expectedOptions = [
