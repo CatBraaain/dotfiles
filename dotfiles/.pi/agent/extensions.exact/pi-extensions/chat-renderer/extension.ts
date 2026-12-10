@@ -164,6 +164,7 @@ export function renderersOf(
 }
 
 const executionEndedAtMsByCallId = new Map<string, number>();
+const executionStartedAtMsByCallId = new Map<string, number>();
 const LEGACY_STAMP_ENTRY_TYPE = "pi-stamp";
 const EMPTY_ROW = { render: () => [] as string[], invalidate: () => {} };
 
@@ -186,6 +187,7 @@ export default function (pi: ExtensionAPI) {
     dispose?.();
     dispose = undefined;
     executionEndedAtMsByCallId.clear();
+    executionStartedAtMsByCallId.clear();
     if (ctx.mode === "tui") {
       linkCwd = ctx.sessionManager.getHeader()?.cwd ?? ctx.cwd;
       const transcript = hideThinkingLabelAndFindTranscript(ctx.ui);
@@ -197,6 +199,7 @@ export default function (pi: ExtensionAPI) {
         {
           transcript,
           getTuiMode: () => terminalUI?.mode,
+          latestEventMs: latestToolEventMs,
         },
       );
       if (typeof pi.registerMarkdownTransformer === "function")
@@ -218,6 +221,9 @@ export default function (pi: ExtensionAPI) {
       };
     }
   });
+  pi.on?.("tool_execution_start", (event) => {
+    executionStartedAtMsByCallId.set(event.toolCallId, Date.now());
+  });
   pi.on?.("tool_execution_end", (event) => {
     executionEndedAtMsByCallId.set(event.toolCallId, Date.now());
     invalidateCollapsedToolRowStamps();
@@ -229,6 +235,7 @@ export default function (pi: ExtensionAPI) {
     dispose?.();
     dispose = undefined;
     executionEndedAtMsByCallId.clear();
+    executionStartedAtMsByCallId.clear();
   });
 }
 
@@ -271,12 +278,21 @@ function formatToolRowLine(call: string, summary: string, stamp: string, width: 
 }
 
 function rowStamp(row: ToolRowState): string {
-  if (row.isPartial) return "";
-  const timestamp =
-    typeof row.result?.timestamp === "number"
-      ? row.result.timestamp
-      : executionEndedAtMsByCallId.get(row.toolCallId);
-  return stampTime(timestamp);
+  return stampTime(rowEndedAtMs(row));
+}
+
+function rowEndedAtMs(row: ToolRowState): number | undefined {
+  if (row.isPartial) return undefined;
+  if (typeof row.result?.timestamp === "number") return row.result.timestamp;
+  return executionEndedAtMsByCallId.get(row.toolCallId);
+}
+
+function latestToolEventMs(row: ToolRowState): number | undefined {
+  const endedAtMs = rowEndedAtMs(row);
+  const startedAtMs = executionStartedAtMsByCallId.get(row.toolCallId);
+  if (endedAtMs === undefined) return startedAtMs;
+  if (startedAtMs === undefined) return endedAtMs;
+  return Math.max(endedAtMs, startedAtMs);
 }
 
 function formatRowCall(name: string, args: Record<string, any>, cwd: string, theme: Theme): string {

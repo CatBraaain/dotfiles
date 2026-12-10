@@ -17,6 +17,7 @@ import {
 import { spinnerTimers } from "../shared/spinner-timers.ts";
 import { SPINNER_INTERVAL_MS } from "../titlebar/extension.ts";
 import { installMessageRowFolding } from "./message-rows.ts";
+import { stampSuffix, stampTime } from "./stamp-time.ts";
 
 export type ToolRowState = {
   toolName: string;
@@ -95,9 +96,11 @@ export function installToolRowFolding(
   {
     transcript,
     getTuiMode = () => undefined,
+    latestEventMs,
   }: {
     transcript?: Container;
     getTuiMode?: () => TUI["mode"] | undefined;
+    latestEventMs?: (row: ToolRowState) => number | undefined;
   } = {},
 ): () => void {
   const prototype = ToolExecutionComponent.prototype;
@@ -290,15 +293,19 @@ export function installToolRowFolding(
     }
     const count = `${run.length} tools`;
     const firstRunning = running[0];
-    const stepLabel = steps > 1 ? ` · ${steps} steps` : "";
+    const stepsLabel = steps > 1 ? `${steps} steps` : undefined;
     const status = firstRunning
       ? ` · ${running.length} running`
       : finishedCount === run.length
         ? " · Done"
         : "";
-    const heading = ` ${count}${theme.fg("muted", `${stepLabel}${status}`)}`;
+    const heading = stepsLabel
+      ? ` ${stepsLabel}${theme.fg("muted", ` · ${count}${status}`)}`
+      : ` ${count}${theme.fg("muted", status)}`;
     const padding = rowPadding(toolRowState(run[0]!.component), width);
     const marker = width === 0 ? "" : isOpen ? "▾" : "▸";
+    const labelWidth = width - padding - visibleWidth(marker);
+    const stamp = stampTime(latestEventMsOfRun(run));
 
     function runningLabel(row: ToolRowState): string {
       const name = row.toolName.replace(/[\r\n\t\u2028\u2029]/g, " ");
@@ -306,7 +313,6 @@ export function installToolRowFolding(
     }
 
     function paintGroupLine(label: string, marker = ""): string {
-      const labelWidth = width - padding - visibleWidth(marker);
       return paintLine(
         marker + truncateToWidth(label, labelWidth),
         width,
@@ -315,15 +321,29 @@ export function installToolRowFolding(
       );
     }
 
+    function paintHeadingLine(label: string): string {
+      return paintGroupLine(stampSuffix(label, stamp, labelWidth), marker);
+    }
+
     if (!isOpen && firstRunning) {
       const firstRunningLabel = theme.fg("muted", "  ·  ") + runningLabel(firstRunning);
       return [
-        paintGroupLine(`${heading}${firstRunningLabel}`, marker),
+        paintHeadingLine(`${heading}${firstRunningLabel}`),
         ...running.slice(1).map((row) => paintGroupLine(`  ${runningLabel(row)}`)),
       ];
     }
 
-    return [paintGroupLine(heading, marker)];
+    return [paintHeadingLine(heading)];
+  }
+
+  function latestEventMsOfRun(run: IndexedTool[]): number | undefined {
+    let latestMs: number | undefined;
+    for (const { component } of run) {
+      const eventMs = latestEventMs?.(toolRowState(component));
+      if (eventMs !== undefined && (latestMs === undefined || eventMs > latestMs))
+        latestMs = eventMs;
+    }
+    return latestMs;
   }
 
   function updateChildLines(

@@ -28,6 +28,7 @@ const host = virtualModules["@earendil-works/pi-coding-agent"];
 const tui = virtualModules["@earendil-works/pi-tui"];
 const { InteractiveMode } = host;
 const extension = await jiti.import(process.argv[1]);
+const { stampSuffix } = await jiti.import(join(dirname(process.argv[1]), "stamp-time.ts"));
 const { MemoryTerminal } = await jiti.import(join(dirname(process.argv[1]), "test-terminal.ts"));
 host.initTheme("purple-dark", false);
 const chat = new tui.Container();
@@ -83,6 +84,9 @@ function assistant(content, hidden = true) {
 function lines(component) {
   return component.render(80).map(tui.stripTerminalSequences).map(line => line.trimEnd());
 }
+function heading(marker, text, stamp) {
+  return " " + marker + stampSuffix(" " + text, stamp, 78);
+}
 const speech = assistant([{ type: "text", text: "Assistant body" }]);
 const visible = assistant([thinking], false);
 const speechBefore = lines(speech);
@@ -91,6 +95,7 @@ chat.addChild(speech);
 chat.addChild(visible);
 const originalRender = host.ToolExecutionComponent.prototype.render;
 const originalSetHiddenThinkingLabel = mode.setHiddenThinkingLabel;
+let endedStamps = [];
 handlers.get("session_start")({}, { mode: "tui", ui, sessionManager: { getHeader: () => ({ cwd: "/project" }) } });
 try {
   assert.equal(mode.setHiddenThinkingLabel, originalSetHiddenThinkingLabel);
@@ -102,7 +107,7 @@ try {
   const second = new host.ToolExecutionComponent("read", "second", { path: "/project/file" }, {}, extension.renderersOf("read"), mode.ui, "/project");
   first.updateResult({ content: [{ type: "text", text: "stored details" }], isError: false, timestamp: new Date(2025, 0, 1, 21, 30, 3).getTime() });
   second.markExecutionStarted();
-  const expected = [" ▸ 2 tools · 2 steps · 1 running  ·  read  Running"];
+  const expected = [heading("▸", "2 steps · 2 tools · 1 running  ·  read  Running", "21:30:03")];
   for (const content of [[], [call], [thinking], [thinking, call]]) {
     const middle = assistant(content);
     chat.children = [first, middle, second];
@@ -123,28 +128,36 @@ try {
   handlers.get("tool_execution_end")({ toolCallId: "second" });
   const afterEndMs = Date.now();
   second.updateResult({ content: [{ type: "text", text: "final process error" }], isError: true });
-  assert.deepEqual(lines(chat), [" ▸ 2 tools · 2 steps · Done"]);
+  const endTime = (ms) => new Date(ms).toTimeString().slice(0, 8);
+  endedStamps = [endTime(beforeEndMs), endTime(afterEndMs)];
+  assert.ok(
+    endedStamps.some(stamp => lines(chat)[0] === heading("▸", "2 steps · 2 tools · Done", stamp)),
+    lines(chat)[0],
+  );
+  const doneHeading = lines(chat)[0];
   clickChatRow();
   const open = lines(chat);
-  assert.equal(open[0], " ▾ 2 tools · 2 steps · Done");
+  assert.ok(
+    endedStamps.some(stamp => open[0] === heading("▾", "2 steps · 2 tools · Done", stamp)),
+    open[0],
+  );
   assert.match(open[1], /1 lines\s+21:30:03$/);
-  const endTime = (ms) => new Date(ms).toTimeString().slice(0, 8);
-  assert.ok([endTime(beforeEndMs), endTime(afterEndMs)].some((stamp) => open[2].endsWith(stamp)));
+  assert.ok(endedStamps.some(stamp => open[2].endsWith(stamp)));
   assert.match(open[2], /final process error/);
 
   toggleBulkExpansion();
   const bulk = lines(chat);
-  assert.equal(bulk[0], " ▾ 2 tools · 2 steps · Done");
+  assert.equal(bulk[0], open[0]);
   assert.match(bulk.join("\n"), /stored details/);
   assert.match(bulk.join("\n"), /final process error/);
   toggleBulkExpansion();
   assert.deepEqual(lines(chat), open);
   clickChatRow(1);
-  assert.deepEqual(lines(chat), [" ▸ 2 tools · 2 steps · Done"]);
+  assert.deepEqual(lines(chat), [doneHeading]);
   toggleBulkExpansion();
-  assert.deepEqual(lines(chat), [" ▸ 2 tools · 2 steps · Done"]);
+  assert.deepEqual(lines(chat), [doneHeading]);
   toggleBulkExpansion();
-  assert.deepEqual(lines(chat), [" ▸ 2 tools · 2 steps · Done"]);
+  assert.deepEqual(lines(chat), [doneHeading]);
 
   second.setExpanded(true);
   const expanded = lines(second);
@@ -181,7 +194,10 @@ function verifyModeSwitch(first, second) {
   clickChatRow();
   first.setExpanded(true);
   const fullscreen = lines(chat);
-  assert.equal(fullscreen[0], " ▾ 2 tools · Done");
+  assert.ok(
+    endedStamps.some(stamp => fullscreen[0] === heading("▾", "2 tools · Done", stamp)),
+    fullscreen[0],
+  );
   assert.match(fullscreen.join("\n"), /stored details/);
 
   const editor = new tui.Input();

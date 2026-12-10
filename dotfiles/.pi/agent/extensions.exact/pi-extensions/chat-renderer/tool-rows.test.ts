@@ -6,6 +6,7 @@ import {
   createCodemodeExtension,
   CustomMessageComponent,
   initTheme,
+  InteractiveMode,
   UserMessageComponent,
   ToolExecutionComponent,
   type ExtensionAPI,
@@ -565,7 +566,7 @@ describe("collapsed tool entry boundaries", () => {
     for (const width of [80, 24, 120]) {
       assert.deepEqual(
         chat.render(width).map((line) => line.trimEnd()),
-        [" ▸ 2 tools · 3 steps"],
+        [" ▸ 3 steps · 2 tools"],
       );
     }
   });
@@ -636,7 +637,7 @@ describe("collapsed tool entry boundaries", () => {
     for (const width of [80, 24, 120]) {
       assert.deepEqual(
         chat.render(width).map((line) => line.trimEnd()),
-        [" ▸ 2 tools · 2 steps"],
+        [" ▸ 2 steps · 2 tools"],
       );
     }
     hidden.setHideThinkingBlock(false);
@@ -847,21 +848,21 @@ describe("consecutive tool groups", () => {
     const bash = createRow("bash");
     chat.addChild(createAssistant([{ type: "toolCall", id: "call", name: "bash", arguments: {} }]));
     chat.addChild(bash);
-    assert.deepEqual(plainLines(chat), [" ▸ 4 tools · 2 steps"]);
+    assert.deepEqual(plainLines(chat), [" ▸ 2 steps · 4 tools"]);
     grep.markExecutionStarted();
     bash.markExecutionStarted();
     assert.deepEqual(plainLines(chat), [
-      " ▸ 4 tools · 2 steps · 2 running  ·  grep  Running",
+      " ▸ 2 steps · 4 tools · 2 running  ·  grep  Running",
       "   bash  Running",
     ]);
     grep.updateResult(textResult("grep details"));
-    assert.deepEqual(plainLines(chat), [" ▸ 4 tools · 2 steps · 1 running  ·  bash  Running"]);
+    assert.deepEqual(plainLines(chat), [" ▸ 2 steps · 4 tools · 1 running  ·  bash  Running"]);
     chat.handleMouse(clickEvent(0));
-    assert.equal(plainLines(chat)[0], " ▾ 4 tools · 2 steps · 1 running");
+    assert.equal(plainLines(chat)[0], " ▾ 2 steps · 4 tools · 1 running");
     for (const tool of [read, ls, bash]) tool.updateResult(textResult("done"));
-    assert.equal(plainLines(chat)[0], " ▾ 4 tools · 2 steps · Done");
+    assert.equal(plainLines(chat)[0], " ▾ 2 steps · 4 tools · Done");
     chat.handleMouse(clickEvent(0));
-    assert.equal(plainLines(chat)[0], " ▸ 4 tools · 2 steps · Done");
+    assert.equal(plainLines(chat)[0], " ▸ 2 steps · 4 tools · Done");
   });
 
   it("reuses the group state when an open group gains new calls and results", () => {
@@ -920,6 +921,172 @@ describe("consecutive tool groups", () => {
           );
         }
       }
+    }
+  });
+
+  describe("heading stamp", () => {
+    const eventMsByCallId = new Map<string, number>();
+
+    function at(hours: number, minutes: number, seconds: number): number {
+      return new Date(2025, 0, 1, hours, minutes, seconds).getTime();
+    }
+
+    beforeEach(() => {
+      dispose();
+      dispose = installToolRowFolding(
+        (row, width) => formatCollapsedToolRow(row, plainTheme, width),
+        plainTheme,
+        {
+          transcript,
+          getTuiMode: fullscreenMode,
+          latestEventMs: (row) => eventMsByCallId.get(row.toolCallId),
+        },
+      );
+    });
+
+    afterEach(() => {
+      eventMsByCallId.clear();
+    });
+
+    it("omits the stamp while no tool has a known start or end time", () => {
+      const { chat, read } = toolGroup();
+      read.markExecutionStarted();
+      assert.deepEqual(plainLines(chat), [" ▸ 3 tools · 1 running  ·  read  Running"]);
+    });
+
+    it("stamps the heading with the latest start or end time in the group", () => {
+      const { chat, read, grep, ls } = toolGroup();
+      assert.deepEqual(plainLines(chat), [" ▸ 3 tools"]);
+
+      eventMsByCallId.set("grep-id", at(21, 30, 1));
+      grep.markExecutionStarted();
+      assert.match(plainLines(chat)[0]!, /^ ▸ 3 tools · 1 running  ·  grep  Running {2,}21:30:01$/);
+
+      eventMsByCallId.set("read-id", at(21, 30, 5));
+      read.markExecutionStarted();
+      const running = plainLines(chat);
+      assert.match(running[0]!, /^ ▸ 3 tools · 2 running  ·  read  Running {2,}21:30:05$/);
+      assert.equal(running[1], "   grep  Running");
+      assert.equal(visibleWidth(chat.render(80)[0]!), 80);
+
+      eventMsByCallId.set("grep-id", at(21, 30, 9));
+      grep.updateResult(textResult("grep details"));
+      assert.match(plainLines(chat)[0]!, /^ ▸ 3 tools · 1 running  ·  read  Running {2,}21:30:09$/);
+
+      chat.handleMouse(clickEvent(0));
+      assert.match(plainLines(chat)[0]!, /^ ▾ 3 tools · 1 running {2,}21:30:09$/);
+
+      for (const tool of [read, ls]) tool.updateResult(textResult("done"));
+      chat.handleMouse(clickEvent(0));
+      assert.match(plainLines(chat)[0]!, /^ ▸ 3 tools · Done {2,}21:30:09$/);
+    });
+
+    it("keeps the stamp within the heading width and drops it when the heading cannot fit it", () => {
+      dispose();
+      const theme = activeTheme;
+      dispose = installToolRowFolding(
+        (row, width) => formatCollapsedToolRow(row, theme, width),
+        theme,
+        {
+          transcript,
+          getTuiMode: fullscreenMode,
+          latestEventMs: (row) => eventMsByCallId.get(row.toolCallId),
+        },
+      );
+      const chat = transcript;
+      const first = createRow("日本語😀-tool");
+      const second = createRow("another-tool");
+      chat.addChild(first);
+      chat.addChild(second);
+      eventMsByCallId.set("日本語😀-tool-id", at(21, 30, 3));
+      first.markExecutionStarted();
+      second.markExecutionStarted();
+      const background = theme.getBgAnsi("toolPendingBg");
+      const stamp = "21:30:03";
+      for (const width of [0, 1, 2, 10, 12, 40, 80]) {
+        const line = chat.render(width)[0]!;
+        assert.equal(visibleWidth(line), width);
+        assert.ok(line.startsWith(background));
+        const plain = stripTerminalSequences(line);
+        if (width >= 12) assert.ok(plain.endsWith(stamp), `width=${width}`);
+        else assert.ok(!plain.includes(stamp), `width=${width}`);
+      }
+    });
+  });
+
+  it("feeds tool start and end events into the group heading stamp", () => {
+    dispose();
+    const handlers = new Map<string, Function>();
+    let widgetFactory: ((tui: TUI) => unknown) | undefined;
+    toolRendererExtension({
+      registerToolRenderer() {},
+      registerEntryRenderer() {},
+      on(name: string, handler: Function) {
+        handlers.set(name, handler);
+      },
+    } as unknown as ExtensionAPI);
+    const chat = new Container();
+    const ui = Object.create(InteractiveMode.prototype) as {
+      chatContainer: Container;
+      theme: Theme;
+      ui: TUI;
+      notify: () => void;
+      setWidget: (name: string, factory: (tui: TUI) => unknown) => void;
+    };
+    ui.chatContainer = chat;
+    ui.theme = plainTheme;
+    ui.ui = fakeTui;
+    ui.notify = () => {};
+    ui.setWidget = (_name, factory) => {
+      widgetFactory = factory;
+    };
+    const context = {
+      mode: "tui",
+      sessionManager: { getHeader: () => ({ cwd: "/project" }) },
+      ui,
+    };
+    handlers.get("session_start")!({}, context);
+    widgetFactory!({ mode: "fullscreen", requestRender() {}, children: [] } as unknown as TUI);
+    try {
+      const read = createRow("read");
+      const grep = createRow("grep");
+      chat.addChild(read);
+      chat.addChild(grep);
+      assert.deepEqual(plainLines(chat), [" ▸ 2 tools"]);
+
+      handlers.get("tool_execution_start")!({ toolCallId: "grep-id", toolName: "grep", args: {} });
+      grep.markExecutionStarted();
+      assert.match(
+        plainLines(chat)[0]!,
+        /^ ▸ 2 tools · 1 running  ·  grep  Running {2,}\d\d:\d\d:\d\d$/,
+      );
+
+      handlers.get("tool_execution_end")!({
+        toolCallId: "grep-id",
+        toolName: "grep",
+        result: { content: [] },
+        isError: false,
+      });
+      grep.updateResult(textResult("grep details"));
+      assert.match(plainLines(chat)[0]!, /^ ▸ 2 tools {2,}\d\d:\d\d:\d\d$/);
+
+      handlers.get("tool_execution_start")!({ toolCallId: "read-id", toolName: "read", args: {} });
+      read.markExecutionStarted();
+      assert.match(
+        plainLines(chat)[0]!,
+        /^ ▸ 2 tools · 1 running  ·  read  Running {2,}\d\d:\d\d:\d\d$/,
+      );
+
+      handlers.get("tool_execution_end")!({
+        toolCallId: "read-id",
+        toolName: "read",
+        result: { content: [] },
+        isError: false,
+      });
+      read.updateResult(textResult("read details"));
+      assert.match(plainLines(chat)[0]!, /^ ▸ 2 tools · Done {2,}\d\d:\d\d:\d\d$/);
+    } finally {
+      handlers.get("session_shutdown")!({}, context);
     }
   });
 
