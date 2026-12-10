@@ -185,6 +185,7 @@ commands:
             '(?i:[/-](?!(?:domain|\?)$)[\s\S]*)',
           ]
       - allow: ['(?i:view|session|statistics|help|/\?)']
+      - ask: ["(?i:session)", "(?i:[/-](delete|d))"]
   - '(?i:(?:.*/)?bcdedit\.exe)':
       - ask: []
       - allow: ['(?i:/enum.*|/\?.*)']
