@@ -18,6 +18,7 @@ import {
   dispatcherName,
   withDispatcherLock,
   DispatchInventoryUnavailable,
+  DispatchLockBusy,
   parseDispatchArgs,
   parseDispatchInventory,
   planTick,
@@ -1079,6 +1080,7 @@ const TEMP_ROOT = "/tmp/work/dotfiles/remove-dispatch-artifacts";
 const CLI = join(import.meta.dir, "main.ts");
 const MUX = join(import.meta.dir, "../../../../.local/cli.exact/pi-mux/src/main.ts");
 const DEFAULT_SOCKET = "r/pi-tmux/server.sock";
+const WORKER_EXIT_GRACE_MS = 500;
 
 function runInventoryWorker(
   home: string,
@@ -1267,18 +1269,21 @@ describe("dispatch execution", () => {
       const alias = join(home, "socket-link");
       const other = join(dirname(socket), "other.sock");
       symlinkSync(socket, alias);
+      const command = process.env.TICKET_DISPATCH_BIN
+        ? [process.env.TICKET_DISPATCH_BIN]
+        : [process.execPath, CLI];
+      function childEnv(path: string) {
+        return {
+          ...process.env,
+          HOME: home,
+          PI_TMUX_SOCKET: path,
+          PATH: `${home}:${process.env.PATH}`,
+        };
+      }
       function call(path: string, ...args: string[]) {
-        const command = process.env.TICKET_DISPATCH_BIN
-          ? [process.env.TICKET_DISPATCH_BIN]
-          : [process.execPath, CLI];
         const child = Bun.spawn([...command, ...args], {
           cwd: home,
-          env: {
-            ...process.env,
-            HOME: home,
-            PI_TMUX_SOCKET: path,
-            PATH: `${home}:${process.env.PATH}`,
-          },
+          env: childEnv(path),
           stdout: "pipe",
           stderr: "pipe",
           timeout: 8_000,
@@ -1294,19 +1299,52 @@ describe("dispatch execution", () => {
       const held = new Database(path);
       try {
         held.exec("BEGIN IMMEDIATE");
-        const [start, stop, tick, separate] = await Promise.all([
-          call(alias, "dispatch", "start"),
-          call(alias, "dispatch", "stop"),
-          call(socket, "__ticket_dispatch_worker", "", "--max", "1"),
-          call(other, "dispatch", "stop"),
-        ]);
-        for (const [code, stdout, stderr] of [start, stop, tick]) {
-          assert.equal(code, 1, stdout + stderr);
-          assert.match(stdout + stderr, /timed out waiting for dispatcher lock/);
+        const deadline = Date.now() + 10_000;
+        const worker = Bun.spawn([...command, "__ticket_dispatch_worker", "", "--max", "1"], {
+          cwd: home,
+          env: childEnv(socket),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        let workerOutput = "";
+        async function drain(stream: ReadableStream<Uint8Array>) {
+          const decoder = new TextDecoder();
+          for await (const chunk of stream) workerOutput += decoder.decode(chunk, { stream: true });
         }
-        assert.equal(separate[0], 0, separate[2]);
-        assert.match(separate[1], /dispatcher already stopped/);
-        assert.equal(existsSync(socket), false);
+        const pumped = Promise.all([worker.stdout, worker.stderr].map((stream) => drain(stream)));
+        try {
+          const [start, stop, separate] = await Promise.all([
+            call(alias, "dispatch", "start"),
+            call(alias, "dispatch", "stop"),
+            call(other, "dispatch", "stop"),
+          ]);
+          for (const [code, stdout, stderr] of [start, stop]) {
+            assert.equal(code, 1, stdout + stderr);
+            assert.match(stdout + stderr, /timed out waiting for dispatcher lock/);
+          }
+          while (!workerOutput.includes("timed out waiting for dispatcher lock")) {
+            assert.ok(Date.now() < deadline, `worker did not wait for the lock: ${workerOutput}`);
+            assert.equal(
+              worker.exitCode,
+              null,
+              `worker exited before the lock timeout: ${workerOutput}`,
+            );
+            await Bun.sleep(20);
+          }
+          await Bun.sleep(WORKER_EXIT_GRACE_MS);
+          assert.equal(
+            worker.exitCode,
+            null,
+            `worker exited after the lock timeout: ${workerOutput}`,
+          );
+          assert.equal(separate[0], 0, separate[2]);
+          assert.match(separate[1], /dispatcher already stopped/);
+          assert.equal(existsSync(socket), false);
+        } finally {
+          worker.kill();
+          await worker.exited;
+          await pumped;
+        }
       } finally {
         held.close();
         rmSync(path, { force: true });
@@ -1314,7 +1352,7 @@ describe("dispatch execution", () => {
         rmSync(`/tmp/ticket-dispatch-${otherKey}.sqlite`, { force: true });
       }
     },
-    10_000,
+    12_000,
   );
 
   it.each(["closed", "blocked"])(
@@ -1418,6 +1456,40 @@ describe("dispatch execution", () => {
     assert.equal(launches, 0);
     assert.deepEqual(events, [
       "dispatcher start max=2",
+      "done a status=closed",
+      "dispatcher finished",
+    ]);
+  });
+
+  it("waits for the next tick without judging anything while another operation holds the lock", async () => {
+    const { options } = fixture();
+    const id = "a";
+    const logs: string[] = [];
+    let sleeps = 0;
+    let snapshots = 0;
+    await run({
+      options,
+      async loadSnapshot() {
+        snapshots++;
+        const isOpen = snapshots === 1;
+        return [{ id, status: isOpen ? "open" : "closed", actionable: isOpen }];
+      },
+      async withTickLock(tick) {
+        if (sleeps < 2) throw new DispatchLockBusy("timed out waiting for dispatcher lock");
+        return tick();
+      },
+      log: (line) => logs.push(line),
+      readPiSessions: () => new Map(),
+      launch: (_id, name) => name,
+      async sleepMs() {
+        assert.ok(++sleeps <= 3, "dispatcher did not finish");
+      },
+    });
+    assert.equal(snapshots, 2, "a tick that cannot take the lock must not read tickets");
+    assert.deepEqual(logs, [
+      "dispatcher start max=2",
+      "timed out waiting for dispatcher lock",
+      "launched a as handle_a",
       "done a status=closed",
       "dispatcher finished",
     ]);

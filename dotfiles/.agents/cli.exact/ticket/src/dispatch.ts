@@ -377,7 +377,7 @@ export function parseWindowsWorkerSettings(argv: string[]): DispatchOptions {
 const DISPATCH_LOCK_TIMEOUT_MS = 4_000;
 const DISPATCH_LOCK_RETRY_MS = 10;
 
-class DispatchLockBusy extends Error {}
+export class DispatchLockBusy extends Error {}
 
 export async function withDispatcherLock<T>(
   { socket, lockRoot, lockKey }: DispatchTarget,
@@ -1053,7 +1053,7 @@ export async function run(deps: RunDeps): Promise<void> {
   }
 
   let pendingScan: ReturnType<typeof scanOwners> | undefined;
-  let inventoryError: string | undefined;
+  let lastLoggedError: string | undefined;
   while (true) {
     try {
       pendingScan ??= scanOwners();
@@ -1065,19 +1065,19 @@ export async function run(deps: RunDeps): Promise<void> {
       const probes = scan ? await probeOwners(scan) : new Map<string, OwnerProbe>();
       const runTick = () => tick(probes);
       const finished = await (deps.withTickLock ? deps.withTickLock(runTick) : runTick());
-      inventoryError = undefined;
+      lastLoggedError = undefined;
       if (finished) {
         await pendingScan;
         break;
       }
       if (!pendingScan) await deps.sleepMs(tickMs());
     } catch (error) {
-      const wasBusy = process.platform === "win32" && error instanceof DispatchLockBusy;
+      const wasBusy = error instanceof DispatchLockBusy;
       if (!wasBusy && !(error instanceof DispatchInventoryUnavailable)) throw error;
       if (!wasBusy) pendingScan = undefined;
       const { message } = error as Error;
-      if (inventoryError !== message) deps.log(message);
-      inventoryError = message;
+      if (lastLoggedError !== message) deps.log(message);
+      lastLoggedError = message;
       await deps.sleepMs(tickMs());
     }
   }
