@@ -1,6 +1,12 @@
 import { homedir } from "node:os";
 import { basename, dirname, relative, resolve, sep } from "node:path";
-import { getMarkdownTheme, type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
+import {
+  getMarkdownTheme,
+  InteractiveMode,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type Theme,
+} from "@earendil-works/pi-coding-agent";
 import {
   Box,
   Container,
@@ -13,6 +19,7 @@ import {
   type Component,
   type Token,
   type Tokens,
+  type TUI,
 } from "@earendil-works/pi-tui";
 import type { AgentToolDetails } from "../agents/extension.ts";
 import type { WebToolDetails } from "../web-search/extension.ts";
@@ -181,16 +188,24 @@ export default function (pi: ExtensionAPI) {
     executionEndedAtMsByCallId.clear();
     if (ctx.mode === "tui") {
       linkCwd = ctx.sessionManager.getHeader()?.cwd ?? ctx.cwd;
-      ctx.ui.setHiddenThinkingLabel("");
+      const transcript = hideThinkingLabelAndFindTranscript(ctx.ui);
       const theme = ctx.ui.theme;
+      let terminalUI: TUI | undefined;
       const disposeToolRows = installToolRowFolding(
         (row, width) => formatCollapsedToolRow(row, theme, width),
         theme,
+        {
+          transcript,
+          getTuiMode: () => terminalUI?.mode,
+          getToolsExpanded: () => ctx.ui.getToolsExpanded?.() ?? false,
+        },
       );
       if (typeof pi.registerMarkdownTransformer === "function")
         images = await startMarkdownImages(pi, ctx);
       const disposeStamps = installMessageStamps(theme, images);
-      const disposeTerminalLinks = installTerminalLinks(ctx.ui);
+      const disposeTerminalLinks = installTerminalLinks(ctx.ui, (tui) => {
+        terminalUI = tui;
+      });
       const disposeAssistantProseCopy = installAssistantProseCopy();
       dispose = () => {
         linkCwd = undefined;
@@ -216,6 +231,32 @@ export default function (pi: ExtensionAPI) {
     dispose = undefined;
     executionEndedAtMsByCallId.clear();
   });
+}
+
+function hideThinkingLabelAndFindTranscript(
+  ui: Pick<ExtensionContext["ui"], "setHiddenThinkingLabel">,
+): Container | undefined {
+  const prototype = InteractiveMode.prototype;
+  const method = "setHiddenThinkingLabel";
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, method);
+  const nativeSetHiddenThinkingLabel = descriptor?.value;
+  if (!descriptor?.writable || typeof nativeSetHiddenThinkingLabel !== "function") {
+    ui.setHiddenThinkingLabel("");
+    return undefined;
+  }
+
+  let transcript: Container | undefined;
+  function captureTranscript(this: { chatContainer?: unknown }, label?: string): void {
+    if (this.chatContainer instanceof Container) transcript = this.chatContainer;
+    nativeSetHiddenThinkingLabel.call(this, label);
+  }
+  Object.defineProperty(prototype, method, { ...descriptor, value: captureTranscript });
+  try {
+    ui.setHiddenThinkingLabel("");
+  } finally {
+    Object.defineProperty(prototype, method, descriptor);
+  }
+  return transcript;
 }
 
 export function formatCollapsedToolRow(row: ToolRowState, theme: Theme, width: number): string {

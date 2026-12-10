@@ -104,6 +104,32 @@ await test("identical rendered rows retain each source's boundaries, including a
   assert.equal(copied.length, 4);
 });
 
+await test("copies assistant prose after a preceding tool group changes height", t => {
+  const { installToolRowFolding } = jiti(join(directory, "tool-rows.ts"));
+  const theme = { fg: (_, text) => text, bg: (_, text) => text, getBgAnsi: () => "" };
+  t.after(installAssistantProseCopy());
+  const { terminal, screen, transcript, assistant, copied } = fixture(t, "abc def");
+  t.after(installToolRowFolding(row => row.toolName, theme, { transcript, getTuiMode: () => screen.mode }));
+  transcript.removeChild(assistant);
+  for (const name of ["read", "ls"]) {
+    transcript.addChild(new agent.ToolExecutionComponent(name, name, {}, {}, undefined, screen, directory));
+  }
+  transcript.addChild(assistant);
+  screen.renderNow();
+  for (const marker of ["▸", "▾"]) {
+    const lines = screen.getScreenLines().map(tui.stripTerminalSequences);
+    const groupRow = lines.findIndex(line => line.includes(marker));
+    const proseRow = lines.findIndex(line => line.trim() === "abc");
+    assert.ok(groupRow >= 0 && proseRow > groupRow);
+    drag(terminal, { row: proseRow, col: 0 }, { row: proseRow + 1, col: 4 });
+    assert.equal(copied.at(-1), "abc def");
+    screen.resetTextSelection();
+    click(terminal, { row: groupRow, col: 1 });
+    screen.renderNow();
+  }
+  assert.deepEqual(copied, ["abc def", "abc def"]);
+});
+
 await test("key copy keeps source line endings, empty lines and partial wide-character selections", async t => {
   t.after(installAssistantProseCopy());
   const { terminal, screen, copied } = fixture(t, "A界  \r\nB字\r\n \r\n\r\n段落Z", {

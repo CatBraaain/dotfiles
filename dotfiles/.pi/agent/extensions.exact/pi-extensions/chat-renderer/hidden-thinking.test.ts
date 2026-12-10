@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, it } from "bun:test";
 
 describe("chat-renderer host rendering", () => {
-  it("removes hidden thinking gaps while preserving visible content and expanded tools", () => {
+  it("uses fullscreen groups without changing regular-mode transcript rendering in the Pi host", () => {
     const extensionPath = fileURLToPath(new URL("./extension.ts", import.meta.url));
     const result = spawnSync(
       "node",
@@ -13,25 +13,66 @@ describe("chat-renderer host rendering", () => {
         "-e",
         String.raw`
 import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
 import { homedir } from "node:os";
-const modules = homedir() + "/.bun/install/global/node_modules";
-const agentRoot = modules + "/@earendil-works/pi-coding-agent";
-const { createJiti } = await import(modules + "/jiti/lib/jiti.mjs");
-const alias = Object.fromEntries(["coding-agent", "tui", "ai", "agent-core"].map(name => [
-  "@earendil-works/pi-" + name, modules + "/@earendil-works/pi-" + name + "/dist/index.js",
-]));
-const jiti = createJiti(import.meta.url, { alias, fsCache: false, moduleCache: true });
-const host = await jiti.import(alias["@earendil-works/pi-coding-agent"]);
-const tui = await jiti.import(alias["@earendil-works/pi-tui"]);
-const themes = await jiti.import(agentRoot + "/dist/modes/interactive/theme/theme.js");
-const { InteractiveMode } = await jiti.import(agentRoot + "/dist/modes/interactive/interactive-mode.js");
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+const modules = join(homedir(), ".bun", "install", "global", "node_modules");
+const { createJiti } = await import(pathToFileURL(join(modules, "jiti", "lib", "jiti.mjs")));
+const chunks = join(modules, "@earendil-works", "pi-coding-agent", "dist", "bundle", "chunks");
+const virtualChunk = readdirSync(chunks).find(name => /^virtual-modules-.*\.js$/.test(name));
+assert.ok(virtualChunk, "Pi must provide the distributed virtual modules");
+const { VIRTUAL_MODULES: virtualModules } = await import(pathToFileURL(join(chunks, virtualChunk)));
+const jiti = createJiti(import.meta.url, { virtualModules, tryNative: false, fsCache: false });
+const host = virtualModules["@earendil-works/pi-coding-agent"];
+const tui = virtualModules["@earendil-works/pi-tui"];
+const { InteractiveMode } = host;
 const extension = await jiti.import(process.argv[1]);
-themes.initTheme("purple-dark", false);
-const theme = themes.getThemeByName("purple-dark");
-assert.ok(theme);
+const { MemoryTerminal } = await jiti.import(join(dirname(process.argv[1]), "test-terminal.ts"));
+host.initTheme("purple-dark", false);
 const chat = new tui.Container();
-const mode = { chatContainer: chat, ui: { requestRender() {} }, defaultHiddenThinkingLabel: "Thinking..." };
-const ui = { theme, setWidget() {}, setHiddenThinkingLabel(label) { InteractiveMode.prototype.setHiddenThinkingLabel.call(mode, label); } };
+const terminal = new MemoryTerminal();
+terminal.columns = 80;
+terminal.rows = 24;
+const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+  chatContainer: chat,
+  renderer: new tui.TuiAltScreen(terminal, false, undefined, { copyOnSelect: false }),
+  options: { tuiMode: "fullscreen" },
+  defaultHiddenThinkingLabel: "Thinking...",
+  toolOutputExpanded: false,
+  loadedResourcesContainer: new tui.Container(),
+  pendingMessagesContainer: new tui.Container(),
+  extensionWidgetsAbove: new Map(),
+  extensionWidgetsBelow: new Map(),
+  runtimeHost: { session: { settingsManager: {
+    getFullscreenCopyOnSelect: () => false,
+    getFullscreenWheelScrollLines: () => "auto",
+  } } },
+  themeController: { rebindTui() {} },
+  rebindExtensionTerminalInputListeners() {},
+  showStatus() {},
+  renderWidgets() {},
+});
+mode.ui = new Proxy({}, {
+  get(_target, key) {
+    const renderer = mode.renderer;
+    const value = Reflect.get(renderer, key);
+    return typeof value === "function" ? value.bind(renderer) : value;
+  },
+  set(_target, key, value) {
+    return Reflect.set(mode.renderer, key, value);
+  },
+});
+const ui = mode.createExtensionUIContext();
+function toggleBulkExpansion() {
+  mode.toggleToolOutputExpansion();
+}
+function clickChatRow(y = 0) {
+  chat.handleMouse({
+    type: "click", button: "left", x: 0, y, screenX: 0, screenY: y,
+    width: 80, height: chat.render(80).length,
+  });
+}
 const handlers = new Map();
 extension.default({ on(name, handler) { handlers.set(name, handler); } });
 const thinking = { type: "thinking", thinking: "Visible reasoning" };
@@ -49,16 +90,19 @@ const visibleBefore = lines(visible);
 chat.addChild(speech);
 chat.addChild(visible);
 const originalRender = host.ToolExecutionComponent.prototype.render;
+const originalSetHiddenThinkingLabel = mode.setHiddenThinkingLabel;
 handlers.get("session_start")({}, { mode: "tui", ui, sessionManager: { getHeader: () => ({ cwd: "/project" }) } });
 try {
+  assert.equal(mode.setHiddenThinkingLabel, originalSetHiddenThinkingLabel);
   assert.notEqual(host.ToolExecutionComponent.prototype.render, originalRender);
   assert.equal(mode.hiddenThinkingLabel, "");
   assert.deepEqual(lines(speech), speechBefore);
   assert.deepEqual(lines(visible), visibleBefore);
   const first = new host.ToolExecutionComponent("read", "first", { path: "/project/file" }, {}, extension.renderersOf("read"), mode.ui, "/project");
   const second = new host.ToolExecutionComponent("read", "second", { path: "/project/file" }, {}, extension.renderersOf("read"), mode.ui, "/project");
-  first.updateResult({ content: [{ type: "text", text: "details" }], isError: false });
-  const expected = [...lines(first), ...lines(second)];
+  first.updateResult({ content: [{ type: "text", text: "stored details" }], isError: false, timestamp: new Date(2025, 0, 1, 21, 30, 3).getTime() });
+  second.markExecutionStarted();
+  const expected = [" ▸ read  Running  ·  2 tools · 1 running"];
   for (const content of [[], [call], [thinking], [thinking, call]]) {
     const middle = assistant(content);
     chat.children = [first, middle, second];
@@ -75,6 +119,32 @@ try {
   }
   const mixed = assistant([thinking, { type: "text", text: "Assistant body" }, call]);
   assert.deepEqual(lines(mixed), speechBefore);
+  const beforeEndMs = Date.now();
+  handlers.get("tool_execution_end")({ toolCallId: "second" });
+  const afterEndMs = Date.now();
+  second.updateResult({ content: [{ type: "text", text: "final process error" }], isError: true });
+  assert.deepEqual(lines(chat), [" ▸ 2 tools · Done"]);
+  clickChatRow();
+  const open = lines(chat);
+  assert.equal(open[0], " ▾ 2 tools · Done");
+  assert.match(open[1], /1 lines\s+21:30:03$/);
+  const endTime = (ms) => new Date(ms).toTimeString().slice(0, 8);
+  assert.ok([endTime(beforeEndMs), endTime(afterEndMs)].some((stamp) => open[2].endsWith(stamp)));
+  assert.match(open[2], /final process error/);
+
+  toggleBulkExpansion();
+  const bulk = lines(chat);
+  assert.ok(bulk.every((line) => !line.includes("2 tools")));
+  assert.match(bulk.join("\n"), /stored details/);
+  assert.match(bulk.join("\n"), /final process error/);
+  toggleBulkExpansion();
+  assert.deepEqual(lines(chat), [" ▸ 2 tools · Done"]);
+  clickChatRow();
+  assert.deepEqual(lines(chat), open);
+  toggleBulkExpansion();
+  toggleBulkExpansion();
+  assert.deepEqual(lines(chat), [" ▸ 2 tools · Done"]);
+
   second.setExpanded(true);
   const expanded = lines(second);
   assert.equal(expanded[0], "");
@@ -97,8 +167,82 @@ try {
   }
   chat.children = [first, speech, second];
   assert.deepEqual(lines(chat), [...lines(first), ...speechBefore, ...expanded]);
+  verifyModeSwitch(first, second);
+  verifyRegularRedraw();
 } finally {
+  mode.renderer.stop();
   handlers.get("session_shutdown")({}, { mode: "tui", ui });
+}
+
+function verifyModeSwitch(first, second) {
+  chat.children = [first, second];
+  second.setExpanded(false);
+  clickChatRow();
+  clickChatRow(1);
+  const fullscreen = lines(chat);
+  assert.equal(fullscreen[0], " ▾ 2 tools · Done");
+  assert.match(fullscreen.join("\n"), /stored details/);
+
+  const editor = new tui.Input();
+  mode.fullscreenLayoutRoot = new tui.VStack([
+    { component: new tui.ScrollView(chat, { primary: true, follow: "end" }), grow: 1, basis: 0 },
+    { component: editor, basis: 1 },
+  ]);
+  mode.mountInteractiveTui(mode.renderer, [chat, editor]);
+  mode.renderer.setFocus(editor);
+  mode.renderer.start();
+  mode.renderer.renderNow();
+  terminal.input("a");
+
+  assert.equal(mode.switchTuiMode("regular", false), true);
+  mode.renderer.renderNow();
+  assert.equal(mode.renderer.getFocusedComponent(), editor);
+  const regular = lines(chat);
+  assert.deepEqual(regular, fullscreen.slice(1));
+  terminal.input("b");
+
+  assert.equal(mode.switchTuiMode("fullscreen", false), true);
+  mode.renderer.renderNow();
+  assert.equal(mode.renderer.getFocusedComponent(), editor);
+  assert.deepEqual(lines(chat), fullscreen);
+  terminal.input("c");
+  assert.equal(editor.getValue(), "abc");
+
+  assert.equal(mode.switchTuiMode("regular", false), true);
+  toggleBulkExpansion();
+  assert.match(lines(chat).join("\n"), /stored details[\s\S]+final process error/);
+  assert.doesNotMatch(lines(chat).join("\n"), /[▸▾]/);
+  toggleBulkExpansion();
+  assert.deepEqual(lines(chat), [...lines(first), ...lines(second)]);
+  assert.equal(lines(chat).length, 2);
+}
+
+function verifyRegularRedraw() {
+  const renderer = mode.renderer;
+  assert.equal(renderer.mode, "regular");
+  chat.clear();
+  for (let index = 0; index < 40; index++) {
+    const path = "/project/file-" + index;
+    const row = new host.ToolExecutionComponent("read", path, { path }, {}, extension.renderersOf("read"), mode.ui, "/project");
+    row.markExecutionStarted();
+    chat.addChild(row);
+  }
+  renderer.renderNow();
+  const before = lines(chat);
+  assert.equal(before.length, 40);
+  assert.ok(before.every(line => line.endsWith("Running...")));
+  const redrawsBefore = renderer.fullRedraws;
+  const writesBefore = terminal.writes.length;
+  chat.children.at(-1).updateResult({ content: [{ type: "text", text: "last output" }], isError: false });
+  renderer.renderNow();
+  const after = lines(chat);
+  assert.equal(after.length, before.length);
+  assert.deepEqual(after.slice(0, -1), before.slice(0, -1));
+  assert.match(after.at(-1), /1 lines$/);
+  const terminalDelta = terminal.writes.slice(writesBefore).join("");
+  assert.match(tui.stripTerminalSequences(terminalDelta), /1 lines/);
+  assert.equal(renderer.fullRedraws, redrawsBefore);
+  assert.doesNotMatch(terminalDelta, /\x1b\[3J/);
 }
 assert.equal(mode.hiddenThinkingLabel, "Thinking...");
 assert.equal(host.ToolExecutionComponent.prototype.render, originalRender);

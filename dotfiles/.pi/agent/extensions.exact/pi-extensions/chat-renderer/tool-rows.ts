@@ -51,6 +51,17 @@ type ChildLinesLayout = {
 
 type ContainerWithChildLines = { childLines?: ChildLinesLayout };
 
+type ToolComponentState = ToolRowState & { executionStarted: boolean };
+type IndexedTool = { component: ToolExecutionComponent; index: number };
+
+type ToolRowPlacement = {
+  groupHeadingRow?: number;
+  toolOffset: number;
+  toolHeight: number;
+};
+
+const EMPTY_LINES: readonly string[] = [];
+
 let stampGeneration = 0;
 let registerSpinner: ((isPending: () => boolean) => void) | undefined;
 
@@ -75,14 +86,29 @@ export function isPermissionDenied(toolName: string, details: unknown): boolean 
 export function installToolRowFolding(
   compose: (row: ToolRowState, width: number) => string,
   theme: Pick<Theme, "bg" | "fg" | "getBgAnsi">,
+  {
+    transcript,
+    getTuiMode = () => undefined,
+    getToolsExpanded = () => false,
+  }: {
+    transcript?: Container;
+    getTuiMode?: () => TUI["mode"] | undefined;
+    getToolsExpanded?: () => boolean;
+  } = {},
 ): () => void {
   const prototype = ToolExecutionComponent.prototype;
   const originalRender = prototype.render;
   const originalUpdateResult = prototype.updateResult;
+  const originalSetExpanded = prototype.setExpanded;
   const originalHandleMouse = prototype.handleMouse;
   const originalContainerRender = Container.prototype.render;
+  const originalContainerHandleMouse = Container.prototype.handleMouse;
   const originalSpacerRender = Spacer.prototype.render;
+  let transcriptLayout: ChildLinesLayout | undefined;
   const headerRows = new WeakMap<ToolExecutionComponent, number>();
+  const rowPlacements = new WeakMap<ToolExecutionComponent, ToolRowPlacement>();
+  let openGroups = new WeakSet<ToolExecutionComponent>();
+  let wasBulkExpanded = getToolsExpanded();
   const summaries = new WeakMap<ToolExecutionComponent, SummaryCache>();
   const positions = new WeakMap<Component, { parent: Container; index: number }>();
   const drawnSpinners = new Map<
@@ -131,8 +157,12 @@ export function installToolRowFolding(
     }
     const lines =
       active && containsTools
-        ? renderWithSeparators(this, width)
+        ? renderToolEntries(this, width)
         : originalContainerRender.call(this, width);
+    if (active && this === transcript) {
+      transcriptLayout =
+        getTuiMode() === "fullscreen" ? childLinesHost(this).childLines : undefined;
+    }
     const position = positions.get(this);
     const isEntry = position?.parent.children[position.index] === this;
     if (
@@ -146,33 +176,189 @@ export function installToolRowFolding(
     return lines;
   }
 
-  function renderWithSeparators(container: Container, width: number): string[] {
-    originalContainerRender.call(container, width);
-    const previous = childLinesOf(container);
-    const parts: string[][] = [];
-    const lines: string[] = [];
-    for (const [index, child] of container.children.entries()) {
-      const part = [...(previous.parts[index] ?? [])];
-      if (child instanceof ToolExecutionComponent && !(child as unknown as ToolRowState).expanded) {
-        const leading = needsSeparator(previous, index, -1);
-        const trailing = needsSeparator(previous, index, 1);
-        headerRows.set(child, leading ? 1 : 0);
-        if (leading) part.unshift("");
-        if (trailing) part.push("");
+  function handleContainerMouse(this: Container, event: TuiMouseEvent) {
+    if (active && this === transcript && getTuiMode() === "fullscreen") {
+      const layout = childLinesHost(this).childLines;
+      const isCurrentLayout =
+        layout &&
+        layout === transcriptLayout &&
+        layout.width === event.width &&
+        layout.children.length === this.children.length &&
+        layout.parts.length === this.children.length &&
+        this.children.every((child, index) => child === layout.children[index]);
+      if (!isCurrentLayout) return undefined;
+    }
+    return originalContainerHandleMouse.call(this, event);
+  }
+
+  function syncBulkExpansion(): boolean {
+    const isBulkExpanded = getToolsExpanded();
+    if (wasBulkExpanded && !isBulkExpanded) openGroups = new WeakSet();
+    wasBulkExpanded = isBulkExpanded;
+    return isBulkExpanded;
+  }
+
+  function setExpanded(this: ToolExecutionComponent, expanded: boolean): void {
+    if (active) syncBulkExpansion();
+    originalSetExpanded.call(this, expanded);
+  }
+
+  function renderToolEntries(container: Container, width: number): string[] {
+    const canGroup =
+      container === transcript && getTuiMode() === "fullscreen" && !syncBulkExpansion();
+    const { children } = container;
+    const parts = children.map((child) =>
+      child instanceof ToolExecutionComponent ? EMPTY_LINES : child.render(width),
+    );
+    let run: IndexedTool[] = [];
+    let precedingLine: string | undefined;
+
+    function finishRun(followingLine: string | undefined): void {
+      if (run.length === 0) return;
+      renderRun(run, parts, width, {
+        group: canGroup && run.length > 1,
+        leading: needsSeparator(precedingLine),
+        trailing: needsSeparator(followingLine),
+      });
+      run = [];
+    }
+
+    for (const [index, child] of children.entries()) {
+      if (child instanceof ToolExecutionComponent) {
+        run.push({ component: child, index });
+        continue;
       }
-      parts.push(part);
+      const part = parts[index]!;
+      if (part.length === 0) continue;
+      finishRun(part[0]);
+      precedingLine = part.at(-1);
+    }
+    finishRun(undefined);
+    return updateChildLines(container, width, parts);
+  }
+
+  function renderRun(
+    run: IndexedTool[],
+    parts: (readonly string[])[],
+    width: number,
+    { group, leading, trailing }: { group: boolean; leading: boolean; trailing: boolean },
+  ): void {
+    const first = run[0]!;
+    const isGroupOpen = group && openGroups.has(first.component);
+    const groupLines = group ? renderGroupLines(run, width, isGroupOpen) : EMPTY_LINES;
+    const leadingLines = leading ? [""] : [];
+
+    if (group && !isGroupOpen) {
+      parts[first.index] = leadingLines.concat(groupLines, trailing ? [""] : []);
+      rowPlacements.set(first.component, {
+        groupHeadingRow: leadingLines.length,
+        toolOffset: 0,
+        toolHeight: 0,
+      });
+      return;
+    }
+
+    const last = run.at(-1)!;
+    for (const tool of run) {
+      const row = toolRowState(tool.component);
+      const lines = tool.component.render(width);
+      const prefix =
+        tool === first && (group || !row.expanded) ? leadingLines.concat(groupLines) : EMPTY_LINES;
+      const suffix = tool === last && trailing && !row.expanded ? [""] : EMPTY_LINES;
+      parts[tool.index] = prefix.length || suffix.length ? prefix.concat(lines, suffix) : lines;
+      rowPlacements.set(tool.component, {
+        groupHeadingRow: group && tool === first ? leadingLines.length : undefined,
+        toolOffset: prefix.length,
+        toolHeight: lines.length,
+      });
+    }
+  }
+
+  function renderGroupLines(run: IndexedTool[], width: number, isOpen: boolean): readonly string[] {
+    const running: ToolRowState[] = [];
+    let finishedCount = 0;
+    for (const { component } of run) {
+      const row = toolRowState(component);
+      if (row.result && !row.isPartial) finishedCount++;
+      else if (row.executionStarted || row.result) running.push(row);
+    }
+    const count = `${run.length} tools`;
+    const firstRunning = running[0];
+    const padding = rowPadding(toolRowState(run[0]!.component), width);
+    const marker = width === 0 ? "" : isOpen ? "▾" : "▸";
+
+    function runningLabel(row: ToolRowState): string {
+      const name = row.toolName.replace(/[\r\n\t\u2028\u2029]/g, " ");
+      return `${theme.fg("toolTitle", name)}  ${theme.fg("warning", "Running")}`;
+    }
+
+    function paintGroupLine(label: string, marker = ""): string {
+      const labelWidth = width - padding - visibleWidth(marker);
+      return paintLine(
+        marker + truncateToWidth(label, labelWidth),
+        width,
+        padding,
+        "toolPendingBg",
+      );
+    }
+
+    if (!isOpen && firstRunning) {
+      const counts = theme.fg("muted", `  ·  ${count} · ${running.length} running`);
+      return [
+        paintGroupLine(` ${runningLabel(firstRunning)}${counts}`, marker),
+        ...running.slice(1).map((row) => paintGroupLine(`  ${runningLabel(row)}`)),
+      ];
+    }
+
+    const status = firstRunning
+      ? ` · ${running.length} running`
+      : finishedCount === run.length
+        ? " · Done"
+        : "";
+    return [paintGroupLine(` ${count}${theme.fg("muted", status)}`, marker)];
+  }
+
+  function updateChildLines(
+    container: Container,
+    width: number,
+    parts: readonly (readonly string[])[],
+  ): string[] {
+    const host = childLinesHost(container);
+    const { children } = container;
+    const previous = host.childLines;
+    if (
+      previous?.width === width &&
+      previous.children.length === children.length &&
+      children.every((child, index) => {
+        if (child !== previous.children[index]) return false;
+        const part = parts[index]!;
+        const oldPart = previous.parts[index]!;
+        return (
+          part === oldPart ||
+          (part.length === oldPart.length && part.every((line, row) => line === oldPart[row]))
+        );
+      })
+    ) {
+      return previous.lines;
+    }
+    const lines: string[] = [];
+    for (const part of parts) {
       for (const line of part) lines.push(line);
     }
-    setChildLines(container, { width, children: previous.children, parts, lines });
+    host.childLines = { width, children: [...children], parts, lines };
     return lines;
   }
 
-  function childLinesOf(container: Container): ChildLinesLayout {
-    return (container as unknown as ContainerWithChildLines).childLines!;
+  function childLinesHost(container: Container): ContainerWithChildLines {
+    return container as unknown as ContainerWithChildLines;
   }
 
-  function setChildLines(container: Container, layout: ChildLinesLayout): void {
-    (container as unknown as ContainerWithChildLines).childLines = layout;
+  function needsSeparator(line: string | undefined): boolean {
+    return line !== undefined && !isUncoloredBlank(line);
+  }
+
+  function toolRowState(component: ToolExecutionComponent): ToolComponentState {
+    return component as unknown as ToolComponentState;
   }
 
   function isUncoloredBlank(line: string): boolean {
@@ -209,9 +395,13 @@ export function installToolRowFolding(
 
   function render(this: ToolExecutionComponent, width: number): readonly string[] {
     if (!active) return originalRender.call(this, width);
-    const row = this as unknown as ToolRowState;
+    const row = toolRowState(this);
     drawnSpinners.delete(row);
-    if (!row.expanded) return foldedLines(this, row, width);
+    rowPlacements.delete(this);
+    if (!row.expanded) {
+      headerRows.set(this, 0);
+      return foldedLines(this, row, width);
+    }
     const previousTool = renderingTool;
     renderingTool = row;
     let lines: readonly string[];
@@ -256,23 +446,12 @@ export function installToolRowFolding(
     return lines;
   }
 
-  function needsSeparator(layout: ChildLinesLayout, index: number, direction: -1 | 1): boolean {
-    for (
-      let cursor = index + direction;
-      cursor >= 0 && cursor < layout.children.length;
-      cursor += direction
-    ) {
-      if (layout.children[cursor] instanceof ToolExecutionComponent) return false;
-      const part = layout.parts[cursor]!;
-      if (part.length === 0) continue;
-      const boundary = direction === -1 ? part.at(-1)! : part[0]!;
-      return !isUncoloredBlank(boundary);
-    }
-    return false;
+  function rowPadding(row: ToolRowState, width: number): number {
+    return Math.min(row.outputPad, Math.max(0, width - 1));
   }
 
   function renderSummary(row: ToolRowState, width: number): string[] {
-    const padding = Math.min(row.outputPad, Math.max(0, width - 1));
+    const padding = rowPadding(row, width);
     const contentWidth = width - padding;
     let content: string;
     try {
@@ -286,13 +465,15 @@ export function installToolRowFolding(
         : row.result.isError
           ? "toolErrorBg"
           : "toolSuccessBg";
+    return [paintLine(content, width, padding, background)];
+  }
+
+  function paintLine(content: string, width: number, padding: number, background: ThemeBg): string {
     const line = `${" ".repeat(padding)}${content}`;
     const rightPadding = " ".repeat(Math.max(0, width - visibleWidth(line)));
-    return [
-      theme
-        .bg(background, line + rightPadding)
-        .replaceAll("\x1b[0m", `\x1b[0m${theme.getBgAnsi(background)}`),
-    ];
+    return theme
+      .bg(background, line + rightPadding)
+      .replaceAll("\x1b[0m", `\x1b[0m${theme.getBgAnsi(background)}`);
   }
 
   function handleMouse(
@@ -300,23 +481,40 @@ export function installToolRowFolding(
     event: TuiMouseEvent,
   ): ReturnType<ToolExecutionComponent["handleMouse"]> {
     if (!active) return originalHandleMouse.call(this, event);
-    const row = this as unknown as ToolRowState;
-    const headerRow = headerRows.get(this) ?? 0;
-    if (event.type === "click" && event.button === "left" && event.y === headerRow) {
+    const row = toolRowState(this);
+    const placement = rowPlacements.get(this);
+    const isLeftClick = event.type === "click" && event.button === "left";
+    if (isLeftClick && event.y === placement?.groupHeadingRow && getTuiMode() === "fullscreen") {
+      if (openGroups.has(this)) openGroups.delete(this);
+      else openGroups.add(this);
+      row.ui.requestRender();
+      return handledClick(this, event);
+    }
+    const toolY = event.y - (placement?.toolOffset ?? 0);
+    const toolHeight = placement?.toolHeight ?? event.height;
+    if (toolY < 0 || toolY >= toolHeight) return undefined;
+
+    if (isLeftClick && toolY === (headerRows.get(this) ?? 0)) {
       this.setExpanded(!row.expanded);
       row.ui.requestRender();
-      return {
-        handled: true,
-        target: {
-          component: this,
-          originX: event.screenX - event.x,
-          originY: event.screenY - event.y,
-          width: event.width,
-          height: event.height,
-        },
-      };
+      return handledClick(this, event);
     }
-    return row.expanded ? originalHandleMouse.call(this, event) : undefined;
+    if (row.expanded) {
+      return originalHandleMouse.call(this, { ...event, y: toolY, height: toolHeight });
+    }
+  }
+
+  function handledClick(component: ToolExecutionComponent, event: TuiMouseEvent) {
+    return {
+      handled: true as const,
+      target: {
+        component,
+        originX: event.screenX - event.x,
+        originY: event.screenY - event.y,
+        width: event.width,
+        height: event.height,
+      },
+    };
   }
 
   function updateResult(
@@ -324,7 +522,7 @@ export function installToolRowFolding(
     result: Parameters<ToolExecutionComponent["updateResult"]>[0],
     isPartial = false,
   ): void {
-    const row = this as unknown as ToolRowState;
+    const row = toolRowState(this);
     const displayResult =
       active && !isPartial && !result.isError && isPermissionDenied(row.toolName, result.details)
         ? { ...result, isError: true }
@@ -333,10 +531,12 @@ export function installToolRowFolding(
   }
 
   Container.prototype.render = renderContainer;
+  if (transcript) Container.prototype.handleMouse = handleContainerMouse;
   const messageRows = installMessageRowFolding(theme);
   Spacer.prototype.render = renderSpacer;
   prototype.render = render;
   prototype.updateResult = updateResult;
+  prototype.setExpanded = setExpanded;
   prototype.handleMouse = handleMouse;
   registerSpinner = markSpinnerDrawn;
   return function dispose() {
@@ -348,8 +548,11 @@ export function installToolRowFolding(
     if (Spacer.prototype.render === renderSpacer) Spacer.prototype.render = originalSpacerRender;
     if (Container.prototype.render === renderContainer)
       Container.prototype.render = originalContainerRender;
+    if (Container.prototype.handleMouse === handleContainerMouse)
+      Container.prototype.handleMouse = originalContainerHandleMouse;
     if (prototype.render === render) prototype.render = originalRender;
     if (prototype.updateResult === updateResult) prototype.updateResult = originalUpdateResult;
+    if (prototype.setExpanded === setExpanded) prototype.setExpanded = originalSetExpanded;
     if (prototype.handleMouse === handleMouse) prototype.handleMouse = originalHandleMouse;
   };
 }

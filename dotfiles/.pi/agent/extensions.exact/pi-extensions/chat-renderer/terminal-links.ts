@@ -7,8 +7,15 @@ const WARNING = "Could not delegate fullscreen links to the terminal. Pi will op
 
 type LinkUI = Pick<ExtensionContext["ui"], "notify" | "setWidget">;
 
-export function installTerminalLinks(ui: LinkUI): () => void {
-  ui.setWidget(WIDGET, (tui) => terminalLinkWidget(tui, ui), { placement: "belowEditor" });
+export function installTerminalLinks(ui: LinkUI, onTui?: (tui: TUI) => void): () => void {
+  ui.setWidget(
+    WIDGET,
+    (tui) => {
+      onTui?.(tui);
+      return terminalLinkWidget(tui, ui);
+    },
+    { placement: "belowEditor" },
+  );
   return () => ui.setWidget(WIDGET, undefined);
 }
 
