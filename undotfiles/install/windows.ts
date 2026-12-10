@@ -52,6 +52,8 @@ const npmPackageSpec =
   /^((?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*)(?:@(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2})?$/;
 const npmArchiveSuffix = /\.(?:tgz|tar\.gz|tar)$/;
 const wingetVersionFlag = "--version";
+const windowsExitCodeMask = 0xff;
+const wingetUpToDateExitCodes = [0x2b, 0x61];
 const customInstallers = new Map<string, CustomInstaller>([
   ["bun", { install: upgradeBun }],
   ["camoufox", { install: installCamoufox }],
@@ -335,7 +337,10 @@ function installWingetPackages(packages: readonly WingetPackage[]): void {
 }
 
 function installWingetBatch(ids: readonly string[], args: readonly string[]): void {
-  runAllowingFailure(["winget", "install", ...ids, ...args, "--source", "winget"]);
+  runAllowingFailure(
+    ["winget", "install", ...ids, ...args, "--source", "winget"],
+    wingetUpToDateExitCodes,
+  );
 }
 
 function installNpmPackage(name: string): void {
@@ -725,9 +730,16 @@ function run(command: readonly string[], options?: CommandOptions): void {
     throw new Error(`command failed with exit code ${exitCode}: ${command.join(" ")}`);
 }
 
-function runAllowingFailure(command: readonly string[]): void {
+function runAllowingFailure(
+  command: readonly string[],
+  toleratedExitCodes: readonly number[] = [],
+): void {
   const exitCode = runInheritingIO(command);
-  if (exitCode !== 0)
+  if (exitCode === 0) return;
+  // Bun on Windows reports only the low byte of the child exit code (winget exits with HRESULTs): https://github.com/oven-sh/bun/issues/50032
+  const isTolerated =
+    exitCode !== null && toleratedExitCodes.includes(exitCode & windowsExitCodeMask);
+  if (!isTolerated)
     console.error(`command failed with exit code ${exitCode}: ${command.join(" ")}`);
 }
 

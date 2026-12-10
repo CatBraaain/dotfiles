@@ -87,13 +87,13 @@ function wingetInstall(packageIds: string, ...options: string[]): string[] {
   return ["winget", "install", ...packageIds.trim().split(/\s+/), ...options, "--source", "winget"];
 }
 
-const devBeforeDocker = "Microsoft.coreutils";
-const devAfterDocker = `Git.Git OpenJS.NodeJS.LTS Microsoft.PowerShell Canonical.Ubuntu
+const devWinget = `Microsoft.coreutils Git.Git OpenJS.NodeJS.LTS Microsoft.PowerShell Canonical.Ubuntu
   Microsoft.VisualStudioCode`;
-const workAfterFirefox = `DuongDieuPhap.ImageGlass LocalSend.LocalSend MPC-BE.MPC-BE
+const workWinget = `Microsoft.Sysinternals.Autologon sordum.EasyContextMenu w4po.ExplorerTabUtility
+  AdrienAllard.FileConverter DuongDieuPhap.ImageGlass.MSI LocalSend.LocalSend MPC-BE.MPC-BE
   M2Team.NanaZip OpenWhispr.OpenWhispr ShareX.ShareX Rime.Weasel Microsoft.WindowsTerminal
   ZedIndustries.Zed`;
-const personalAfterDiscord = `Rem0o.FanControl GIMP.GIMP.3 HaraldBoegeholz.h2testw ch.LosslessCut
+const personalWinget = `Guru3D.Afterburner CPUID.CPU-Z Rem0o.FanControl GIMP.GIMP.3 HaraldBoegeholz.h2testw
   Mojang.MinecraftLauncher OBSProject.OBSStudio Guru3D.RTSS Meltytech.Shotcut Valve.Steam
   Devolutions.UniGetUI Anki.Anki`;
 const devGitHubInstalls = [
@@ -239,10 +239,11 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
           (failingCommands.includes("camoufox") && args.includes("daijro/camoufox")) ||
           (failingCommands.includes("trafilatura") && args.at(-1) === "trafilatura") ||
           (failingCommands.includes("update-shell") && args.at(-1) === "update-shell");
+        const wingetExitCode = command === "winget" ? fixture.wingetExitCode : 0;
         return {
           stdout: Buffer.from(stdout),
           stderr: Buffer.alloc(0),
-          exitCode: fails ? 1 : 0,
+          exitCode: fails ? 1 : wingetExitCode,
         } as ReturnType<typeof Bun.spawnSync>;
       },
     );
@@ -290,7 +291,7 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
     }
   }
 
-  return {
+  const fixture = {
     appData,
     desktopShortcut,
     npmPrefix,
@@ -300,8 +301,10 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
     seedCamoufox,
     run,
     userProfile,
+    wingetExitCode: 0,
     dispose: () => rmSync(userProfile, { recursive: true }),
   };
+  return fixture;
 }
 
 test("dev installs necessary entries before the elevation check, then only its selected packages, and refreshes PATH for npm", async () => {
@@ -312,9 +315,8 @@ test("dev installs necessary entries before the elevation check, then only its s
     assert.deepEqual(commands, [
       ...necessaryInstall,
       elevationCheck,
-      wingetInstall(devBeforeDocker),
       wingetInstall("Docker.DockerDesktop", "--no-upgrade"),
-      wingetInstall(devAfterDocker),
+      wingetInstall(devWinget),
       refreshPath,
       ...devGitHubInstalls,
       piInstall,
@@ -645,22 +647,15 @@ test.each(["work", "personal"] as const)(
 
       const { commands, lookups, errors } = await fixture.run(profile, "winget");
       const wingetCommands = [
-        wingetInstall(devBeforeDocker),
         wingetInstall("Docker.DockerDesktop", "--no-upgrade"),
-        wingetInstall(`${devAfterDocker} Microsoft.Sysinternals.Autologon`),
-        wingetInstall("Google.Chrome", "--no-upgrade"),
-        wingetInstall("sordum.EasyContextMenu w4po.ExplorerTabUtility AdrienAllard.FileConverter"),
-        wingetInstall("Mozilla.Firefox", "--no-upgrade"),
-        wingetInstall(
-          profile === "personal"
-            ? `${workAfterFirefox} Guru3D.Afterburner CPUID.CPU-Z`
-            : workAfterFirefox,
-        ),
+        wingetInstall(devWinget),
+        wingetInstall("Google.Chrome Mozilla.Firefox", "--no-upgrade"),
+        wingetInstall(workWinget),
       ];
       if (profile === "personal") {
         wingetCommands.push(
-          wingetInstall("Discord.Discord", "--no-upgrade"),
-          wingetInstall(personalAfterDiscord),
+          wingetInstall("Discord.Discord ch.LosslessCut", "--no-upgrade"),
+          wingetInstall(personalWinget),
         );
       }
       const installerCommands = [
@@ -743,6 +738,22 @@ test.each(["work", "personal"] as const)(
     }
   },
 );
+
+test.each([
+  ["already installed with --no-upgrade", 0x61],
+  ["already at the latest version", 0x2b],
+  ["already installed, reported as the HRESULT 0x8A150061", -1978335135],
+] as const)("does not report a winget failure when a package is %s", async (_, exitCode) => {
+  const fixture = windowsFixture("dev:\n  - winget: Example.App\nwork: []\npersonal: []\n");
+  try {
+    fixture.wingetExitCode = exitCode;
+    const { commands, errors } = await fixture.run("dev");
+    assert.deepEqual(commands, [elevationCheck, wingetInstall("Example.App"), refreshPath]);
+    assert.deepEqual(errors, []);
+  } finally {
+    fixture.dispose();
+  }
+});
 
 test.each([
   ["trafilatura", [trafilaturaInstall]],

@@ -12,10 +12,10 @@ necessary:
         ~/.local/bin/gsudo.exe: x64/gsudo.exe
 
 dev:
-  - winget: Microsoft.coreutils
   - winget:
       id: Docker.DockerDesktop
       args: [--no-upgrade]
+  - winget: Microsoft.coreutils
   - winget: Git.Git
   - winget: OpenJS.NodeJS.LTS
   - winget: Microsoft.PowerShell
@@ -59,17 +59,17 @@ dev:
   - custom: trafilatura
 
 work:
-  - winget: Microsoft.Sysinternals.Autologon
   - winget:
       id: Google.Chrome
       args: [--no-upgrade]
-  - winget: sordum.EasyContextMenu
-  - winget: w4po.ExplorerTabUtility
-  - winget: AdrienAllard.FileConverter
   - winget:
       id: Mozilla.Firefox
       args: [--no-upgrade]
-  - winget: DuongDieuPhap.ImageGlass
+  - winget: Microsoft.Sysinternals.Autologon
+  - winget: sordum.EasyContextMenu
+  - winget: w4po.ExplorerTabUtility
+  - winget: AdrienAllard.FileConverter
+  - winget: DuongDieuPhap.ImageGlass.MSI
   - winget: LocalSend.LocalSend
   - winget: MPC-BE.MPC-BE
   - winget: M2Team.NanaZip
@@ -117,15 +117,17 @@ work:
   - custom: rustdesk
 
 personal:
-  - winget: Guru3D.Afterburner
-  - winget: CPUID.CPU-Z
   - winget:
       id: Discord.Discord
       args: [--no-upgrade]
+  - winget:
+      id: ch.LosslessCut
+      args: [--no-upgrade]
+  - winget: Guru3D.Afterburner
+  - winget: CPUID.CPU-Z
   - winget: Rem0o.FanControl
   - winget: GIMP.GIMP.3
   - winget: HaraldBoegeholz.h2testw
-  - winget: ch.LosslessCut
   - winget: Mojang.MinecraftLauncher
   - winget: OBSProject.OBSStudio
   - winget: Guru3D.RTSS
