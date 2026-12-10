@@ -6241,48 +6241,78 @@ describe("subagent", () => {
       dummyPi,
       `
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { parseStatLine } from ${JSON.stringify(statParser)};
 const argv = process.argv.slice(2);
 const task = argv.at(-1);
 const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
-const startTicks = (pid) => process.platform !== "linux" ? undefined : parseStatLine(readFileSync("/proc/" + pid + "/stat", "utf8")).startTicks.toString();
 const report = (message) => process.send(message, () => {});
 const sessionDir = argv[argv.indexOf("--session-dir") + 1];
+function waitForStart() {
+  if (!process.connected) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    function release(message) {
+      process.off("message", release);
+      process.off("disconnect", release);
+      resolve(message === "start");
+    }
+    process.once("message", release);
+    process.once("disconnect", release);
+  });
+}
+function recordChildLaunch(invocationId, childPid) {
+  const creationTime = process.platform === "linux"
+    ? parseStatLine(readFileSync("/proc/" + childPid + "/stat", "utf8")).startTicks.toString()
+    : undefined;
+  const identity = { childPid, ...(creationTime === undefined ? {} : { creationTime }) };
+  writeFileSync(new URL(invocationId + ".json", import.meta.url), JSON.stringify(identity));
+  return { toolName: "subagent", invocationId, launcherPid: process.pid, launchedAt: Date.now(), ...identity };
+}
+if (!(await waitForStart())) process.exit(0);
 emit({ type: "session", version: 3, id: "dummy-" + process.pid, timestamp: new Date().toISOString(), cwd: process.cwd() });
 if (task === "Task: spawn a grandchild") {
   const leaf = spawn(process.execPath, [process.argv[1], "--mode", "json", "-p", "--agent", "leaf", "--session-dir", sessionDir, "Task: leaf"], { stdio: ["ignore", "pipe", "pipe", "ipc"], env: { ...process.env, PI_AGENT_NAME: "leaf", PI_AGENT_MODE: "mode" } });
   leaf.stdout.resume();
   leaf.stderr.resume();
   leaf.on("message", report);
-  const creationTime = startTicks(leaf.pid);
-  report({ type: "agents:child-launched", launch: { toolName: "subagent", invocationId: "inner", launcherPid: process.pid, childPid: leaf.pid, launchedAt: Date.now(), ...(creationTime === undefined ? {} : { creationTime }) } });
+  report({ type: "agents:child-launched", launch: recordChildLaunch("inner", leaf.pid) });
+  leaf.send("start", (error) => {
+    if (error && leaf.connected) leaf.disconnect();
+  });
   await new Promise((resolve) => leaf.once("close", resolve));
 }
 if (task === "Task: leaf") {
-  const great = spawn(process.execPath, ["-e", "setTimeout(() => {}, 500)"], { stdio: "ignore" });
-  await new Promise((resolve) => great.once("close", resolve));
-  const creationTime = startTicks(process.pid);
-  report({ type: "agents:child-launched", launch: { toolName: "subagent", invocationId: "leaf-child", launcherPid: process.pid, childPid: process.pid, launchedAt: Date.now(), ...(creationTime === undefined ? {} : { creationTime }) } });
+  const leafChild = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
+  const closed = new Promise((resolve) => leafChild.once("close", resolve));
+  const launch = recordChildLaunch("leaf-child", leafChild.pid);
+  leafChild.stdin.end();
+  await closed;
+  report({ type: "agents:child-launched", launch });
 }
 emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done " + JSON.stringify({ connected: process.connected, hasSend: typeof process.send === "function" }) }], stopReason: "stop" } });
 `,
     );
     const stopLogging = startResourceLogging();
     const extension = captureAgentsExtension();
-    const observed: Array<{ launch: ChildLaunch; startTicks: string | undefined }> = [];
-    extension.events.on(CHILD_LAUNCHED_EVENT, (data) => {
-      const launch = data as ChildLaunch;
-      const startTicks = process.platform === "linux" ? procStartTicks(launch.childPid) : undefined;
-      observed.push({ launch, startTicks });
-    });
+    const observed: ChildLaunch[] = [];
+    extension.events.on(CHILD_LAUNCHED_EVENT, (data) => observed.push(data as ChildLaunch));
     let childHandle: ChildProcess | undefined;
+    let expectedChildStartTicks: string | undefined;
     let spawnStdio: unknown;
     __spawn.resolvePiInvocation = sameRuntimeInvocation;
     __spawn.current = ((command: string, args: readonly string[], options: SpawnOptions) => {
       spawnStdio = options.stdio;
-      childHandle = spawn(command, [dummyPi, ...args.slice(1)], options);
-      return childHandle;
+      const child = spawn(command, [dummyPi, ...args.slice(1)], options);
+      childHandle = child;
+      if (process.platform === "linux" && child.pid !== undefined) {
+        expectedChildStartTicks = procStartTicks(child.pid);
+      }
+      queueMicrotask(() => {
+        child.send("start", (error) => {
+          if (error && child.connected) child.disconnect();
+        });
+      });
+      return child;
     }) as unknown as typeof __spawn.current;
     try {
       await extension.sessionStart();
@@ -6296,22 +6326,43 @@ emit({ type: "message_end", message: { role: "assistant", content: [{ type: "tex
       assert.deepEqual(spawnStdio, ["ignore", "pipe", "pipe", "ipc"]);
       assert.equal(result.isError, undefined);
       assert.match(result.content[0]!.text, /done \{"connected":true,"hasSend":true\}/);
+      const expectedGrandchild: Pick<ChildLaunch, "childPid" | "creationTime"> = JSON.parse(
+        readFileSync(join(root, "inner.json"), "utf8"),
+      );
+      const expectedLeafChild: Pick<ChildLaunch, "childPid" | "creationTime"> = JSON.parse(
+        readFileSync(join(root, "leaf-child.json"), "utf8"),
+      );
       assert.deepEqual(
-        observed.map(({ launch }) => [launch.invocationId, launch.launcherPid, launch.childPid]),
+        observed.map(({ invocationId, launcherPid, childPid, creationTime }) => ({
+          invocationId,
+          launcherPid,
+          childPid,
+          creationTime,
+        })),
         [
-          ["outer", process.pid, childHandle?.pid],
-          ["inner", childHandle?.pid, observed[1]?.launch.childPid],
-          ["leaf-child", observed[1]?.launch.childPid, observed[1]?.launch.childPid],
+          {
+            invocationId: "outer",
+            launcherPid: process.pid,
+            childPid: childHandle?.pid,
+            creationTime: expectedChildStartTicks,
+          },
+          {
+            invocationId: "inner",
+            launcherPid: childHandle?.pid,
+            childPid: expectedGrandchild.childPid,
+            creationTime: expectedGrandchild.creationTime,
+          },
+          {
+            invocationId: "leaf-child",
+            launcherPid: expectedGrandchild.childPid,
+            childPid: expectedLeafChild.childPid,
+            creationTime: expectedLeafChild.creationTime,
+          },
         ],
       );
-      if (process.platform === "linux") {
-        assert.deepEqual(
-          observed.map(({ launch }) => launch.creationTime),
-          observed.map(({ startTicks }) => startTicks),
-        );
-      }
       assert.equal(childHandle?.connected, false);
     } finally {
+      if (childHandle?.connected) childHandle.disconnect();
       extension.restore();
       stopLogging();
       rmSync(root, { recursive: true, force: true });
