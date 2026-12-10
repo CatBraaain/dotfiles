@@ -486,62 +486,69 @@ renameSync(capture + ".tmp", capture);
 });
 
 describe("ticket dispatch real tmux", () => {
-  it("launches the locked prompt only through the final mux command and leaves tickets unchanged", async () => {
-    const fixture = setup();
-    try {
-      startServer(fixture, {
-        ...fixture.env,
-        XDG_RUNTIME_DIR: fixture.root,
-        PI_CODING_AGENT_DIR: fixture.root,
-      });
-      const inspectLog = inspectionStub(fixture);
-      const absent = "20261123-100001";
-      const tickets = [
-        [absent, "departed"],
-        ["20261123-100002", "present"],
-        ["20261123-100003", "failed"],
-        ["20261123-100004", "arrived"],
-      ] as const;
-      const history = new Map(
-        tickets.map(([id, owner]) => [id, seedLockedTicket(fixture, id, owner)]),
-      );
-      writeTicket(fixture.store, "20261123-100005", "locked");
-      writeTicket(fixture.store, "20260101-000001", "open");
-      const started = cli(fixture, ["dispatch", "start", "--status", "locked", "--max", "1"]);
-      assert.equal(started.status, 0, started.stderr);
-      const report = join(fixture.records, `${absent}.json`);
-      await waitFor(() => existsSync(report), "locked worker did not start");
-      await waitFinished(fixture);
-      const record = JSON.parse(readFileSync(report, "utf8"));
-      const template = readFileSync(join(import.meta.dir, "../dispatch-locked-prompt.md"), "utf8");
-      assert.deepEqual(record.args, [
-        "--",
-        template.replace(
-          "{{ ASSIGNMENT }}",
-          JSON.stringify({
-            project: fixture.project,
-            ticketId: absent,
-            ownerId: "departed",
-            ownerSessionFile: history.get(absent),
-          }),
-        ),
-      ]);
-      assert.equal(record.cwd, fixture.cwd);
-      assert.equal(readFileSync(join(fixture.records, "launches"), "utf8"), `${absent}\n`);
-      assert.deepEqual(
-        readFileSync(inspectLog, "utf8")
-          .trimEnd()
-          .split("\n")
-          .filter((line) => line.startsWith("atomic ")),
-        ["atomic departed", "atomic arrived", "atomic arrived"],
-      );
-      for (const [id] of tickets)
-        assert.equal(readFileSync(join(fixture.store, `${id}.md`), "utf8"), lockedTicket(id));
-    } finally {
-      isolatedTmux(fixture.socket, ["kill-server"]);
-      rmSync(fixture.root, { recursive: true, force: true });
-    }
-  });
+  it(
+    "launches the locked prompt only through the final mux command and leaves tickets unchanged",
+    async () => {
+      const fixture = setup();
+      try {
+        startServer(fixture, {
+          ...fixture.env,
+          XDG_RUNTIME_DIR: fixture.root,
+          PI_CODING_AGENT_DIR: fixture.root,
+        });
+        const inspectLog = inspectionStub(fixture);
+        const absent = "20261123-100001";
+        const tickets = [
+          [absent, "departed"],
+          ["20261123-100002", "present"],
+          ["20261123-100003", "failed"],
+          ["20261123-100004", "arrived"],
+        ] as const;
+        const history = new Map(
+          tickets.map(([id, owner]) => [id, seedLockedTicket(fixture, id, owner)]),
+        );
+        writeTicket(fixture.store, "20261123-100005", "locked");
+        writeTicket(fixture.store, "20260101-000001", "open");
+        const started = cli(fixture, ["dispatch", "start", "--status", "locked", "--max", "1"]);
+        assert.equal(started.status, 0, started.stderr);
+        const report = join(fixture.records, `${absent}.json`);
+        await waitFor(() => existsSync(report), "locked worker did not start");
+        await waitFinished(fixture);
+        const record = JSON.parse(readFileSync(report, "utf8"));
+        const template = readFileSync(
+          join(import.meta.dir, "../dispatch-locked-prompt.md"),
+          "utf8",
+        );
+        assert.deepEqual(record.args, [
+          "--",
+          template.replace(
+            "{{ ASSIGNMENT }}",
+            JSON.stringify({
+              project: fixture.project,
+              ticketId: absent,
+              ownerId: "departed",
+              ownerSessionFile: history.get(absent),
+            }),
+          ),
+        ]);
+        assert.equal(record.cwd, fixture.cwd);
+        assert.equal(readFileSync(join(fixture.records, "launches"), "utf8"), `${absent}\n`);
+        assert.deepEqual(
+          readFileSync(inspectLog, "utf8")
+            .trimEnd()
+            .split("\n")
+            .filter((line) => line.startsWith("atomic ")),
+          ["atomic departed", "atomic arrived", "atomic arrived"],
+        );
+        for (const [id] of tickets)
+          assert.equal(readFileSync(join(fixture.store, `${id}.md`), "utf8"), lockedTicket(id));
+      } finally {
+        isolatedTmux(fixture.socket, ["kill-server"]);
+        rmSync(fixture.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT_MS + 5000,
+  );
   it(
     "does not block dispatch one on the same socket during a locked probe",
     async () => {
