@@ -87,7 +87,7 @@ function wingetInstall(packageIds: string, ...options: string[]): string[] {
   return ["winget", "install", ...packageIds.trim().split(/\s+/), ...options, "--source", "winget"];
 }
 
-const devWinget = `Microsoft.coreutils Git.Git OpenJS.NodeJS.LTS Microsoft.PowerShell Canonical.Ubuntu
+const devWinget = `Microsoft.coreutils Git.Git OpenJS.NodeJS.LTS Canonical.Ubuntu
   Microsoft.VisualStudioCode`;
 const workWinget = `Microsoft.Sysinternals.Autologon sordum.EasyContextMenu w4po.ExplorerTabUtility
   AdrienAllard.FileConverter DuongDieuPhap.ImageGlass.MSI LocalSend.LocalSend MPC-BE.MPC-BE
@@ -314,7 +314,7 @@ test("dev installs necessary entries before the elevation check, then only its s
     assert.deepEqual(commands, [
       ...necessaryInstall,
       elevationCheck,
-      wingetInstall("Docker.DockerDesktop", "--no-upgrade"),
+      wingetInstall("Docker.DockerDesktop Microsoft.PowerShell", "--no-upgrade"),
       wingetInstall(devWinget),
       refreshPath,
       ...devGitHubInstalls,
@@ -646,7 +646,7 @@ test.each(["work", "personal"] as const)(
 
       const { commands, lookups, errors } = await fixture.run(profile, "winget");
       const wingetCommands = [
-        wingetInstall("Docker.DockerDesktop", "--no-upgrade"),
+        wingetInstall("Docker.DockerDesktop Microsoft.PowerShell", "--no-upgrade"),
         wingetInstall(devWinget),
         wingetInstall("Google.Chrome Mozilla.Firefox", "--no-upgrade"),
         wingetInstall(workWinget),

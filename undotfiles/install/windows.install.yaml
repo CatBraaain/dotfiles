@@ -15,10 +15,12 @@ dev:
   - winget:
       id: Docker.DockerDesktop
       args: [--no-upgrade]
+  - winget:
+      id: Microsoft.PowerShell
+      args: [--no-upgrade]
   - winget: Microsoft.coreutils
   - winget: Git.Git
   - winget: OpenJS.NodeJS.LTS
-  - winget: Microsoft.PowerShell
   - winget: Canonical.Ubuntu
   - winget: Microsoft.VisualStudioCode
 
