@@ -26,19 +26,21 @@ pi の設定ディレクトリ。公式リファレンスは https://pi.dev/docs
 
 ## agent/package.json
 
-拡張と内部モジュール（agents / tools / guardrails）が import するランタイム依存を定義する。pi 本体は拡張の依存を同梱しないため、各マシンで `~/.pi/agent/` にて install が必要（node_modules は dotfiles 管理外）。apply 時は `package.json`・`bun.lock`（または `bun.lockb`）が前回 install より新しい場合、または install stamp がない場合だけ自動 install する:
+拡張と内部モジュール（agents / tools / guardrails）が import するランタイム依存を定義する。pi 本体は拡張の依存を同梱しないため、各マシンで `~/.pi/agent/` にて install が必要（node_modules は dotfiles 管理外）。apply 時は `package.json`・`bun.lock`（または `bun.lockb`）が前回 install より新しい場合、または install stamp がない場合だけ自動 install する。`devDependencies` は workspace のテスト専用で、配備先には install しない:
 
 ```sh
-cd ~/.pi/agent && bun install
+cd ~/.pi/agent && bun install --production
 ```
 
-依存を増やす場合はこの package.json とlockfileを更新する。
+依存を増やす場合はこの package.json を更新し、`dotfiles/` で `bun install` する。`dotfiles/.pi/agent` は `dotfiles/` の workspaces に参加しているため、lockfile は `dotfiles/bun.lock` に集約されている。`dotfiles/package.json`・`bun.lock`・`node_modules` は `dotfiles/remap.data.md` で配布から除外している。
 
 `devDependencies` はテスト用。pi を更新したら `@earendil-works/pi-*` のバージョンを合わせる。テストはワークスペース側で実行する:
 
 ```sh
 cd dotfiles/.pi/agent && bun install && bun test
 ```
+
+pi-mux をソースから起動するテストは、`devDependencies` の `pi-mux-cli` (`workspace:*`) を名前で import する。
 
 ## 拡張のランタイム
 

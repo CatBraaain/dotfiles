@@ -20,7 +20,7 @@ type Handler = (event: Record<string, unknown>, context: ExtensionContext) => un
 type SentMessage = Parameters<ExtensionAPI["sendMessage"]>;
 type Renderer = Parameters<ExtensionAPI["registerMessageRenderer"]>[1];
 const cleanup: (() => void)[] = [];
-const piMuxCli = new URL("../../../../../.local/cli.exact/pi-mux/src/main.ts", import.meta.url);
+const piMuxCli = fileURLToPath(import.meta.resolve("pi-mux-cli"));
 const gitEnvironment = {
   ...process.env,
   GIT_CONFIG_GLOBAL: "/dev/null",
@@ -138,7 +138,7 @@ async function createHarness(persist = true) {
       )
         throw new Error(`Unexpected process command: ${command} ${args.join(" ")}`);
       queries.push(args[2]!);
-      const output = spawnSync(process.execPath, [fileURLToPath(piMuxCli), ...args], {
+      const output = spawnSync(process.execPath, [piMuxCli, ...args], {
         cwd: options.cwd,
         env: gitEnvironment,
         encoding: "utf8",
@@ -432,7 +432,7 @@ describe("session metadata extension", () => {
     const [{ mutations: _mutations, ...request }] = parsed.scopes;
     const snapshot = execFileSync(
       process.execPath,
-      [fileURLToPath(piMuxCli), "worktree", "snapshot", JSON.stringify(request)],
+      [piMuxCli, "worktree", "snapshot", JSON.stringify(request)],
       { cwd: h.root, env, encoding: "utf8" },
     );
     assert.deepEqual(JSON.parse(snapshot).paths, expected);

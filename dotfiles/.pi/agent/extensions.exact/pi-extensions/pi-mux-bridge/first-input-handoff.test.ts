@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "bun:test";
-import { firstInputDirectory } from "../../../../../.local/cli.exact/pi-mux/src/main.ts";
+import { firstInputDirectory } from "pi-mux-cli";
 import { firstInputRoot } from "./first-input-handoff.ts";
 
 describe("first input storage", () => {

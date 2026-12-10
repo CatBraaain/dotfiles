@@ -11,6 +11,8 @@ An empty cell keeps the entry at its original path; `-` removes it from `dist/`.
 | .agents/scripts |  |  | - |
 | .config |  |  | - |
 | .gitconfig.local.sample | - | - | - |
+| package.json | - | - | - |
+| bun.lock | - | - | - |
 | .local/cli |  |  | - |
 | .pi |  |  | - |
 | .playwright |  |  | - |

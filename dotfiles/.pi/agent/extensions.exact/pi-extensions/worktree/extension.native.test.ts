@@ -17,9 +17,7 @@ import sessionMetadataExtension from "./extension.ts";
 import { getWorkspaces } from "./metadata.ts";
 
 const TEST_TIMEOUT_MS = 30_000;
-const piMuxCli = fileURLToPath(
-  new URL("../../../../../.local/cli.exact/pi-mux/src/main.ts", import.meta.url),
-);
+const piMuxCli = fileURLToPath(import.meta.resolve("pi-mux-cli"));
 type Shell = "bash" | "powershell";
 type Handler = (event: Record<string, unknown>, ctx: ExtensionContext) => unknown;
 

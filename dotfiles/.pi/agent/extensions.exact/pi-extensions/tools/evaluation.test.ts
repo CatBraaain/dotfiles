@@ -278,6 +278,9 @@ describe.skipIf(process.platform !== "linux")("evaluation tools", () => {
       const runtime = cellar > 0 ? bun.slice(0, cellar) : bun;
       const extensionDir = fileURLToPath(new URL("../", import.meta.url));
       const dependencies = fileURLToPath(new URL("../../../node_modules", import.meta.url));
+      const workspaceDependencies = fileURLToPath(
+        new URL("../../../../../node_modules", import.meta.url),
+      );
       const policy = (root: string) =>
         Bun.YAML.stringify({
           read: [
@@ -287,6 +290,7 @@ describe.skipIf(process.platform !== "linux")("evaluation tools", () => {
                 runtime,
                 extensionDir,
                 dependencies,
+                workspaceDependencies,
                 ...(withGuide ? [join(root, "a", "run-1", "guide")] : []),
               ],
             },

@@ -11,6 +11,7 @@ import { describe, it } from "bun:test";
 const TEST_TIMEOUT_MS = 30_000;
 const SDK_URL = import.meta.resolve("@earendil-works/pi-coding-agent");
 const MODULE_DIR = fileURLToPath(new URL(".", import.meta.url));
+const PI_MUX_CLI = fileURLToPath(import.meta.resolve("pi-mux-cli"));
 const REPORT_FILENAME = "result.json";
 
 const INSPECT_PATHS_COMMAND = "pi-mux inspect --paths";
@@ -307,7 +308,7 @@ const SDK_TITLE_SCENARIO = String.raw`
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 ${SCENARIO_REPORT_WRITER}
@@ -425,7 +426,7 @@ try {
   assert.ok(sandboxCommands.length > commandsBeforeTitle);
   assert.equal(manager.getSessionName(), title);
   assert.match(readFileSync(identity.file, "utf8"), /"type":"session_info".*"name":"Delayed SDK title"/);
-  const cliPath = resolve(moduleDir, "../../../../../.local/cli.exact/pi-mux/src/main.ts");
+  const cliPath = process.env.PI_TEST_PI_MUX_CLI;
   const listed = JSON.parse(execFileSync(process.execPath, [cliPath, "list", "--active", "--json"], { encoding: "utf8" }));
   assert.deepEqual(listed, [{ cwd: identity.cwd, sessions: [{ id: identity.id, file: identity.file, state: "waiting-user", title, publishPending: null, lastRun: firstRun }], empty: [] }]);
   assert.equal(cli("show-options", "-pqv", "-t", pane, "@pi-tmux-session"), beforeIdentity);
@@ -580,6 +581,7 @@ async function runScenario(
     PI_TEST_DIRECTORY: directory,
     PI_TEST_MODULE_DIR: MODULE_DIR,
     PI_TEST_SDK_URL: SDK_URL,
+    PI_TEST_PI_MUX_CLI: PI_MUX_CLI,
     PI_TEST_ORDER: order,
     PI_TEST_RACE: race ? "1" : "0",
     PI_TMUX_LAUNCH_TOKEN: randomUUID(),
@@ -588,9 +590,6 @@ async function runScenario(
   const bin = join(directory, "bin");
   mkdirSync(bin);
   env.PATH = `${bin}:${env.PATH}`;
-  const cliSource = fileURLToPath(
-    new URL("../../../../../.local/cli.exact/pi-mux/src/main.ts", import.meta.url),
-  );
   if (recovery) {
     const actualTmux = execFileSync("which", ["tmux"], { encoding: "utf8" }).trim();
     env.PI_TEST_TMUX = actualTmux;
@@ -622,7 +621,7 @@ async function runScenario(
         '  printf x > "$PI_TEST_DIRECTORY/old-write-scheduled"',
         ifShellLine,
         "fi",
-        "exec " + quote([process.execPath, cliSource]) + ' "$@"',
+        "exec " + quote([process.execPath, PI_MUX_CLI]) + ' "$@"',
         "",
       ].join("\n"),
       { mode: 0o755 },
@@ -630,7 +629,7 @@ async function runScenario(
   } else {
     writeFileSync(
       join(bin, "pi-mux"),
-      "#!/bin/sh\nexec " + quote([process.execPath, cliSource]) + ' "$@"\n',
+      "#!/bin/sh\nexec " + quote([process.execPath, PI_MUX_CLI]) + ' "$@"\n',
       { mode: 0o755 },
     );
   }
