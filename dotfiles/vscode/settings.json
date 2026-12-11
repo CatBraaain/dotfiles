@@ -602,6 +602,9 @@
     // "editor.foldBackground": "#ff000000"
   },
   "workbench.colorTheme": "Dark Modern",
+  "workbench.diffEditorAssociations": {
+    "*.svg": "catbraaain.vscode-svg-fit-preview"
+  },
   "workbench.editor.alwaysShowEditorActions": true,
   "workbench.editor.customLabels.patterns": {
     // "**/*.config.*": "${dirname}/${filename}.${extname}",
