@@ -2,8 +2,9 @@ import { describe, it } from "bun:test";
 import assert from "node:assert/strict";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
+  findWindowsPortListeners,
   findWindowsServerProcesses,
   stopWindowsProcess,
   windowsProcessCreatedAt,
@@ -167,4 +168,30 @@ describe.skipIf(process.platform !== "win32")("Windows Camoufox restart", () => 
       }
     }
   }, 30_000);
+});
+
+describe.skipIf(process.platform !== "win32")("Windows port listener discovery", () => {
+  it("returns no listeners without failing when nothing listens on the port", () => {
+    const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = String(listener.port);
+    listener.stop(true);
+
+    const listeners = findWindowsPortListeners("openserp.exe", port);
+    assert.deepEqual(listeners, []);
+  }, 15_000);
+
+  it("identifies the listener on the port by its image name", () => {
+    const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    try {
+      const imageName = basename(process.execPath);
+      const listeners = findWindowsPortListeners(imageName, String(listener.port));
+      assert.deepEqual(
+        listeners.map(({ pid }) => pid),
+        [process.pid],
+      );
+      assert.match(listeners[0]!.identity, /^[0-9a-f]{16}$/);
+    } finally {
+      listener.stop(true);
+    }
+  }, 15_000);
 });

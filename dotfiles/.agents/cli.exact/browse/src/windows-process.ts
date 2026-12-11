@@ -45,12 +45,16 @@ Get-CimInstance Win32_Process -Filter "Name = '$name'" | ForEach-Object {
 }
 `;
 
+// Filter the port with Where-Object, not -LocalPort. With no match, -LocalPort
+// writes a silenced error that leaves $? False, so `powershell -Command` exits 1.
+// https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_powershell_exe
 const PORT_LISTENER_QUERY = `
 $ErrorActionPreference = 'Stop'
 $name = $env:BROWSE_QUERY_IMAGE_NAME
 $port = [int]$env:BROWSE_QUERY_PORT
 $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$owners = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue |
+$owners = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+  Where-Object { $_.LocalPort -eq $port } |
   Select-Object -ExpandProperty OwningProcess -Unique
 foreach ($processId in $owners) {
   $process = Get-CimInstance Win32_Process -Filter "ProcessId = $processId"
