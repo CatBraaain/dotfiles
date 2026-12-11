@@ -23,7 +23,7 @@ async function main(): Promise<void> {
   const directory = process.cwd();
   if (!needsInstall(directory)) return;
 
-  await $`bun install --silent --production`;
+  await $`bun install --omit=dev`;
   await $`touch node_modules/.bun-install-stamp`;
 }
 
