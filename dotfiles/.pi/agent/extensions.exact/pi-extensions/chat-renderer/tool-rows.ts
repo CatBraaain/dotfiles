@@ -68,6 +68,7 @@ type ToolRowPlacement = {
 };
 
 const EMPTY_LINES: readonly string[] = [];
+const RUNNING_LABEL_DELAY_MS = 1000;
 
 let stampGeneration = 0;
 let registerSpinner: ((isPending: () => boolean) => void) | undefined;
@@ -97,10 +98,12 @@ export function installToolRowFolding(
     transcript,
     getTuiMode = () => undefined,
     latestEventMs,
+    executionStartedMs,
   }: {
     transcript?: Container;
     getTuiMode?: () => TUI["mode"] | undefined;
     latestEventMs?: (row: ToolRowState) => number | undefined;
+    executionStartedMs?: (row: ToolRowState) => number | undefined;
   } = {},
 ): () => void {
   const prototype = ToolExecutionComponent.prototype;
@@ -116,28 +119,31 @@ export function installToolRowFolding(
   const openGroups = new WeakSet<ToolExecutionComponent>();
   const summaries = new WeakMap<ToolExecutionComponent, SummaryCache>();
   const positions = new WeakMap<Component, { parent: Container; index: number }>();
-  const drawnSpinners = new Map<
-    ToolRowState,
-    { result: ToolRowState["result"]; isPending(): boolean }
-  >();
+  const pendingRedraws = new Map<ToolRowState, { isPending(): boolean }>();
   let renderingTool: ToolRowState | undefined;
   let spinnerTimer: ReturnType<typeof setInterval> | undefined;
   let active = true;
 
-  function markSpinnerDrawn(isPending: () => boolean): void {
-    if (!renderingTool) return;
-    drawnSpinners.set(renderingTool, { result: renderingTool.result, isPending });
-    spinnerTimer ??= spinnerTimers.set(redrawSpinner, SPINNER_INTERVAL_MS);
+  function requestRedrawWhilePending(row: ToolRowState, isPending: () => boolean): void {
+    pendingRedraws.set(row, { isPending });
+    spinnerTimer ??= spinnerTimers.set(redrawPendingRows, SPINNER_INTERVAL_MS);
   }
 
-  function redrawSpinner(): void {
+  function markSpinnerDrawn(isPending: () => boolean): void {
+    const row = renderingTool;
+    if (!row) return;
+    const result = row.result;
+    requestRedrawWhilePending(row, () => row.expanded && row.result === result && isPending());
+  }
+
+  function redrawPendingRows(): void {
     let ui: TUI | undefined;
-    for (const [row, spinner] of drawnSpinners) {
-      if (!row.expanded || row.result !== spinner.result || !spinner.isPending()) continue;
+    for (const [row, pending] of pendingRedraws) {
+      if (!pending.isPending()) continue;
       ui = row.ui;
       break;
     }
-    drawnSpinners.clear();
+    pendingRedraws.clear();
     if (ui) ui.requestRender();
     else stopSpinnerTimer();
   }
@@ -313,24 +319,26 @@ export function installToolRowFolding(
     isOpen: boolean,
     steps: number,
   ): readonly string[] {
-    const running: ToolRowState[] = [];
+    const running: ToolComponentState[] = [];
     let finishedCount = 0;
     for (const { component } of run) {
       const row = toolRowState(component);
-      if (row.result && !row.isPartial) finishedCount++;
-      else if (row.executionStarted || row.result) running.push(row);
+      if (isFinished(row)) finishedCount++;
+      else if (isRunning(row)) running.push(row);
+    }
+    const shownRunning = running.filter(isRunningLabelDue);
+    for (const row of running) {
+      if (!shownRunning.includes(row)) requestRedrawWhilePending(row, () => isRunning(row));
     }
     const count = run.length === 1 ? "1 tool" : `${run.length} tools`;
-    const firstRunning = running[0];
-    const stepsLabel = steps > 1 ? `${steps} steps` : undefined;
+    const firstRunning = shownRunning[0];
+    const stepsLabel = steps === 1 ? "1 step" : `${steps} steps`;
     const status = firstRunning
-      ? ` · ${running.length} running`
+      ? ` · ${shownRunning.length} running`
       : finishedCount === run.length
         ? " · Done"
         : "";
-    const heading = stepsLabel
-      ? ` ${stepsLabel}${theme.fg("muted", ` · ${count}${status}`)}`
-      : ` ${count}${theme.fg("muted", status)}`;
+    const heading = ` ${stepsLabel}${theme.fg("muted", ` · ${count}${status}`)}`;
     const padding = rowPadding(toolRowState(run[0]!.component), width);
     const marker = width === 0 ? "" : isOpen ? "▾" : "▸";
     const labelWidth = width - padding - visibleWidth(marker);
@@ -341,28 +349,34 @@ export function installToolRowFolding(
       return `${theme.fg("toolTitle", name)}  ${theme.fg("warning", "Running")}`;
     }
 
-    function paintGroupLine(label: string, marker = ""): string {
+    function paintHeadingLine(label: string): string {
       return paintLine(
-        marker + truncateToWidth(label, labelWidth),
+        marker + truncateToWidth(stampSuffix(label, stamp, labelWidth), labelWidth),
         width,
         padding,
         "toolPendingBg",
       );
     }
 
-    function paintHeadingLine(label: string): string {
-      return paintGroupLine(stampSuffix(label, stamp, labelWidth), marker);
-    }
-
     if (!isOpen && firstRunning) {
       const firstRunningLabel = theme.fg("muted", "  ·  ") + runningLabel(firstRunning);
-      return [
-        paintHeadingLine(`${heading}${firstRunningLabel}`),
-        ...running.slice(1).map((row) => paintGroupLine(`  ${runningLabel(row)}`)),
-      ];
+      return [paintHeadingLine(`${heading}${firstRunningLabel}`)];
     }
 
     return [paintHeadingLine(heading)];
+  }
+
+  function isFinished(row: ToolRowState): boolean {
+    return Boolean(row.result) && !row.isPartial;
+  }
+
+  function isRunning(row: ToolComponentState): boolean {
+    return !isFinished(row) && (row.executionStarted || row.result !== undefined);
+  }
+
+  function isRunningLabelDue(row: ToolRowState): boolean {
+    const startedAtMs = executionStartedMs?.(row);
+    return startedAtMs === undefined || spinnerTimers.now() - startedAtMs >= RUNNING_LABEL_DELAY_MS;
   }
 
   function latestEventMsOfRun(run: IndexedTool[]): number | undefined {
@@ -453,7 +467,6 @@ export function installToolRowFolding(
   function render(this: ToolExecutionComponent, width: number): readonly string[] {
     if (!active) return originalRender.call(this, width);
     const row = toolRowState(this);
-    drawnSpinners.delete(row);
     rowPlacements.delete(this);
     if (!row.expanded) {
       headerRows.set(this, 0);
@@ -635,7 +648,7 @@ export function installToolRowFolding(
     active = false;
     if (registerSpinner === markSpinnerDrawn) registerSpinner = undefined;
     stopSpinnerTimer();
-    drawnSpinners.clear();
+    pendingRedraws.clear();
     messageRows.dispose();
     if (Spacer.prototype.render === renderSpacer) Spacer.prototype.render = originalSpacerRender;
     if (Container.prototype.render === renderContainer)

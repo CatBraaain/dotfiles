@@ -200,6 +200,7 @@ export default function (pi: ExtensionAPI) {
           transcript,
           getTuiMode: () => terminalUI?.mode,
           latestEventMs: latestToolEventMs,
+          executionStartedMs: toolStartedAtMs,
         },
       );
       if (typeof pi.registerMarkdownTransformer === "function")
@@ -279,6 +280,10 @@ function formatToolRowLine(call: string, summary: string, stamp: string, width: 
 
 function rowStamp(row: ToolRowState): string {
   return stampTime(rowEndedAtMs(row));
+}
+
+function toolStartedAtMs(row: ToolRowState): number | undefined {
+  return executionStartedAtMsByCallId.get(row.toolCallId);
 }
 
 function rowEndedAtMs(row: ToolRowState): number | undefined {

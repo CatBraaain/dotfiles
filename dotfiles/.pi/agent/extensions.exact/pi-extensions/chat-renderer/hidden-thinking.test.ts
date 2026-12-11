@@ -182,8 +182,8 @@ try {
   chat.children = [first, speech, second];
   const separated = lines(chat);
   const lastHeading = separated.at(-1);
-  assert.ok(endedStamps.some(stamp => lastHeading === heading("▸", "1 tool · Done", stamp)), lastHeading);
-  assert.deepEqual(separated.slice(0, -1), [heading("▸", "1 tool · Done", "21:30:03"), ...speechBefore, ""]);
+  assert.ok(endedStamps.some(stamp => lastHeading === heading("▸", "1 step · 1 tool · Done", stamp)), lastHeading);
+  assert.deepEqual(separated.slice(0, -1), [heading("▸", "1 step · 1 tool · Done", "21:30:03"), ...speechBefore, ""]);
   verifyModeSwitch(first, second);
   verifyRegularRedraw();
 } finally {
@@ -198,7 +198,7 @@ function verifyModeSwitch(first, second) {
   first.setExpanded(true);
   const fullscreen = lines(chat);
   assert.ok(
-    endedStamps.some(stamp => fullscreen[0] === heading("▾", "2 tools · Done", stamp)),
+    endedStamps.some(stamp => fullscreen[0] === heading("▾", "1 step · 2 tools · Done", stamp)),
     fullscreen[0],
   );
   assert.match(fullscreen.join("\n"), /stored details/);
