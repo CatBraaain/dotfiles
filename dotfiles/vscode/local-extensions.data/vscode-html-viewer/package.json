@@ -1,0 +1,56 @@
+{
+  "name": "vscode-html-viewer",
+  "displayName": "HTML Viewer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Switch between HTML source and the built-in browser in the same editor tab.",
+  "publisher": "catbraaain",
+  "files": [
+    "extension.js"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "htmlViewer.reopenAsPreview",
+        "title": "Open HTML Preview in This Tab",
+        "icon": "$(preview)"
+      },
+      {
+        "command": "htmlViewer.reopenAsSource",
+        "title": "Return to HTML Source",
+        "icon": "$(file-code)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "htmlViewer.reopenAsPreview",
+          "when": "!multipleEditorsSelectedInGroup && activeEditor == workbench.editors.files.textFileEditor && resourceExtname =~ /^\\.html?$/i && activeEditorAvailableEditorIds =~ /(^|,)workbench\\.editor\\.browser(,|$)/",
+          "group": "navigation@3"
+        },
+        {
+          "command": "htmlViewer.reopenAsSource",
+          "when": "!multipleEditorsSelectedInGroup && activeEditor == workbench.editor.browser && resourceExtname =~ /^\\.html?$/i",
+          "group": "navigation@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "htmlViewer.reopenAsPreview",
+          "when": "false"
+        },
+        {
+          "command": "htmlViewer.reopenAsSource",
+          "when": "false"
+        }
+      ]
+    }
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "engines": {
+    "vscode": "^1.146.0"
+  }
+}

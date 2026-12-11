@@ -8,7 +8,7 @@ import {
   selectExtensionTarget,
   syncAgentKit,
   syncMarketplaceExtensions,
-  syncSvgFitPreview,
+  syncUnbundledExtension,
 } from "../extensions.apply.ts";
 
 it.skipIf(process.platform !== "linux")(
@@ -80,6 +80,7 @@ it("uses only the native Windows CLI to sync the Windows allowlist", async () =>
     "todo-lsp.todo@1.0.0",
     "agent-kit.agent-kit@1.0.0",
     "catbraaain.vscode-svg-fit-preview@0.1.0",
+    "catbraaain.vscode-html-viewer@0.1.0",
     "some.other@1.0.0",
   ].join("\r\n");
   await syncMarketplaceExtensions({ label: "windows", code }, async (argv) => {
@@ -124,7 +125,7 @@ esac
         `import { applyExtensions } from ${JSON.stringify(new URL("../extensions.apply.ts", import.meta.url).href)};
          await applyExtensions("win32", false, {
            selectTarget: async () => ({ label: "windows", code: process.argv[1] }),
-           installSvgFit: async () => {},
+           installUnbundled: async () => {},
            installWindowsAgentKit: async () => {},
          });`,
         code,
@@ -201,8 +202,8 @@ it("syncs each WSL and Windows extension list with its own CLI and policy", asyn
     installLocal: async (target) => {
       localInstalls.push(target.code);
     },
-    installSvgFit: async (target) => {
-      localInstalls.push(`svg:${target.code}`);
+    installUnbundled: async (target, extension) => {
+      localInstalls.push(`${extension}:${target.code}`);
     },
     run: async (argv, options) => {
       if (argv[0] === server) {
@@ -217,7 +218,11 @@ it("syncs each WSL and Windows extension list with its own CLI and policy", asyn
       return "ms-vscode-remote.remote-wsl@1.0.0\r\ncatbraaain.vscode-custom-patch@1.0.0\r\nsome.other@1.0.0";
     },
   });
-  assert.deepEqual(localInstalls, [server, `svg:${server}`]);
+  assert.deepEqual(localInstalls, [
+    server,
+    `vscode-svg-fit-preview:${server}`,
+    `vscode-html-viewer:${server}`,
+  ]);
   assert.deepEqual(wslCalls[0], ["--list-extensions", "--show-versions"]);
   assert.deepEqual(wslCalls.at(-1), ["--uninstall-extension", "tomoki1207.pdf"]);
   assert.deepEqual(windowsCalls, [
@@ -248,7 +253,7 @@ it("finishes WSL sync without mutating Windows when Windows listing fails", asyn
     applyExtensions("linux", true, {
       selectTarget: async () => ({ label: "wsl", code: server }),
       installLocal: async () => {},
-      installSvgFit: async () => {},
+      installUnbundled: async () => {},
       findPowerShell: () => powershell,
       run: async (argv) => {
         if (argv[0] === server) {
@@ -267,15 +272,15 @@ it("finishes WSL sync without mutating Windows when Windows listing fails", asyn
   assert.deepEqual(windowsCalls, ["'--list-extensions' '--show-versions'"]);
 });
 
-it("installs SVG Fit Preview and Agent Kit on Windows without WSL interop", async () => {
+it("installs local editor extensions and Agent Kit on Windows without WSL interop", async () => {
   const target = { label: "windows", code: "code.cmd" } as const;
   const installs: string[] = [];
   await applyExtensions("win32", false, {
     selectTarget: async () => target,
     findPowerShell: () => assert.fail("Windows interop should not run"),
     installLocal: async () => assert.fail("Other local extensions should not be installed"),
-    installSvgFit: async (selected) => {
-      installs.push(`svg:${selected.code}`);
+    installUnbundled: async (selected, extension) => {
+      installs.push(`${extension}:${selected.code}`);
     },
     installWindowsAgentKit: async (selected) => {
       installs.push(`agent-kit:${selected.code}`);
@@ -285,7 +290,11 @@ it("installs SVG Fit Preview and Agent Kit on Windows without WSL interop", asyn
       return "ms-vscode-remote.remote-wsl@1.0.0\ntomoki1207.pdf@1.0.0";
     },
   });
-  assert.deepEqual(installs, [`agent-kit:${target.code}`, `svg:${target.code}`]);
+  assert.deepEqual(installs, [
+    `agent-kit:${target.code}`,
+    `vscode-svg-fit-preview:${target.code}`,
+    `vscode-html-viewer:${target.code}`,
+  ]);
 });
 
 it("uses a separate Agent Kit receipt for Windows and reuses it after install", async () => {
@@ -337,7 +346,10 @@ it("reports SVG Fit Preview failures without interrupting the rest of the apply 
          selectTarget: async () => ({ label: "windows", code: "mock-code" }),
          run: async () => "ms-vscode-remote.remote-wsl@1.0.0\\ntomoki1207.pdf@1.0.0",
          installWindowsAgentKit: async () => {},
-         installSvgFit: async () => { throw new Error("Packaging failed"); },
+         installUnbundled: async (target, extension) => {
+           if (extension === "vscode-svg-fit-preview") throw new Error("Packaging failed");
+           console.log("Installed", extension);
+         },
        });
        console.log("Apply can continue");`,
     ],
@@ -349,16 +361,17 @@ it("reports SVG Fit Preview failures without interrupting the rest of the apply 
     new Response(child.stderr).text(),
   ]);
   assert.equal(exitCode, 1);
+  assert.match(stdout, /Installed vscode-html-viewer/);
   assert.match(stdout, /Apply can continue/);
   assert.match(stderr, /catbraaain\.vscode-svg-fit-preview: Error: Packaging failed/);
 });
 
-it("packages SVG Fit Preview without a build and repackages changed sources", async () => {
-  const root = await mkdtemp(join(tmpdir(), "svg-fit-preview-receipt-"));
+it("packages HTML Viewer without a build and repackages changed sources", async () => {
+  const root = await mkdtemp(join(tmpdir(), "html-viewer-receipt-"));
   const project = join(root, "source");
   const receipt = join(
     root,
-    ".cache/dotfiles/vscode-extensions/windows/catbraaain.vscode-svg-fit-preview.sha256",
+    ".cache/dotfiles/vscode-extensions/windows/catbraaain.vscode-html-viewer.sha256",
   );
   const packages: string[] = [];
   const installs: string[][] = [];
@@ -369,7 +382,7 @@ it("packages SVG Fit Preview without a build and repackages changed sources", as
     await writeFile(source, "// first revision\n");
     const options = {
       run: async (argv: string[]) => {
-        if (argv.includes("--list-extensions")) return "catbraaain.vscode-svg-fit-preview@0.1.0";
+        if (argv.includes("--list-extensions")) return "catbraaain.vscode-html-viewer@0.1.0";
         assert.equal(await readFile(argv[2]!, "utf8"), "vsix");
         installs.push(argv);
         return "";
@@ -388,13 +401,13 @@ it("packages SVG Fit Preview without a build and repackages changed sources", as
     };
     const target = { label: "windows", code: "code.exe" } as const;
     const paths = { homeRoot: root, project };
-    await syncSvgFitPreview({ ...target }, paths, options);
+    await syncUnbundledExtension(target, "vscode-html-viewer", paths, options);
     const firstReceipt = await readFile(receipt, "utf8");
-    await syncSvgFitPreview({ ...target }, paths, options);
+    await syncUnbundledExtension(target, "vscode-html-viewer", paths, options);
     assert.equal(packages.length, 1);
 
     await writeFile(source, "// second revision\n");
-    await syncSvgFitPreview({ ...target }, paths, options);
+    await syncUnbundledExtension(target, "vscode-html-viewer", paths, options);
     assert.notEqual(await readFile(receipt, "utf8"), firstReceipt);
     assert.deepEqual(
       installs,

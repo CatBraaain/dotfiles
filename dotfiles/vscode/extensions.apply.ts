@@ -54,13 +54,18 @@ const extensionsForLinux = [
 
 const todoLspId = "todo-lsp.todo";
 const agentKitId = "agent-kit.agent-kit";
-const svgFitPreviewId = "catbraaain.vscode-svg-fit-preview";
+const unbundledExtensions = ["vscode-svg-fit-preview", "vscode-html-viewer"] as const;
+type UnbundledExtension = (typeof unbundledExtensions)[number];
 const localExtensionIds = [
   todoLspId,
   agentKitId,
-  svgFitPreviewId,
+  ...unbundledExtensions.map(unbundledExtensionId),
   "catbraaain.vscode-custom-patch",
 ];
+
+function unbundledExtensionId(extension: UnbundledExtension) {
+  return `catbraaain.${extension}`;
+}
 
 const todoLspUrl = "https://github.com/CatBraaain/todo-lsp.git";
 const defaultBranch = "main";
@@ -102,7 +107,7 @@ export async function applyExtensions(
     selectTarget = selectExtensionTarget,
     installLocal = installLocalExtensions,
     installWindowsAgentKit = installAgentKit,
-    installSvgFit = installSvgFitPreview,
+    installUnbundled = installUnbundledExtension,
     run = runCommand,
     findPowerShell = findWindowsPowerShell,
   } = {},
@@ -122,11 +127,13 @@ export async function applyExtensions(
     if (platform === "win32" && !isWsl && target.label === "windows") {
       await installWindowsAgentKit(target, run);
     }
-    try {
-      await installSvgFit(target, run);
-    } catch (error) {
-      console.error(`[${target.label}] ${svgFitPreviewId}: ${error}`);
-      process.exitCode = 1;
+    for (const extension of unbundledExtensions) {
+      try {
+        await installUnbundled(target, extension, run);
+      } catch (error) {
+        console.error(`[${target.label}] ${unbundledExtensionId(extension)}: ${error}`);
+        process.exitCode = 1;
+      }
     }
   }
 
@@ -295,10 +302,10 @@ async function installAgentKit(target: Target, run = runCommand) {
   await syncAgentKit(target, { homeRoot, project }, { run });
 }
 
-async function installSvgFitPreview(target: Target, run: Run) {
+async function installUnbundledExtension(target: Target, extension: UnbundledExtension, run: Run) {
   const { homeRoot, distRoot, vscodeRelativeDir } = applyPaths();
-  const project = join(distRoot, vscodeRelativeDir, "local-extensions.data/vscode-svg-fit-preview");
-  await syncSvgFitPreview(target, { homeRoot, project }, { run });
+  const project = join(distRoot, vscodeRelativeDir, "local-extensions.data", extension);
+  await syncUnbundledExtension(target, extension, { homeRoot, project }, { run });
 }
 
 const agentKitVsixName = "agent-kit.vsix";
@@ -331,19 +338,20 @@ export async function syncAgentKit(
   });
 }
 
-export async function syncSvgFitPreview(
+export async function syncUnbundledExtension(
   target: Target,
+  extension: UnbundledExtension,
   paths: LocalExtensionPaths,
   { run = runCommand, runStep = runLocalExtensionStep } = {},
 ) {
   await syncLocalExtension(target, paths, {
-    extensionId: svgFitPreviewId,
+    extensionId: unbundledExtensionId(extension),
     generatedEntries: new Set(),
     run,
     install: async (project) => {
-      const stage = await mkdtemp(join(await localStagingRoot(), "dotfiles-svg-fit-"));
+      const stage = await mkdtemp(join(await localStagingRoot(), "dotfiles-vscode-extension-"));
       try {
-        const vsixPath = join(stage, "svg-fit-preview.vsix");
+        const vsixPath = join(stage, `${extension}.vsix`);
         await packageAndInstallExtension(target, { project, vsixPath }, { run, runStep });
       } finally {
         await rm(stage, { recursive: true, force: true });

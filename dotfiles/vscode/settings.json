@@ -622,6 +622,8 @@
   "workbench.editor.tabSizing": "shrink",
   "workbench.editor.useModal": "off",
   "workbench.editorAssociations": {
+    "*.htm": "workbench.editor.browser",
+    "*.html": "workbench.editor.browser",
     "*.md": "vscode.markdown.editor",
     "git-rebase-todo": "gitlens.rebase"
   },
