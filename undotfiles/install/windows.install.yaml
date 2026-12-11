@@ -56,7 +56,6 @@ dev:
   - npm: prettier
   - npm: prettier-markdown-table
 
-  - custom: camoufox
   - custom: openserp
   - custom: trafilatura
 

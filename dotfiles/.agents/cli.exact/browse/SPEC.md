@@ -27,7 +27,8 @@ usage: browse search "<query>" [--lang <code>] [--json]
 - camoufox server は `browse` 自身の内部サーバーモード（`browse __server <ポート番号>`。usage には出ない）として起動し、`browse server stop` / `browse server restart` かプロセスの kill まで動き続ける。server が未接続のときは `browse server start` をバックグラウンド起動し、websocket接続（1接続1秒上限）で healthy を判定し、250ms間隔で再プローブして15秒で断念する
 - camoufox server と `browse server start` のログは `<XDG_CACHE_HOME または ~/.cache>/pi/web-search/` 配下の `camoufox-server.log` へ、Xvfb と x11vnc の出力は同じディレクトリの `xvfb.log`・`x11vnc.log` へ追記する
 - camoufox server は起動引数に待受ポート番号を持つ。`CAMOUFOX_BASE_URL` のポートを使い、省略時は `ws:` が80、`wss:` が443とする。ポート0は拒否する。PID ファイルの読み書きは行わない。新規起動の判定・停止・再起動・自動復旧では、同じ OS 上で同じユーザー・同じ実行ファイル・同じポート番号のローカルサーバーを探す。ホストやパスが異なっても、同じポート番号で複数台を管理することはできない。Windows は PowerShell のプロセス情報、Linux は `pgrep` と `/proc` を使う
-- Windows の camoufox server は、選択したインストール先の `version.json` にある `release` と実行ファイルの存在を確認してから起動する。`alpha.1` より新しく `1` より古いリリースを受け付ける。メタデータや実行ファイルが欠落している場合、またはリリースが未対応の場合は、理由をサーバーログに出して異常終了する。Camoufox 本体の自動ダウンロードやインストール先の削除は行わない。
+- camoufox ブラウザは、`camoufox@0.5.9` が pairing した build `158.0.1-beta.41`（以下 paired build）を使う。CLI の version と paired build は `browse` が定数として持つ。paired build がインストール先に無いとき、`browse server start` は PATH 上の `bunx`（Windows は `bunx.exe`）で外部コマンド `bunx camoufox@0.5.9 fetch official/158.0.1-beta.41` を実行してから起動する。`bunx` が PATH に無ければ fetch せずエラーにする。`browse __server` は download せず、paired build が無ければ理由をサーバーログに出して異常終了する。配置先と実行ファイルの特定規則は「camoufox server のモード」で定める
+- pi 起動時の priming（pi-servers が `browse server start` を detached で起動する）が初回の browser download を担う。初回は `bunx` が npm registry から `camoufox@0.5.9` を取得し、次に browser（約 1.3GB・数分）を download するため、npm registry への access も要る。進捗は `camoufox-server.log` へ追記される。download 中に `search` / `fetch` が server を要求したときは、server 起動待ちの 15 秒を過ぎて失敗する
 - `search` と `fetch` が Camoufox で描画するときは、Playwright CLI の動作に上書きがなく、PATH 上の Playwright CLI と同じインストール先から `playwright-core` の接続 API を読み込める場合は、その JS API で稼働中のサーバーに直接接続する。試行ごとに新しいブラウザコンテキストを使い、cookie とページ状態を分離する。試行の成否にかかわらず、そのコンテキストを解放して接続を閉じる。接続の終了ではサーバーを停止しない。
 - サーバーの機能ヘルスチェックと、Windows 以外で行う `login twitter` は、Camoufox を firefox の remote endpoint に指定した `playwright-cli` を使う。描画でも、環境変数やユーザー全体の設定で Playwright CLI の動作を上書きする場合、作業ディレクトリに `.playwright/cli.config.json` がある場合、または `playwright-core` の接続 API を利用できない場合は、同じ経路を使う。ユーザー全体または環境変数の出力先設定だけでは Playwright CLI の動作を上書きしたとはみなさない。Windows では PATH 上の `playwright-cli.cmd` に対応する `@playwright/cli` を Node.js で直接起動し、それ以外では PATH 上の `playwright-cli` を起動する。
 - Camoufox を使う描画の前に、対話用 Playwright CLI の接続先を `<XDG_CACHE_HOME または ~/.cache>/pi/web-search/playwright-cli.config.json` に書き出す。
@@ -114,21 +115,24 @@ pi が使う server は machine 単位で動き、`browse server start` / `stop`
 
 | server | 稼働判定 | 起動 | 停止 |
 | --- | --- | --- | --- |
-| camoufox server | WebSocket 接続が成功する | priming 対象。`browse server start` が `browse __server <ポート番号>` を detached で起動する | 待受ポートで特定したプロセスと同一であることを確認して SIGTERM → 10秒待つ → SIGKILL → 2秒待つ |
+| camoufox server | WebSocket 接続が成功する | priming 対象。`browse server start` が paired build の browser を確認し（無ければ `bunx camoufox@0.5.9 fetch official/158.0.1-beta.41` で導入）、`browse __server <ポート番号>` を detached で起動する | 待受ポートで特定したプロセスと同一であることを確認して SIGTERM → 10秒待つ → SIGKILL → 2秒待つ |
 | openserp | `GET /ready` が 2xx | priming 対象。「前提と依存」の openserp 起動規則に従い detached で起動する。`openserp` が PATH に無ければ起動を省略して成功とする | 待受ポートの listener プロセスを特定し（Linux は `/proc`、Windows は PowerShell）、同一であることを確認して SIGTERM → 10秒待つ → SIGKILL → 2秒待つ（Windows は camoufox server と同じ終了要求の手法）。対象がいなければ何もしない。`openserp` が PATH に無ければ対象から外す |
 | `Xvfb :99` | ディスプレイの socket（`/tmp/.X11-unix/X99`。ファイルシステムsocket または Linux abstract socket）がある | priming 対象外。headed の camoufox server が依存として起動する | comm が `Xvfb` で引数に `:99` を含むプロセスを特定して SIGTERM → 10秒待つ → SIGKILL → 2秒待つ。Linux のみ。Windows では対象から外す |
 | x11vnc | localhost:5900 への TCP 接続と `/proc/<pid>/comm` | priming 対象外。`browse display show` / `browse login twitter` が起動する | PID を特定して SIGTERM → 10秒待つ → SIGKILL → 2秒待つ。Linux のみ。Windows では対象から外す |
 
 ## `browse server start`
 
-priming 対象（camoufox server と openserp）の起動を保証する冪等なサブコマンド。camoufox server を先に、次に openserp を準備する。CLI内部（search / fetch の server確保）と共通startup script の priming の両方が、このサブコマンドを detached に起動する。
+priming 対象（camoufox server と openserp）の起動を保証する冪等なサブコマンド。camoufox server を先に、次に openserp を準備する。CLI内部（search / fetch の server確保）と共通startup script の priming の両方が、このサブコマンドを detached に起動する。paired build の fetch は server 起動待ちの 15 秒の外で行う。
 
 | 条件・状態 | 操作 | 結果 |
 | --- | --- | --- |
 | camoufox server が起動済み（websocket接続が成功する） | 実行 | 何もせず openserp の準備へ進む |
 | 設定先が応答せず、Linux・Windows で同じポートに対応するローカルサーバーが1件見つかった | 実行 | 追加起動せず、設定先への WebSocket 接続が成功するまで待つ |
-| 設定先が応答せず、起動対象がいない | 実行 | 内部サーバーモードをバックグラウンド起動し、WebSocket 接続が成功するまで 250ms間隔で待つ |
-| camoufox server の待ちが 15秒に達した | 実行 | エラー1行を stderr へ出力し、終了コード1 で終わる（openserp は準備しない） |
+| 設定先が応答せず、起動対象がいない | 実行 | [ブラウザの特定規則](#ブラウザの特定規則)に従って paired build を確認し、無ければ導入する。準備完了後に内部サーバーモードをバックグラウンド起動し、WebSocket 接続が成功するまで250ms間隔で待つ |
+| 別の `browse` が browser を導入中で、`with-lock` を使う | lock の待機 | 実行ファイルが見えても、lock が解放されるまで最大15秒待つ。取得できなければ別の `browse` が fetch 中であることを stderr に出力し、終了コード1 で終わる |
+| paired build が無く、browser の配置先が空でなくて `.0.5_FLAG` が無い | fetch | `camoufox fetch` が配置先を初期化してから導入する。中断された fetch の残骸もこの初期化で削除される |
+| paired build が無いときに、PATH 上に `bunx` が無い、fetch が 0 以外で終了する、または fetch の後も browser が無い | 実行 | 理由を stderr へ出力し、終了コード1 で終わる（openserp は準備しない） |
+| camoufox server の待ちが 15秒に達した（待ちは browser の導入後に始まる） | 実行 | エラー1行を stderr へ出力し、終了コード1 で終わる（openserp は準備しない） |
 | 起動に失敗したserver がポートを占有している | 実行 | 2番目以降の server はポート衝突で終了する（先の server が serve を続けるため無害） |
 | `openserp` が PATH に無い | 実行 | openserp を起動せず、終了コード0 で終わる |
 | `openserp` が PATH にあり、`/ready` が 2xx を返す | 実行 | 何も起動せず、終了コード0 で終わる |
@@ -204,13 +208,28 @@ server の実行環境は環境変数で上書きできる:
 
 | 変数 | 上書き対象 | 未指定時の解決 |
 | --- | --- | --- |
-| `CAMOUFOX_INSTALL_DIR` | Windows で使う camoufox のインストール先 | 未設定・空の場合は `%LOCALAPPDATA%\Programs\Camoufox`。`LOCALAPPDATA` が未設定なら `~/AppData/Local/Programs/Camoufox` |
-| `CAMOUFOX_EXECUTABLE_PATH` | camoufoxブラウザの実行ファイル | Windows: 選択したインストール先の `camoufox.exe`。Windows 以外: `~/.cache/camoufox/camoufox-bin` |
+| `CAMOUFOX_EXECUTABLE_PATH` | camoufoxブラウザの実行ファイル | [ブラウザの特定規則](#ブラウザの特定規則)で特定した paired build の実行ファイル |
 | `CAMOUFOX_PLAYWRIGHT_CORE` | サーバーが使う `playwright-core`。接続クライアントとメジャー・マイナーバージョンを揃える | PATH 上の Playwright CLI と同じインストール先の `playwright-core` |
 
-ローカル server は、Playwright でインストール済みの Camoufox ブラウザを起動する。ブラウザ指紋や WebGL の設定には、Camoufox と Playwright の既定値を使う。Camoufox ブラウザ本体は `just install` が導入する。pi 本体や拡張のインストールは不要。
+ローカル server は、Playwright で paired build の Camoufox ブラウザを起動する。ブラウザ指紋や WebGL の設定には、Camoufox と Playwright の既定値を使う。ブラウザ本体は `browse server start` が `bunx camoufox@0.5.9 fetch official/158.0.1-beta.41` で導入する。pi 本体や拡張のインストールは不要。
 
 server は SIGINT / SIGTERM を受け取ったとき、browser server を closeし、終了コード0 で終わる。この終了は server 単体のもので、稼働中の Xvfb と x11vnc はこの時点で停止しない。Xvfb と x11vnc を含む停止は [`browse server stop`](#browse-server-stop) が行う。
+
+### ブラウザの特定規則
+
+`CAMOUFOX_EXECUTABLE_PATH` が指定されているときは、そのパスを実行ファイルとして使う。lock の取得、`bunx` の探索、fetch は行わない。未指定のときは、`browse` が定数として持つ paired build `158.0.1-beta.41`（`camoufox@0.5.9` が pairing した build）と次の配置先から、実行ファイルを特定する。
+
+| 項目 | Linux | Windows |
+| --- | --- | --- |
+| browser の配置先 | `$XDG_CACHE_HOME`（未設定・空なら `~/.cache`）配下の `camoufox` | `%LOCALAPPDATA%\camoufox\camoufox\Cache` |
+| 実行ファイル | 配置先の `browsers/official/158.0.1-beta.41-<sha8>/camoufox-bin` | 配置先の `browsers/official/158.0.1-beta.41-<sha8>/camoufox.exe` |
+
+`<sha8>` が8桁の16進数で、実行ファイルがある配置だけを候補とする。候補が複数あるときは、実行ファイルを特定できないとしてエラーにする。
+
+1. Linux で `with-lock` が使えるときは、実行ファイルの確認前に `camoufox-fetch:<配置先の実パス>` の lock を取る。配置先の最も近い既存の親ディレクトリの symlink を解決し、残りのパスを連結する。待機上限は [`browse server start`](#browse-server-start) の表に従う。Windows、または `with-lock` が無い環境では排他しない。
+2. 実行ファイルがあれば fetch しない。無ければ fetch する。配置先が空でなく `.0.5_FLAG` が無い場合、`camoufox fetch` の仕様により配置先を初期化してから導入する。中断された fetch の残骸もこの初期化で削除される。
+3. PATH 上の `bunx`（Windows は `bunx.exe`）を外部コマンドとして起動し、引数を `camoufox@0.5.9 fetch official/158.0.1-beta.41` とする。標準入出力は `browse server start` から継承する。終了コードが0なら実行ファイルを再確認する。終了コードが0以外、または完了後も実行ファイルが無い場合はエラーにする。
+4. `with-lock` を使う場合は、実行ファイルの確認と必要な fetch・再確認が終わるまで lock を保持する。サーバーは準備処理が成功し、lock が解放されてから起動する。
 
 ## `browse search "<query>"`
 

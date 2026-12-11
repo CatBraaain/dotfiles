@@ -1,8 +1,25 @@
 import { describe, it } from "bun:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
+import { LOCK_CONFLICT_EXIT_CODE } from "./config";
+import {
+  CAMOUFOX_FETCH_ARGS,
+  CAMOUFOX_PAIRED_BUILD,
+  camoufoxBrowserExecutable,
+  writeCamoufoxBrowserFixture,
+  writeBunxFixture,
+} from "./fixtures/camoufox-fetch";
+import { createWithLockHome } from "./fixtures/with-lock";
 
 const withLockPath = join(homedir(), ".agents", "cli", "with-lock");
 
@@ -15,13 +32,16 @@ interface Report {
   pid: number;
   root: string;
   stdout: string;
+  installDir: string;
+  browserExecutable: string;
+  bunxName: "bunx" | "bunx.exe";
+  bunxPath: string;
 }
 
 function runServer(
   scenario: string,
   env: Record<string, string> = {},
   runtimeDir: "absolute" | "relative" | "empty" | "unset" = "absolute",
-  windowsMetadata = JSON.stringify({ version: "135.0", release: "beta.24" }),
 ): Report {
   const root = mkdtempSync(join(tmpdir(), "browse-server-contract-"));
   try {
@@ -33,7 +53,6 @@ function runServer(
       CAMOUFOX_BASE_URL: "ws://127.0.0.1:9378/camoufox",
     };
     for (const name of [
-      "CAMOUFOX_INSTALL_DIR",
       "CAMOUFOX_EXECUTABLE_PATH",
       "CAMOUFOX_PLAYWRIGHT_CORE",
       "XDG_RUNTIME_DIR",
@@ -41,29 +60,46 @@ function runServer(
       "MOZ_ENABLE_WAYLAND",
     ])
       delete childEnv[name];
+    const platform: NodeJS.Platform =
+      scenario.startsWith("windows-") || process.platform === "win32" ? "win32" : "linux";
     const isInternal = scenario.startsWith("internal") || scenario.startsWith("windows-internal");
-    if (isInternal) {
+    const isFetch = scenario.startsWith("fetch-") || scenario.startsWith("windows-fetch-");
+    if (isInternal || isFetch) {
       childEnv.HOME = root;
       childEnv.USERPROFILE = root;
     }
-    const usesWindowsInstall =
-      scenario.startsWith("windows-internal") || (process.platform === "win32" && isInternal);
-    if (usesWindowsInstall) {
-      const defaultInstallDir = join(childEnv.LOCALAPPDATA!, "Programs", "Camoufox");
-      const installDir = resolve(root, env.CAMOUFOX_INSTALL_DIR || defaultInstallDir);
-      mkdirSync(installDir, { recursive: true });
-      if (scenario !== "windows-internal-no-metadata") {
-        writeFileSync(join(installDir, "version.json"), windowsMetadata);
-      }
-      if (scenario !== "windows-internal-no-executable") {
-        const executable = resolve(
-          root,
-          env.CAMOUFOX_EXECUTABLE_PATH ?? join(installDir, "camoufox.exe"),
-        );
-        mkdirSync(dirname(executable), { recursive: true });
-        writeFileSync(executable, "");
-      }
+    if (scenario.endsWith("no-bunx")) {
+      const pathWithoutBunx = join(root, "empty-path");
+      mkdirSync(pathWithoutBunx);
+      childEnv.PATH = pathWithoutBunx;
+    } else {
+      childEnv.PATH = `${writeBunxFixture(root)}${delimiter}${process.env.PATH ?? ""}`;
     }
+    if (scenario.startsWith("fetch-lock-")) createWithLockHome(root);
+    if (scenario === "fetch-lock-busy") childEnv.XDG_CACHE_HOME = "";
+    let cacheHome = childEnv.XDG_CACHE_HOME || join(root, ".cache");
+    if (scenario.startsWith("fetch-lock-symlink-")) {
+      const cacheParent = join(realpathSync(root), "cache");
+      const alias = join(root, "cache-alias");
+      mkdirSync(cacheParent);
+      symlinkSync(cacheParent, alias, "dir");
+      const subdirs = scenario.endsWith("-missing-parent") ? ["not-created", "nested"] : [];
+      cacheHome = join(cacheParent, ...subdirs);
+      childEnv.XDG_CACHE_HOME = join(alias, ...subdirs);
+    }
+    const installDir =
+      platform === "win32"
+        ? join(childEnv.LOCALAPPDATA!, "camoufox", "camoufox", "Cache")
+        : join(cacheHome, "camoufox");
+    const hasBrowser =
+      (!isFetch || scenario.endsWith("installed") || scenario === "fetch-lock-busy") &&
+      !scenario.endsWith("no-browser");
+    if (hasBrowser) writeCamoufoxBrowserFixture(installDir, platform);
+    if (scenario.endsWith("-flagged-cache")) {
+      mkdirSync(installDir);
+      writeFileSync(join(installDir, ".0.5_FLAG"), "");
+    }
+    if (scenario === "fetch-empty-cache") mkdirSync(installDir);
     const runtimeHome = join(root, "runtime-dir");
     if (runtimeDir === "absolute") childEnv.XDG_RUNTIME_DIR = runtimeHome;
     if (runtimeDir === "relative") childEnv.XDG_RUNTIME_DIR = "relative-runtime-dir";
@@ -80,7 +116,15 @@ function runServer(
     assert.equal(child.exitCode, 0, child.stderr.toString());
     const stdout = child.stdout.toString();
     const lastLine = stdout.trim().split("\n").at(-1)!;
-    return { ...JSON.parse(lastLine), root, stdout };
+    return {
+      ...JSON.parse(lastLine),
+      root,
+      stdout,
+      installDir,
+      browserExecutable: camoufoxBrowserExecutable(installDir, platform),
+      bunxName: platform === "win32" ? "bunx.exe" : "bunx",
+      bunxPath: join(root, "bin", platform === "win32" ? "bunx.exe" : "bunx"),
+    };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -318,6 +362,7 @@ describe("server group start contract", () => {
       [
         ["timeout", 15000],
         ["timeout", 15000],
+        ["timeout", 15000],
       ],
     );
   });
@@ -441,7 +486,7 @@ describe.skipIf(process.platform !== "linux")("server stop contract", () => {
 
 describe("internal server contract", () => {
   it.skipIf(process.platform === "win32")(
-    "launches the default executable through playwright-cli's protocol library without pi or npm dependencies",
+    "launches the paired build through playwright-cli's protocol library without pi or npm dependencies",
     () => {
       const report = runServer("internal-headless", {}, "unset");
       assert.equal(report.error, undefined);
@@ -449,7 +494,7 @@ describe("internal server contract", () => {
       assert.equal(existsSync(join(report.root, ".agents")), false);
       const launch = report.events.find(([name]) => name === "launchServer")?.[1];
       assert.equal(launch.headless, true);
-      assert.equal(launch.executablePath, join(report.root, ".cache", "camoufox", "camoufox-bin"));
+      assert.equal(launch.executablePath, report.browserExecutable);
       assert.equal("DISPLAY" in launch.env, false);
       assert.equal("MOZ_ENABLE_WAYLAND" in launch.env, false);
       assert.ok(!Object.keys(launch.env).some((name) => name.startsWith("MOZ_DISABLE_")));
@@ -463,13 +508,12 @@ describe("internal server contract", () => {
     },
   );
 
-  it("validates the default Windows install before launching with the npm CLI's protocol library", () => {
+  it("launches the paired build from the Windows cache with the npm CLI's protocol library", () => {
     const report = runServer("windows-internal");
-    const installDir = join(report.root, "Local AppData", "Programs", "Camoufox");
     assert.equal(report.error, undefined);
     const launch = report.events.find(([name]) => name === "launchServer")?.[1];
     assert.equal(launch.headless, true);
-    assert.equal(launch.executablePath, join(installDir, "camoufox.exe"));
+    assert.equal(launch.executablePath, report.browserExecutable);
     assert.equal(launch.port, 9378);
     assert.doesNotMatch(report.stdout, /headed mode is not supported/);
     assert.ok(
@@ -487,76 +531,27 @@ describe("internal server contract", () => {
     assert.ok(!report.events.some(([name]) => name === "display" || name === "vnc"));
   });
 
-  it("uses the Windows install override to resolve both metadata and the default executable", () => {
-    const installDirOverride = "custom install";
-    const report = runServer("windows-internal", { CAMOUFOX_INSTALL_DIR: installDirOverride });
-    assert.equal(report.error, undefined);
-    const launch = report.events.find(([name]) => name === "launchServer")?.[1];
-    assert.equal(launch.executablePath, join(report.root, installDirOverride, "camoufox.exe"));
-  });
-
-  it("keeps the Windows executable override separate from the metadata directory and resolves it to an absolute path", () => {
-    const executablePathOverride = "custom-camoufox.exe";
+  it("uses the executable override on Windows", () => {
     const report = runServer("windows-internal", {
-      CAMOUFOX_INSTALL_DIR: "custom install",
-      CAMOUFOX_EXECUTABLE_PATH: executablePathOverride,
+      CAMOUFOX_EXECUTABLE_PATH: "custom-camoufox.exe",
     });
     assert.equal(report.error, undefined);
     const launch = report.events.find(([name]) => name === "launchServer")?.[1];
-    assert.equal(launch.executablePath, join(report.root, executablePathOverride));
+    assert.equal(launch.executablePath, join(report.root, "custom-camoufox.exe"));
   });
 
-  for (const [scenario, error] of [
-    ["windows-internal-no-metadata", /version\.json/],
-    ["windows-internal-no-executable", /Camoufox executable not found at .*camoufox\.exe/],
-  ] as const) {
+  for (const scenario of ["internal-no-browser", "windows-internal-no-browser"]) {
     it(`does not resolve Playwright or launch for ${scenario}`, () => {
       const report = runServer(scenario);
-      assert.match(report.error!, error);
+      assert.match(
+        report.error!,
+        new RegExp(
+          `Camoufox ${CAMOUFOX_PAIRED_BUILD} is not installed under .*camoufox.*Run .browse server start.`,
+        ),
+      );
       assert.ok(!report.events.some(([name]) => name === "require" || name === "launchServer"));
     });
   }
-
-  for (const [name, metadata, error] of [
-    ["malformed JSON", "{", /Invalid Camoufox installation/],
-    ["missing version", '{"release":"beta.24"}', /Invalid version in .*version\.json/],
-    ["empty version", '{"version":"","release":"beta.24"}', /Invalid version in .*version\.json/],
-    [
-      "malformed release",
-      '{"version":"135.0","release":"invalid"}',
-      /Invalid release in .*version\.json/,
-    ],
-    [
-      "minimum release bound",
-      '{"version":"135.0","release":"alpha.1.0"}',
-      /Unsupported Camoufox release alpha\.1\.0/,
-    ],
-    [
-      "maximum release bound",
-      '{"version":"135.0","release":"1"}',
-      /Unsupported Camoufox release 1/,
-    ],
-  ] as const) {
-    it(`rejects Windows metadata with ${name} before resolving Playwright`, () => {
-      const report = runServer("windows-internal", {}, "absolute", metadata);
-      assert.match(report.error!, error);
-      assert.ok(!report.events.some(([name]) => name === "require" || name === "launchServer"));
-    });
-  }
-
-  it("launches on Windows with a release just above the lower bound", () => {
-    const metadata = JSON.stringify({ version: "135.0", release: "alpha.1.1" });
-    const report = runServer("windows-internal", {}, "absolute", metadata);
-    assert.equal(report.error, undefined);
-    assert.ok(report.events.some(([name]) => name === "launchServer"));
-  });
-
-  it("launches on Windows with a version suffix when the release is supported", () => {
-    const metadata = JSON.stringify({ version: "135.0a1", release: "beta.24" });
-    const report = runServer("windows-internal", {}, "absolute", metadata);
-    assert.equal(report.error, undefined);
-    assert.ok(report.events.some(([name]) => name === "launchServer"));
-  });
 
   for (const signal of ["SIGINT", "SIGTERM"]) {
     it(`closes the browser and exits on ${signal}`, () => {
@@ -628,6 +623,231 @@ describe("internal server contract", () => {
       assert.ok(!Object.keys(launch.env).some((name) => name.startsWith("MOZ_DISABLE_")));
     },
   );
+});
+
+describe("camoufox browser provisioning contract", () => {
+  const fetchSpawns = (report: Report) =>
+    report.events.filter(
+      ([name, , args]) => name === "spawn" && args?.at(-1)?.startsWith("official/"),
+    );
+  const serverSpawns = (report: Report) =>
+    report.events.filter(([name, , args]) => name === "spawn" && args?.at(-2) === "__server");
+
+  it("launches the installed paired build without fetching", () => {
+    const report = runServer("fetch-installed");
+    assert.equal(report.error, undefined);
+    assert.deepEqual(fetchSpawns(report), []);
+    assert.equal(serverSpawns(report).length, 1);
+  });
+
+  for (const scenario of ["fetch-missing", "windows-fetch-missing"]) {
+    it(`fetches the paired build through bunx before launching: ${scenario}`, () => {
+      const report = runServer(scenario);
+      assert.equal(report.error, undefined);
+      const [fetch] = fetchSpawns(report);
+      const [launch] = serverSpawns(report);
+      assert.ok(fetch && launch);
+      assert.equal(fetch[1], report.bunxPath);
+      assert.deepEqual(fetch[2], CAMOUFOX_FETCH_ARGS);
+      assert.equal(fetch[3].stdio, "inherit");
+      assert.equal(fetch[3].windowsHide, true);
+      assert.equal(launch[2].at(-2), "__server");
+      assert.ok(report.events.indexOf(fetch) < report.events.indexOf(launch));
+      assert.deepEqual(fetchLockSpawns(report), []);
+    });
+  }
+
+  for (const scenario of ["fetch-empty-cache", "fetch-flagged-cache"]) {
+    it(`fetches and starts with a compatible cache: ${scenario}`, () => {
+      const report = runServer(scenario);
+      assert.equal(report.error, undefined);
+      assert.equal(fetchSpawns(report).length, 1);
+      assert.equal(serverSpawns(report).length, 1);
+    });
+  }
+
+  const fetchLockSpawns = (report: Report) =>
+    report.events.filter(
+      ([event, command]) =>
+        event === "spawnSync" && command === join(report.root, ".agents", "cli", "with-lock"),
+    );
+
+  function checkFetchLockInvocation(report: Report): void {
+    assert.deepEqual(fetchLockSpawns(report), [
+      [
+        "spawnSync",
+        join(report.root, ".agents", "cli", "with-lock"),
+        [
+          "-w",
+          "15",
+          "-E",
+          String(LOCK_CONFLICT_EXIT_CODE),
+          `camoufox-fetch:${report.installDir}`,
+          process.execPath,
+          join(import.meta.dir, ".."),
+          "__locked",
+          "__fetch-camoufox",
+        ],
+      ],
+    ]);
+  }
+
+  it.skipIf(process.platform !== "linux")("locks even when the paired build is installed", () => {
+    const report = runServer("fetch-lock-installed");
+    checkFetchLockInvocation(report);
+    assert.equal(report.error, undefined);
+    assert.deepEqual(fetchSpawns(report), []);
+    assert.equal(serverSpawns(report).length, 1);
+  });
+
+  for (const scenario of ["fetch-lock-symlink-installed", "fetch-lock-symlink-missing-parent"]) {
+    it.skipIf(process.platform !== "linux")(
+      `keys the lock by the real cache path: ${scenario}`,
+      () => {
+        const report = runServer(scenario);
+        checkFetchLockInvocation(report);
+        assert.deepEqual(
+          report.events.find(([event]) => event === "fetch-lock-cache"),
+          ["fetch-lock-cache", dirname(report.installDir)],
+        );
+        assert.equal(report.error, undefined);
+        assert.equal(fetchSpawns(report).length, scenario.endsWith("-installed") ? 0 : 1);
+        assert.equal(serverSpawns(report).length, 1);
+      },
+    );
+  }
+
+  it.skipIf(process.platform !== "linux")(
+    "runs fetch under the lock before starting the server",
+    () => {
+      const report = runServer("fetch-lock-flagged-cache");
+      checkFetchLockInvocation(report);
+      assert.equal(report.error, undefined);
+      const [fetch] = fetchSpawns(report);
+      const [launch] = serverSpawns(report);
+      assert.ok(fetch && launch);
+      assert.deepEqual(fetch[2], CAMOUFOX_FETCH_ARGS);
+      assert.ok(report.events.indexOf(fetch) < report.events.indexOf(launch));
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "does not launch on lock timeout even if the executable is visible",
+    () => {
+      const report = runServer("fetch-lock-busy");
+      checkFetchLockInvocation(report);
+      assert.deepEqual(
+        report.events.find(([event]) => event === "fetch-lock-cache"),
+        ["fetch-lock-cache", dirname(report.installDir)],
+      );
+      assert.match(report.error!, /Another browse is fetching Camoufox.*after 15 seconds/);
+      assert.deepEqual(fetchSpawns(report), []);
+      assert.deepEqual(serverSpawns(report), []);
+    },
+  );
+
+  for (const [scenario, failure] of [
+    ["fetch-lock-enoent", "ENOENT"],
+    ["fetch-lock-error", "exit code 2"],
+  ] as const) {
+    it.skipIf(process.platform !== "linux")(
+      `fetches in process after with-lock fails with ${failure}`,
+      () => {
+        const report = runServer(scenario);
+        checkFetchLockInvocation(report);
+        assert.equal(report.error, undefined);
+        assert.equal(fetchSpawns(report).length, 1);
+        assert.equal(serverSpawns(report).length, 1);
+      },
+    );
+  }
+
+  it("launches the installed paired build on Windows without fetching", () => {
+    const report = runServer("windows-fetch-installed");
+    assert.equal(report.error, undefined);
+    assert.deepEqual(fetchSpawns(report), []);
+    assert.equal(serverSpawns(report).length, 1);
+  });
+
+  it("does not launch when the fetch exits with a nonzero code", () => {
+    const report = runServer("fetch-failed");
+    assert.equal(report.error, `Error: bunx ${CAMOUFOX_FETCH_ARGS.join(" ")} exited with code 1`);
+    assert.equal(fetchSpawns(report).length, 1);
+    assert.deepEqual(serverSpawns(report), []);
+  });
+
+  it("does not launch when the paired build is still missing after the fetch", () => {
+    const report = runServer("fetch-still-missing");
+    assert.match(
+      report.error!,
+      new RegExp(
+        `Camoufox ${CAMOUFOX_PAIRED_BUILD} is still not installed under .*camoufox after camoufox fetch`,
+      ),
+    );
+    assert.equal(fetchSpawns(report).length, 1);
+    assert.deepEqual(serverSpawns(report), []);
+  });
+
+  for (const scenario of ["fetch-no-bunx", "windows-fetch-no-bunx"]) {
+    it(`fails without fetching when bunx is not on PATH: ${scenario}`, () => {
+      const report = runServer(scenario);
+      assert.equal(report.error, `Error: ${report.bunxName} not found on PATH`);
+      assert.deepEqual(
+        report.events.filter(([name]) => name === "spawn"),
+        [],
+      );
+    });
+  }
+
+  it("uses CAMOUFOX_EXECUTABLE_PATH without fetching", () => {
+    const report = runServer("fetch-missing", { CAMOUFOX_EXECUTABLE_PATH: "custom-camoufox" });
+    assert.equal(report.error, undefined);
+    assert.deepEqual(fetchSpawns(report), []);
+    assert.equal(serverSpawns(report).length, 1);
+  });
+
+  it.skipIf(process.platform !== "linux")(
+    "skips with-lock and fetch with an executable override",
+    () => {
+      const report = runServer("fetch-lock-override", {
+        CAMOUFOX_EXECUTABLE_PATH: "custom-camoufox",
+      });
+      assert.equal(report.error, undefined);
+      assert.deepEqual(fetchLockSpawns(report), []);
+      assert.deepEqual(fetchSpawns(report), []);
+      assert.equal(serverSpawns(report).length, 1);
+    },
+  );
+
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    it(`forwards ${signal}, waits for the fetch child, and removes its signal listeners`, () => {
+      const report = runServer(`fetch-${signal.toLowerCase()}`);
+      assert.equal(
+        report.error,
+        `Error: bunx ${CAMOUFOX_FETCH_ARGS.join(" ")} was killed by signal ${signal}`,
+      );
+      assert.deepEqual(
+        report.events.filter(([event]) => event.startsWith("fetch-child-")),
+        [
+          ["fetch-child-signal", signal],
+          ["fetch-child-exit", signal],
+        ],
+      );
+      const [, before, after] = report.events.find(
+        ([event]) => event === "fetch-signal-listeners",
+      )!;
+      assert.deepEqual(after, before);
+      assert.deepEqual(serverSpawns(report), []);
+    });
+  }
+
+  it("starts the server even when the fetch outlasts the server wait timeout", () => {
+    const report = runServer("fetch-missing");
+    assert.equal(report.error, undefined);
+    assert.equal(report.now, 120_500);
+    assert.equal(report.probes, 3);
+    assert.equal(serverSpawns(report).length, 1);
+  });
 });
 
 describe("bootstrap and recovery timing", () => {

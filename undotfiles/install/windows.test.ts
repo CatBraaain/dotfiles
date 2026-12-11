@@ -17,7 +17,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
 import * as githubReleaseInstaller from "./github-release-installer";
 import type { InstallProfile } from "./marking";
-import { installCamoufox, installWindows, prepareWindowsBootstrap } from "./windows";
+import { installWindows, prepareWindowsBootstrap } from "./windows";
 import { PI_LAUNCHER_NAME } from "./windows-pi";
 
 const wingetSourceId = "Microsoft.Winget.Source_8wekyb3d8bbwe";
@@ -72,16 +72,6 @@ function userBinExe(name: string): string {
 }
 const trafilaturaInstall = [userBinExe("uv.exe"), "tool", "install", "trafilatura"];
 const uvUpdateShell = [userBinExe("uv.exe"), "tool", "update-shell"];
-const camoufoxDownload = [
-  userBinExe("gh.exe"),
-  "release",
-  "download",
-  "v158.0.1-beta.41",
-  "--repo",
-  "daijro/camoufox",
-  "--pattern",
-  "camoufox-158.0.1-beta.41-win.x86_64.zip",
-];
 
 function wingetInstall(packageIds: string, ...options: string[]): string[] {
   return ["winget", "install", ...packageIds.trim().split(/\s+/), ...options, "--source", "winget"];
@@ -156,14 +146,6 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
     return executable;
   }
 
-  function seedCamoufox() {
-    const app = join(appData, "Programs", "Camoufox");
-    mkdirSync(app, { recursive: true });
-    writeFileSync(join(app, "camoufox.exe"), "installed browser");
-    writeFileSync(join(app, "application.ini"), "[App]\nVersion=158.0.1-beta.41\n");
-    return join(app, "version.json");
-  }
-
   const commands: string[][] = [];
 
   async function run(
@@ -175,7 +157,6 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
       | "pi-build"
       | "playwright"
       | "chromium"
-      | "camoufox"
       | "trafilatura"
       | "update-shell"
     )[]
@@ -235,7 +216,6 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
           (failingCommands.includes("pi") && args.at(-1) === piInstall.at(-1)) ||
           (failingCommands.includes("playwright") && args.at(-1) === playwrightInstall.at(-1)) ||
           (failingCommands.includes("chromium") && args[2] === "playwright-cli") ||
-          (failingCommands.includes("camoufox") && args.includes("daijro/camoufox")) ||
           (failingCommands.includes("trafilatura") && args.at(-1) === "trafilatura") ||
           (failingCommands.includes("update-shell") && args.at(-1) === "update-shell");
         const wingetExitCode = command === "winget" ? fixture.wingetExitCode : 0;
@@ -297,7 +277,6 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
     commands,
     links,
     packageExe,
-    seedCamoufox,
     run,
     userProfile,
     wingetExitCode: 0,
@@ -309,7 +288,6 @@ function windowsFixture(configText?: string, refreshedPath = "machine;user") {
 test("dev installs necessary entries before the elevation check, then only its selected packages, and refreshes PATH for npm", async () => {
   const fixture = windowsFixture();
   try {
-    const camoufoxVersionFile = fixture.seedCamoufox();
     const { commands, npmPaths, errors, lookups } = await fixture.run("dev");
     assert.deepEqual(commands, [
       ...necessaryInstall,
@@ -335,7 +313,6 @@ test("dev installs necessary entries before the elevation check, then only its s
       { executable: "openserp", after: markdownTableInstall, path: "machine;user" },
     ]);
     assert.deepEqual(errors, []);
-    assert.ok(existsSync(camoufoxVersionFile));
     assert.equal(readFileSync(fixture.desktopShortcut, "utf8"), "desktop shortcut");
   } finally {
     fixture.dispose();
@@ -542,7 +519,6 @@ personal: []`);
 test("dev leaves WinGet links unchanged", async () => {
   const fixture = windowsFixture();
   try {
-    fixture.seedCamoufox();
     const bunFolder = `Oven-sh.Bun_${wingetSourceId}`;
     const installedExe = fixture.packageExe(bunFolder, "bun.exe");
     fixture.packageExe(bunFolder, "bunx.exe");
@@ -629,7 +605,6 @@ test.each(["work", "personal"] as const)(
   async (profile) => {
     const fixture = windowsFixture();
     try {
-      const camoufoxVersionFile = fixture.seedCamoufox();
       const nonDevExecutable = fixture.packageExe(
         `LocalSend.LocalSend_${wingetSourceId}`,
         "LocalSend.exe",
@@ -726,7 +701,6 @@ test.each(["work", "personal"] as const)(
       ]);
       assert.equal(commands[installerCommands.length + 1]?.[0], "powershell");
       assert.equal(commands.length, installerCommands.length + 2);
-      assert.ok(existsSync(camoufoxVersionFile));
       assert.equal(existsSync(fixture.desktopShortcut), false);
       assert.equal(realpathSync(replacedLink), realpathSync(nonDevExecutable));
       for (const alias of bunAliases) {
@@ -1099,7 +1073,6 @@ test("runs npm and custom in cumulative config order and continues after nonfata
   - npm: cli-tool
   - winget: Test.WorkOnly
 dev:
-  - custom: camoufox
   - npm: "@playwright/cli@0.1.22"
   - winget: Test.DevOnly
 personal:
@@ -1107,24 +1080,18 @@ personal:
 `);
   try {
     fixture.packageExe("test", "test.exe");
-    const { commands, lookups, errors } = await fixture.run("work", "camoufox", "playwright");
-    const camoufoxCommand = commands[3]!;
-    assert.deepEqual(camoufoxCommand.slice(0, camoufoxDownload.length), camoufoxDownload);
+    const { commands, lookups, errors } = await fixture.run("work", "playwright");
     assert.deepEqual(commands, [
       elevationCheck,
       wingetInstall("Test.DevOnly Test.WorkOnly"),
       refreshPath,
-      camoufoxCommand,
       playwrightInstall,
       [...npmInstall, "cli-tool"],
     ]);
     assert.deepEqual(lookups, [
       { executable: "openserp", after: playwrightInstall, path: "machine;user" },
     ]);
-    assert.deepEqual(errors, [
-      `camoufox install failed: command failed with exit code 1: ${camoufoxCommand.join(" ")}`,
-      `command failed with exit code 1: ${playwrightInstall.join(" ")}`,
-    ]);
+    assert.deepEqual(errors, [`command failed with exit code 1: ${playwrightInstall.join(" ")}`]);
     assert.equal(existsSync(fixture.desktopShortcut), false);
   } finally {
     fixture.dispose();
@@ -1227,144 +1194,5 @@ test.each([
     assert.deepEqual(readdirSync(fixture.links), []);
   } finally {
     fixture.dispose();
-  }
-});
-
-function browserFixture(application: string) {
-  const appData = mkdtempSync(join(tmpdir(), "camoufox-installer-test-"));
-  const browser = join(appData, "Programs", "Camoufox");
-  mkdirSync(browser, { recursive: true });
-  const executable = join(browser, "camoufox.exe");
-  const versionFile = join(browser, "version.json");
-  writeFileSync(executable, "installed browser");
-  writeFileSync(join(browser, "application.ini"), application);
-  return {
-    appData,
-    browser,
-    executable,
-    versionFile,
-    dispose: () => rmSync(appData, { recursive: true }),
-  };
-}
-
-test("repairs the metadata without replacing the installed Camoufox", async () => {
-  const fixture = browserFixture("[App]\r\nName=Camoufox\r\nVersion=158.0.1-beta.41\r\n");
-  try {
-    await installCamoufox(fixture.appData);
-    assert.deepEqual(JSON.parse(readFileSync(fixture.versionFile, "utf8")), {
-      version: "158.0.1",
-      release: "beta.41",
-    });
-    assert.equal(readFileSync(fixture.executable, "utf8"), "installed browser");
-  } finally {
-    fixture.dispose();
-  }
-});
-
-test("leaves an existing version file intact", async () => {
-  const fixture = browserFixture("[App]\nVersion=158.0.1-beta.41\n");
-  const existing = '{"version":"158.0.1","release":"beta.41"}';
-  try {
-    writeFileSync(fixture.versionFile, existing);
-    await installCamoufox(fixture.appData);
-    assert.equal(readFileSync(fixture.versionFile, "utf8"), existing);
-  } finally {
-    fixture.dispose();
-  }
-});
-
-test("can retry after failing to publish the version file", async () => {
-  const fixture = browserFixture("[App]\nVersion=158.0.1-beta.41\n");
-  try {
-    const publish = spyOn(fs, "linkSync").mockImplementation(() => {
-      throw new Error("Could not publish version file");
-    });
-    try {
-      await assert.rejects(installCamoufox(fixture.appData), /Could not publish version file/);
-      assert.deepEqual(readdirSync(fixture.browser).sort(), ["application.ini", "camoufox.exe"]);
-    } finally {
-      publish.mockRestore();
-    }
-    await installCamoufox(fixture.appData);
-    assert.ok(existsSync(fixture.versionFile));
-  } finally {
-    fixture.dispose();
-  }
-});
-
-test("rejects a version outside the App section instead of inventing one", async () => {
-  const fixture = browserFixture("[App]\n[Other]\nVersion=158.0.1-beta.41\n");
-  try {
-    await assert.rejects(installCamoufox(fixture.appData), /Invalid Camoufox version/);
-    assert.equal(existsSync(fixture.versionFile), false);
-  } finally {
-    fixture.dispose();
-  }
-});
-
-test("keeps a different installed Camoufox without writing metadata", async () => {
-  const fixture = browserFixture("[App]\nVersion=159.0-beta.42\n");
-  try {
-    await assert.rejects(
-      installCamoufox(fixture.appData),
-      /Expected Camoufox 158\.0\.1-beta\.41, found 159\.0-beta\.42/,
-    );
-    assert.equal(existsSync(fixture.versionFile), false);
-    assert.equal(readFileSync(fixture.executable, "utf8"), "installed browser");
-  } finally {
-    fixture.dispose();
-  }
-});
-
-test("rejects metadata that conflicts with the installed version without overwriting it", async () => {
-  const fixture = browserFixture("[App]\nVersion=158.0.1-beta.41\n");
-  const installed = '{"version":"159.0","release":"beta.42"}';
-  try {
-    writeFileSync(fixture.versionFile, installed);
-    await assert.rejects(
-      installCamoufox(fixture.appData),
-      /Expected Camoufox .* in .*version\.json/,
-    );
-    assert.equal(readFileSync(fixture.versionFile, "utf8"), installed);
-  } finally {
-    fixture.dispose();
-  }
-});
-
-test("requests and installs the exact Windows Camoufox release", async () => {
-  const appData = mkdtempSync(join(tmpdir(), "camoufox-new-install-test-"));
-  const commands: string[][] = [];
-  const spawn = spyOn(Bun, "spawnSync").mockImplementation((args) => {
-    assert.ok(Array.isArray(args));
-    commands.push(args);
-    if (args[0] === "tar.exe") {
-      const browser = args[4]!;
-      writeFileSync(join(browser, "camoufox.exe"), "fixture browser");
-      writeFileSync(join(browser, "application.ini"), "[App]\nVersion=158.0.1-beta.41\n");
-    }
-    return { exitCode: 0 } as ReturnType<typeof Bun.spawnSync>;
-  });
-  try {
-    await installCamoufox(appData);
-    assert.equal(commands.length, 2);
-    const archive = commands[0]?.at(-1);
-    assert.ok(archive?.endsWith("camoufox.zip"));
-    assert.deepEqual(commands[0], [...camoufoxDownload, "--output", archive]);
-    assert.deepEqual(commands[1], [
-      "tar.exe",
-      "-xf",
-      archive,
-      "-C",
-      join(dirname(archive!), "browser"),
-    ]);
-    const browser = join(appData, "Programs", "Camoufox");
-    assert.equal(readFileSync(join(browser, "camoufox.exe"), "utf8"), "fixture browser");
-    assert.deepEqual(JSON.parse(readFileSync(join(browser, "version.json"), "utf8")), {
-      version: "158.0.1",
-      release: "beta.41",
-    });
-  } finally {
-    spawn.mockRestore();
-    rmSync(appData, { recursive: true });
   }
 });

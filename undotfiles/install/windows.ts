@@ -12,7 +12,6 @@ import { mkdtemp } from "node:fs/promises";
 import {
   constants,
   copyFileSync,
-  linkSync,
   lstatSync,
   mkdtempSync,
   mkdirSync,
@@ -21,7 +20,6 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, win32 } from "node:path";
@@ -56,7 +54,6 @@ const windowsExitCodeMask = 0xff;
 const wingetUpToDateExitCodes = [0x2b, 0x61];
 const customInstallers = new Map<string, CustomInstaller>([
   ["bun", { install: upgradeBun }],
-  ["camoufox", { install: installCamoufox }],
   ["openserp", { install: installOpenSerp }],
   ["pi", { install: installPi, required: true }],
   ["playwright-chromium", { install: installPlaywrightChromium }],
@@ -481,104 +478,6 @@ function userBinExecutable(name: string): string {
 async function installTrafilatura(): Promise<void> {
   run([userBinExecutable("uv.exe"), "tool", "install", "trafilatura"]);
   run([userBinExecutable("uv.exe"), "tool", "update-shell"]);
-}
-
-const camoufoxVersion = { version: "158.0.1", release: "beta.41" };
-const camoufoxBuild = `${camoufoxVersion.version}-${camoufoxVersion.release}`;
-
-export async function installCamoufox(appDataDir: string = localAppData()): Promise<void> {
-  const programsDir = join(appDataDir, "Programs");
-  const installDir = join(programsDir, "Camoufox");
-  const executable = "camoufox.exe";
-  const existing = lstatSync(installDir, { throwIfNoEntry: false });
-  if (existing) {
-    if (
-      !existing.isDirectory() ||
-      !lstatSync(join(installDir, executable), { throwIfNoEntry: false })?.isFile()
-    ) {
-      throw new Error(`Keeping existing Camoufox path ${installDir}: expected ${executable}`);
-    }
-    ensureCamoufoxVersionFile(installDir);
-    return;
-  }
-
-  mkdirSync(programsDir, { recursive: true });
-  const directory = await mkdtemp(join(programsDir, "bootstrap-camoufox-"));
-  const archive = join(directory, "camoufox.zip");
-  const browserDir = join(directory, "browser");
-  try {
-    run([
-      userBinExecutable("gh.exe"),
-      "release",
-      "download",
-      `v${camoufoxBuild}`,
-      "--repo",
-      "daijro/camoufox",
-      "--pattern",
-      `camoufox-${camoufoxBuild}-win.x86_64.zip`,
-      "--output",
-      archive,
-    ]);
-    mkdirSync(browserDir);
-    run(["tar.exe", "-xf", archive, "-C", browserDir]);
-    if (!lstatSync(join(browserDir, executable), { throwIfNoEntry: false })?.isFile()) {
-      throw new Error(`release archive is missing ${executable}`);
-    }
-    ensureCamoufoxVersionFile(browserDir);
-    renameSync(browserDir, installDir);
-    console.log(`Camoufox installed at ${join(installDir, executable)}`);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-}
-
-function ensureCamoufoxVersionFile(browserDir: string): void {
-  const applicationPath = join(browserDir, "application.ini");
-  if (!lstatSync(applicationPath, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error(
-      `Cannot verify Camoufox ${camoufoxBuild}: missing or invalid ${applicationPath}`,
-    );
-  }
-  const appSections = readFileSync(applicationPath, "utf8")
-    .replace(/^\uFEFF/, "")
-    .split(/(?=^[\t ]*\[)/m)
-    .filter((section) => /^[\t ]*\[App\][\t ]*(?:\r?\n|$)/i.test(section));
-  const versionEntries = [
-    ...(appSections[0] ?? "").matchAll(/^[\t ]*Version[\t ]*=[\t ]*(.*)$/gim),
-  ];
-  const installedBuild = versionEntries[0]?.[1]?.trim();
-  if (appSections.length !== 1 || versionEntries.length !== 1 || !installedBuild) {
-    throw new Error(`Invalid Camoufox version in ${applicationPath}; leaving it unchanged`);
-  }
-  if (installedBuild !== camoufoxBuild) {
-    throw new Error(
-      `Expected Camoufox ${camoufoxBuild}, found ${installedBuild} in ${applicationPath}; leaving it unchanged`,
-    );
-  }
-
-  const versionPath = join(browserDir, "version.json");
-  const metadata = lstatSync(versionPath, { throwIfNoEntry: false });
-  if (metadata) {
-    if (!metadata.isFile()) throw new Error(`Invalid Camoufox metadata: ${versionPath}`);
-    const installed: unknown = JSON.parse(readFileSync(versionPath, "utf8"));
-    if (
-      !isConfigMap(installed) ||
-      installed.version !== camoufoxVersion.version ||
-      installed.release !== camoufoxVersion.release
-    ) {
-      throw new Error(`Expected Camoufox ${camoufoxBuild} in ${versionPath}; leaving it unchanged`);
-    }
-    return;
-  }
-
-  const stagingDir = mkdtempSync(join(browserDir, ".version-"));
-  try {
-    const stagedVersion = join(stagingDir, "version.json");
-    writeFileSync(stagedVersion, `${JSON.stringify(camoufoxVersion)}\n`);
-    linkSync(stagedVersion, versionPath);
-  } finally {
-    rmSync(stagingDir, { recursive: true, force: true });
-  }
 }
 
 async function installOpenSerp(): Promise<void> {

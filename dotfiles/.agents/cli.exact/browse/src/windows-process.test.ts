@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { writeCamoufoxBrowserFixture } from "./fixtures/camoufox-fetch";
 import {
   findWindowsPortListeners,
   findWindowsServerProcesses,
@@ -74,7 +75,8 @@ describe.skipIf(process.platform !== "win32")("Windows Camoufox restart", () => 
     const root = mkdtempSync(join(tmpdir(), "browse-win-restart-"));
     const isolatedProject = join(root, "browse cli");
     const command = [process.execPath, isolatedProject];
-    const installDir = join(root, "Camoufox");
+    const localAppData = join(root, "Local AppData");
+    writeCamoufoxBrowserFixture(join(localAppData, "camoufox", "camoufox", "Cache"));
     const playwrightModule = join(root, "playwright.cjs");
 
     function reserveEndpoint() {
@@ -93,10 +95,10 @@ describe.skipIf(process.platform !== "win32")("Windows Camoufox restart", () => 
       USERPROFILE: root,
       HOME: root,
       XDG_CACHE_HOME: join(root, "cache"),
+      LOCALAPPDATA: localAppData,
       XDG_RUNTIME_DIR: "",
       CAMOUFOX_HEADLESS: "1",
       CAMOUFOX_BASE_URL: endpoint,
-      CAMOUFOX_INSTALL_DIR: installDir,
       CAMOUFOX_PLAYWRIGHT_CORE: playwrightModule,
     };
     delete env.CAMOUFOX_EXECUTABLE_PATH;
@@ -105,12 +107,6 @@ describe.skipIf(process.platform !== "win32")("Windows Camoufox restart", () => 
     for (const entry of ["src", "scripts", "package.json"]) {
       cpSync(join(projectDir, entry), join(isolatedProject, entry), { recursive: true });
     }
-    mkdirSync(installDir);
-    writeFileSync(
-      join(installDir, "version.json"),
-      JSON.stringify({ version: "158.0.1", release: "beta.41" }),
-    );
-    writeFileSync(join(installDir, "camoufox.exe"), "");
     writeFileSync(
       playwrightModule,
       [

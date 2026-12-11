@@ -12,8 +12,9 @@ import {
 } from "node:fs";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import * as os from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { RESTART_LOCK_FILE } from "./config";
+import { writeCamoufoxBrowserFixture } from "./fixtures/camoufox-fetch";
 import { VNC_PID } from "./fixtures/vnc-listener";
 import { createWithLockHome, withLockMainPath } from "./fixtures/with-lock";
 import { restartInFlight, waitForRestartToFinish } from "./server";
@@ -220,22 +221,16 @@ describe("browse server", () => {
 });
 
 describe("browse __server", () => {
-  it("reaches Playwright in a home without pi or npm dependencies and launches the installed Camoufox", () => {
+  it("reaches Playwright in a home without pi or npm dependencies and launches the paired Camoufox build", () => {
     const root = mkdtempSync(join(os.tmpdir(), "browse-standalone-"));
     try {
-      const installDir = process.platform === "win32" ? join(root, "Camoufox") : undefined;
-      const executableName = process.platform === "win32" ? "camoufox.exe" : "camoufox-bin";
-      const browserPath = join(installDir ?? join(root, ".cache", "camoufox"), executableName);
+      const installDir =
+        process.platform === "win32"
+          ? join(root, "Local AppData", "camoufox", "camoufox", "Cache")
+          : join(root, "cache", "camoufox");
+      const browserPath = writeCamoufoxBrowserFixture(installDir);
       const launchRecord = join(root, "launch.json");
       const playwrightModule = join(root, "playwright.cjs");
-      mkdirSync(dirname(browserPath), { recursive: true });
-      writeFileSync(browserPath, "");
-      if (installDir) {
-        writeFileSync(
-          join(installDir, "version.json"),
-          JSON.stringify({ version: "135.0", release: "beta.24" }),
-        );
-      }
       writeFileSync(
         playwrightModule,
         [
@@ -255,7 +250,6 @@ describe("browse __server", () => {
         CAMOUFOX_BASE_URL: "ws://127.0.0.1:9378/camoufox",
         CAMOUFOX_HEADLESS: "1",
       };
-      if (installDir) env.CAMOUFOX_INSTALL_DIR = installDir;
       delete env.CAMOUFOX_EXECUTABLE_PATH;
       delete env.XDG_RUNTIME_DIR;
       delete env.DISPLAY;
@@ -292,6 +286,7 @@ describe("browse server stop", () => {
       const legacyPidFile = join(cacheHome, "pi", "web-search", "camoufox-server.pid");
       const endpoint = "ws://127.0.0.1:39778/camoufox";
       const port = "39778";
+      writeCamoufoxBrowserFixture(join(cacheHome, "camoufox"));
       const env = {
         HOME: root,
         XDG_CACHE_HOME: cacheHome,

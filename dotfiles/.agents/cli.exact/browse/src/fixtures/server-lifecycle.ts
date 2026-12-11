@@ -1,15 +1,22 @@
 import { mock, spyOn } from "bun:test";
 import * as childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as nodeModule from "node:module";
 import { endianness, homedir } from "node:os";
+import { LOCK_CONFLICT_EXIT_CODE } from "../config";
 import * as display from "../display";
 import * as linuxProcess from "../linux-process";
 import { basename, delimiter, join } from "node:path";
 import * as util from "../util";
+import { writeCamoufoxBrowserFixture } from "./camoufox-fetch";
 import { writeNpmPlaywrightFixture } from "./npm-playwright";
 
-const scenario = process.argv[2]!;
+const lockedFetchScenario = process.env.BROWSE_FIXTURE_LOCKED_FETCH;
+const scenario = lockedFetchScenario ?? process.argv[2]!;
+const isFetchScenario = scenario.startsWith("fetch-");
+const hasFetchLock = scenario.startsWith("fetch-lock-");
+const nativeSpawnSync = childProcess.spawnSync;
 const withLockPath = join(homedir(), ".agents", "cli", "with-lock");
 const isNativeWindows = process.platform === "win32";
 const isInternal = scenario.startsWith("internal") || scenario.startsWith("windows-internal");
@@ -116,9 +123,10 @@ if (scenario === "websocket-timeout") {
 }
 const nativeWhich = Bun.which.bind(Bun);
 const nativeRequire = nodeModule.createRequire(import.meta.url);
+let playwrightShim: string | undefined;
 if (isInternal && process.platform === "win32") {
   const prefix = join(process.cwd(), "npm prefix");
-  const { shim } = writeNpmPlaywrightFixture(
+  playwrightShim = writeNpmPlaywrightFixture(
     prefix,
     "",
     `
@@ -126,23 +134,25 @@ if (isInternal && process.platform === "win32") {
       launchServer: (options) => globalThis.fixtureLaunchServer(options),
     };
   `,
-  );
-  if (isNativeWindows) {
-    process.env.PATH = prefix + delimiter + process.env.PATH;
-  } else {
-    spyOn(Bun, "which").mockReturnValue(shim);
-  }
-} else {
-  const openserpMissing = ["group-stop-no-openserp", "group-start-no-openserp"].includes(scenario);
-  spyOn(Bun, "which").mockImplementation((command, options) => {
-    if (isInternal) {
-      events.push(["which", command]);
-      return command === "playwright-cli" ? process.execPath : null;
-    }
-    if (command === "openserp") return openserpMissing ? null : "/fixture/openserp";
-    return nativeWhich(command, options);
-  });
+  ).shim;
+  if (isNativeWindows) process.env.PATH = prefix + delimiter + process.env.PATH;
 }
+const simulatedShims = new Map<string, string>();
+if (!isNativeWindows && process.platform === "win32") {
+  const bunxExe = join(process.cwd(), "bin", "bunx.exe");
+  if (fs.existsSync(bunxExe)) simulatedShims.set("bunx.exe", bunxExe);
+  if (playwrightShim) simulatedShims.set("playwright-cli.cmd", playwrightShim);
+}
+const openserpMissing = ["group-stop-no-openserp", "group-start-no-openserp"].includes(scenario);
+spyOn(Bun, "which").mockImplementation((command, options) => {
+  if (isInternal) events.push(["which", command]);
+  const simulatedShim = simulatedShims.get(command);
+  if (simulatedShim) return simulatedShim;
+  if (isInternal && command === "playwright-cli") return process.execPath;
+  if (isInternal && !isNativeWindows) return null;
+  if (command === "openserp") return openserpMissing ? null : "/fixture/openserp";
+  return nativeWhich(command, options);
+});
 
 spyOn(Date, "now").mockImplementation(() => now);
 spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
@@ -163,9 +173,13 @@ spyOn(process, "kill").mockImplementation((pid, signal) => {
   }
   return true;
 });
-spyOn(process, "exit").mockImplementation(((code: number) => {
-  events.push(["exit", code]);
-}) as never);
+if (lockedFetchScenario === undefined) {
+  spyOn(process, "exit").mockImplementation(((code: number) => {
+    events.push(["exit", code]);
+  }) as never);
+} else {
+  process.on("exit", () => console.log(JSON.stringify(events)));
+}
 
 mock.module("../windows-process", () => ({
   findWindowsServerProcesses: () => {
@@ -221,7 +235,9 @@ mock.module("../util", () => ({
 mock.module("node:fs", () => ({
   ...fs,
   existsSync: (path: fs.PathLike) =>
-    path === withLockPath ? scenario !== "recover-no-lock" : nativeExistsSync(path),
+    path === withLockPath && !isFetchScenario
+      ? scenario !== "recover-no-lock"
+      : nativeExistsSync(path),
   statSync: (path: string, options?: fs.StatOptions) =>
     path.startsWith("/proc/") ? { uid: process.geteuid?.() } : nativeStat(path, options),
   readdirSync: (path: string, options?: unknown) => {
@@ -278,6 +294,7 @@ mock.module("node:child_process", () => ({
   ...childProcess,
   spawn: (command: string, args: string[], options: unknown) => {
     events.push(["spawn", command, args, options, now]);
+    if (args.at(-1)?.startsWith("official/")) return camoufoxFetchChild();
     alive.add(42000);
     return {
       pid: 42000,
@@ -302,8 +319,35 @@ mock.module("node:child_process", () => ({
       },
     };
   },
-  spawnSync: (command: string, args: string[]) => {
+  spawnSync: (command: string, args: string[], options?: childProcess.SpawnSyncOptions) => {
     events.push(["spawnSync", command, args]);
+    if (command === withLockPath && (hasFetchLock || lockedFetchScenario !== undefined)) {
+      events.push(["fetch-lock-cache", options?.env?.XDG_CACHE_HOME]);
+      if (lockedFetchScenario !== undefined || scenario === "fetch-lock-busy") {
+        return { status: LOCK_CONFLICT_EXIT_CODE };
+      }
+      if (scenario === "fetch-lock-enoent") {
+        return { error: Object.assign(new Error("spawn with-lock ENOENT"), { code: "ENOENT" }) };
+      }
+      if (scenario === "fetch-lock-error") return { status: 2 };
+      const cmdIndex = args.indexOf(process.execPath);
+      const result = nativeSpawnSync(
+        command,
+        [
+          ...args.slice(0, cmdIndex + 1),
+          "--preload",
+          import.meta.path,
+          ...args.slice(cmdIndex + 1),
+        ],
+        {
+          env: { ...options?.env, BROWSE_FIXTURE_LOCKED_FETCH: scenario },
+          encoding: "utf8",
+        },
+      );
+      if (result.error !== undefined) throw result.error;
+      events.push(...JSON.parse(result.stdout.trim()));
+      return result;
+    }
     if (command === withLockPath && scenario === "recover-lost") return { status: 192 };
     if (command === withLockPath && scenario === "recover-failed") return { status: 1 };
     if (command === withLockPath && scenario === "recover-lock-enoent") {
@@ -355,6 +399,50 @@ async function fixtureLaunchServer(options: unknown) {
 }
 Object.assign(globalThis, { fixtureLaunchServer, fixtureEvents: events });
 
+function fixtureBrowserInstallDir(): string {
+  return process.platform === "win32"
+    ? join(process.env.LOCALAPPDATA!, "camoufox", "camoufox", "Cache")
+    : join(process.env.XDG_CACHE_HOME!, "camoufox");
+}
+
+function camoufoxFetchChild() {
+  const installsBrowser = [
+    "fetch-missing",
+    "windows-fetch-missing",
+    "fetch-empty-cache",
+    "fetch-flagged-cache",
+    "fetch-lock-flagged-cache",
+    "fetch-lock-enoent",
+    "fetch-lock-error",
+    "fetch-lock-symlink-missing-parent",
+  ].includes(scenario);
+  const child = Object.assign(new EventEmitter(), {
+    pid: 42001,
+    kill: (signal: NodeJS.Signals) => {
+      events.push(["fetch-child-signal", signal]);
+      setImmediate(() => {
+        events.push(["fetch-child-exit", signal]);
+        child.emit("exit", null, signal);
+        child.emit("close", null, signal);
+      });
+      return true;
+    },
+  });
+  queueMicrotask(() => {
+    if (scenario === "fetch-sigterm" || scenario === "fetch-sigint") {
+      const signal = scenario === "fetch-sigterm" ? "SIGTERM" : "SIGINT";
+      process.emit(signal, signal);
+      return;
+    }
+    now += 120_000;
+    if (installsBrowser) writeCamoufoxBrowserFixture(fixtureBrowserInstallDir());
+    const code = scenario === "fetch-failed" ? 1 : 0;
+    child.emit("exit", code, null);
+    child.emit("close", code, null);
+  });
+  return child;
+}
+
 function fixtureRequire(path: string) {
   events.push(["require", path]);
   if (path === process.env.CAMOUFOX_PLAYWRIGHT_CORE || path === "playwright-core") {
@@ -369,74 +457,84 @@ mock.module("node:module", () => ({
     path.endsWith("fixture.cjs") ? nativeCreateRequire(path) : fixtureRequire,
 }));
 
-const {
-  startCamoufoxServer,
-  stopCamoufoxServer,
-  ensureCamoufoxServer,
-  ensureOpenserpServer,
-  recoverCamoufoxServer,
-  camoufoxServerHealthy,
-  restartCamoufoxServer,
-  restartServers,
-  runCamoufoxServer,
-  startServers,
-  stopServers,
-} = await import("../server");
-let error: string | undefined;
-let healthy: boolean | undefined;
-if (scenario.startsWith("openserp") || isServerGroup) {
-  globalThis.fetch = (async (input: unknown) => {
-    events.push(["http-probe", String(input), now]);
-    probes++;
-    httpProbes++;
-    const ready =
-      scenario === "openserp-existing" ||
-      (["openserp", "openserp-missing-but-ready", "group-start", "group-restart"].includes(
-        scenario,
-      ) &&
-        httpProbes >= 3);
-    return new Response("", { status: ready ? 200 : 503 });
-  }) as typeof fetch;
-}
-try {
-  if (isInternal) {
-    await runCamoufoxServer();
-    process.emit(process.env.FIXTURE_SIGNAL === "SIGINT" ? "SIGINT" : "SIGTERM");
-    await Promise.resolve();
-  } else if (scenario === "websocket-timeout") {
-    healthy = await camoufoxServerHealthy("ws://fixture.invalid/", AbortSignal.timeout(15000));
-  } else if (scenario.startsWith("openserp")) {
-    await ensureOpenserpServer(AbortSignal.timeout(15000));
-  } else if (scenario.startsWith("group-restart")) {
-    await restartServers();
-  } else if (scenario.startsWith("group-start")) {
-    await startServers();
-  } else if (scenario.startsWith("group-")) {
-    await stopServers();
-  } else if (scenario.startsWith("recover-") || scenario.startsWith("windows-recover-")) {
-    await recoverCamoufoxServer();
-  } else if (scenario.startsWith("stop-")) {
-    await stopCamoufoxServer();
-  } else if (
-    scenario.startsWith("windows-") ||
-    ["restart", "none", "term-exit", "recycled", "restart-no-ready"].includes(scenario)
-  ) {
-    await restartCamoufoxServer();
-  } else if (scenario === "ensure") {
-    await ensureCamoufoxServer(AbortSignal.timeout(15000));
-  } else {
-    await startCamoufoxServer();
+if (import.meta.main) {
+  const {
+    startCamoufoxServer,
+    stopCamoufoxServer,
+    ensureCamoufoxServer,
+    ensureOpenserpServer,
+    recoverCamoufoxServer,
+    camoufoxServerHealthy,
+    restartCamoufoxServer,
+    restartServers,
+    runCamoufoxServer,
+    startServers,
+    stopServers,
+  } = await import("../server");
+  let error: string | undefined;
+  let healthy: boolean | undefined;
+  const fetchSignals = ["SIGTERM", "SIGINT"] as const;
+  const signalListenerCounts = () => fetchSignals.map((signal) => process.listenerCount(signal));
+  const beforeFetch = signalListenerCounts();
+  if (scenario.startsWith("openserp") || isServerGroup) {
+    globalThis.fetch = (async (input: unknown) => {
+      events.push(["http-probe", String(input), now]);
+      probes++;
+      httpProbes++;
+      const ready =
+        scenario === "openserp-existing" ||
+        (["openserp", "openserp-missing-but-ready", "group-start", "group-restart"].includes(
+          scenario,
+        ) &&
+          httpProbes >= 3);
+      return new Response("", { status: ready ? 200 : 503 });
+    }) as typeof fetch;
   }
-} catch (failure) {
-  error = String(failure);
+  try {
+    if (isInternal) {
+      await runCamoufoxServer();
+      process.emit(process.env.FIXTURE_SIGNAL === "SIGINT" ? "SIGINT" : "SIGTERM");
+      await Promise.resolve();
+    } else if (scenario === "websocket-timeout") {
+      healthy = await camoufoxServerHealthy("ws://fixture.invalid/", AbortSignal.timeout(15000));
+    } else if (scenario.startsWith("openserp")) {
+      await ensureOpenserpServer(AbortSignal.timeout(15000));
+    } else if (scenario.startsWith("group-restart")) {
+      await restartServers();
+    } else if (scenario.startsWith("group-start")) {
+      await startServers();
+    } else if (scenario.startsWith("group-")) {
+      await stopServers();
+    } else if (scenario.startsWith("recover-") || scenario.startsWith("windows-recover-")) {
+      await recoverCamoufoxServer();
+    } else if (scenario.startsWith("stop-")) {
+      await stopCamoufoxServer();
+    } else if (scenario.startsWith("fetch-") || scenario.startsWith("windows-fetch-")) {
+      await startCamoufoxServer();
+    } else if (
+      scenario.startsWith("windows-") ||
+      ["restart", "none", "term-exit", "recycled", "restart-no-ready"].includes(scenario)
+    ) {
+      await restartCamoufoxServer();
+    } else if (scenario === "ensure") {
+      await ensureCamoufoxServer(AbortSignal.timeout(15000));
+    } else {
+      await startCamoufoxServer();
+    }
+  } catch (failure) {
+    error = String(failure);
+  }
+  if (scenario === "fetch-sigterm" || scenario === "fetch-sigint") {
+    events.push(["fetch-signal-listeners", beforeFetch, signalListenerCounts()]);
+  }
+  console.log(
+    JSON.stringify({
+      events,
+      error,
+      healthy,
+      now,
+      probes,
+      pid: process.pid,
+    }),
+  );
 }
-console.log(
-  JSON.stringify({
-    events,
-    error,
-    healthy,
-    now,
-    probes,
-    pid: process.pid,
-  }),
-);

@@ -9,8 +9,12 @@ import {
   statSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import {
+  camoufoxBrowserInstallDir,
+  locateCamoufoxBrowser,
+  provisionCamoufoxBrowser,
+} from "./camoufox-browser";
 import {
   CAMOUFOX_DEFAULT_BASE_URL,
   camoufoxBaseUrl,
@@ -56,6 +60,8 @@ import {
 } from "./windows-process";
 
 export const CAMOUFOX_RESTART_SUBCOMMAND = "__restart-camoufox";
+export const CAMOUFOX_FETCH_SUBCOMMAND = "__fetch-camoufox";
+const WITH_LOCK_ERROR_EXIT_CODE = 2;
 
 // Spec: camoufox server のヘルスチェックは websocket 接続が成功するかで判定。
 // 1 接続試行は 1 秒で打ち切り（half-open socket 対策）。
@@ -81,13 +87,66 @@ export function camoufoxServerHealthy(baseUrl: string, signal: AbortSignal): Pro
 export async function startCamoufoxServer(): Promise<void> {
   const baseUrl = camoufoxBaseUrl();
   const port = camoufoxServerPort(baseUrl);
-  const signal = AbortSignal.timeout(SERVER_WAIT_TIMEOUT_MS);
-  if (await camoufoxServerHealthy(baseUrl, signal)) return;
+  if (await camoufoxServerHealthy(baseUrl, AbortSignal.timeout(SERVER_WAIT_TIMEOUT_MS))) return;
   const supportsDiscovery = process.platform === "linux" || process.platform === "win32";
   if (!supportsDiscovery || !findServerProcess(port)) {
+    await ensureCamoufoxBrowser();
     spawnBrowseDetached([SERVER_SUBCOMMAND, port]);
   }
-  await waitForServerHealthy(baseUrl, signal);
+  await waitForServerHealthy(baseUrl, AbortSignal.timeout(SERVER_WAIT_TIMEOUT_MS));
+}
+
+async function ensureCamoufoxBrowser(): Promise<void> {
+  if (process.env.CAMOUFOX_EXECUTABLE_PATH) return;
+  const lock = withLockCli();
+  if (lock === undefined) return provisionCamoufoxBrowser();
+  const installDir = resolveCamoufoxInstallDir(camoufoxBrowserInstallDir());
+  const waitSeconds = SERVER_WAIT_TIMEOUT_MS / 1000;
+  const args = [
+    "-w",
+    String(waitSeconds),
+    "-E",
+    String(LOCK_CONFLICT_EXIT_CODE),
+    `camoufox-fetch:${installDir}`,
+    ...selfRunArgv,
+    LOCKED_SUBCOMMAND,
+    CAMOUFOX_FETCH_SUBCOMMAND,
+  ];
+  const result = spawnSync(lock, args, {
+    stdio: "inherit",
+    env: { ...process.env, XDG_CACHE_HOME: dirname(installDir) },
+  });
+  if (
+    result.status === WITH_LOCK_ERROR_EXIT_CODE ||
+    (result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
+  ) {
+    return provisionCamoufoxBrowser();
+  }
+  if (result.status === LOCK_CONFLICT_EXIT_CODE) {
+    throw new Error(
+      `Another browse is fetching Camoufox: could not acquire the lock after ${waitSeconds} seconds`,
+    );
+  }
+  if (result.status === 0) return;
+  const reason = result.error?.message ?? result.signal ?? result.status;
+  throw new Error("Camoufox fetch failed: " + reason);
+}
+
+function resolveCamoufoxInstallDir(path: string): string {
+  const installDir = resolve(path);
+  const suffix = [basename(installDir)];
+  let ancestor = dirname(installDir);
+  for (;;) {
+    try {
+      return join(realpathSync(ancestor), ...suffix);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const parent = dirname(ancestor);
+    if (parent === ancestor) return installDir;
+    suffix.unshift(basename(ancestor));
+    ancestor = parent;
+  }
 }
 
 export function camoufoxServerPort(baseUrl: string | URL = camoufoxBaseUrl()): string {
@@ -463,70 +522,6 @@ function spawnDetachedServer(
 // --- camoufox server process (`browse __server`) ---
 
 const nodeRequire = createRequire(import.meta.url);
-const EXCLUSIVE_MIN_CAMOUFOX_RELEASE = "alpha.1";
-const EXCLUSIVE_MAX_CAMOUFOX_RELEASE = "1";
-
-function resolveWindowsCamoufoxInstall(): string {
-  const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local");
-  const installDir = resolve(
-    process.env.CAMOUFOX_INSTALL_DIR || join(localAppData, "Programs", "Camoufox"),
-  );
-  try {
-    validateCamoufoxMetadata(join(installDir, "version.json"));
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(`Invalid Camoufox installation at ${installDir}: ${reason}`, { cause: error });
-  }
-
-  const executablePath = resolve(
-    process.env.CAMOUFOX_EXECUTABLE_PATH ?? join(installDir, "camoufox.exe"),
-  );
-  if (!statSync(executablePath, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error(`Camoufox executable not found at ${executablePath}`);
-  }
-  return executablePath;
-}
-
-function validateCamoufoxMetadata(metadataPath: string): void {
-  const metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as {
-    release?: unknown;
-    version?: unknown;
-  } | null;
-  const { release, version } = metadata ?? {};
-  if (typeof version !== "string" || version.length === 0) {
-    throw new Error(`Invalid version in ${metadataPath}`);
-  }
-  if (typeof release !== "string" || !/^(?:[a-z]+\.)?\d+(?:\.\d+)*$/.test(release)) {
-    throw new Error(`Invalid release in ${metadataPath}`);
-  }
-  if (
-    !isEarlierRelease(EXCLUSIVE_MIN_CAMOUFOX_RELEASE, release) ||
-    !isEarlierRelease(release, EXCLUSIVE_MAX_CAMOUFOX_RELEASE)
-  ) {
-    throw new Error(
-      `Unsupported Camoufox release ${release} (expected >${EXCLUSIVE_MIN_CAMOUFOX_RELEASE}, <${EXCLUSIVE_MAX_CAMOUFOX_RELEASE})`,
-    );
-  }
-}
-
-function isEarlierRelease(left: string, right: string): boolean {
-  function releaseParts(release: string): number[] {
-    return release.split(".").map((part) => {
-      const numericPart = Number(part);
-      if (!Number.isNaN(numericPart)) return numericPart;
-      const channelRankBelowZero = part.charCodeAt(0) - "z".charCodeAt(0) - 1;
-      return channelRankBelowZero;
-    });
-  }
-  const leftParts = releaseParts(left);
-  const rightParts = releaseParts(right);
-  for (let index = 0; index < Math.max(leftParts.length, rightParts.length); index++) {
-    const leftPart = leftParts[index] ?? 0;
-    const rightPart = rightParts[index] ?? 0;
-    if (leftPart !== rightPart) return leftPart < rightPart;
-  }
-  return false;
-}
 
 interface CamoufoxServerHandle {
   close(): Promise<void>;
@@ -556,7 +551,7 @@ export async function runCamoufoxServer(): Promise<void> {
     console.log("[camoufox-server] headed mode is not supported on Windows; using headless mode");
   }
 
-  const executablePath = resolveCamoufoxExecutablePath();
+  const executablePath = camoufoxExecutablePath();
   const { firefox } = resolvePlaywrightCore();
 
   if (!headless) {
@@ -594,10 +589,11 @@ export async function runCamoufoxServer(): Promise<void> {
   process.send?.("camoufox-ready");
 }
 
-function resolveCamoufoxExecutablePath(): string {
-  if (process.platform === "win32") return resolveWindowsCamoufoxInstall();
-  return resolve(
-    process.env.CAMOUFOX_EXECUTABLE_PATH ?? join(homedir(), ".cache", "camoufox", "camoufox-bin"),
+function camoufoxExecutablePath(): string {
+  const browser = locateCamoufoxBrowser();
+  if (browser.status === "installed") return browser.executablePath;
+  throw new Error(
+    `Camoufox ${browser.pairedBuild} is not installed under ${browser.installDir}. Run \`browse server start\` to fetch it`,
   );
 }
 

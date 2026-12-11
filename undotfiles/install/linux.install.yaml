@@ -134,7 +134,6 @@ work:
   - uv: yt-dlp
 
   # Apps and SDKs
-  - custom: camoufox
   - custom: drawio
   - custom: openwhispr
   - custom: rustdesk

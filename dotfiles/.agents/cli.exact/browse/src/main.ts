@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { lockedBrowseArgs } from "./backends";
+import { provisionCamoufoxBrowser } from "./camoufox-browser";
 import {
   LOCK_CONFLICT_EXIT_CODE,
   LOCKED_SUBCOMMAND,
@@ -19,6 +20,7 @@ import { loginTwitter } from "./twitter-auth";
 import { fetchJson, formatSearchMarkdown, searchJson } from "./output";
 import { searchOne } from "./search";
 import {
+  CAMOUFOX_FETCH_SUBCOMMAND,
   CAMOUFOX_RESTART_SUBCOMMAND,
   camoufoxServerPort,
   restartCamoufoxServer,
@@ -204,6 +206,10 @@ async function main(): Promise<void> {
     case CAMOUFOX_RESTART_SUBCOMMAND:
       if (args[0] !== LOCKED_SUBCOMMAND) usageFail(USAGE);
       await restartCamoufoxServer();
+      break;
+    case CAMOUFOX_FETCH_SUBCOMMAND:
+      if (args[0] !== LOCKED_SUBCOMMAND || rest.length !== 0) usageFail(USAGE);
+      await provisionCamoufoxBrowser();
       break;
     case "display":
       await displayCommand(rest);
