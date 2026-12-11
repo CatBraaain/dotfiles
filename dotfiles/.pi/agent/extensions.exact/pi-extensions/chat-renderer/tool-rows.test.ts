@@ -143,10 +143,8 @@ function renderedText(row: ToolExecutionComponent): string {
     .join("\n");
 }
 
-function clickHeader(row: ToolExecutionComponent): void {
-  const lines = row.render(80);
-  const header = lines.findIndex((line) => stripTerminalSequences(line).trim() !== "");
-  row.handleMouse(clickEvent(header, 80, lines.length));
+function toggleExpanded(row: ToolExecutionComponent): void {
+  row.setExpanded(!(row as unknown as { expanded: boolean }).expanded);
 }
 
 function fullscreenMode(): "fullscreen" {
@@ -738,7 +736,7 @@ describe("collapsed tool entry boundaries", () => {
     }
   });
 
-  it("routes clicks through the separators around a folded row", () => {
+  it("keeps a folded row outside the transcript collapsed on every click", () => {
     const row = createRow("read");
     const chat = new Container();
     chat.addChild(createAssistant());
@@ -748,13 +746,24 @@ describe("collapsed tool entry boundaries", () => {
     const rowY = lines.findIndex((line) => stripTerminalSequences(line).startsWith(" read "));
     assert.equal(lines[rowY - 1], "");
     assert.equal(lines[rowY + 1], "");
-    const expanded = () => (row as unknown as { expanded: boolean }).expanded;
-    for (const y of [rowY - 1, rowY + 1]) {
-      chat.handleMouse(clickEvent(y, 80, lines.length));
-      assert.equal(expanded(), false);
+    for (const y of [rowY - 1, rowY, rowY + 1]) {
+      assert.equal(chat.handleMouse(clickEvent(y, 80, lines.length)), undefined);
     }
-    chat.handleMouse(clickEvent(rowY, 80, lines.length));
-    assert.equal(expanded(), true);
+    assert.equal((row as unknown as { expanded: boolean }).expanded, false);
+  });
+
+  it("keeps an expanded row outside the transcript expanded on every click", () => {
+    const row = createRow("read");
+    row.updateResult(textResult("first output\nlast output"));
+    row.setExpanded(true);
+    const chat = new Container();
+    chat.addChild(row);
+    const lines = chat.render(80);
+    assert.ok(lines.length > 1);
+    for (let y = 0; y < lines.length; y++) {
+      assert.equal(chat.handleMouse(clickEvent(y, 80, lines.length)), undefined);
+    }
+    assert.equal((row as unknown as { expanded: boolean }).expanded, true);
   });
 });
 
@@ -927,8 +936,8 @@ describe("consecutive tool groups", () => {
       "",
       "Nested after",
     ]);
-    const click = chat.handleMouse(clickEvent(4, 80, lines.length));
-    assert.equal(click?.target.component, first);
+    assert.equal(chat.handleMouse(clickEvent(4, 80, lines.length)), undefined);
+    assert.equal((first as unknown as { expanded: boolean }).expanded, false);
     assert.match(plainLines(chat)[0]!, /▸ 1 step · 3 tools/);
   });
 
@@ -1399,6 +1408,27 @@ describe("consecutive tool groups", () => {
     assert.equal(folded.length, 4);
     assert.ok(withDetail.length > folded.length);
   });
+
+  it("closes an open group from every row inside an expanded tool box", () => {
+    const { chat, read, grep, ls } = toolGroup();
+    read.updateResult(textResult("file details\nlast file detail"));
+    for (const tool of [read, grep, ls]) tool.setExpanded(true);
+    assert.deepEqual(plainLines(chat), [" ▸ 1 step · 3 tools"]);
+    chat.handleMouse(clickEvent(0));
+    const withDetail = plainLines(chat);
+    const header = withDetail.findIndex((line) => line.startsWith(" ┌ read "));
+    const lastDetail = withDetail.findIndex((line) => line.includes("last file detail"));
+    assert.ok(header > 1 && lastDetail > header);
+    for (const y of [header - 1, header + 1, lastDetail]) {
+      chat.handleMouse(clickEvent(y, 80, withDetail.length));
+      assert.deepEqual(plainLines(chat), [" ▸ 1 step · 3 tools"]);
+      chat.handleMouse(clickEvent(0));
+      assert.deepEqual(plainLines(chat), withDetail);
+    }
+    for (const tool of [read, grep, ls]) {
+      assert.equal((tool as unknown as { expanded: boolean }).expanded, true);
+    }
+  });
 });
 
 describe("collapsed row summary cache", () => {
@@ -1594,10 +1624,10 @@ describe("single tool rows", () => {
     const row = createRow("bash");
     row.updateArgs({ command: "updated command" });
     assert.match(renderedText(row), /updated command/);
-    clickHeader(row);
+    toggleExpanded(row);
     assert.ok(row.render(80).length > 1);
     assert.match(renderedText(row), /updated command/);
-    clickHeader(row);
+    toggleExpanded(row);
     assert.equal(row.render(80).length, 1);
   });
 
@@ -1614,16 +1644,16 @@ describe("single tool rows", () => {
     { name: "session_search", expected: "last output" },
     { name: "mystery_tool", expected: "last output" },
   ]) {
-    it(`reveals the real ${entry.name} details on click and folds the same header again`, () => {
+    it(`reveals the real ${entry.name} details only while expanded`, () => {
       const row = createRow(entry.name);
       row.updateResult({
         content: [{ type: "text", text: "first output\nlast output" }],
         details: { diff: "-before\n+last diff line", status: "granted", engine: "engine" },
         isError: false,
       });
-      clickHeader(row);
+      toggleExpanded(row);
       assert.ok(renderedText(row).includes(entry.expected));
-      clickHeader(row);
+      toggleExpanded(row);
       assert.equal(row.render(80).length, 1);
     });
   }
@@ -1635,7 +1665,7 @@ describe("single tool rows", () => {
       isError: true,
     });
     assert.equal(row.render(80).length, 1);
-    clickHeader(row);
+    toggleExpanded(row);
     assert.match(renderedText(row), /four\s+five/);
   });
 
@@ -1652,16 +1682,16 @@ describe("single tool rows", () => {
     });
     assert.equal(row.render(80).length, 1);
     assert.equal(row.render(80).join("").includes("\x1b_G"), false);
-    clickHeader(row);
+    toggleExpanded(row);
     assert.ok(row.render(80).join("").includes("\x1b_G"));
-    clickHeader(row);
+    toggleExpanded(row);
     assert.equal(row.render(80).length, 1);
     assert.equal(row.render(80).join("").includes("\x1b_G"), false);
   });
 
   it("retains expansion while partial and final results arrive", () => {
     const row = createRow("bash");
-    clickHeader(row);
+    toggleExpanded(row);
     row.updateResult(
       { content: [{ type: "text", text: "partial details" }], isError: false },
       true,
@@ -1671,20 +1701,20 @@ describe("single tool rows", () => {
     row.invalidate();
     row.setOutputPad(3);
     assert.match(renderedText(row), /final details/);
-    clickHeader(row);
+    toggleExpanded(row);
     assert.equal(row.render(80).length, 1);
   });
 
-  it("keeps an empty custom renderer reachable through its header", () => {
+  it("shows one fallback row for an empty custom renderer whether folded or expanded", () => {
     const row = createRow("hidden_tool", fakeTui, {
       renderShell: "self",
       renderCall: () => new Container(),
       renderResult: () => new Container(),
     });
-    clickHeader(row);
+    toggleExpanded(row);
     assert.equal(row.render(80).length, 1);
     assert.match(renderedText(row), /hidden_tool/);
-    clickHeader(row);
+    toggleExpanded(row);
     assert.equal((row as unknown as { expanded: boolean }).expanded, false);
     assert.equal(row.render(80).length, 1);
   });
@@ -1718,7 +1748,7 @@ describe("single tool rows", () => {
       const summary = isDenied ? `${status} — ${reason}` : status;
       assert.ok(stripTerminalSequences(collapsed).trimEnd().endsWith(summary));
       assert.ok(collapsed.includes(theme.fg(isDenied ? "error" : "success", status)));
-      clickHeader(row);
+      toggleExpanded(row);
       const expandedOutput = row.render(80).find((line) => line.includes(firstOutputLine));
       assert.ok(expandedOutput?.includes(background));
       assert.equal(result.isError, false);
@@ -1734,10 +1764,10 @@ describe("single tool rows", () => {
     });
     assert.equal(row.render(80).length, 1);
     assert.doesNotMatch(renderedText(row), /handoff details/);
-    clickHeader(row);
+    toggleExpanded(row);
     assert.match(renderedText(row), /reason details/);
     assert.match(renderedText(row), /handoff details/);
-    clickHeader(row);
+    toggleExpanded(row);
     assert.equal(row.render(80).length, 1);
   });
 
@@ -1765,7 +1795,7 @@ describe("single tool rows", () => {
     row.updateResult(result);
     assert.equal(row.render(80).length, 1);
     assert.match(renderedText(row), /failed calls/);
-    clickHeader(row);
+    toggleExpanded(row);
     assert.match(renderedText(row), /echo child/);
     assert.match(renderedText(row), /last script output/);
     assert.equal(JSON.stringify(result), before);
@@ -1799,7 +1829,7 @@ describe("single tool rows", () => {
       },
     });
     assert.equal(row.render(80).length, 1);
-    clickHeader(row);
+    toggleExpanded(row);
     const expanded = renderedText(row);
     for (const text of [
       "Task",
@@ -1814,10 +1844,11 @@ describe("single tool rows", () => {
     }
   });
 
-  it("leaves non-click gestures, hidden children and core expansion notifications alone", () => {
+  it("leaves every mouse gesture, hidden children and core expansion notifications alone", () => {
     const row = createRow();
     const children = [...row.children];
     for (const change of [
+      { type: "click" },
       { type: "press" },
       { type: "drag" },
       { type: "wheel" },
@@ -2108,6 +2139,14 @@ describe("headless fullscreen layout", () => {
       await renderFrame(tui);
       assert.match(screen().join("\n"), /last file detail/);
       assert.match(screen().join("\n"), /\n shell details/);
+      const detailY = screen().findIndex((line) => line.includes("last file detail"));
+      assert.ok(detailY > firstY);
+      terminalClick(terminal, detailY);
+      await renderFrame(tui);
+      assert.match(heading(), /^ ▸ 1 step · 2 tools/);
+      assert.doesNotMatch(screen().join("\n"), /last file detail|shell details/);
+      terminalClick(terminal, groupY);
+      await renderFrame(tui);
       terminal.columns = 24;
       terminal.resize!();
       await renderFrame(tui);

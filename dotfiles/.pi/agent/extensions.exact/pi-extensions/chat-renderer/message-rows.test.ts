@@ -175,18 +175,18 @@ describe("compact transcript messages", () => {
         await waitForFrame(
           (lines) => lines.includes("After") && visibleWidth(tui.getScreenLines()[0]!) === width,
         );
-        const labels = ["probe", "[skill]", "[compaction]", "[agent-message]"];
-        const details = [
-          "Tool details",
-          "Skill details",
-          "Compaction details",
-          "Notification details",
-        ];
+        const folded = screen();
+        const before = folded.indexOf("Before");
+        assert.equal(folded.indexOf("After"), before + 7);
+        assert.ok(folded[before + 2]!.startsWith("probe"));
+        terminalClick(terminal, before + 2);
+        tui.requestRender(true);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.deepEqual(screen(), folded);
+        const labels = ["[skill]", "[compaction]", "[agent-message]"];
+        const details = ["Skill details", "Compaction details", "Notification details"];
         for (const [index, label] of labels.entries()) {
-          const folded = screen();
-          const before = folded.indexOf("Before");
-          assert.equal(folded.indexOf("After"), before + 7);
-          const row = before + [2, 4, 5, 6][index]!;
+          const row = before + [4, 5, 6][index]!;
           assert.ok(folded[row]!.startsWith(label));
           terminalClick(terminal, row);
           await waitForFrame((lines) => lines.some((line) => line.includes(details[index]!)));

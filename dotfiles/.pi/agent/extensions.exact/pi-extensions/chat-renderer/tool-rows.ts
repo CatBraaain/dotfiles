@@ -65,6 +65,7 @@ type ToolRowPlacement = {
   groupKey?: ToolExecutionComponent;
   toolOffset: number;
   toolHeight: number;
+  lines: readonly string[];
 };
 
 const EMPTY_LINES: readonly string[] = [];
@@ -279,6 +280,7 @@ export function installToolRowFolding(
         groupHeadingRow: leadingLines.length,
         toolOffset: 0,
         toolHeight: 0,
+        lines: EMPTY_LINES,
       });
       return;
     }
@@ -309,6 +311,7 @@ export function installToolRowFolding(
         groupKey: group ? first.component : undefined,
         toolOffset: prefix.length,
         toolHeight: lines.length,
+        lines,
       });
     }
   }
@@ -597,11 +600,13 @@ export function installToolRowFolding(
     const toolHeight = placement?.toolHeight ?? event.height;
     if (toolY < 0 || toolY >= toolHeight) return undefined;
 
-    if (isLeftClick && toolY === (headerRows.get(this) ?? 0)) {
-      const groupKey = placement?.groupKey;
-      const isOpenGroupRow = groupKey !== undefined && openGroups.has(groupKey);
-      if (isOpenGroupRow) openGroups.delete(groupKey);
-      else this.setExpanded(!row.expanded);
+    if (isLeftClick) {
+      if (placement === undefined) return undefined;
+      const { groupKey, lines } = placement;
+      if (groupKey === undefined || !openGroups.has(groupKey) || isUncoloredBlank(lines[toolY]!)) {
+        return undefined;
+      }
+      openGroups.delete(groupKey);
       row.ui.requestRender();
       return handledClick(this, event);
     }
