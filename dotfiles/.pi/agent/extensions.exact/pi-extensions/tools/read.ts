@@ -47,6 +47,10 @@ function readPath(request: ToolRequest): string {
   return path;
 }
 
+function shouldStripFrontmatter(request: ToolRequest): boolean {
+  return (request.params as { stripFrontmatter?: unknown } | null)?.stripFrontmatter === true;
+}
+
 function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise<T>((resolve, reject) => {
@@ -102,7 +106,8 @@ async function readOpenedFile(
         undefined as never,
       );
   }
-  const text = await file.readFile("utf8");
+  const rawText = await file.readFile("utf8");
+  const text = shouldStripFrontmatter(request) ? pi.stripFrontmatter(rawText) : rawText;
   return { content: [{ type: "text", text }], structuredContent: text, details: undefined };
 }
 

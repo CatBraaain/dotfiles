@@ -2,7 +2,7 @@
 
 pi の標準7ツールを登録する Tools拡張の振る舞いを定める。読者はツールの利用者と保守担当である。本書は `read` の画像・テキスト返却、7ツールの実行を担う worker、外部コマンド実行の境界を定める。認可と隔離実行は [Guardrails 仕様](../guardrails/SPEC.md) に従う。
 
-この仕様書は、ツール結果・エラー・worker の入出力など観測可能な振る舞いを確定し、実現方法は実装に委ねる。実現方法まで固定するのは、「画像の読み取り」の WASMagic による判定、「実行境界」と「worker」の executor descriptor による entrypoint の受け渡し・`run-tools.ts --worker` 内での `read.ts` と pi 標準定義への振り分け・依存の向き、「ツール登録」の標準tool factory からの定義の取り込み、「BashのRTK書換え」の書換えCLI の呼び出し方、「拡張からの外部コマンド実行」の `ctx.executeTool` と Git Bash 経由の実行経路である。
+この仕様書は、ツール結果・エラー・worker の入出力など観測可能な振る舞いを確定し、実現方法は実装に委ねる。実現方法まで固定するのは、「画像の読み取り」の WASMagic による判定、「テキストread」の pi 公開 `stripFrontmatter` の利用、「実行境界」と「worker」の executor descriptor による entrypoint の受け渡し・`run-tools.ts --worker` 内での `read.ts` と pi 標準定義への振り分け・依存の向き、「ツール登録」の標準tool factory からの定義の取り込み、「BashのRTK書換え」の書換えCLI の呼び出し方、「拡張からの外部コマンド実行」の `ctx.executeTool` と Git Bash 経由の実行経路である。
 
 ## 画像の読み取り
 
@@ -19,12 +19,13 @@ MIME タイプが `image/*` であれば画像として扱う。ただし `image
 - ファイル名が正確に `SKILL.md` のファイル。
 - `SKILL.md` が通常ファイルとして確認できるディレクトリの直下にある `references/` 配下のファイル。サブディレクトリも含む。この `SKILL.md` が symlink の場合はリンク先で通常ファイルかを判定する。
 
-| テキストファイル | 結果 |
-| --- | --- |
-| 全文読みの対象 | `offset` / `limit` と 2000行・50 KiB の打ち切りを適用せず、UTF-8 の原文を返す。空ファイル・CRLF・末尾改行の有無もそのまま返す。 |
-| その他のファイル | 標準 `read` の `offset` / `limit` と打ち切りを適用する。 |
+| テキストファイル | `stripFrontmatter` | 結果 |
+| --- | --- | --- |
+| 全文読みの対象 | 省略または `false` | `offset` / `limit` と 2000行・50 KiB の打ち切りを適用せず、UTF-8 の原文を返す。空ファイル・CRLF・末尾改行の有無もそのまま返す。 |
+| 全文読みの対象 | `true` | `offset` / `limit` と 2000行・50 KiB の打ち切りを適用せず、UTF-8 で読んだテキストへ `@earendil-works/pi-coding-agent` の `stripFrontmatter` を適用して返す（BOM 除去・改行の LF 正規化を行い、先頭に YAML frontmatter がある場合は除去して本文の前後空白を除く。同関数が送出する不正な YAML frontmatter 等のエラーはそのまま失敗とする）。 |
+| その他のファイル | 指定の有無を問わず | `stripFrontmatter` を無視し、標準 `read` の `offset` / `limit` と打ち切りを適用する。 |
 
-全文の成功結果はテキストブロック1件だけを持ち、その本文に通知を加えない。`structuredContent` も同じ全文の文字列とし、追加メタデータを返さない。アクセス制御・sandbox・キャンセルは通常の読取と同じである。codemode のスクリプトによる加工と最終出力の制限は codemode の動作に従う。
+全文読みの対象の成功結果はテキストブロック1件だけを持ち、その本文に通知を加えない。`structuredContent` も同じ文字列とし、追加メタデータを返さない。アクセス制御・sandbox・キャンセルは通常の読取と同じである。codemode のスクリプトによる加工と最終出力の制限は codemode の動作に従う。
 
 ## 実行境界
 
@@ -44,7 +45,7 @@ worker は `bun` で起動されるため Bun 固有の API を使える。拡�
 
 モデルに送る pi 標準の `codemode` の説明文には、次の利用指針を日本語で追記する。結果を加工せずツールを1回呼ぶだけで足りる場合、そのツールを直接呼び出せるなら直接使う。条件に合う行・件数・最大値や最小値だけが必要なら、スクリプト内で選択・集計して結果だけを返す。形式確認には見出しを使い、中間の行一覧は出力しない。pi がその時点のツール構成から生成した説明文と、それ以外の宣言は維持する。
 
-Tools は pi の標準tool factory からツール定義（schema・説明文）を取り込み、既存ツールの execute を差し替える。取り込んだ説明文にはサンドボックスの挙動ガイドを追記する: `read` には画像ファイルを画像ブロックとして返す旨を、`bash` には書き込み失敗（read-only file system）時、対象の最終アクションが `ask` または未設定の場合だけ `ask_permission` で許可要求できること、明示 `deny` と credentials は要求不可であること、承認により Guardrails の共通書込許可が更新され、その許可を利用するすべてのツールに適用されることを、理由必須ゲート（`ask_with_reason`）で差し戻されたときは元のコマンドと理由で `ask_permission` に要求することを追記する。`write` / `edit` には、最終アクションが `ask` または未設定のパスは許可確認の対象になり、承認により Guardrails の共通書込許可が選択したスコープに対してセッション内で有効になること、明示 `deny` と credentials は許可ダイアログを出さず拒否すること（承認スコープ内でも拒否は維持する。[Guardrails仕様](../guardrails/SPEC.md) のbind契約に従う）を追記する。
+Tools は pi の標準tool factory からツール定義（schema・説明文）を取り込み、既存ツールの execute を差し替える。`read` のパラメータ schema には任意の真偽値 `stripFrontmatter`（既定 `false`）を追加する。`read` の説明文と `stripFrontmatter` のパラメータ説明には、日本語で、スキル利用で `SKILL.md` を読むときに指定する旨（`name` と `description` は一覧に提示済み）と、編集や調査で原文が必要なときは指定しない旨を含め、パラメータ説明には `SKILL.md` とスキルの `references/` 配下（全文読みの対象）にのみ適用される旨も併記する。取り込んだ説明文にはサンドボックスの挙動ガイドを追記する: `read` には画像ファイルを画像ブロックとして返す旨を、`bash` には書き込み失敗（read-only file system）時、対象の最終アクションが `ask` または未設定の場合だけ `ask_permission` で許可要求できること、明示 `deny` と credentials は要求不可であること、承認により Guardrails の共通書込許可が更新され、その許可を利用するすべてのツールに適用されることを、理由必須ゲート（`ask_with_reason`）で差し戻されたときは元のコマンドと理由で `ask_permission` に要求することを追記する。`write` / `edit` には、最終アクションが `ask` または未設定のパスは許可確認の対象になり、承認により Guardrails の共通書込許可が選択したスコープに対してセッション内で有効になること、明示 `deny` と credentials は許可ダイアログを出さず拒否すること（承認スコープ内でも拒否は維持する。[Guardrails仕様](../guardrails/SPEC.md) のbind契約に従う）を追記する。
 
 [warm会話](../../../../../.local/cli.exact/pi-mux/SPEC.md#new) の新しい pi プロセスが対話 TUI を起動するときは、初回入力を待たずに Guardrails の準備を始め、その完了を待たずに入力欄を表示し、キー入力を反映する。`pi-mux new` での作成と、空の warm会話を維持する `pi-mux reload` でのプロセス置き換えが該当する。それ以外の対話 TUI の初回起動では、入力欄を表示してから Guardrails の準備を始め、準備中に入力した文字は準備の結果が確定する前に入力欄へ反映する。
 

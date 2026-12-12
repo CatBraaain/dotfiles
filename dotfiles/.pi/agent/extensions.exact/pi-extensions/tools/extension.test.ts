@@ -55,6 +55,35 @@ describe("tools with the guardrails public API", () => {
   );
 
   it(
+    "registers an optional boolean stripFrontmatter parameter and Japanese guidance for read",
+    withFixture(async ({ tools }) => {
+      const readTool = tools.get("read")!;
+      const schema = readTool.parameters as {
+        required?: string[];
+        properties?: Record<string, { type?: string; description?: string }>;
+      };
+      assert.deepEqual(schema.required, ["path"]);
+      assert.deepEqual(Object.keys(schema.properties ?? {}).sort(), [
+        "limit",
+        "offset",
+        "path",
+        "stripFrontmatter",
+      ]);
+      const parameter = schema.properties!.stripFrontmatter!;
+      assert.equal(parameter.type, "boolean");
+      assert.match(readTool.description, /SKILL\.md/);
+      assert.match(readTool.description, /stripFrontmatter:\s*true/);
+      assert.match(readTool.description, /name.*description/);
+      assert.match(readTool.description, /編集.*調査|原文/);
+      assert.match(parameter.description!, /\p{Script=Hiragana}/u);
+      assert.match(parameter.description!, /SKILL\.md/);
+      assert.match(parameter.description!, /references\//);
+      assert.match(parameter.description!, /name.*description/);
+      assert.match(parameter.description!, /編集.*調査|原文/);
+    }),
+  );
+
+  it(
     "returns text, images, and details without changing the API result",
     withFixture(async ({ tools, context }) => {
       const expected: AgentToolResult<unknown> = {
@@ -489,6 +518,197 @@ describe("tools with the guardrails public API", () => {
       const result = await tools
         .get("read")!
         .execute("image-skill", { path, offset: 2, limit: 1 }, undefined, undefined, {
+          ...context,
+          model: { input: ["text", "image"] },
+        } as ExtensionToolContext);
+      assert.deepEqual(result.content, [
+        { type: "image", data: image.toString("base64"), mimeType: "image/png" },
+      ]);
+    }),
+  );
+
+  it(
+    "strips YAML frontmatter from SKILL.md when stripFrontmatter is true",
+    withFixture(async ({ tools, context, directory }) => {
+      const path = join(directory, "SKILL.md");
+      writeFileSync(
+        path,
+        "\uFEFF---\r\nname: demo\r\ndescription: Demo skill\r\n---\r\n\r\n# Skill\r\n\r\n日本語 text\r\n",
+      );
+      const result = await tools
+        .get("read")!
+        .execute("skill-strip", { path, stripFrontmatter: true }, undefined, undefined, context);
+      const expectedBody = "# Skill\n\n日本語 text";
+      assert.deepEqual(result.content, [{ type: "text", text: expectedBody }]);
+      assert.equal(result.structuredContent, expectedBody);
+      assert.equal(result.details, undefined);
+      assert.deepEqual(Object.keys(result).sort(), ["content", "structuredContent"]);
+    }),
+  );
+
+  for (const options of [{}, { stripFrontmatter: false }]) {
+    it(
+      `preserves exact SKILL.md content when options are ${JSON.stringify(options)}`,
+      withFixture(async ({ tools, context, directory }) => {
+        const path = join(directory, "SKILL.md");
+        const raw = "\uFEFF---\r\nname: demo\r\ndescription: Demo skill\r\n---\r\n\r\n# Skill\r\n";
+        writeFileSync(path, raw);
+        const result = await tools
+          .get("read")!
+          .execute("skill-raw", { path, ...options }, undefined, undefined, context);
+        assert.deepEqual(result.content, [{ type: "text", text: raw }]);
+        assert.equal(result.structuredContent, raw);
+        assert.equal(result.details, undefined);
+      }),
+    );
+  }
+
+  it(
+    "ignores offset, limit, and truncation caps on SKILL.md when stripFrontmatter is true",
+    withFixture(async ({ tools, context, directory }) => {
+      const path = join(directory, "SKILL.md");
+      const longBody = "日本語 text\n".repeat(6000) + "Last line";
+      writeFileSync(path, `---\nname: large\ndescription: Large skill\n---\n\n${longBody}\n`);
+      const result = await tools
+        .get("read")!
+        .execute(
+          "skill-strip-large",
+          { path, offset: 2, limit: 1, stripFrontmatter: true },
+          undefined,
+          undefined,
+          context,
+        );
+      assert.deepEqual(result.content, [{ type: "text", text: longBody }]);
+      assert.equal(result.structuredContent, longBody);
+      assert.equal(result.details, undefined);
+    }),
+  );
+
+  for (const [label, raw, expected] of [
+    ["LF without frontmatter", "# Skill\n\nline 2\n", "# Skill\n\nline 2\n"],
+    ["BOM and CRLF without frontmatter", "\uFEFF# Skill\r\n\r\nline 2\r\n", "# Skill\n\nline 2\n"],
+  ] as const) {
+    it(
+      `keeps body content of SKILL.md (${label}) when stripFrontmatter is true`,
+      withFixture(async ({ tools, context, directory }) => {
+        const path = join(directory, "SKILL.md");
+        writeFileSync(path, raw);
+        const result = await tools
+          .get("read")!
+          .execute("skill-no-fm", { path, stripFrontmatter: true }, undefined, undefined, context);
+        assert.deepEqual(result.content, [{ type: "text", text: expected }], label);
+        assert.equal(result.structuredContent, expected, label);
+      }),
+    );
+  }
+
+  it(
+    "propagates YAML parse errors on SKILL.md when stripFrontmatter is true",
+    withFixture(async ({ tools, context, directory }) => {
+      const path = join(directory, "SKILL.md");
+      writeFileSync(path, "---\nname: [unclosed\n---\n\n# Skill\n");
+      await assert.rejects(
+        tools
+          .get("read")!
+          .execute(
+            "skill-bad-yaml",
+            { path, stripFrontmatter: true },
+            undefined,
+            undefined,
+            context,
+          ),
+        /YAML|Sequence|flow/i,
+      );
+    }),
+  );
+
+  for (const referenceDirectory of ["references", "references/catalog"]) {
+    it(
+      `strips YAML frontmatter from a skill's ${referenceDirectory}/ when stripFrontmatter is true`,
+      withFixture(async ({ tools, context, directory }) => {
+        writeFileSync(join(directory, "SKILL.md"), "# Skill\n");
+        const references = join(directory, referenceDirectory);
+        mkdirSync(references, { recursive: true });
+        const path = join(references, "guide.md");
+        const raw = "---\ntitle: Guide\n---\n\n# Guide\n\nBody\n";
+        writeFileSync(path, raw);
+
+        const stripped = await tools
+          .get("read")!
+          .execute(
+            "skill-ref-strip",
+            { path, offset: 2, limit: 1, stripFrontmatter: true },
+            undefined,
+            undefined,
+            context,
+          );
+        assert.deepEqual(
+          stripped,
+          {
+            content: [{ type: "text", text: "# Guide\n\nBody" }],
+            structuredContent: "# Guide\n\nBody",
+          },
+          referenceDirectory,
+        );
+
+        const rawResult = await tools
+          .get("read")!
+          .execute("skill-ref-raw", { path }, undefined, undefined, context);
+        assert.deepEqual(
+          rawResult,
+          { content: [{ type: "text", text: raw }], structuredContent: raw },
+          referenceDirectory,
+        );
+      }),
+    );
+  }
+
+  for (const name of ["reference.md", "references/reference.md"]) {
+    it(
+      `ignores stripFrontmatter on non-skill file ${name} and preserves standard read behavior`,
+      withFixture(async ({ tools, context, directory }) => {
+        mkdirSync(join(directory, "references"), { recursive: true });
+        const path = join(directory, name);
+        const raw = "---\nname: doc\n---\n\n# Body\n";
+        writeFileSync(path, raw);
+
+        const full = await tools
+          .get("read")!
+          .execute(
+            "non-skill-strip",
+            { path, stripFrontmatter: true },
+            undefined,
+            undefined,
+            context,
+          );
+        assert.deepEqual(full.content, [{ type: "text", text: raw }], name);
+
+        const ranged = await tools
+          .get("read")!
+          .execute(
+            "non-skill-strip-range",
+            { path, offset: 1, limit: 2, stripFrontmatter: true },
+            undefined,
+            undefined,
+            context,
+          );
+        assert.match((ranged.content[0] as { text: string }).text, /^---\nname: doc\n/, name);
+      }),
+    );
+  }
+
+  it(
+    "keeps image reads ahead of frontmatter stripping even when SKILL.md is an image",
+    withFixture(async ({ tools, context, directory }) => {
+      const path = join(directory, "SKILL.md");
+      const image = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+        "base64",
+      );
+      writeFileSync(path, image);
+      const result = await tools
+        .get("read")!
+        .execute("image-skill-strip", { path, stripFrontmatter: true }, undefined, undefined, {
           ...context,
           model: { input: ["text", "image"] },
         } as ExtensionToolContext);

@@ -16,6 +16,7 @@ import {
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { installGuardrailsAPI, type GuardrailsAPI } from "../guardrails/api.ts";
 import { rewriteBashCommand } from "./rtk.ts";
 import { createGuardedDescriptionHook } from "../system-prompt/tool-descriptions.ts";
@@ -57,7 +58,7 @@ export default function toolsExtension(pi: ExtensionAPI, configPath?: string): v
   const { requireReady } = installGuardrailsAPI(pi, cwd, configPath);
   const bash = createBashTool(cwd);
   const definitions = [
-    createReadTool(cwd),
+    createReadToolWithFrontmatterOption(cwd),
     createWriteTool(cwd),
     createEditTool(cwd),
     createGrepTool(cwd),
@@ -78,6 +79,17 @@ export default function toolsExtension(pi: ExtensionAPI, configPath?: string): v
       },
     });
   }
+}
+
+function createReadToolWithFrontmatterOption(cwd: string) {
+  const definition = createReadTool(cwd);
+  return {
+    ...definition,
+    parameters: Type.Object({
+      ...definition.parameters.properties,
+      stripFrontmatter: Type.Optional(Type.Boolean({ description: STRIP_FRONTMATTER_DESCRIPTION })),
+    }),
+  };
 }
 
 function renderStartupEditor(ui: ExtensionContext["ui"]): void {
@@ -127,10 +139,14 @@ const writePermissionGuidance =
   " 実効書き込みルールが `ask` または未設定のパスでは、ユーザーに許可を求める。明示的な `deny` と認証情報のパスは確認なしで拒否する。" +
   " 承認すると、対象範囲の Guardrails の書き込み権限がセッション終了まで更新され、その権限を使うすべてのツールで共有される。明示的な `deny` と認証情報のパスは保護されたまま。";
 
+const STRIP_FRONTMATTER_DESCRIPTION =
+  "スキル利用で `SKILL.md` を読むときに `true` を指定し、先頭の YAML frontmatter を除く（既定は `false`、`name` と `description` は一覧に提示済み）。編集や調査で原文が必要なときは指定しない。`SKILL.md` とスキルの `references/` 配下にのみ適用される。";
+
 const TOOL_DESCRIPTIONS: Partial<Record<string, string>> = {
   read:
     "ファイルの内容を読み取る。テキストと画像（jpg、png、gif、webp、bmp）に対応し、画像は添付で返す。" +
-    ` テキストは ${DEFAULT_MAX_LINES} 行と ${maxOutputKb}KB のうち先に達した上限で切り詰める。大きなファイルには \`offset\` と \`limit\` を使う。全文が必要なら \`offset\` を進めて最後まで読む。`,
+    ` テキストは ${DEFAULT_MAX_LINES} 行と ${maxOutputKb}KB のうち先に達した上限で切り詰める。大きなファイルには \`offset\` と \`limit\` を使う。全文が必要なら \`offset\` を進めて最後まで読む。` +
+    " スキル利用で `SKILL.md` を読むときは `stripFrontmatter: true` を指定する（`name` と `description` は一覧に提示済み）。編集や調査で原文が必要なときは指定しない。",
   write:
     "ファイルに内容を書き込む。ファイルがなければ作成し、既存のファイルは上書きする。親ディレクトリは自動で作成する。" +
     writePermissionGuidance,
