@@ -8,14 +8,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   allocateImageId,
-  encodeKitty,
   getCapabilities,
-  getCellDimensions,
   getImageDimensions,
   stripTerminalSequences,
   Image,
   Marked,
-  type ImageDimensions,
   type Tokens,
 } from "@earendil-works/pi-tui";
 import { readLocalImage } from "./local-image.ts";
@@ -113,39 +110,20 @@ function literal(text: string): string {
   return text.replace(/\p{Cc}/gu, " ").replace(/([!-/:-@[-`{-~])/g, "\\$1");
 }
 
-function isVscodeWsl(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): boolean {
-  return (
-    platform === "linux" &&
-    !!env.WSL_DISTRO_NAME &&
-    !!(env.TERM_PROGRAM === "vscode" || env.VSCODE_INJECTION || env.VSCODE_IPC_HOOK_CLI)
-  );
-}
-
-type Protocol = "kitty" | "iterm2" | "tmux-kitty";
+type Protocol = "kitty" | "iterm2";
 export function imageProtocol(
   settings: ReturnType<ExtensionAPI["getSettings"]>["terminal"],
-  socket: string | undefined,
   env = process.env,
-  platform = process.platform,
   tty = process.stdout.isTTY,
 ): Protocol | undefined {
   if (
     !tty ||
+    env.TMUX ||
     settings?.showImages === false ||
     settings?.images === false ||
     /^(none|0)$/i.test(env.PI_IMAGE_PROTOCOL ?? "")
   )
     return;
-  if (env.TMUX) {
-    if (
-      !isVscodeWsl(env, platform) ||
-      settings?.images === "iterm2" ||
-      env.PI_IMAGE_PROTOCOL?.toLowerCase() === "iterm2"
-    )
-      return;
-    if (!socket || env.TMUX.split(",")[0] !== socket) return;
-    return "tmux-kitty";
-  }
   return getCapabilities().images ?? undefined;
 }
 
@@ -162,25 +140,6 @@ type Services = {
   load(dest: Destination, signal: AbortSignal): Promise<ImageBytes | undefined>;
   redraw(): void;
 };
-
-function tmuxImage(data: string, dimensions: ImageDimensions, id: number, width: number): string[] {
-  const cells = getCellDimensions();
-  const scale = Math.min(
-    1,
-    (width * cells.widthPx) / dimensions.widthPx,
-    (MAX_ROWS * cells.heightPx) / dimensions.heightPx,
-  );
-  const columns = Math.max(1, Math.ceil((dimensions.widthPx * scale) / cells.widthPx));
-  const rows = Math.max(1, Math.ceil((dimensions.heightPx * scale) / cells.heightPx));
-  const kitty = encodeKitty(data, { columns, rows, imageId: id, moveCursor: false });
-  const terminator = "\x1b\\";
-  const wrapped = kitty
-    .slice(0, -terminator.length)
-    .split(terminator)
-    .map((chunk) => "\x1bPtmux;" + (chunk + terminator).replaceAll("\x1b", "\x1b\x1b") + terminator)
-    .join("");
-  return [wrapped, ...Array<string>(rows - 1).fill("")];
-}
 
 export function createMarkdownImages(cwd: string, services: Services) {
   const attempts = new Map<string, number>();
@@ -221,25 +180,14 @@ export function createMarkdownImages(cwd: string, services: Services) {
     if (retained + data.length > MAX_BASE64) return;
     retained += data.length;
     const id = allocateImageId();
-    const size = dimensions;
     const native = new Image(
       data,
       mime,
       { fallbackColor: (x) => x },
       { imageId: id, maxHeightCells: MAX_ROWS },
-      size,
+      dimensions,
     );
-    let cached: { width: number; lines: readonly string[] } | undefined;
-    entry.render = (available) => {
-      const width = Math.max(1, Math.min(services.width(), available));
-      if (cached?.width !== width)
-        cached = {
-          width,
-          lines:
-            protocol === "tmux-kitty" ? tmuxImage(data, size, id, width) : native.render(width),
-        };
-      return cached.lines;
-    };
+    entry.render = (available) => native.render(Math.max(1, Math.min(services.width(), available)));
     services.redraw();
   }
 
@@ -351,41 +299,16 @@ export function assistantImageSource(transform: (markdown: string) => string) {
   };
 }
 
-async function tmuxAllowsImages(
-  pi: ExtensionAPI,
-  socket: string | undefined,
-  signal: AbortSignal,
-): Promise<boolean> {
-  const pane = process.env.TMUX_PANE;
-  if (!socket || !pane || !/^%\d+$/.test(pane) || signal.aborted) return false;
-  const result = await pi.exec(
-    "tmux",
-    ["-S", socket, "show-options", "-Apqv", "-t", pane, "allow-passthrough"],
-    {
-      timeout: 1000,
-      signal,
-    },
-  );
-  return result.code === 0 && /^(on|all)$/.test(result.stdout.trim());
-}
-
-export async function startMarkdownImages(pi: ExtensionAPI, ctx: ExtensionContext) {
-  let socket: string | undefined;
-  if (process.env.TMUX && isVscodeWsl(process.env, process.platform)) {
-    const { resolveTmuxPaths } = await import("../pi-mux-bridge/shared.ts");
-    const resolution = await resolveTmuxPaths(pi);
-    if ("paths" in resolution) socket = resolution.paths.socketPath;
-  }
+export function startMarkdownImages(pi: ExtensionAPI, ctx: ExtensionContext) {
   let redraw = () => {};
-  const protocol = () => imageProtocol(pi.getSettings().terminal, socket);
+  const protocol = () => imageProtocol(pi.getSettings().terminal);
   const cwd = ctx.sessionManager.getHeader()?.cwd ?? ctx.cwd;
   const images = createMarkdownImages(cwd, {
     protocol,
     width: () => pi.getSettings().terminal?.imageWidthCells ?? 60,
     allows: () => true,
     async load(dest, signal) {
-      const mode = protocol();
-      if (!mode || (mode === "tmux-kitty" && !(await tmuxAllowsImages(pi, socket, signal)))) return;
+      if (!protocol()) return;
       return dest.path === undefined
         ? fetchRemoteImage(dest.url.href, signal)
         : readLocalImage(dest.path, signal);

@@ -174,7 +174,7 @@ export default function (pi: ExtensionAPI) {
   };
   registerable.registerToolRenderer?.((toolName, next) => renderersOf(toolName, next));
   pi.registerEntryRenderer?.(LEGACY_STAMP_ENTRY_TYPE, () => EMPTY_ROW);
-  let images: Awaited<ReturnType<typeof startMarkdownImages>> | undefined;
+  let images: ReturnType<typeof startMarkdownImages> | undefined;
   let linkCwd: string | undefined;
   pi.registerMarkdownTransformer?.((markdown, context) => {
     if (context.messageType !== "assistant") return markdown;
@@ -204,7 +204,7 @@ export default function (pi: ExtensionAPI) {
         },
       );
       if (typeof pi.registerMarkdownTransformer === "function")
-        images = await startMarkdownImages(pi, ctx);
+        images = startMarkdownImages(pi, ctx);
       const disposeStamps = installMessageStamps(theme, images);
       const disposeTerminalLinks = installTerminalLinks(ctx.ui, (tui) => {
         terminalUI = tui;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { describe, it } from "bun:test";
+import { afterEach, beforeEach, describe, it } from "bun:test";
 import { AssistantMessageComponent, type Theme } from "@earendil-works/pi-coding-agent";
 import {
   Markdown,
@@ -31,7 +31,7 @@ function fixture(overrides: Partial<Services> = {}) {
   const loads: string[] = [];
   const ready = Promise.withResolvers<void>();
   const images = createMarkdownImages(cwd, {
-    protocol: () => "tmux-kitty",
+    protocol: () => "kitty",
     width: () => 48,
     allows: () => true,
     async load(dest) {
@@ -49,41 +49,44 @@ function fixture(overrides: Partial<Services> = {}) {
 }
 
 describe("assistant Markdown images", () => {
+  let savedCapabilities: ReturnType<typeof getCapabilities>;
+  beforeEach(() => {
+    savedCapabilities = getCapabilities();
+    setCapabilities({ ...savedCapabilities, images: "kitty", hyperlinks: true });
+  });
+  afterEach(() => setCapabilities(savedCapabilities));
+
   it("places pixels between the previous text and the source link without a second request on resize", async () => {
-    const saved = getCapabilities();
-    setCapabilities({ ...saved, hyperlinks: true });
-    try {
-      const { images, component, loads, ready } = fixture();
-      const url = "https://example.org/diagram.png";
-      const body = component(`before ![Diagram](${url}) after`);
-      assert.equal(
-        images.render([...body.render(80)], 80).some((l) => l.includes("\x1b_G")),
-        false,
+    const { images, component, loads, ready } = fixture();
+    const url = "https://example.org/diagram.png";
+    const body = component(`before ![Diagram](${url}) after`);
+    assert.equal(
+      images.render([...body.render(80)], 80).some((l) => l.includes("\x1b_G")),
+      false,
+    );
+    await ready;
+    for (const width of [80, 26, 12, 80]) {
+      const lines = images.render([...body.render(width)], width);
+      const at = lines.findIndex((l) => l.includes("\x1b_G"));
+      assert.ok(at > 0);
+      assert.ok(lines.slice(0, at).some((l) => l.includes("before")));
+      assert.ok(lines[at]!.includes("C=1"));
+      assert.ok(lines[at]!.includes(png.toString("base64")));
+      const rows = Number(/r=(\d+)[,;]/.exec(lines[at]!)?.[1]);
+      assert.ok(rows >= 1);
+      assert.ok(lines.slice(at + 1, at + rows).every((l) => l === ""));
+      assert.ok(lines[at + rows]!.includes(url));
+      assert.ok(
+        lines
+          .slice(at + rows)
+          .map(stripTerminalSequences)
+          .join("")
+          .includes("after"),
       );
-      await ready;
-      for (const width of [80, 26, 12, 80]) {
-        const lines = images.render([...body.render(width)], width);
-        const at = lines.findIndex((l) => l.includes("\x1bPtmux;\x1b\x1b_G"));
-        assert.ok(at > 0);
-        assert.ok(lines.slice(0, at).some((l) => l.includes("before")));
-        assert.ok(lines[at]!.includes("C=1"));
-        assert.ok(lines[at]!.includes("r=1"));
-        assert.ok(lines[at]!.includes(png.toString("base64")));
-        assert.ok(lines[at + 1]!.includes(url));
-        assert.ok(
-          lines
-            .slice(at + 1)
-            .map(stripTerminalSequences)
-            .join("")
-            .includes("after"),
-        );
-        assert.ok(!lines.join("").includes("pi-image:"));
-      }
-      assert.deepEqual(loads, [url]);
-      images.dispose();
-    } finally {
-      setCapabilities(saved);
+      assert.ok(!lines.join("").includes("pi-image:"));
     }
+    assert.deepEqual(loads, [url]);
+    images.dispose();
   });
 
   it("uses parser-recognized image positions, not identical text in examples or ordinary links", () => {
@@ -223,25 +226,30 @@ describe("assistant Markdown images", () => {
     images.dispose();
   });
 
-  it("respects image overrides and does not send a passthrough to Windows or unrelated muxes", () => {
-    const env = {
-      WSL_DISTRO_NAME: "Ubuntu",
-      TERM_PROGRAM: "tmux",
-      VSCODE_IPC_HOOK_CLI: "/fixture",
-      TMUX: "/custom/socket,42,0",
-    };
-    const socket = "/custom/socket";
-    assert.equal(imageProtocol({}, socket, env, "linux", true), "tmux-kitty");
-    assert.equal(imageProtocol({}, undefined, env, "linux", true), undefined);
-    assert.equal(imageProtocol({}, "/other.sock", env, "linux", true), undefined);
-    assert.equal(imageProtocol({ showImages: false }, socket, env, "linux", true), undefined);
-    assert.equal(imageProtocol({ images: false }, socket, env, "linux", true), undefined);
-    assert.equal(
-      imageProtocol({}, socket, { ...env, PI_IMAGE_PROTOCOL: "none" }, "linux", true),
-      undefined,
-    );
-    assert.equal(imageProtocol({}, socket, env, "win32", true), undefined);
-    assert.equal(imageProtocol({}, socket, env, "linux", false), undefined);
+  it("leaves a link inside tmux even when the terminal protocol is forced", () => {
+    const env = { TMUX: "/custom/socket,42,0", PI_IMAGE_PROTOCOL: "kitty" };
+    const { images, loads } = fixture({
+      protocol: () => imageProtocol({ images: "kitty" }, env, true),
+    });
+    const markup = images.transform("![Diagram](https://example.org/pic.png)");
+    assert.ok(markup.includes("https://example.org/pic.png"));
+    assert.ok(!markup.includes("pi-image:"));
+    assert.deepEqual(loads, []);
+    images.dispose();
+  });
+
+  it("follows the terminal protocol outside tmux", () => {
+    for (const protocol of ["kitty", "iterm2", null] as const) {
+      setCapabilities({ ...getCapabilities(), images: protocol });
+      assert.equal(imageProtocol({}, {}, true), protocol ?? undefined);
+    }
+  });
+
+  it("disables images outside tmux when settings or the terminal say so", () => {
+    assert.equal(imageProtocol({ showImages: false }, {}, true), undefined);
+    assert.equal(imageProtocol({ images: false }, {}, true), undefined);
+    assert.equal(imageProtocol({}, { PI_IMAGE_PROTOCOL: "none" }, true), undefined);
+    assert.equal(imageProtocol({}, {}, false), undefined);
   });
 
   it("limits active transfers, aborts them on dispose and does not start queued requests afterwards", async () => {
