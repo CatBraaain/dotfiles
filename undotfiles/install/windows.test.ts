@@ -79,23 +79,8 @@ const workScoopApps = [
 ];
 const personalScoopApps = ["losslesscut", "gimp", "shotcut", "unigetui"];
 
-const devMigratedWingetIds = ["Microsoft.coreutils"];
-const workMigratedWingetIds = [
-  "Microsoft.Sysinternals.Autologon",
-  "sordum.EasyContextMenu",
-  "DuongDieuPhap.ImageGlass.MSI",
-  "MPC-BE.MPC-BE",
-];
-const personalMigratedWingetIds = [
-  "ch.LosslessCut",
-  "GIMP.GIMP.3",
-  "Meltytech.Shotcut",
-  "Devolutions.UniGetUI",
-];
-
 type FailingCommand =
   | "winget"
-  | "winget-uninstall"
   | "bun"
   | "pi"
   | "pi-build"
@@ -111,10 +96,6 @@ type FailingCommand =
 
 function wingetInstall(packageIds: string, ...options: string[]): string[] {
   return ["winget", "install", ...packageIds.trim().split(/\s+/), ...options, "--source", "winget"];
-}
-
-function wingetUninstall(id: string): string[] {
-  return ["winget", "uninstall", "--id", id, "--exact"];
 }
 
 function customManifestPath(app: string): string {
@@ -350,9 +331,6 @@ function windowsFixture(
           (isElevationProbe && !elevated) ||
           (failingCommands.includes("pi-build") && compilesLauncher) ||
           (failingCommands.includes("winget") && command === "winget" && args[1] === "install") ||
-          (failingCommands.includes("winget-uninstall") &&
-            command === "winget" &&
-            args[1] === "uninstall") ||
           (failingCommands.includes("bun") &&
             command?.endsWith("bun.exe") &&
             args[1] === "upgrade") ||
@@ -512,13 +490,12 @@ function seedNativeBun(binDir: string): string {
   return bunExe;
 }
 
-test("dev runs winget migration uninstalls, winget installs, Scoop installs/updates, and npm/custom in order", async () => {
+test("dev runs winget installs, Scoop installs/updates, and npm/custom in order", async () => {
   const fixture = windowsFixture();
   try {
     const { commands, npmPaths, errors, lookups } = await fixture.run("dev");
     assert.deepEqual(commands, [
       fixture.elevationCheck,
-      ...devMigratedWingetIds.map(wingetUninstall),
       wingetInstall("Docker.DockerDesktop Microsoft.PowerShell", "--no-upgrade"),
       wingetInstall(devWinget),
       refreshPath,
@@ -770,7 +747,7 @@ test("throws ENOENT during elevation check when gsudo is missing", async () => {
   }
 });
 
-test("adds missing Scoop buckets via gsudo before winget uninstall and install when elevated", async () => {
+test("adds missing Scoop buckets via gsudo before winget install when elevated", async () => {
   const fixture = windowsFixture(`dev:
   - winget: Example.App
   - scoop: microsoft-coreutils
@@ -785,7 +762,6 @@ personal: []
       fixture.elevationCheck,
       fixture.userScoop("bucket", "add", "extras"),
       fixture.userScoop("bucket", "add", "sysinternals"),
-      wingetUninstall("Microsoft.coreutils"),
       wingetInstall("Example.App"),
       refreshPath,
       fixture.runningAppsQuery,
@@ -837,44 +813,6 @@ personal: []
   }
 });
 
-test("uninstalls only the 9 migrated winget packages and does not uninstall openwhispr or localsend", async () => {
-  const fixture = windowsFixture(`dev:
-  - scoop: microsoft-coreutils
-  - scoop: gh
-work:
-  - scoop: autologon
-  - scoop: easy-context-menu
-  - scoop: imageglass
-  - scoop: mpc-be
-  - scoop: openwhispr
-  - scoop: localsend
-personal:
-  - scoop: losslesscut
-  - scoop: gimp
-  - scoop: shotcut
-  - scoop: unigetui
-`);
-  fixture.packageExe("test", "test.exe");
-  try {
-    const { commands, errors } = await fixture.run("personal");
-    const uninstallCommands = commands.filter((args) => args[0] === "winget" && args[1] === "uninstall");
-    assert.deepEqual(uninstallCommands, [
-      wingetUninstall("Microsoft.coreutils"),
-      wingetUninstall("Microsoft.Sysinternals.Autologon"),
-      wingetUninstall("sordum.EasyContextMenu"),
-      wingetUninstall("DuongDieuPhap.ImageGlass.MSI"),
-      wingetUninstall("MPC-BE.MPC-BE"),
-      wingetUninstall("ch.LosslessCut"),
-      wingetUninstall("GIMP.GIMP.3"),
-      wingetUninstall("Meltytech.Shotcut"),
-      wingetUninstall("Devolutions.UniGetUI"),
-    ]);
-    assert.deepEqual(errors, []);
-  } finally {
-    fixture.dispose();
-  }
-});
-
 test("treats a Scoop app with only a failed version directory as uninstalled and skips when current exists", async () => {
   const fixture = windowsFixture(`dev:
   - scoop: microsoft-coreutils
@@ -888,37 +826,12 @@ personal: []
     const { commands, errors } = await fixture.run("dev");
     assert.deepEqual(commands, [
       fixture.elevationCheck,
-      wingetUninstall("Microsoft.coreutils"),
       refreshPath,
       fixture.runningAppsQuery,
       fixture.userScoop("install", "microsoft-coreutils"),
       fixture.userScoop("update", "microsoft-coreutils", "autologon"),
     ]);
     assert.deepEqual(errors, []);
-  } finally {
-    fixture.dispose();
-  }
-});
-
-test("warns and continues when a migrated winget uninstall fails", async () => {
-  const fixture = windowsFixture(`dev:
-  - scoop: microsoft-coreutils
-work: []
-personal: []
-`);
-  try {
-    const { commands, errors } = await fixture.run("dev", "winget-uninstall");
-    assert.deepEqual(commands, [
-      fixture.elevationCheck,
-      wingetUninstall("Microsoft.coreutils"),
-      refreshPath,
-      fixture.runningAppsQuery,
-      fixture.userScoop("install", "microsoft-coreutils"),
-      fixture.userScoop("update", "microsoft-coreutils"),
-    ]);
-    assert.deepEqual(errors, [
-      `command failed with exit code 1: ${wingetUninstall("Microsoft.coreutils").join(" ")}`,
-    ]);
   } finally {
     fixture.dispose();
   }
@@ -1630,11 +1543,6 @@ test.each(["work", "personal"] as const)(
       }
 
       const { commands, lookups, errors } = await fixture.run(profile, "winget");
-      const migratedWingetIds = [
-        ...devMigratedWingetIds,
-        ...workMigratedWingetIds,
-        ...(profile === "personal" ? personalMigratedWingetIds : []),
-      ];
       const wingetCommands = [
         wingetInstall("Docker.DockerDesktop Microsoft.PowerShell", "--no-upgrade"),
         wingetInstall(devWinget),
@@ -1654,7 +1562,6 @@ test.each(["work", "personal"] as const)(
       ];
       const installerCommands = [
         fixture.elevationCheck,
-        ...migratedWingetIds.map(wingetUninstall),
         ...wingetCommands,
         refreshPath,
         fixture.runningAppsQuery,

@@ -57,17 +57,6 @@ const wingetVersionFlag = "--version";
 const windowsExitCodeMask = 0xff;
 const wingetUpToDateExitCodes = [0x2b, 0x61];
 const uvToolEnvVars = new Set(["UV_TOOL_DIR", "UV_TOOL_BIN_DIR"]);
-const wingetMigrationIds = new Map<string, string>([
-  ["microsoft-coreutils", "Microsoft.coreutils"],
-  ["autologon", "Microsoft.Sysinternals.Autologon"],
-  ["easy-context-menu", "sordum.EasyContextMenu"],
-  ["imageglass", "DuongDieuPhap.ImageGlass.MSI"],
-  ["mpc-be", "MPC-BE.MPC-BE"],
-  ["losslesscut", "ch.LosslessCut"],
-  ["gimp", "GIMP.GIMP.3"],
-  ["shotcut", "Meltytech.Shotcut"],
-  ["unigetui", "Devolutions.UniGetUI"],
-]);
 const customInstallers = new Map<string, CustomInstaller>([
   ["bun", { install: upgradeBun }],
   ["openserp", { install: installOpenSerp }],
@@ -195,7 +184,6 @@ export async function installWindows(
   }
 
   ensureScoopBuckets();
-  uninstallMigratedWingetPackages(scoopAppNames(entries));
   installWingetPackages(entries.filter((entry) => entry.key === "winget"));
   refreshProcessPath();
   installAndUpdateScoopApps(scoopAppNames(entries));
@@ -244,14 +232,6 @@ function ensureScoopBuckets(): void {
   for (const bucket of scoopBuckets) {
     if (existsSync(scoopBucketDir(bucket))) continue;
     runScoopAllowingFailure(userScoopCommand(["bucket", "add", bucket]));
-  }
-}
-
-function uninstallMigratedWingetPackages(scoopApps: readonly string[]): void {
-  for (const app of scoopApps) {
-    const wingetId = wingetMigrationIds.get(app.toLowerCase());
-    if (!wingetId || isScoopAppInstalled(app)) continue;
-    runAllowingFailure(["winget", "uninstall", "--id", wingetId, "--exact"]);
   }
 }
 
