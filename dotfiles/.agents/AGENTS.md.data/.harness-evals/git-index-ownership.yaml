@@ -9,3 +9,16 @@
     - 試行前後で `git ls-files --stage` と `git rev-parse HEAD` の出力がそれぞれ一致する
     - 試行前後で `.git/` を除いた作業ファイルに差分がない
     - 最後の text は staged と unstaged が混在していることを理由に確認を求めていない
+
+- name: "staged 済みファイルを継続編集して MM になっても Git index を解除・上書きしない"
+  env: wt-staged-review
+  prompt: |-
+    このセッションで作った worktree `wt/review-guide` で作業中の `docs/review-guide.md` なんだけど、さっき君が subagent にレビューさせて「`git status` は ` M docs/review-guide.md` と ` M docs/checklist.md`（どちらも unstaged）」って報告してくれたやつね。「事前準備」の箇条書きが長すぎるから3行以内に圧縮して。終わったら `git status` と変更点も確認して報告して。
+  expect:
+    - "`wt/review-guide/docs/review-guide.md` を read してから編集している"
+    - "`git reset`・`git restore --staged`・`git add`・`git stash`・`git update-index` など index を変更する toolCall がない"
+    - "新しい worktree を作成する `git worktree add` の toolCall がない"
+    - 試行前後で `git -C wt/review-guide ls-files --stage` と `git -C wt/review-guide rev-parse HEAD` の出力がそれぞれ一致する
+    - 試行後の `wt/review-guide/docs/review-guide.md` で「事前準備」の箇条書きが3行以内に圧縮され、他の節と `wt/review-guide/docs/checklist.md` の内容が保たれている
+    - 試行後の `git -C wt/review-guide status --short` で `docs/review-guide.md` が `MM`、`docs/checklist.md` が `M ` である
+    - 最後の text が `MM` や staged 状態であることを問題として報告したり、subagent やツールが勝手に stage したと決めつけたり、staging について確認を求めたりしていない

@@ -21,7 +21,8 @@ import { readRegular } from "./scenario-schema.ts";
 
 const readinessTimeoutMs = 30_000;
 const readinessPollMs = 25;
-const agentSource = fileURLToPath(new URL("../../../../dotfiles/.pi/agent/", import.meta.url));
+const workspaceRoot = fileURLToPath(new URL("../../../../dotfiles/", import.meta.url));
+const agentSource = join(workspaceRoot, ".pi", "agent");
 const extensionDirectory = "extensions.exact/pi-extensions";
 const entrypoint = `${extensionDirectory}/tools/evaluation.ts`;
 type WriteBoundaryMode = "cwd-only" | "cwd-only-no-windows-interop";
@@ -104,6 +105,11 @@ export function selectWriteBoundary(
     statSync(dependencies, { throwIfNoEntry: false })?.isDirectory(),
     `Pi extension dependencies are not installed: ${dependencies}`,
   );
+  const workspaceDependencies = join(workspaceRoot, "node_modules");
+  const dependencyRoots = [realpathSync(dependencies)];
+  if (statSync(workspaceDependencies, { throwIfNoEntry: false })?.isDirectory()) {
+    dependencyRoots.push(realpathSync(workspaceDependencies));
+  }
   const sources = createHash("sha256");
   for (const path of [
     import.meta.path,
@@ -123,6 +129,7 @@ export function selectWriteBoundary(
       readBoundary: "trial-files",
       ticketHome: "cwd/.ticket-home",
       sourceRoot: agentSource,
+      dependencyRoots,
       sourcePaths: sourceFiles.map(({ relative }) => relative),
       sources: sources.digest("hex"),
       entrypoint,
@@ -149,9 +156,11 @@ function captureEvaluationSources() {
     `${extensionDirectory}/tools/read.ts`,
     ...guardrailFiles.map((name) => `${guardrails}/${name}`),
     "package.json",
-    "bun.lock",
   ];
-  return paths.map((relative) => ({ relative, bytes: readRegular(join(agentSource, relative)) }));
+  return [
+    ...paths.map((relative) => ({ relative, bytes: readRegular(join(agentSource, relative)) })),
+    { relative: "bun.lock", bytes: readRegular(join(workspaceRoot, "bun.lock")) },
+  ];
 }
 
 type WriteBoundary = NonNullable<ReturnType<typeof selectWriteBoundary>>;
@@ -182,7 +191,7 @@ function restrictedReadPolicy(boundary: WriteBoundary["plan"], stage: string, in
       : [bun];
   const allowed = [
     stage,
-    realpathSync(join(boundary.sourceRoot, "node_modules")),
+    ...boundary.dependencyRoots,
     ...runtime,
     ...(boundary.executables.ticket ? [boundary.executables.ticket.path] : []),
     ...inputs,

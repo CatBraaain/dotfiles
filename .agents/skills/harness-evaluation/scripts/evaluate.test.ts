@@ -132,7 +132,8 @@ function sandbox(kind: "skill" | "AGENTS.md" | "AGENTS.md.data" = "skill") {
   const scriptsDirectory = join(skillDirectory, "scripts");
   const envsDirectory = join(skillDirectory, "assets", "envs");
   const runner = join(scriptsDirectory, "evaluate.ts");
-  const piSource = join(dir, "dotfiles", ".pi", "agent");
+  const workspaceRoot = join(dir, "dotfiles");
+  const piSource = join(workspaceRoot, ".pi", "agent");
   const extensions = join(piSource, "extensions.exact", "pi-extensions");
   const entrypoint = join(extensions, "tools", "evaluation.ts");
   const worker = join(extensions, "tools", "run-tools.ts");
@@ -147,7 +148,8 @@ function sandbox(kind: "skill" | "AGENTS.md" | "AGENTS.md.data" = "skill") {
   put(join(extensions, "tools", "read.ts"), "export {};\n");
   put(join(extensions, "guardrails", "api.ts"), 'export default "frozen Guardrails";\n');
   put(join(piSource, "package.json"), "{}");
-  put(join(piSource, "bun.lock"), "{}");
+  put(join(workspaceRoot, "bun.lock"), "{}");
+  mkdirSync(join(workspaceRoot, "node_modules"));
   mkdirSync(join(piSource, "node_modules"));
   const target = join(dir, "sand skill");
   const scenarioOwner = kind === "AGENTS.md.data" ? join(target, kind) : target;
@@ -313,6 +315,11 @@ test.skipIf(process.platform !== "linux")(
     ).read[0]!.allow;
     assert.equal(readAllow[0], ".");
     assert.equal(readAllow.includes("*"), false);
+    assert.equal(
+      readAllow.includes(realpathSync(join(f.dir, "dotfiles", ".pi", "agent", "node_modules"))),
+      true,
+    );
+    assert.equal(readAllow.includes(realpathSync(join(f.dir, "dotfiles", "node_modules"))), true);
     const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
     const stagedEntrypoint = session.args.at(-1);
     const protectedArgs = [...plan.writeBoundary.piArgs, "-e", stagedEntrypoint];
@@ -497,6 +504,12 @@ test.skipIf(process.platform !== "linux")(
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /Plan changed/);
     assert.equal(existsSync(join(f.dir, "work")), false);
+
+    const updatedPlan = f.preview();
+    put(join(f.dir, "dotfiles", "bun.lock"), '{"updated":true}');
+    const lockfileResult = f.run(updatedPlan.digest);
+    assert.notEqual(lockfileResult.status, 0);
+    assert.match(lockfileResult.stderr, /Plan changed/);
   },
 );
 
