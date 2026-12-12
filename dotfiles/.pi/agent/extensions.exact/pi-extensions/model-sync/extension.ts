@@ -4,7 +4,7 @@ import {
   type ExtensionContext,
   type ProviderConfig,
 } from "@earendil-works/pi-coding-agent";
-import { Models, type Provider as ModelsDevSdkProvider } from "@opencode-ai/models";
+import { Models } from "@opencode-ai/models";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { registerProviderUpdate } from "../recontext/provider-update.ts";
@@ -12,18 +12,26 @@ import {
   SYNC_PROVIDERS,
   authHeaders,
   composeProviderModels,
+  composeTemplateModels,
   endpointUrl,
   extractRemoteModels,
   isCacheStale,
   isCachedProviderUsable,
   parseCache,
+  type CachedModelsDev,
   type CustomModelDefinition,
+  type EndpointSyncProvider,
   type ModelDefinition,
   type ModelSyncCache,
   type ModelsDevProvider,
   type RemoteModel,
   type SyncProvider,
+  type TemplateSyncProvider,
 } from "./core.ts";
+
+const TEMPLATE_COPY_MARKER = Symbol.for("dotfiles.model-sync.template-copy.v1");
+
+type MarkedModelDefinition = ModelDefinition & { [TEMPLATE_COPY_MARKER]?: true };
 
 type ProviderSyncResult =
   | { provider: string; status: "success"; modelCount: number; newCount: number }
@@ -43,33 +51,60 @@ type CustomModelIds = {
   warning?: string;
 };
 
-type ResolvedProvider = {
-  provider: SyncProvider;
+type ResolvedEndpointProvider = {
+  status: "endpoint";
+  provider: EndpointSyncProvider;
   apiKey: string;
   baseUrl: string;
   headers?: Record<string, unknown>;
 };
 
-let cache: ModelSyncCache | undefined;
-let inFlightSync: Promise<SyncReport> | undefined;
+type ResolvedTemplateProvider = {
+  status: "template";
+  provider: TemplateSyncProvider;
+};
+
+type ProviderResolution =
+  | ResolvedEndpointProvider
+  | ResolvedTemplateProvider
+  | { status: "no-auth"; provider: SyncProvider }
+  | { status: "failed"; provider: SyncProvider; error: string };
+
+type PartitionedProviders = {
+  noAuthResults: ProviderSyncResult[];
+  authFailures: ProviderSyncResult[];
+  authenticatedEndpointProviders: ResolvedEndpointProvider[];
+  authenticatedTemplateProviders: ResolvedTemplateProvider[];
+};
+
+type ModelsDevFetchResult =
+  | { ok: true; providers: Record<string, ModelsDevProvider> }
+  | { ok: false; error: string };
+
+type ExtensionState = {
+  cache?: ModelSyncCache;
+  inFlightSync?: Promise<SyncReport>;
+};
 
 export default function (pi: ExtensionAPI) {
+  const state: ExtensionState = {};
+
   pi.on("session_start", async (event, ctx) => {
     if (event.reason !== "startup" && event.reason !== "reload") return;
 
     const cacheResult = await loadCache();
-    cache = cacheResult.cache;
+    state.cache = cacheResult.cache;
 
     const customModelIds = await readCustomModelIds();
-    if (cache) applyCachedModels(pi, ctx, cache, customModelIds);
+    if (state.cache) applyCachedModels(pi, ctx, state.cache, customModelIds);
 
-    if (needsBackgroundRefresh(ctx, cache)) startBackgroundSync(pi, ctx);
+    if (needsBackgroundRefresh(ctx, state.cache)) startBackgroundSync(state, pi, ctx);
   });
 
   pi.registerCommand("model-sync", {
     description: "Fetch current provider model lists and refresh the model-sync cache",
     handler: async (_args, ctx) => {
-      const report = await runSync(pi, ctx, true);
+      const report = await runSync(state, pi, ctx, true);
       if (ctx.hasUI)
         ctx.ui.notify(formatReport(report), report.successfulCount > 0 ? "info" : "warning");
     },
@@ -81,27 +116,80 @@ function applyCachedModels(
   ctx: ExtensionContext,
   cachedModels: ModelSyncCache,
   customModels: CustomModelIds,
+  skipProviderIds?: ReadonlySet<string>,
 ): void {
   const existingModels = ctx.modelRegistry.getAll() as unknown as ModelDefinition[];
 
   for (const provider of SYNC_PROVIDERS) {
+    if (skipProviderIds?.has(provider.id)) continue;
     if (!ctx.modelRegistry.getProviderAuthStatus(provider.id).configured) continue;
 
-    const baseUrl = providerBaseUrl(ctx, provider);
-    const cachedProvider = cachedModels.providers[provider.id];
-    if (!isCachedProviderUsable(cachedProvider, baseUrl)) continue;
+    switch (provider.kind) {
+      case "endpoint": {
+        const baseUrl = providerBaseUrl(ctx, provider);
+        const cachedProvider = cachedModels.providers[provider.id];
+        if (!isCachedProviderUsable(cachedProvider, baseUrl)) continue;
 
-    const models = composeProviderModels({
-      provider,
-      remoteModels: cachedProvider.models,
-      existingModels: modelsForProvider(existingModels, provider.id),
-      customModelIds: customModels.idsByProvider.get(provider.id) ?? new Set(),
-      customModelDefinitions: customModels.definitionsByProvider.get(provider.id),
-      modelsDevProvider: cachedModels.modelsDev?.providers[provider.modelsDevId ?? ""],
-      baseUrl,
-    });
-    registerModels(pi, ctx, provider, models);
+        const models = composeProviderModels({
+          provider,
+          remoteModels: cachedProvider.models,
+          existingModels: modelsForProvider(existingModels, provider.id),
+          customModelIds: customModels.idsByProvider.get(provider.id) ?? new Set(),
+          customModelDefinitions: customModels.definitionsByProvider.get(provider.id),
+          modelsDevProvider: lookupModelsDevProvider(
+            cachedModels.modelsDev?.providers,
+            provider.modelsDevId,
+          ),
+          baseUrl,
+        });
+        registerModels(pi, ctx, provider, models);
+        break;
+      }
+      case "template": {
+        const modelsDevProvider = lookupModelsDevProvider(
+          cachedModels.modelsDev?.providers,
+          provider.modelsDevId,
+        );
+        if (!modelsDevProvider) continue;
+        applyTemplateProvider(pi, ctx, provider, existingModels, modelsDevProvider);
+        break;
+      }
+      default: {
+        const _exhaustive: never = provider;
+        throw new Error(`Unexpected sync provider kind: ${String(_exhaustive)}`);
+      }
+    }
   }
+}
+
+function applyTemplateProvider(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  provider: TemplateSyncProvider,
+  existingModels: readonly ModelDefinition[],
+  modelsDevProvider: ModelsDevProvider,
+): { modelCount: number; newCount: number } {
+  const providerModels = modelsForProvider(existingModels, provider.id);
+  const hadPreviousCopies = providerModels.some(isTemplateCopy);
+  const baseExistingModels = providerModels.filter((model) => !isTemplateCopy(model));
+  const composed = composeTemplateModels({
+    existingModels: baseExistingModels,
+    modelsDevProvider,
+  });
+
+  if (composed.addedModels.length > 0) {
+    registerModels(pi, ctx, provider, [
+      ...baseExistingModels,
+      ...composed.addedModels.map(markTemplateCopy),
+    ]);
+  } else if (hadPreviousCopies) {
+    registerModels(pi, ctx, provider, baseExistingModels);
+  }
+
+  return {
+    modelCount: composed.models.length,
+    newCount: composed.addedModels.length,
+  };
 }
 
 function needsBackgroundRefresh(
@@ -113,44 +201,67 @@ function needsBackgroundRefresh(
   );
   if (configuredProviders.length === 0) return false;
 
-  const hasStaleProvider = configuredProviders.some((provider) => {
+  const hasStaleEndpointProvider = configuredProviders.some((provider) => {
+    if (provider.kind !== "endpoint") return false;
     const cachedProvider = cachedModels?.providers[provider.id];
     return (
       !isCachedProviderUsable(cachedProvider, providerBaseUrl(ctx, provider)) ||
       isCacheStale(cachedProvider.fetchedAt)
     );
   });
-  if (hasStaleProvider) return true;
+  if (hasStaleEndpointProvider) return true;
 
-  const needsModelsDev = configuredProviders.some((provider) => provider.modelsDevId);
-  return needsModelsDev && isCacheStale(cachedModels?.modelsDev?.fetchedAt);
+  const needsModelsDev = configuredProviders.some((provider) => Boolean(provider.modelsDevId));
+  return needsModelsDev && needsModelsDevRefresh(configuredProviders, cachedModels?.modelsDev);
 }
 
-function startBackgroundSync(pi: ExtensionAPI, ctx: ExtensionContext): void {
-  if (inFlightSync) return;
+function needsModelsDevRefresh(
+  providers: readonly SyncProvider[],
+  cachedModelsDev: CachedModelsDev | undefined,
+): boolean {
+  if (isCacheStale(cachedModelsDev?.fetchedAt)) return true;
+
+  const cachedProviders = cachedModelsDev?.providers ?? {};
+  return providers.some(
+    (provider) =>
+      provider.modelsDevId !== undefined && !Object.hasOwn(cachedProviders, provider.modelsDevId),
+  );
+}
+
+function startBackgroundSync(state: ExtensionState, pi: ExtensionAPI, ctx: ExtensionContext): void {
+  if (state.inFlightSync) return;
   if (ctx.hasUI) ctx.ui.setStatus("model-sync", "model-sync: syncing…");
 
-  void runSync(pi, ctx, false)
+  void runSync(state, pi, ctx, false)
     .then((report) => {
       if (ctx.hasUI && report.attemptedCount > 0 && report.successfulCount === 0) {
         ctx.ui.notify("model-sync: all providers failed", "warning");
       }
+    })
+    .catch((error) => {
+      console.error(`[model-sync] background sync failed: ${errorMessage(error)}`);
     })
     .finally(() => {
       if (ctx.hasUI) ctx.ui.setStatus("model-sync", undefined);
     });
 }
 
-function runSync(pi: ExtensionAPI, ctx: ExtensionContext, force: boolean): Promise<SyncReport> {
-  if (inFlightSync) return inFlightSync;
+function runSync(
+  state: ExtensionState,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  force: boolean,
+): Promise<SyncReport> {
+  if (state.inFlightSync) return state.inFlightSync;
 
-  inFlightSync = synchronize(pi, ctx, force).finally(() => {
-    inFlightSync = undefined;
+  state.inFlightSync = synchronize(state, pi, ctx, force).finally(() => {
+    state.inFlightSync = undefined;
   });
-  return inFlightSync;
+  return state.inFlightSync;
 }
 
 async function synchronize(
+  state: ExtensionState,
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   force: boolean,
@@ -158,61 +269,69 @@ async function synchronize(
   const customModelIds = await readCustomModelIds();
   const warnings = customModelIds.warning ? [customModelIds.warning] : [];
   const resolvedProviders = await resolveProviders(ctx);
-  const noAuthResults = resolvedProviders
-    .filter(
-      (result): result is { provider: SyncProvider; status: "no-auth" } =>
-        "status" in result && result.status === "no-auth",
-    )
-    .map((result): ProviderSyncResult => ({ provider: result.provider.id, status: "no-auth" }));
-  const authFailures = resolvedProviders
-    .filter(
-      (result): result is { provider: SyncProvider; status: "failed"; error: string } =>
-        "status" in result && result.status === "failed",
-    )
-    .map((result): ProviderSyncResult => ({
-      provider: result.provider.id,
-      status: "failed",
-      error: result.error,
-    }));
-  const authenticatedProviders = resolvedProviders.filter(
-    (result): result is ResolvedProvider => "apiKey" in result,
-  );
+  const {
+    noAuthResults,
+    authFailures,
+    authenticatedEndpointProviders,
+    authenticatedTemplateProviders,
+  } = partitionResolvedProviders(resolvedProviders);
 
-  if (authenticatedProviders.length === 0) {
+  if (authenticatedEndpointProviders.length === 0 && authenticatedTemplateProviders.length === 0) {
     return {
-      providerResults: [...noAuthResults, ...authFailures],
+      providerResults: sortResults([...noAuthResults, ...authFailures]),
       warnings,
       attemptedCount: 0,
       successfulCount: 0,
     };
   }
 
-  const providersToFetch = force
-    ? authenticatedProviders
-    : authenticatedProviders.filter((provider) => {
-        const cachedProvider = cache?.providers[provider.provider.id];
+  const previousCache = state.cache ?? (await loadCache()).cache;
+  const endpointProvidersToFetch = force
+    ? authenticatedEndpointProviders
+    : authenticatedEndpointProviders.filter((resolved) => {
+        const cachedProvider = previousCache?.providers[resolved.provider.id];
         return (
-          !isCachedProviderUsable(cachedProvider, provider.baseUrl) ||
+          !isCachedProviderUsable(cachedProvider, resolved.baseUrl) ||
           isCacheStale(cachedProvider.fetchedAt)
         );
       });
-  const refreshModelsDev = force || isCacheStale(cache?.modelsDev?.fetchedAt);
+  const authenticatedProviders = [
+    ...authenticatedEndpointProviders,
+    ...authenticatedTemplateProviders,
+  ].map((resolved) => resolved.provider);
+  const needsModelsDev = authenticatedProviders.some((provider) => Boolean(provider.modelsDevId));
+  const refreshModelsDev =
+    needsModelsDev &&
+    (force || needsModelsDevRefresh(authenticatedProviders, previousCache?.modelsDev));
   const modelsDevPromise = refreshModelsDev ? fetchModelsDevProviders() : undefined;
-  const endpointResults = await Promise.all(providersToFetch.map(fetchProviderModels));
+  const endpointResults = await Promise.all(endpointProvidersToFetch.map(fetchProviderModels));
   const modelsDevResult = modelsDevPromise ? await modelsDevPromise : undefined;
   const existingModels = ctx.modelRegistry.getAll() as unknown as ModelDefinition[];
   const providerResults: ProviderSyncResult[] = [...noAuthResults, ...authFailures];
-  const nextCache = cache ?? { version: 1 as const, providers: {} };
+  const nextCache: ModelSyncCache = previousCache
+    ? {
+        version: 1,
+        providers: { ...previousCache.providers },
+        ...(previousCache.modelsDev ? { modelsDev: previousCache.modelsDev } : {}),
+      }
+    : { version: 1, providers: {} };
   let cacheChanged = false;
 
   if (modelsDevResult?.ok) {
-    nextCache.modelsDev = { fetchedAt: Date.now(), providers: modelsDevResult.providers };
-    cacheChanged = true;
+    const requiredModelsDevIds = collectRequiredModelsDevIds(
+      authenticatedEndpointProviders,
+      authenticatedTemplateProviders,
+    );
+    const mergedModelsDev = mergeModelsDevCache(
+      previousCache?.modelsDev,
+      modelsDevResult.providers,
+      requiredModelsDevIds,
+    );
+    if (mergedModelsDev.modelsDev) nextCache.modelsDev = mergedModelsDev.modelsDev;
+    if (mergedModelsDev.changed) cacheChanged = true;
   }
 
-  const modelsDevProviders = modelsDevResult?.ok
-    ? modelsDevResult.providers
-    : cache?.modelsDev?.providers;
+  const modelsDevProviders = nextCache.modelsDev?.providers;
 
   for (const endpointResult of endpointResults) {
     if (endpointResult.ok === false) {
@@ -243,7 +362,10 @@ async function synchronize(
         customModelDefinitions: customModelIds.definitionsByProvider.get(
           endpointResult.provider.id,
         ),
-        modelsDevProvider: modelsDevProviders?.[endpointResult.provider.modelsDevId ?? ""],
+        modelsDevProvider: lookupModelsDevProvider(
+          modelsDevProviders,
+          endpointResult.provider.modelsDevId,
+        ),
         baseUrl: endpointResult.baseUrl,
       });
       registerModels(pi, ctx, endpointResult.provider, models);
@@ -264,7 +386,14 @@ async function synchronize(
     }
   }
 
-  cache = nextCache;
+  const templateSyncResults = modelsDevResult
+    ? authenticatedTemplateProviders.map((resolved) =>
+        syncTemplateProvider(pi, ctx, resolved.provider, existingModels, modelsDevResult),
+      )
+    : [];
+  providerResults.push(...templateSyncResults);
+
+  state.cache = nextCache;
   if (cacheChanged) {
     try {
       await writeCache(nextCache);
@@ -273,50 +402,178 @@ async function synchronize(
     }
   }
 
-  if (modelsDevResult?.ok) applyCachedModels(pi, ctx, nextCache, customModelIds);
+  const skippedProviderIds = new Set<string>([
+    ...authFailures.map((result) => result.provider),
+    ...endpointProvidersToFetch.map((resolved) => resolved.provider.id),
+    ...SYNC_PROVIDERS.filter((provider) => provider.kind === "template").map(
+      (provider) => provider.id,
+    ),
+  ]);
+  if (modelsDevResult?.ok)
+    applyCachedModels(pi, ctx, nextCache, customModelIds, skippedProviderIds);
 
   const successfulCount = providerResults.filter((result) => result.status === "success").length;
   return {
     providerResults: sortResults(providerResults),
     warnings,
-    attemptedCount: providersToFetch.length,
+    attemptedCount: endpointProvidersToFetch.length + templateSyncResults.length,
     successfulCount,
   };
 }
 
-async function resolveProviders(
+function partitionResolvedProviders(
+  resolvedProviders: readonly ProviderResolution[],
+): PartitionedProviders {
+  const noAuthResults: ProviderSyncResult[] = [];
+  const authFailures: ProviderSyncResult[] = [];
+  const authenticatedEndpointProviders: ResolvedEndpointProvider[] = [];
+  const authenticatedTemplateProviders: ResolvedTemplateProvider[] = [];
+
+  for (const resolution of resolvedProviders) {
+    switch (resolution.status) {
+      case "endpoint":
+        authenticatedEndpointProviders.push(resolution);
+        break;
+      case "template":
+        authenticatedTemplateProviders.push(resolution);
+        break;
+      case "no-auth":
+        noAuthResults.push({ provider: resolution.provider.id, status: "no-auth" });
+        break;
+      case "failed":
+        authFailures.push({
+          provider: resolution.provider.id,
+          status: "failed",
+          error: resolution.error,
+        });
+        break;
+      default: {
+        const _exhaustive: never = resolution;
+        throw new Error(`Unexpected provider resolution: ${String(_exhaustive)}`);
+      }
+    }
+  }
+
+  return {
+    noAuthResults,
+    authFailures,
+    authenticatedEndpointProviders,
+    authenticatedTemplateProviders,
+  };
+}
+
+function collectRequiredModelsDevIds(
+  endpointProviders: readonly ResolvedEndpointProvider[],
+  templateProviders: readonly ResolvedTemplateProvider[],
+): Set<string> {
+  const requiredIds = new Set<string>();
+  for (const resolved of endpointProviders) {
+    if (resolved.provider.modelsDevId) requiredIds.add(resolved.provider.modelsDevId);
+  }
+  for (const resolved of templateProviders) {
+    requiredIds.add(resolved.provider.modelsDevId);
+  }
+  return requiredIds;
+}
+
+function mergeModelsDevCache(
+  previousModelsDev: ModelSyncCache["modelsDev"],
+  fetchedProviders: Record<string, ModelsDevProvider>,
+  requiredModelsDevIds: ReadonlySet<string>,
+): { modelsDev?: ModelSyncCache["modelsDev"]; changed: boolean } {
+  const mergedProviders: Record<string, ModelsDevProvider> = {
+    ...previousModelsDev?.providers,
+    ...fetchedProviders,
+  };
+  const hasMissingRequiredProvider = [...requiredModelsDevIds].some(
+    (modelsDevId) => !Object.hasOwn(fetchedProviders, modelsDevId),
+  );
+  const hasFetchedProviders = Object.keys(fetchedProviders).length > 0;
+
+  if (!hasMissingRequiredProvider) {
+    return { modelsDev: { fetchedAt: Date.now(), providers: mergedProviders }, changed: true };
+  }
+  if (previousModelsDev) {
+    return {
+      modelsDev: { fetchedAt: previousModelsDev.fetchedAt, providers: mergedProviders },
+      changed: hasFetchedProviders,
+    };
+  }
+  if (hasFetchedProviders) {
+    return { modelsDev: { fetchedAt: 0, providers: mergedProviders }, changed: true };
+  }
+  return { modelsDev: undefined, changed: false };
+}
+
+function syncTemplateProvider(
+  pi: ExtensionAPI,
   ctx: ExtensionContext,
-): Promise<
-  Array<
-    | ResolvedProvider
-    | { provider: SyncProvider; status: "no-auth" }
-    | { provider: SyncProvider; status: "failed"; error: string }
-  >
-> {
+  provider: TemplateSyncProvider,
+  existingModels: readonly ModelDefinition[],
+  modelsDevResult: ModelsDevFetchResult,
+): ProviderSyncResult {
+  if (!modelsDevResult.ok) {
+    return { provider: provider.id, status: "failed", error: modelsDevResult.error };
+  }
+
+  const modelsDevProvider = lookupModelsDevProvider(
+    modelsDevResult.providers,
+    provider.modelsDevId,
+  );
+  if (!modelsDevProvider) {
+    return {
+      provider: provider.id,
+      status: "failed",
+      error: `models.dev provider "${provider.modelsDevId}" not found`,
+    };
+  }
+
+  try {
+    const { modelCount, newCount } = applyTemplateProvider(
+      pi,
+      ctx,
+      provider,
+      existingModels,
+      modelsDevProvider,
+    );
+    return { provider: provider.id, status: "success", modelCount, newCount };
+  } catch (error) {
+    return { provider: provider.id, status: "failed", error: errorMessage(error) };
+  }
+}
+
+async function resolveProviders(ctx: ExtensionContext): Promise<ProviderResolution[]> {
   return Promise.all(
-    SYNC_PROVIDERS.map(async (provider) => {
+    SYNC_PROVIDERS.map(async (provider): Promise<ProviderResolution> => {
       try {
+        if (provider.kind === "template") {
+          return ctx.modelRegistry.getProviderAuthStatus(provider.id).configured
+            ? { status: "template", provider }
+            : { status: "no-auth", provider };
+        }
+
         const auth = await ctx.modelRegistry.getProviderAuth(provider.id);
-        if (!auth?.auth.apiKey) return { provider, status: "no-auth" } as const;
+        if (!auth?.auth.apiKey) return { status: "no-auth", provider };
 
         return {
+          status: "endpoint",
           provider,
           apiKey: auth.auth.apiKey,
           baseUrl: auth.auth.baseUrl ?? providerBaseUrl(ctx, provider),
           headers: auth.auth.headers as Record<string, unknown> | undefined,
         };
       } catch (error) {
-        return { provider, status: "failed", error: errorMessage(error) } as const;
+        return { status: "failed", provider, error: errorMessage(error) };
       }
     }),
   );
 }
 
 async function fetchProviderModels(
-  resolved: ResolvedProvider,
+  resolved: ResolvedEndpointProvider,
 ): Promise<
-  | { ok: true; provider: SyncProvider; baseUrl: string; models: RemoteModel[] }
-  | { ok: false; provider: SyncProvider; error: string }
+  | { ok: true; provider: EndpointSyncProvider; baseUrl: string; models: RemoteModel[] }
+  | { ok: false; provider: EndpointSyncProvider; error: string }
 > {
   try {
     const headers = new Headers();
@@ -343,20 +600,22 @@ async function fetchProviderModels(
   }
 }
 
-async function fetchModelsDevProviders(): Promise<
-  { ok: true; providers: Record<string, ModelsDevProvider> } | { ok: false }
-> {
+async function fetchModelsDevProviders(): Promise<ModelsDevFetchResult> {
   try {
-    const catalog = await withTimeout((signal) => Models.make().providers({ signal }));
+    const rawCatalog = await withTimeout((signal) => Models.make().providers({ signal }));
+    const catalog = asRecord(rawCatalog);
+    if (!catalog) throw new Error("invalid models.dev response");
     const providers: Record<string, ModelsDevProvider> = {};
     for (const provider of SYNC_PROVIDERS) {
       if (!provider.modelsDevId) continue;
-      const metadata = catalog[provider.modelsDevId] as ModelsDevSdkProvider | undefined;
-      if (metadata) providers[provider.modelsDevId] = metadata as unknown as ModelsDevProvider;
+      const metadata = asRecord(catalog[provider.modelsDevId]);
+      if (metadata && asRecord(metadata.models)) {
+        providers[provider.modelsDevId] = metadata as unknown as ModelsDevProvider;
+      }
     }
     return { ok: true, providers };
-  } catch {
-    return { ok: false };
+  } catch (error) {
+    return { ok: false, error: errorMessage(error) };
   }
 }
 
@@ -425,12 +684,31 @@ export function registerModels(
   });
 }
 
-function providerBaseUrl(ctx: ExtensionContext, provider: SyncProvider): string {
+function providerBaseUrl(ctx: ExtensionContext, provider: EndpointSyncProvider): string {
   return ctx.modelRegistry.getProvider(provider.id)?.baseUrl ?? provider.defaultBaseUrl;
 }
 
-function modelsForProvider(models: ModelDefinition[], providerId: string): ModelDefinition[] {
+function lookupModelsDevProvider(
+  providers: Record<string, ModelsDevProvider> | undefined,
+  modelsDevId: string | undefined,
+): ModelsDevProvider | undefined {
+  if (!providers || !modelsDevId || !Object.hasOwn(providers, modelsDevId)) return undefined;
+  return providers[modelsDevId];
+}
+
+function modelsForProvider(
+  models: readonly ModelDefinition[],
+  providerId: string,
+): ModelDefinition[] {
   return models.filter((model) => model.provider === providerId);
+}
+
+function markTemplateCopy(model: ModelDefinition): MarkedModelDefinition {
+  return { ...model, [TEMPLATE_COPY_MARKER]: true };
+}
+
+function isTemplateCopy(model: ModelDefinition): boolean {
+  return (model as MarkedModelDefinition)[TEMPLATE_COPY_MARKER] === true;
 }
 
 function formatReport(report: SyncReport): string {

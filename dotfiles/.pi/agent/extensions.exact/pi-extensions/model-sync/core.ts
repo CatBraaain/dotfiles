@@ -5,7 +5,8 @@ export const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 export type AuthScheme = "bearer" | "anthropic" | "google";
 export type ResponseShape = "openai" | "anthropic" | "google";
 
-export interface SyncProvider {
+export interface EndpointSyncProvider {
+  kind: "endpoint";
   id: string;
   defaultBaseUrl: string;
   endpointPath: string;
@@ -15,8 +16,17 @@ export interface SyncProvider {
   modelsDevId?: string;
 }
 
+export interface TemplateSyncProvider {
+  kind: "template";
+  id: string;
+  modelsDevId: string;
+}
+
+export type SyncProvider = EndpointSyncProvider | TemplateSyncProvider;
+
 export const SYNC_PROVIDERS: readonly SyncProvider[] = [
   {
+    kind: "endpoint",
     id: "openai",
     defaultBaseUrl: "https://api.openai.com/v1",
     endpointPath: "/models",
@@ -26,6 +36,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "openai",
   },
   {
+    kind: "endpoint",
     id: "openrouter",
     defaultBaseUrl: "https://openrouter.ai/api/v1",
     endpointPath: "/models",
@@ -35,6 +46,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "openrouter",
   },
   {
+    kind: "endpoint",
     id: "deepseek",
     defaultBaseUrl: "https://api.deepseek.com",
     endpointPath: "/models",
@@ -44,6 +56,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "deepseek",
   },
   {
+    kind: "endpoint",
     id: "xai",
     defaultBaseUrl: "https://api.x.ai/v1",
     endpointPath: "/models",
@@ -53,6 +66,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "xai",
   },
   {
+    kind: "endpoint",
     id: "groq",
     defaultBaseUrl: "https://api.groq.com/openai/v1",
     endpointPath: "/models",
@@ -62,6 +76,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "groq",
   },
   {
+    kind: "endpoint",
     id: "mistral",
     defaultBaseUrl: "https://api.mistral.ai",
     endpointPath: "/v1/models",
@@ -71,6 +86,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "mistral",
   },
   {
+    kind: "endpoint",
     id: "together",
     defaultBaseUrl: "https://api.together.ai/v1",
     endpointPath: "/models",
@@ -79,6 +95,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     defaultApi: "openai-completions",
   },
   {
+    kind: "endpoint",
     id: "fireworks",
     defaultBaseUrl: "https://api.fireworks.ai/inference",
     endpointPath: "/v1/models",
@@ -87,6 +104,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     defaultApi: "openai-completions",
   },
   {
+    kind: "endpoint",
     id: "cerebras",
     defaultBaseUrl: "https://api.cerebras.ai/v1",
     endpointPath: "/models",
@@ -96,6 +114,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "cerebras",
   },
   {
+    kind: "endpoint",
     id: "nvidia",
     defaultBaseUrl: "https://integrate.api.nvidia.com/v1",
     endpointPath: "/models",
@@ -105,6 +124,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "nvidia",
   },
   {
+    kind: "endpoint",
     id: "moonshotai",
     defaultBaseUrl: "https://api.moonshot.ai/v1",
     endpointPath: "/models",
@@ -114,6 +134,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "moonshotai",
   },
   {
+    kind: "endpoint",
     id: "moonshotai-cn",
     defaultBaseUrl: "https://api.moonshot.cn/v1",
     endpointPath: "/models",
@@ -123,6 +144,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "moonshotai-cn",
   },
   {
+    kind: "endpoint",
     id: "huggingface",
     defaultBaseUrl: "https://router.huggingface.co/v1",
     endpointPath: "/models",
@@ -132,6 +154,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "huggingface",
   },
   {
+    kind: "endpoint",
     id: "zai",
     defaultBaseUrl: "https://api.z.ai/api/coding/paas/v4",
     endpointPath: "/models",
@@ -141,6 +164,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "zai",
   },
   {
+    kind: "endpoint",
     id: "zai-coding-cn",
     defaultBaseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
     endpointPath: "/models",
@@ -149,6 +173,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     defaultApi: "openai-completions",
   },
   {
+    kind: "endpoint",
     id: "baseten",
     defaultBaseUrl: "https://inference.baseten.co/v1",
     endpointPath: "/models",
@@ -158,6 +183,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "baseten",
   },
   {
+    kind: "endpoint",
     id: "ant-ling",
     defaultBaseUrl: "https://api.ant-ling.com/v1",
     endpointPath: "/models",
@@ -166,6 +192,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     defaultApi: "openai-completions",
   },
   {
+    kind: "endpoint",
     id: "xiaomi",
     defaultBaseUrl: "https://api.xiaomimimo.com/v1",
     endpointPath: "/models",
@@ -175,6 +202,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "xiaomi",
   },
   {
+    kind: "endpoint",
     id: "qwen-token-plan",
     defaultBaseUrl: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
     endpointPath: "/models",
@@ -183,6 +211,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     defaultApi: "openai-completions",
   },
   {
+    kind: "endpoint",
     id: "qwen-token-plan-cn",
     defaultBaseUrl: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
     endpointPath: "/models",
@@ -191,6 +220,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     defaultApi: "openai-completions",
   },
   {
+    kind: "endpoint",
     id: "qwen-token-plan-individual",
     defaultBaseUrl: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
     endpointPath: "/models",
@@ -199,6 +229,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     defaultApi: "openai-completions",
   },
   {
+    kind: "endpoint",
     id: "vercel-ai-gateway",
     defaultBaseUrl: "https://ai-gateway.vercel.sh",
     endpointPath: "/v1/models",
@@ -207,6 +238,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     defaultApi: "anthropic-messages",
   },
   {
+    kind: "endpoint",
     id: "anthropic",
     defaultBaseUrl: "https://api.anthropic.com",
     endpointPath: "/v1/models",
@@ -216,6 +248,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "anthropic",
   },
   {
+    kind: "endpoint",
     id: "minimax",
     defaultBaseUrl: "https://api.minimax.io/anthropic",
     endpointPath: "/v1/models",
@@ -225,6 +258,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "minimax",
   },
   {
+    kind: "endpoint",
     id: "minimax-cn",
     defaultBaseUrl: "https://api.minimaxi.com/anthropic",
     endpointPath: "/v1/models",
@@ -234,6 +268,7 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     modelsDevId: "minimax-cn",
   },
   {
+    kind: "endpoint",
     id: "google",
     defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
     endpointPath: "/models?pageSize=1000",
@@ -241,6 +276,11 @@ export const SYNC_PROVIDERS: readonly SyncProvider[] = [
     responseShape: "google",
     defaultApi: "google-generative-ai",
     modelsDevId: "google",
+  },
+  {
+    kind: "template",
+    id: "openai-codex",
+    modelsDevId: "openai",
   },
 ];
 
@@ -322,11 +362,23 @@ export interface ModelSyncCache {
   modelsDev?: CachedModelsDev;
 }
 
-export function endpointUrl(provider: SyncProvider, baseUrl: string): string {
+export interface ModelIdPattern {
+  shape: string;
+  version: number[];
+}
+
+export interface ComposedTemplateModels {
+  models: ModelDefinition[];
+  addedModels: ModelDefinition[];
+}
+
+const VERSION_SEGMENT_PATTERN = /^\d+(?:\.\d+)*$/;
+
+export function endpointUrl(provider: EndpointSyncProvider, baseUrl: string): string {
   return `${baseUrl.replace(/\/$/, "")}${provider.endpointPath}`;
 }
 
-export function authHeaders(provider: SyncProvider, apiKey: string): Headers {
+export function authHeaders(provider: EndpointSyncProvider, apiKey: string): Headers {
   const headers = new Headers();
 
   if (provider.authScheme === "bearer") {
@@ -346,7 +398,10 @@ export function authHeaders(provider: SyncProvider, apiKey: string): Headers {
   return headers;
 }
 
-export function extractRemoteModels(provider: SyncProvider, payload: unknown): RemoteModel[] {
+export function extractRemoteModels(
+  provider: EndpointSyncProvider,
+  payload: unknown,
+): RemoteModel[] {
   const response = asRecord(payload);
   if (!response) return [];
 
@@ -359,7 +414,7 @@ export function extractRemoteModels(provider: SyncProvider, payload: unknown): R
 }
 
 export function composeProviderModels(options: {
-  provider: SyncProvider;
+  provider: EndpointSyncProvider;
   remoteModels: RemoteModel[];
   existingModels: ModelDefinition[];
   customModelIds: ReadonlySet<string>;
@@ -462,7 +517,7 @@ function composeCustomModel(
   customDefinition: CustomModelDefinition,
   existingModel: ModelDefinition | undefined,
   firstExistingModel: ModelDefinition | undefined,
-  provider: SyncProvider,
+  provider: EndpointSyncProvider,
   baseUrl: string,
 ): ModelDefinition {
   const baseModel = existingModel ?? firstExistingModel;
@@ -484,6 +539,66 @@ function composeCustomModel(
     thinkingLevelMap: customDefinition.thinkingLevelMap ?? baseModel?.thinkingLevelMap,
     samplingParams: customDefinition.samplingParams ?? baseModel?.samplingParams,
     compat: customDefinition.compat ?? baseModel?.compat,
+  };
+}
+
+export function parseModelIdPattern(modelId: string): ModelIdPattern | undefined {
+  const segments = modelId.split("-");
+  if (segments.length < 2 || segments[0]!.length === 0) return undefined;
+
+  const versionIndex = segments.findIndex(
+    (segment, index) => index > 0 && VERSION_SEGMENT_PATTERN.test(segment),
+  );
+  if (versionIndex === -1) return undefined;
+
+  const version = segments[versionIndex]!.split(".").map(Number);
+  const shape = [
+    ...segments.slice(0, versionIndex),
+    "\0",
+    ...segments.slice(versionIndex + 1),
+  ].join("-");
+  return { shape, version };
+}
+
+export function compareModelVersions(left: readonly number[], right: readonly number[]): number {
+  const length = Math.max(left.length, right.length);
+  for (let index = 0; index < length; index++) {
+    const difference = (left[index] ?? 0) - (right[index] ?? 0);
+    if (difference !== 0) return difference;
+  }
+  return 0;
+}
+
+export function composeTemplateModels(options: {
+  existingModels: readonly ModelDefinition[];
+  modelsDevProvider?: ModelsDevProvider;
+}): ComposedTemplateModels {
+  const templatesByShape = selectHighestVersionTemplates(options.existingModels);
+  const seenIds = new Set(options.existingModels.map((model) => model.id));
+  const addedModels: ModelDefinition[] = [];
+  const rawModels = asRecord(options.modelsDevProvider?.models);
+
+  for (const [key, entry] of Object.entries(rawModels ?? {})) {
+    const rawEntry = asRecord(entry);
+    if (!rawEntry) continue;
+
+    const id = text(rawEntry.id) ?? text(key);
+    if (!id || seenIds.has(id)) continue;
+
+    const pattern = parseModelIdPattern(id);
+    if (!pattern) continue;
+
+    const template = templatesByShape.get(pattern.shape);
+    if (!template) continue;
+
+    const name = nonBlankText(rawEntry.name) ?? id;
+    addedModels.push(cloneModelFromTemplate(template, id, name));
+    seenIds.add(id);
+  }
+
+  return {
+    models: [...options.existingModels, ...addedModels],
+    addedModels,
   };
 }
 
@@ -516,7 +631,7 @@ export function parseCache(value: unknown): ModelSyncCache | undefined {
 }
 
 function extractDataModels(
-  provider: SyncProvider,
+  provider: EndpointSyncProvider,
   response: Record<string, unknown>,
 ): RemoteModel[] {
   const data = asArray(response.data);
@@ -608,10 +723,17 @@ function parseCachedProvider(value: unknown): CachedProvider | undefined {
 function parseCachedModelsDev(value: unknown): CachedModelsDev | undefined {
   const rawModelsDev = asRecord(value);
   const fetchedAt = number(rawModelsDev?.fetchedAt);
-  const providers = asRecord(rawModelsDev?.providers);
-  if (fetchedAt === undefined || !providers) return undefined;
+  const rawProviders = asRecord(rawModelsDev?.providers);
+  if (fetchedAt === undefined || !rawProviders) return undefined;
 
-  return { fetchedAt, providers: providers as Record<string, ModelsDevProvider> };
+  const providers: Record<string, ModelsDevProvider> = {};
+  for (const [providerId, rawProvider] of Object.entries(rawProviders)) {
+    const parsedProvider = asRecord(rawProvider);
+    if (parsedProvider && asRecord(parsedProvider.models)) {
+      providers[providerId] = parsedProvider as unknown as ModelsDevProvider;
+    }
+  }
+  return { fetchedAt, providers };
 }
 
 function parseRemoteModel(value: unknown): RemoteModel[] {
@@ -686,8 +808,40 @@ function asArray(value: unknown): unknown[] | undefined {
   return Array.isArray(value) ? value : undefined;
 }
 
+function selectHighestVersionTemplates(
+  models: readonly ModelDefinition[],
+): Map<string, ModelDefinition> {
+  const bestByShape = new Map<string, { model: ModelDefinition; version: number[] }>();
+  for (const model of models) {
+    const pattern = parseModelIdPattern(model.id);
+    if (!pattern) continue;
+
+    const current = bestByShape.get(pattern.shape);
+    if (current && compareModelVersions(pattern.version, current.version) <= 0) continue;
+    bestByShape.set(pattern.shape, { model, version: pattern.version });
+  }
+
+  return new Map([...bestByShape.entries()].map(([shape, entry]) => [shape, entry.model]));
+}
+
+function cloneModelFromTemplate(
+  template: ModelDefinition,
+  id: string,
+  name: string,
+): ModelDefinition {
+  return {
+    ...structuredClone(template),
+    id,
+    name,
+  };
+}
+
 function text(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function nonBlankText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
 }
 
 function number(value: unknown): number | undefined {

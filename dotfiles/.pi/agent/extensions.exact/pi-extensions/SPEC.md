@@ -4,9 +4,9 @@
 
 ## メンバー
 
-`pi-extensions` は次の 29 機能を読み込む。各拡張の entry は `extensions/pi-extensions/<name>/extension.ts` で、pi の拡張 discovery の対象外である。
+`pi-extensions` は次の 30 機能を読み込む。各拡張の entry は `extensions/pi-extensions/<name>/extension.ts` で、pi の拡張 discovery の対象外である。
 
-agents, chat-renderer, custom-editor, downloads-guard, footer, model-sync, new-session, pi-docs, pi-mux-bridge, provider-usage, recontext, resource-logging, run, send-delay, session-gc, session-search, skill-shortcut, skill-status, startup, stream-idle-timeout, stream-repetition-guard, system-prompt, tickets, titlebar, tools, walk-history, web-search, working-elapsed-time, worktree
+agents, chat-renderer, custom-editor, downloads-guard, footer, model-sync, model-scope, new-session, pi-docs, pi-mux-bridge, provider-usage, recontext, resource-logging, run, send-delay, session-gc, session-search, skill-shortcut, skill-status, startup, stream-idle-timeout, stream-repetition-guard, system-prompt, tickets, titlebar, tools, walk-history, web-search, working-elapsed-time, worktree
 
 ## 読み込み
 

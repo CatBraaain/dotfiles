@@ -11,6 +11,7 @@ const MEMBER_NAMES = [
   "downloads-guard",
   "footer",
   "model-sync",
+  "model-scope",
   "new-session",
   "pi-docs",
   "pi-mux-bridge",

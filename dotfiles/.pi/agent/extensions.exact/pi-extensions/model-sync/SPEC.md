@@ -1,6 +1,6 @@
 # model-sync拡張機能Spec
 
-pi が公式対応するProvider の現在のモデル一覧を Provider の models endpoint から取得し、models.dev のメタデータで補完して、pi の ModelRegistry へ動的登録する拡張機能。pi本体の静的なモデル定義（models.jsonファイルと組み込みカタログ）は書き換えない。
+pi が公式対応するProvider の現在のモデル一覧を Provider の models endpoint または models.dev から取得し、pi の ModelRegistry へ動的登録する拡張機能。pi本体の静的なモデル定義（models.jsonファイルと組み込みカタログ）は書き換えない。この仕様書は、観測できる結果に加え、本文で指定した対象Provider・認証解決・鋳型コピー・キャッシュ・表示の方式を定める。それ以外の方式は実装に委ねる。
 
 ## 同期の全体フロー
 
@@ -14,10 +14,10 @@ flowchart TD
     F -- はい --> Z([終了])
     F -- いいえ --> G[バックグラウンド更新]
     C -- いいえ --> G
-    G --> H[pi の認証解決で\n認証済み Provider を抽出]
+    G --> H[pi の認証解決・認証状態で\n認証済み Provider を抽出]
     H --> I{対象 Provider あり?}
     I -- なし --> Z
-    I -- あり --> J[各 Provider の models endpoint を\n並列に取得（タイムアウト15秒）]
+    I -- あり --> J[endpoint 取得型の models endpoint を\n並列に取得（タイムアウト15秒）]
     J --> K[models.dev api.json を取得]
     K --> L[Provider ごとに登録リストを合成]
     L --> M[registerProvider で動的登録]
@@ -26,7 +26,7 @@ flowchart TD
 
     J -- 個別失敗 --> P1[その Provider をスキップ]
     P1 --> K
-    K -- 失敗 --> P2[既定値で補完して続行]
+    K -- 失敗 --> P2[endpoint 取得型は既定値等で補完して続行\n鋳型コピー型はスキップ]
     P2 --> L
 ```
 
@@ -34,7 +34,11 @@ flowchart TD
 
 ## 対象Provider
 
-同期対象は次の表の Provider。表に無いProvider（Custom Provider、OAuth専用の Provider、クラウドアカウント紐付けの Provider等）は同期しない。
+同期対象は次の2表の Provider。表に無いProvider（Custom Provider、他の OAuth専用 Provider、クラウドアカウント紐付けの Provider等）は同期しない。
+
+### endpoint 取得型
+
+Provider の models endpoint からモデル一覧を取得し、models.dev のメタデータで補完する Provider。
 
 | pi provider | endpoint（既定baseUrl + path） | 認証 | 応答形式 | 既定api | models.dev |
 | --- | --- | --- | --- | --- | --- |
@@ -67,6 +71,14 @@ flowchart TD
 
 models.dev列が `-` の Provider は models.dev に該当エントリが無く、メタデータは endpoint と既定値のみで構成する。
 
+### 鋳型コピー型
+
+models endpoint を持たず、models.dev のモデル一覧から pi の既存モデル定義を鋳型としてコピー登録する Provider。
+
+| pi provider | 認証 | models.dev |
+| --- | --- | --- |
+| openai-codex | OAuth（pi 認証状態） | openai |
+
 ## 同期の起点
 
 | 起点 | 動作 |
@@ -79,13 +91,13 @@ models.dev列が `-` の Provider は models.dev に該当エントリが無く�
 
 ## Provider の選択と endpoint URL
 
-1. キャッシュ起動時は、pi の認証状態（`ctx.modelRegistry.getProviderAuthStatus`）が configured の Provider だけを使う。現在の baseUrl とキャッシュの baseUrl が一致しないProvider のキャッシュは使わない。
-2. バックグラウンド同期と `/model-sync` では、対象表の Provider のうちpi の認証解決（`ctx.modelRegistry.getProviderAuth`）で API key が解決できたProvider だけを同期する。解決できないProvider の endpoint は呼ばない。
-3. endpoint URL は「pi が解決したbaseUrl」に表の path を連結したものを使う。models.json で baseUrl を上書きしている場合（プロキシ運用等）はその URL へ向かう。解決した認証ヘッダ（`auth.headers`）があればリクエストに付与する。
+1. キャッシュ起動時は、pi の認証状態（`ctx.modelRegistry.getProviderAuthStatus`）が configured の Provider だけを使う。endpoint 取得型は現在の baseUrl とキャッシュの baseUrl が一致するProvider のキャッシュだけを使い、鋳型コピー型はキャッシュ済みの models.dev データを使う。
+2. バックグラウンド同期と `/model-sync` では、endpoint 取得型は pi の認証解決（`ctx.modelRegistry.getProviderAuth`）で API key が解決できたProvider だけを同期し、解決できないProvider の endpoint は呼ばない。鋳型コピー型は pi の認証状態（`ctx.modelRegistry.getProviderAuthStatus`）が configured の Provider を同期する（API key 不要）。他の endpoint 取得型が未認証でも、鋳型コピー型が認証済みであれば models.dev の取得・キャッシュ更新および鋳型コピー型の同期を実行する。
+3. endpoint 取得型の endpoint URL は「pi が解決したbaseUrl」に表の path を連結したものを使う。models.json で baseUrl を上書きしている場合（プロキシ運用等）はその URL へ向かう。解決した認証ヘッダ（`auth.headers`）があればリクエストに付与する。
 
 拡張は `auth.json` や環境変数を独自に走査しない。pi の認証状態・認証解決の結果だけを使う。
 
-## リクエストの認証ヘッダ
+## リクエストの認証ヘッダ（endpoint 取得型）
 
 | 認証方式 | ヘッダー |
 | --- | --- |
@@ -96,7 +108,7 @@ models.dev列が `-` の Provider は models.dev に該当エントリが無く�
 
 1リクエストのタイムアウトは15秒。Provider間は並列に実行する。
 
-## モデル一覧の抽出
+## モデル一覧の抽出（endpoint 取得型）
 
 ### 応答形式ごとの抽出規則
 
@@ -120,7 +132,7 @@ Google はこの汎用フィルタに加えて、`supportedGenerationMethods` �
 
 フィルタ後のモデルが0件になったProvider は失敗扱いとし、登録をスキップする。
 
-## メタデータの正規化
+## メタデータの正規化（endpoint 取得型）
 
 各フィールドは次の優先順位で決める。上書きのないフィールドは下位の情報源の値を使う。
 
@@ -140,6 +152,8 @@ Provider models endpoint ＞ models.dev ＞ pi の現在の定義 ＞ 既定値
 OpenRouter以外の Provider の endpoint は表示名のみを提供し、残りは models.dev と既定値で補完する。
 
 ## 登録リストの合成
+
+### endpoint 取得型
 
 Providerごとに、次の入力から登録リストを組み立てる。
 
@@ -161,28 +175,63 @@ models.json の `modelOverrides` は pi が登録結果の上へ自動適用す�
 
 合成したリストを `pi.registerProvider(providerId, { models })` で登録する。登録は remote の取得に成功したProvider だけが行う。
 
+### 鋳型コピー型
+
+Providerごとに、次の入力から登録リストを組み立てる。
+
+- models.dev の該当 Provider（`openai-codex` は `openai`）のモデル一覧
+- pi の既存モデル定義（`ctx.modelRegistry.getAll()` の当該Provider分から、`model-sync` が過去に追加した鋳型コピーモデルを除いたもの）
+
+既存モデル定義の扱い:
+
+- pi がもともと持つモデル定義（組み込み・カタログ・models.json のカスタムモデルを含む）は変更も除外もしない。
+- バックグラウンド更新・`/model-sync`・拡張再読み込みなどの再実行時も、`model-sync` 自身が過去に追加したコピーモデルを既存モデル定義と混同しない。
+
+バージョン抽出と型一致の規則:
+
+1. モデルID を `-` で分割し、先頭セグメント（インデックス 0、非空）以外のセグメントのうち最初に数値バージョン（`.` 区切りの非負整数列、`^\d+(?:\.\d+)*$`）へ一致するセグメントをバージョン部分とする。
+2. バージョン部分をプレースホルダーへ置き換えた文字列を「型」とする。例: `gpt-6.2-astra` は型 `gpt-<ver>-astra`・バージョン `[6, 2]`、`gpt-6-luna` は型 `gpt-<ver>-luna`・バージョン `[6]`、`gpt-5.1-codex-mini` は型 `gpt-<ver>-codex-mini`・バージョン `[5, 1]`。
+3. 先頭以外のセグメントに数値バージョンが無いモデルID（例: `gpt-4o`、`o3`、`gpt-daybreak-red-latest`）は型を持たない。
+
+鋳型の選出と複製:
+
+1. 既存モデル定義ごとに型とバージョンを抽出し、同じ型の中でバージョンが最大の既存モデルをその型の鋳型とする。バージョンは先頭要素から数値として比較し、欠けた下位桁は `0` とみなす（例: `6.10` > `6.2` > `6`、`6.2.1` > `6.2`）。同じ型に同値バージョンの既存モデルが併存する場合は、カタログ順（`ctx.modelRegistry.getAll()` の並び順）で先頭のモデルを優先する。
+2. models.dev のモデルのうち、既存モデル定義に同じ ID が無く、かつ同じ型の鋳型が存在するモデルだけを新規追加対象とする。型が一致する既存定義が無いモデル（例: `-healthcare` 系、`o3`、`gpt-4o`、embedding、`gpt-image-2` 等）は追加しない。
+3. 新規追加する各モデルは、鋳型のモデル定義をネストオブジェクトを含めてディープコピーし、`id` と `name` だけを models.dev 側の値（`name` が未定義または空白のみなら `id` にフォールバック）へ差し替える。`contextWindow`、`maxTokens`、`cost`、`compat`、`thinkingLevelMap`、`inputLimits`、`api`、`baseUrl`、`reasoning`、`input` などの他フィールドは鋳型の値をそのまま保持し、models.dev 側の値で上書きしない。
+
+登録:
+
+- 新規追加モデルが 1 件以上ある場合、既存モデル定義の末尾へ新規追加モデルを加えたリストを `pi.registerProvider(providerId, { models })` で登録する。
+- 新規追加モデルが 0 件の場合、過去に `model-sync` が追加したコピーモデルがあれば既存モデル定義のみで登録し直して古いコピーモデルを除き、無ければ `pi.registerProvider` を呼ばない。
+- models.json の `modelOverrides` は pi が登録結果の上へ自動適用する。
+
+既知の限界:
+
+- 再登録では Model に載らない定義フィールド（例: `headers`）は保持されない。
+- 登録中のプロセス内では以後のカタログ更新・`models.json` 変更（`modelOverrides` の削除を含む）は `openai-codex` に反映されず、次の起動で解消する（他の model-sync 対象 Provider と同じ性質）。
+
 ## 失敗時の扱い
 
 | 状況 | 扱い |
 | --- | --- |
-| Provider の endpoint取得失敗（HTTPエラー・タイムアウト・JSONパース失敗・フィルタ後に0件） | その Provider の登録をスキップする。キャッシュと前回の同期で登録した内容がある場合はそれを維持する |
-| models.dev の取得失敗 | 同期を続行し、メタデータは endpoint・期限内または最後に取得したmodels.devキャッシュ・既定値の順で補完する |
+| endpoint 取得型の endpoint取得失敗（HTTPエラー・タイムアウト・JSONパース失敗・フィルタ後に0件） | その Provider の登録をスキップする。キャッシュと前回の同期で登録した内容がある場合はそれを維持する |
+| models.dev の取得失敗（または鋳型コピー型の対象 Provider が models.dev に無い） | endpoint 取得型は同期を続行し、メタデータは endpoint・期限内または最後に取得したmodels.devキャッシュ・既定値の順で補完する。鋳型コピー型は失敗扱いとし、登録をスキップして既存状態と前回キャッシュを維持する |
 | キャッシュの読み取り・検証失敗 | キャッシュを無いものとして扱い、バックグラウンド同期を開始する |
 | キャッシュの書き込み失敗 | 同期済みの登録は維持する。`/model-sync` の結果に注意行を出す |
-| models.json の読み取り失敗 | 同期を続行する。カスタムモデルの保護（上表1行目）は適用されず、`/model-sync` の結果に注意行を出す |
+| models.json の読み取り失敗 | 同期を続行する。endpoint 取得型のカスタムモデルの保護（上表1行目）は適用されず、`/model-sync` の結果に注意行を出す |
 
 ## キャッシュ
 
-キャッシュは pi の agent directory にある `model-sync-cache.json` に保存する。キャッシュファイルには、Providerごとの endpoint から抽出したモデル一覧・その endpoint の baseUrl・取得時刻と、models.dev の Provider metadata・取得時刻だけを保存する。models.json、pi の既存定義、認証情報、最終的に登録したモデル定義は保存しない。
+キャッシュは pi の agent directory にある `model-sync-cache.json` に保存する。キャッシュファイルには、endpoint 取得型の Providerごとの endpoint から抽出したモデル一覧・その endpoint の baseUrl・取得時刻と、models.dev の Provider metadata・取得時刻だけを保存する。models.json、pi の既存定義、認証情報、最終的に登録したモデル定義は保存しない。
 
 | 条件 | 動作 |
 | --- | --- |
-| キャッシュがあり、Provider の baseUrl が現在のものと一致 | キャッシュの endpoint結果を現在の pi定義と models.json へ合成して直ちに登録する |
-| 同期に必要な Provider endpoint と models.dev のキャッシュがあり、各取得時刻が12時間以内 | endpoint と models.dev へのネットワーク取得を行わない |
-| Provider endpoint または models.dev のキャッシュが無い、または取得時刻が12時間より古い | 起動を待たせず、該当するendpoint と models.dev をバックグラウンドで更新する |
+| キャッシュがあり、endpoint 取得型は Provider の baseUrl が現在のものと一致、鋳型コピー型は対象の models.dev データがある | キャッシュの内容を現在の pi定義（および endpoint 取得型は models.json）へ合成して直ちに登録する |
+| 同期に必要な Provider endpoint（endpoint 取得型）と models.dev のキャッシュがあり、各取得時刻が12時間以内 | endpoint と models.dev へのネットワーク取得を行わない |
+| 必要な Provider endpoint または models.dev のキャッシュが無い、または取得時刻が12時間より古い | 起動を待たせず、該当するendpoint と models.dev をバックグラウンドで更新する |
 | `/model-sync` | 期限内のキャッシュがあっても endpoint と models.dev を取得して更新する |
 
-Provider endpoint と models.dev はそれぞれの取得時刻で鮮度を判定する。更新に失敗したデータは上書きせず、次の起動で再試行する。キャッシュの書き込みは同じdirectory の一時ファイルを renameして原子的に行う。
+Provider endpoint と models.dev はそれぞれの取得時刻で鮮度を判定する。更新に失敗したデータは上書きせず、次の起動で再試行する。models.dev の取得に成功しても認証済み Provider の対象エントリが欠けている場合（`models` がオブジェクトでないエントリは欠けているものとして扱う）は、取得できた Provider だけを前回キャッシュへ上書きマージし、models.dev の取得時刻は更新しない。キャッシュの書き込みは同じdirectory の一時ファイルを renameして原子的に行う。
 
 ## 表示
 
@@ -208,6 +257,8 @@ footer status は TUI / RPCモードのときだけ表示する。
 | 未認証でスキップ | `- <provider>: no auth` |
 | 失敗 | `✗ <provider>: <エラーメッセージ>` |
 | models.json またはキャッシュ書き込み失敗 | 冒頭に `! <対象>: <エラーメッセージ>` |
+
+成功行の `<新規数>` は、endpoint 取得型では前回の登録状態（`ctx.modelRegistry.getAll()` の既存定義）に無かった remote モデル数、鋳型コピー型では既存モデル定義（コピーモデルを除く）を基準に今回登録リストへ追加した総追加数を表す。
 
 ## セッション中の models.json編集
 

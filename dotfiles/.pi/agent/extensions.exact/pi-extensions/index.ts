@@ -20,6 +20,7 @@ export const CORE_MEMBERS: readonly CoreMember[] = [
   { name: "downloads-guard", load: () => import("./downloads-guard/extension.ts") },
   { name: "footer", load: () => import("./footer/extension.ts") },
   { name: "model-sync", load: () => import("./model-sync/extension.ts") },
+  { name: "model-scope", load: () => import("./model-scope/extension.ts") },
   { name: "new-session", load: () => import("./new-session/extension.ts") },
   { name: "pi-docs", load: () => import("./pi-docs/extension.ts") },
   { name: "pi-mux-bridge", load: () => import("./pi-mux-bridge/extension.ts") },
