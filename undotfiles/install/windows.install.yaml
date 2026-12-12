@@ -1,15 +1,7 @@
 necessary:
   - custom: bun
-  - github:
-      repo: casey/just
-      asset: '^just-{{VERSION}}-x86_64-pc-windows-msvc\.zip$'
-      hardlinks:
-        ~/.local/bin/just.exe: just.exe
-  - github:
-      repo: gerardog/gsudo
-      asset: '^gsudo\.portable\.zip$'
-      hardlinks:
-        ~/.local/bin/gsudo.exe: x64/gsudo.exe
+  - scoop: gsudo
+  - scoop: just
 
 dev:
   - winget:
@@ -18,36 +10,16 @@ dev:
   - winget:
       id: Microsoft.PowerShell
       args: [--no-upgrade]
-  - winget: Microsoft.coreutils
   - winget: Git.Git
   - winget: OpenJS.NodeJS.LTS
   - winget: Canonical.Ubuntu
   - winget: Microsoft.VisualStudioCode
 
-  - github:
-      repo: psmux/psmux
-      asset: '^psmux-v{{VERSION}}-windows-x64\.zip$'
-      hardlinks:
-        ~/.local/bin/psmux.exe: psmux.exe
-        ~/.local/bin/pmux.exe: pmux.exe
-        ~/.local/bin/tmux.exe: tmux.exe
-  - github:
-      repo: cli/cli
-      asset: '^gh_{{VERSION}}_windows_amd64\.zip$'
-      hardlinks:
-        ~/.local/bin/gh.exe: bin/gh.exe
-  - github:
-      repo: astral-sh/uv
-      asset: '^uv-x86_64-pc-windows-msvc\.zip$'
-      hardlinks:
-        ~/.local/bin/uv.exe: uv.exe
-        ~/.local/bin/uvx.exe: uvx.exe
-        ~/.local/bin/uvw.exe: uvw.exe
-  - github:
-      repo: BurntSushi/ripgrep
-      asset: '^ripgrep-{{VERSION}}-x86_64-pc-windows-msvc\.zip$'
-      hardlinks:
-        ~/.local/bin/rg.exe: ripgrep-{{VERSION}}-x86_64-pc-windows-msvc/rg.exe
+  - scoop: microsoft-coreutils
+  - scoop: psmux
+  - scoop: gh
+  - scoop: uv
+  - scoop: ripgrep
 
   - custom: pi
   - npm: "@playwright/cli@0.1.22"
@@ -66,72 +38,42 @@ work:
   - winget:
       id: Mozilla.Firefox
       args: [--no-upgrade]
-  - winget: Microsoft.Sysinternals.Autologon
-  - winget: sordum.EasyContextMenu
   - winget: w4po.ExplorerTabUtility
   - winget: AdrienAllard.FileConverter
-  - winget: DuongDieuPhap.ImageGlass.MSI
   - winget: LocalSend.LocalSend
-  - winget: MPC-BE.MPC-BE
   - winget: M2Team.NanaZip
   - winget: OpenWhispr.OpenWhispr
   - winget: ShareX.ShareX
   - winget: Rime.Weasel
   - winget: Microsoft.WindowsTerminal
 
-  - github:
-      repo: windirstat/windirstat
-      asset: '^WinDirStat\.zip$'
-      hardlinks:
-        ~/.local/bin/WinDirStat.exe: x64/WinDirStat.exe
-  - github:
-      repo: BluePointLilac/ContextMenuManager
-      asset: '^ContextMenuManager\.NET\.4\.0\.exe$'
-      hardlinks:
-        ~/.local/bin/ContextMenuManager.NET.4.0.exe: ContextMenuManager.NET.4.0.exe
-        ~/.local/bin/ContextMenuManager.exe: ContextMenuManager.NET.4.0.exe
-  - github:
-      repo: CatBraaain/runx
-      asset: '^runx\.exe$'
-  - github:
-      repo: CatBraaain/wintasks
-      asset: '^wintasks\.exe$'
-  - github:
-      repo: RussellBanks/Komac
-      asset: '^komac-{{VERSION}}-x86_64-pc-windows-msvc\.exe$'
-      hardlinks:
-        ~/.local/bin/komac.exe: komac-{{VERSION}}-x86_64-pc-windows-msvc.exe
-  - github:
-      repo: AutoHotkey/AutoHotkey
-      tag: v1.1.37.02
-      asset: '^AutoHotkey_{{VERSION}}\.zip$'
-      hardlinks:
-        ~/.local/bin/AutoHotkey1.exe: AutoHotkeyU64.exe
-  - github:
-      repo: AutoHotkey/AutoHotkey
-      tag_regex: "^{{LATEST_MAJOR2_STABLE}}$"
-      asset: '^AutoHotkey_{{VERSION}}\.zip$'
-      hardlinks:
-        ~/.local/bin/AutoHotkey2.exe: AutoHotkey64.exe
-        ~/.local/bin/AutoHotkey.exe: AutoHotkey64.exe
+  - scoop: autologon
+  - scoop: easy-context-menu
+  - scoop: imageglass
+  - scoop: mpc-be
+  - scoop: windirstat
+  - scoop: context-menu-manager
+  - scoop: runx
+  - scoop: wintasks
+  - scoop: komac
+  - scoop: autohotkey
   - custom: rustdesk
 
 personal:
   - winget:
       id: Discord.Discord
       args: [--no-upgrade]
-  - winget:
-      id: ch.LosslessCut
-      args: [--no-upgrade]
   - winget: Guru3D.Afterburner
   - winget: CPUID.CPU-Z
   - winget: Rem0o.FanControl
-  - winget: GIMP.GIMP.3
   - winget: HaraldBoegeholz.h2testw
   - winget: Mojang.MinecraftLauncher
   - winget: OBSProject.OBSStudio
   - winget: Guru3D.RTSS
-  - winget: Meltytech.Shotcut
   - winget: Valve.Steam
-  - winget: Devolutions.UniGetUI
   - winget: Anki.Anki
+
+  - scoop: losslesscut
+  - scoop: gimp
+  - scoop: shotcut
+  - scoop: unigetui

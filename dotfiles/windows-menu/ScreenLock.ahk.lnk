@@ -1,2 +1,2 @@
-target: '%USERPROFILE%\.local\bin\gsudo.exe'
-arguments: '-d "%USERPROFILE%\.local\bin\AutoHotkey.exe" "\\wsl.localhost\Ubuntu\home\username\projects\ahkfiles\ScreenLock\ScreenLock.ahk"'
+target: '%USERPROFILE%\scoop\apps\gsudo\current\gsudo.exe'
+arguments: '-d "%USERPROFILE%\scoop\shims\autohotkey.exe" "\\wsl.localhost\Ubuntu\home\username\projects\ahkfiles\ScreenLock\ScreenLock.ahk"'

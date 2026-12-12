@@ -76,4 +76,4 @@ msime mode="apply":
 
 [windows]
 autologon:
-  autologon64
+  autologon

@@ -1,17 +1,20 @@
-// Windows bootstrap installer: installs apps with winget and cleans up
-// desktop shortcuts and WinGet package links.
+// Windows bootstrap installer: installs apps with Scoop and winget and cleans
+// up desktop shortcuts and WinGet package links.
 //
 // Usage: bun windows.ts. The profile comes from the INSTALL_PROFILE marking
 // in the repository root .env.
 //
-// Requires Administrator. When not elevated, the script relaunches itself via
-// gsudo (one UAC prompt); `gsudo status IsElevated` exits with 0 once
-// elevated, so the relaunch happens at most once.
+// Assumes bun, Scoop, gsudo, and just are already installed by setup.ps1.
+// Requires Administrator. When not elevated, the script updates necessary
+// entries (bun, gsudo, just), then relaunches itself via gsudo (one UAC
+// prompt); `gsudo status IsElevated` exits with 0 once elevated, so the
+// relaunch happens at most once.
 
 import { mkdtemp } from "node:fs/promises";
 import {
   constants,
   copyFileSync,
+  existsSync,
   lstatSync,
   mkdtempSync,
   mkdirSync,
@@ -20,30 +23,31 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, win32 } from "node:path";
-import {
-  installGitHubPackage,
-  parseGitHubPackage,
-  pruneGitHubPackages,
-} from "./github-release-installer.ts";
 import { markingPath, readInstallProfile, type InstallProfile } from "./marking.ts";
 import { PI_LAUNCHER_NAME, PI_PACKAGE } from "./windows-pi.ts";
 
 type WingetPackage = { key: "winget"; id: string; args: readonly string[] };
+type ScoopPackage = { key: "scoop"; name: string };
 type CustomInstaller = { install: () => void | Promise<void>; required?: true };
 type InstallEntry =
   | WingetPackage
+  | ScoopPackage
   | { key: "npm"; name: string }
-  | { key: "github"; package: ReturnType<typeof parseGitHubPackage> }
   | ({ key: "custom"; name: string } & CustomInstaller);
+type ScoopCommandBuilder = (args: readonly string[]) => string[];
 
 const configPath = join(import.meta.dir, "windows.install.yaml");
+const customScoopBucketDir = join(import.meta.dir, "scoop", "bucket");
 const bunExe = "bun.exe";
-const gsudoRepo = "gerardog/gsudo";
 const gsudoExe = "gsudo.exe";
+const scoopCmd = "scoop.cmd";
+const scoopBuckets = ["extras", "sysinternals"] as const;
 const profiles = ["dev", "work", "personal"] as const;
+const scoopAppName = /^[a-z0-9][a-z0-9._-]*$/i;
 const wingetPackageId = /^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)+$/i;
 const wingetVersion = /^[a-z0-9][a-z0-9.+_-]*$/i;
 const npmPackageSpec =
@@ -52,6 +56,18 @@ const npmArchiveSuffix = /\.(?:tgz|tar\.gz|tar)$/;
 const wingetVersionFlag = "--version";
 const windowsExitCodeMask = 0xff;
 const wingetUpToDateExitCodes = [0x2b, 0x61];
+const uvToolEnvVars = new Set(["UV_TOOL_DIR", "UV_TOOL_BIN_DIR"]);
+const wingetMigrationIds = new Map<string, string>([
+  ["microsoft-coreutils", "Microsoft.coreutils"],
+  ["autologon", "Microsoft.Sysinternals.Autologon"],
+  ["easy-context-menu", "sordum.EasyContextMenu"],
+  ["imageglass", "DuongDieuPhap.ImageGlass.MSI"],
+  ["mpc-be", "MPC-BE.MPC-BE"],
+  ["losslesscut", "ch.LosslessCut"],
+  ["gimp", "GIMP.GIMP.3"],
+  ["shotcut", "Meltytech.Shotcut"],
+  ["unigetui", "Devolutions.UniGetUI"],
+]);
 const customInstallers = new Map<string, CustomInstaller>([
   ["bun", { install: upgradeBun }],
   ["openserp", { install: installOpenSerp }],
@@ -62,24 +78,81 @@ const customInstallers = new Map<string, CustomInstaller>([
 ]);
 
 async function main(): Promise<void> {
-  if (process.argv[2] === "--prepare-bootstrap") {
-    await prepareWindowsBootstrap();
-    return;
-  }
-  if (process.argv[2] === "--prune-github") {
-    await runGitHubPrune(process.argv.slice(3));
+  if (process.argv[2] === "--cleanup-legacy-github") {
+    if (process.argv.length > 3) {
+      throw new Error("Usage: bun undotfiles/install/windows.ts --cleanup-legacy-github");
+    }
+    cleanupLegacyGitHub();
     return;
   }
   const profile = await readInstallProfile(() => Bun.file(markingPath).text());
   await installWindows(profile);
 }
 
-export async function prepareWindowsBootstrap(
-  readConfig = () => Bun.file(configPath).text(),
-): Promise<void> {
-  const necessary = parseNecessary(parseInstallConfig(await readConfig()));
-  const gsudo = bootstrapPackage(necessary, gsudoRepo, gsudoExe);
-  await installGitHubPackage(gsudo, windowsUserHome());
+export function cleanupLegacyGitHub(userHome = homedir()): void {
+  const storeDir = join(userHome, ".local", "opt", "github");
+  const cacheDir = join(userHome, ".cache", "dotfiles", "github-releases");
+  const userBinDir = join(userHome, ".local", "bin");
+
+  const hasStore = lstatSync(storeDir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  const hasCache = lstatSync(cacheDir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+
+  if (hasStore) {
+    removeLegacyGitHubLinks(userBinDir, storeDir);
+    rmSync(storeDir, { recursive: true, force: true });
+    console.log(`Removed directory: ${storeDir}`);
+  }
+  if (hasCache) {
+    rmSync(cacheDir, { recursive: true, force: true });
+    console.log(`Removed directory: ${cacheDir}`);
+  }
+  if (!hasStore && !hasCache) {
+    console.log("No legacy GitHub installer files found.");
+  }
+}
+
+function removeLegacyGitHubLinks(userBinDir: string, storeDir: string): void {
+  if (!lstatSync(userBinDir, { throwIfNoEntry: false })?.isDirectory()) return;
+  const storeIdentities = collectStoreFileIdentities(storeDir);
+  if (!storeIdentities.size) return;
+
+  for (const name of readdirSync(userBinDir).sort()) {
+    const entryPath = join(userBinDir, name);
+    const stat = lstatSync(entryPath, { bigint: true, throwIfNoEntry: false });
+    const identity = stat ? fileIdentityFromStat(stat) : undefined;
+    if (!identity || !storeIdentities.has(identity)) continue;
+    unlinkSync(entryPath);
+    console.log(`Removed hardlink: ${entryPath}`);
+  }
+}
+
+function collectStoreFileIdentities(directory: string): Set<string> {
+  const identities = new Set<string>();
+  const pending = [directory];
+  while (pending.length) {
+    const current = pending.pop()!;
+    for (const name of readdirSync(current)) {
+      const entryPath = join(current, name);
+      const stat = lstatSync(entryPath, { bigint: true, throwIfNoEntry: false });
+      if (!stat) continue;
+      if (stat.isDirectory()) {
+        pending.push(entryPath);
+      } else {
+        const identity = fileIdentityFromStat(stat);
+        if (identity) identities.add(identity);
+      }
+    }
+  }
+  return identities;
+}
+
+function fileIdentityFromStat(stat: {
+  isFile: () => boolean;
+  dev: bigint;
+  ino: bigint;
+}): string | undefined {
+  if (!stat.isFile() || stat.ino === 0n) return undefined;
+  return `${stat.dev}:${stat.ino}`;
 }
 
 function upgradeBun(): void {
@@ -87,7 +160,6 @@ function upgradeBun(): void {
   if (normalizePathEntry(process.execPath) !== normalizePathEntry(nativeBun)) return;
   // bun upgrade renames the running bun.exe to bun.exe.outdated, which stays locked until exit
   // https://github.com/oven-sh/bun/blob/main/src/runtime/cli/upgrade_command.rs
-  // The unelevated parent of the elevated relaunch still holds it, so removal is best effort.
   try {
     rmSync(`${nativeBun}.outdated`, { force: true });
   } catch {}
@@ -97,41 +169,6 @@ function upgradeBun(): void {
 function nativeBunExe(): string {
   const bunInstallDir = process.env.BUN_INSTALL ?? join(windowsUserHome(), ".bun");
   return join(bunInstallDir, "bin", bunExe);
-}
-
-function bootstrapPackage(entries: InstallEntry[], repo: string, ...executables: string[]) {
-  const [entry, duplicate] = entries.filter(
-    (entry) => entry.key === "github" && entry.package.repo.toLowerCase() === repo,
-  );
-  if (entry?.key !== "github" || duplicate) {
-    throw new Error(`windows.install.yaml necessary must contain exactly one ${repo} entry`);
-  }
-  for (const executable of executables) {
-    const destination = `~/.local/bin/${executable}`;
-    if (!Object.hasOwn(entry.package.hardlinks ?? {}, destination)) {
-      throw new Error(`windows.install.yaml ${repo}.hardlinks must include ${destination}`);
-    }
-  }
-  return entry.package;
-}
-
-async function runGitHubPrune(args: readonly string[]): Promise<void> {
-  let deleteId: string | undefined;
-  if (args.length) {
-    const [option, id] = args;
-    if (option !== "--delete" || !id?.trim() || args.length !== 2) {
-      throw new Error("Usage: bun undotfiles/install/windows.ts --prune-github [--delete <id>]");
-    }
-    deleteId = id;
-  }
-  const { necessary, entries } = parseInstallEntries(await Bun.file(configPath).text(), "personal");
-  const packages = [...necessary, ...entries].flatMap((entry) =>
-    entry.key === "github" ? [entry.package] : [],
-  );
-  const ids = await pruneGitHubPackages(packages, windowsUserHome(), deleteId);
-  if (deleteId !== undefined) console.log(`Deleted old GitHub cache entry: ${deleteId}`);
-  else if (ids.length) for (const id of ids) console.log(id);
-  else console.log("No old GitHub cache entries are eligible for pruning.");
 }
 
 function windowsUserHome(): string {
@@ -148,12 +185,23 @@ export async function installWindows(
   readConfig = () => Bun.file(configPath).text(),
 ): Promise<void> {
   const { necessary, entries } = parseInstallEntries(await readConfig(), profile);
-  if (process.env.Path !== undefined) process.env.Path = withoutUserBin(process.env.Path);
-  await installInOrder(necessary, installGitHubInProcess);
-  if (!isElevated()) await selfElevate();
+  if (process.env.Path !== undefined) {
+    process.env.Path = withoutUserWritableDirs(process.env.Path);
+  }
+  if (!isElevated()) {
+    await installInOrder(necessary.filter((entry) => entry.key === "custom"));
+    updateNonRunningScoopApps(scoopAppNames(necessary), directScoopCommand);
+    await selfElevate();
+  }
+
+  ensureScoopBuckets();
+  uninstallMigratedWingetPackages(scoopAppNames(entries));
   installWingetPackages(entries.filter((entry) => entry.key === "winget"));
   refreshProcessPath();
-  await installInOrder(entries.filter((entry) => entry.key !== "winget"));
+  installAndUpdateScoopApps(scoopAppNames(entries));
+  await installInOrder(
+    entries.filter((entry) => entry.key !== "winget" && entry.key !== "scoop"),
+  );
 
   if (profile === "dev") return;
   removeDesktopShortcuts(desktop);
@@ -161,38 +209,166 @@ export async function installWindows(
 }
 
 async function installInOrder(
-  entries: readonly InstallEntry[],
-  installGitHub: (
-    packageConfig: ReturnType<typeof parseGitHubPackage>,
-  ) => void | Promise<void> = installGitHubAsUser,
+  entries: readonly Exclude<InstallEntry, WingetPackage | ScoopPackage>[],
 ): Promise<void> {
   for (const entry of entries) {
-    if (entry.key === "winget") installWingetPackages([entry]);
-    if (entry.key === "npm") installNpmPackage(entry.name);
-    if (entry.key === "github") {
-      try {
-        await installGitHub(entry.package);
-      } catch (error) {
-        console.error(`${entry.package.repo} install failed: ${message(error)}`);
-      }
-    }
-    if (entry.key === "custom") {
-      try {
-        await entry.install();
-      } catch (error) {
-        if (entry.required) throw error;
-        console.error(`${entry.name} install failed: ${message(error)}`);
+    switch (entry.key) {
+      case "npm":
+        installNpmPackage(entry.name);
+        break;
+      case "custom":
+        try {
+          await entry.install();
+        } catch (error) {
+          if (entry.required) throw error;
+          console.error(`${entry.name} install failed: ${message(error)}`);
+        }
+        break;
+      default: {
+        const unexpected: never = entry;
+        throw new Error(`Unexpected install entry: ${String(unexpected)}`);
       }
     }
   }
 }
 
 function selfElevate(): Promise<never> {
-  const proc = Bun.spawn([userBinExecutable(gsudoExe), "-d", process.execPath, import.meta.path], {
+  const proc = Bun.spawn([gsudoExecutable(), "-d", process.execPath, import.meta.path], {
     env: process.env,
     stdio: ["inherit", "inherit", "inherit"],
   });
   return proc.exited.then((code) => process.exit(code ?? 1));
+}
+
+function ensureScoopBuckets(): void {
+  for (const bucket of scoopBuckets) {
+    if (existsSync(scoopBucketDir(bucket))) continue;
+    runScoopAllowingFailure(userScoopCommand(["bucket", "add", bucket]));
+  }
+}
+
+function uninstallMigratedWingetPackages(scoopApps: readonly string[]): void {
+  for (const app of scoopApps) {
+    const wingetId = wingetMigrationIds.get(app.toLowerCase());
+    if (!wingetId || isScoopAppInstalled(app)) continue;
+    runAllowingFailure(["winget", "uninstall", "--id", wingetId, "--exact"]);
+  }
+}
+
+function installAndUpdateScoopApps(apps: readonly string[]): void {
+  if (!apps.length) return;
+  const runningApps = runningScoopApps();
+  const uninstalledApps = apps.filter((app) => !isScoopAppInstalled(app));
+  for (const app of uninstalledApps) {
+    runScoopAllowingFailure(userScoopCommand(["install", scoopInstallTarget(app)]));
+  }
+  updateScoopAppsSkippingRunning(apps, runningApps, userScoopCommand);
+}
+
+function updateNonRunningScoopApps(
+  apps: readonly string[],
+  buildCommand: ScoopCommandBuilder,
+): void {
+  if (!apps.length) return;
+  updateScoopAppsSkippingRunning(apps, runningScoopApps(), buildCommand);
+}
+
+function updateScoopAppsSkippingRunning(
+  apps: readonly string[],
+  runningApps: ReadonlySet<string>,
+  buildCommand: ScoopCommandBuilder,
+): void {
+  const skippedApps = apps.filter((app) => runningApps.has(app.toLowerCase()));
+  for (const app of skippedApps) {
+    console.log(`${app} is running. Skipping its update.`);
+  }
+  const updatableApps = apps.filter((app) => !runningApps.has(app.toLowerCase()));
+  updateScoopApps(updatableApps, buildCommand);
+}
+
+function runningScoopApps(): Set<string> {
+  const appsDir = win32.join(homedir(), "scoop", "apps");
+  const escapedAppsDir = appsDir.replaceAll("'", "''");
+  const script = `Get-Process | Where-Object { $_.Path -like '${escapedAppsDir}\\*' } | Select-Object -ExpandProperty Path`;
+  const processPaths = output(["powershell", "-NoProfile", "-Command", script]);
+  const runningApps = new Set<string>();
+  for (const line of processPaths.split(/\r?\n/)) {
+    const processPath = line.trim();
+    if (!processPath) continue;
+    const relativePath = win32.relative(appsDir, processPath);
+    const isOutsideAppsDir =
+      !relativePath ||
+      relativePath === ".." ||
+      relativePath.startsWith(`..${win32.sep}`) ||
+      win32.isAbsolute(relativePath);
+    if (isOutsideAppsDir) continue;
+    const segments = relativePath.split(win32.sep);
+    if (segments.length < 2) continue;
+    const app = segments[0];
+    if (app) runningApps.add(app.toLowerCase());
+  }
+  return runningApps;
+}
+
+function updateScoopApps(apps: readonly string[], buildCommand: ScoopCommandBuilder): void {
+  if (!apps.length) return;
+  if (apps.length === 1) {
+    runScoopAllowingFailure(buildCommand(["update", apps[0]!]));
+    return;
+  }
+  const exitCode = runScoop(buildCommand(["update", ...apps]));
+  if (exitCode === 0) return;
+  for (const app of apps) {
+    runScoopAllowingFailure(buildCommand(["update", app]));
+  }
+}
+
+function runScoop(command: readonly string[]): number | null {
+  return runInheritingIO(command, { cwd: cmdWorkingDirectory() });
+}
+
+function runScoopAllowingFailure(command: readonly string[]): void {
+  const exitCode = runScoop(command);
+  if (exitCode !== 0) {
+    console.error(`command failed with exit code ${exitCode}: ${command.join(" ")}`);
+  }
+}
+
+function scoopAppNames(entries: readonly InstallEntry[]): string[] {
+  return entries.filter((entry) => entry.key === "scoop").map((entry) => entry.name);
+}
+
+function scoopInstallTarget(app: string): string {
+  const manifestPath = join(customScoopBucketDir, `${app}.json`);
+  return existsSync(manifestPath) ? manifestPath : app;
+}
+
+function directScoopCommand(args: readonly string[]): string[] {
+  return ["cmd", "/c", scoopShimExecutable(scoopCmd), ...args];
+}
+
+function userScoopCommand(args: readonly string[]): string[] {
+  return [gsudoExecutable(), "-i", "Medium", "-d", ...directScoopCommand(args)];
+}
+
+function gsudoExecutable(): string {
+  return join(scoopAppCurrentDir("gsudo"), gsudoExe);
+}
+
+function scoopShimExecutable(name: string): string {
+  return join(homedir(), "scoop", "shims", name);
+}
+
+function isScoopAppInstalled(app: string): boolean {
+  return existsSync(scoopAppCurrentDir(app));
+}
+
+function scoopAppCurrentDir(app: string): string {
+  return join(homedir(), "scoop", "apps", app, "current");
+}
+
+function scoopBucketDir(bucket: string): string {
+  return join(homedir(), "scoop", "buckets", bucket);
 }
 
 function parseInstallEntries(
@@ -243,12 +419,14 @@ function parseInstallEntry(rawEntry: unknown, label: string): InstallEntry {
   switch (key) {
     case "winget":
       return parseWingetPackage(value, label);
+    case "scoop":
+      if (typeof value !== "string" || !scoopAppName.test(value))
+        throw new Error(`${label} has an invalid Scoop app name`);
+      return { key, name: value };
     case "npm":
       if (!isNpmPackageSpec(value))
         throw new Error(`${label} has an invalid npm package name or version`);
       return { key, name: value };
-    case "github":
-      return { key, package: parseGitHubPackage(value, `${label}.github`) };
     case "custom": {
       if (typeof value !== "string") throw new Error(`${label} custom name must be a string`);
       const installer = customInstallers.get(value);
@@ -453,14 +631,21 @@ function refreshProcessPath(): void {
   const script =
     "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')";
   const combined = output(["powershell", "-NoProfile", "-Command", script]);
-  if (combined) process.env.Path = withoutUserBin(combined);
+  if (combined) process.env.Path = withoutUserWritableDirs(combined);
 }
 
-function withoutUserBin(path: string): string {
+function withoutUserWritableDirs(path: string): string {
   const userBin = normalizePathEntry(win32.join(homedir(), ".local", "bin"));
+  const scoopDir = normalizePathEntry(win32.join(homedir(), "scoop"));
+  const scoopPrefix = `${scoopDir}\\`;
   return path
     .split(";")
-    .filter((entry) => normalizePathEntry(entry) !== userBin)
+    .filter((entry) => {
+      const normalized = normalizePathEntry(entry);
+      const isUserWritable =
+        normalized === userBin || normalized === scoopDir || normalized.startsWith(scoopPrefix);
+      return !isUserWritable;
+    })
     .join(";");
 }
 
@@ -471,13 +656,26 @@ function normalizePathEntry(entry: string): string {
     .toLowerCase();
 }
 
-function userBinExecutable(name: string): string {
-  return join(homedir(), ".local", "bin", name);
+async function installTrafilatura(): Promise<void> {
+  const uv = scoopShimExecutable("uv.exe");
+  run([uv, "tool", "install", "trafilatura"]);
+  run([uv, "tool", "update-shell"]);
+  // Scoop's uv sets UV_TOOL_DIR/UV_TOOL_BIN_DIR to persist, leaving pre-Scoop installs shadowing PATH: https://github.com/ScoopInstaller/Main/blob/master/bucket/uv.json
+  const defaultUvEnv = envWithoutUvToolOverrides();
+  if (!defaultUvEnv) return;
+  const defaultToolDir = output([uv, "tool", "dir"], { env: defaultUvEnv });
+  if (defaultToolDir && existsSync(join(defaultToolDir, "trafilatura"))) {
+    run([uv, "tool", "uninstall", "trafilatura"], { env: defaultUvEnv });
+  }
 }
 
-async function installTrafilatura(): Promise<void> {
-  run([userBinExecutable("uv.exe"), "tool", "install", "trafilatura"]);
-  run([userBinExecutable("uv.exe"), "tool", "update-shell"]);
+function envWithoutUvToolOverrides(): NodeJS.ProcessEnv | undefined {
+  const entries = Object.entries(process.env);
+  const hasOverride = entries.some(
+    ([name, value]) => uvToolEnvVars.has(name.toUpperCase()) && Boolean(value),
+  );
+  if (!hasOverride) return undefined;
+  return Object.fromEntries(entries.filter(([name]) => !uvToolEnvVars.has(name.toUpperCase())));
 }
 
 async function installOpenSerp(): Promise<void> {
@@ -487,7 +685,7 @@ async function installOpenSerp(): Promise<void> {
   const archive = join(directory, "openserp.tgz");
   try {
     run([
-      userBinExecutable("gh.exe"),
+      scoopShimExecutable("gh.exe"),
       "release",
       "download",
       "--repo",
@@ -510,25 +708,6 @@ async function installOpenSerp(): Promise<void> {
   }
 }
 
-async function installGitHubInProcess(
-  packageConfig: ReturnType<typeof parseGitHubPackage>,
-): Promise<void> {
-  await installGitHubPackage(packageConfig, windowsUserHome());
-}
-
-function installGitHubAsUser(packageConfig: ReturnType<typeof parseGitHubPackage>): void {
-  const payload = Buffer.from(JSON.stringify(packageConfig)).toString("base64url");
-  run([
-    userBinExecutable(gsudoExe),
-    "-i",
-    "Medium",
-    "-d",
-    process.execPath,
-    join(import.meta.dir, "github-release-installer.ts"),
-    payload,
-  ]);
-}
-
 const rustDeskRepo = "rustdesk/rustdesk";
 
 // RustDesk is not on winget (removed from the community repository), so it is
@@ -537,7 +716,7 @@ const rustDeskRepo = "rustdesk/rustdesk";
 async function installRustDesk(): Promise<void> {
   if (process.arch !== "x64") throw new Error("the RustDesk Windows installer supports x64 only");
   const tag = output([
-    userBinExecutable("gh.exe"),
+    scoopShimExecutable("gh.exe"),
     "release",
     "view",
     "--repo",
@@ -552,7 +731,7 @@ async function installRustDesk(): Promise<void> {
   const directory = await mkdtemp(join(tmpdir(), "bootstrap-rustdesk-"));
   try {
     run([
-      userBinExecutable("gh.exe"),
+      scoopShimExecutable("gh.exe"),
       "release",
       "download",
       tag,
@@ -612,8 +791,7 @@ function linkWingetPackageExes(): void {
 }
 
 function isElevated(): boolean {
-  // `gsudo status IsElevated` exits with 0 when elevated, 1 otherwise.
-  const status = Bun.spawnSync([userBinExecutable(gsudoExe), "status", "IsElevated"], {
+  const status = Bun.spawnSync([gsudoExecutable(), "status", "IsElevated"], {
     env: process.env,
     stdout: "ignore",
     stderr: "ignore",

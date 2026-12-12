@@ -19,18 +19,22 @@ $env:Path = ($pathSources -split ';' | ? { $_ } | Select-Object -Unique) -join '
         git clone https://github.com/CatBraaain/dotfiles.git $dotfilesDir
     }
 
-    $userBin = Join-Path $env:USERPROFILE '.local/bin'
     if (-not (Get-Command bun.exe -CommandType Application -ErrorAction SilentlyContinue)) {
         irm bun.sh/install.ps1 | iex
     }
 
-    bun.exe (Join-Path $dotfilesDir 'undotfiles/install/windows.ts') --prepare-bootstrap
+    if (-not (Get-Command scoop.cmd -CommandType Application -ErrorAction SilentlyContinue)) {
+        irm get.scoop.sh | iex
+    }
+    scoop install gsudo just
 
-    & (Join-Path $userBin 'gsudo.exe') {
+    & (Join-Path $env:USERPROFILE 'scoop/apps/gsudo/current/gsudo.exe') {
         Set-Location -LiteralPath "$HOME/projects/dotfiles" -ErrorAction Stop
         bun.exe undotfiles/install/windows.ts
         $userBin = Join-Path $env:USERPROFILE '.local/bin'
-        $env:Path = "$userBin;$env:Path"
+        $scoopShims = Join-Path $env:USERPROFILE 'scoop/shims'
+        $gsudoDir = Join-Path $env:USERPROFILE 'scoop/apps/gsudo/current'
+        $env:Path = "$scoopShims;$gsudoDir;$userBin;$env:Path"
         just winconfig
         just msime
         just apply

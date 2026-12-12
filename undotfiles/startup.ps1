@@ -1,7 +1,7 @@
 # Force UTF-8 console output; the logon conhost defaults to CP932 on Japanese Windows.
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-$ahkExe = "$env:USERPROFILE\.local\bin\AutoHotkey.exe"
+$ahkExe = "$env:USERPROFILE\scoop\shims\autohotkey.exe"
 $codeExe = "C:\Users\USERNAME\AppData\Local\Programs\Microsoft VS Code\Code.exe"
 
 & runx $ahkExe --arg-line '"\\wsl.localhost\Ubuntu\home\username\projects\ahkfiles\ScreenLock\ScreenLock.ahk"' --run-as

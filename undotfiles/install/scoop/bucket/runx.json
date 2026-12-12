@@ -1,0 +1,23 @@
+{
+    "version": "0.0.1",
+    "description": "Launcher for Windows programs with window actions, single-instance guards, and elevation",
+    "homepage": "https://github.com/CatBraaain/runx",
+    "license": "Proprietary",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/CatBraaain/runx/releases/download/v0.0.1/runx.exe",
+            "hash": "e8b06e53440ea65a8fef53dadac4564cb3d0e1a675d39a8365951c1b9957f9f9"
+        }
+    },
+    "bin": "runx.exe",
+    "checkver": {
+        "github": "https://github.com/CatBraaain/runx"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/CatBraaain/runx/releases/download/v$version/runx.exe"
+            }
+        }
+    }
+}

@@ -1,0 +1,23 @@
+{
+    "version": "0.0.1",
+    "description": "Declarative Windows scheduled task synchronization tool",
+    "homepage": "https://github.com/CatBraaain/wintasks",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/CatBraaain/wintasks/releases/download/v0.0.1/wintasks.exe",
+            "hash": "ad2d85a3bac5b93503827e680735a2340b2bbbe5792197293b76ea36214172ab"
+        }
+    },
+    "bin": "wintasks.exe",
+    "checkver": {
+        "github": "https://github.com/CatBraaain/wintasks"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/CatBraaain/wintasks/releases/download/v$version/wintasks.exe"
+            }
+        }
+    }
+}
