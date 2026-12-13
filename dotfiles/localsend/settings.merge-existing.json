@@ -1,7 +1,6 @@
 {
   "flutter.ls_minimize_to_tray": true,
   "flutter.ls_auto_finish": true,
-  "flutter.ls_quick_save": true,
-  "flutter.ls_quick_save_from_favorites": false,
+  "flutter.ls_quick_save": "on",
   "flutter.ls_advanced_settings": true
 }
