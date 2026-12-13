@@ -1,0 +1,22 @@
+builtin:
+  - id: auth-hook
+    file: builtin/auth-hook.json
+  - id: audit-log
+    file: builtin/audit-log.json
+  - id: format-date
+    file: builtin/format-date.json
+  - id: parse-csv
+    file: builtin/parse-csv.json
+  - id: slugify
+    file: builtin/slugify.json
+
+archive:
+  - name: lint-rules
+    source: archives/lint-rules.tar
+    entry: rules.json
+  - name: commit-msg
+    source: archives/commit-msg.tar
+    entry: template.txt
+  - name: pr-template
+    source: archives/pr-template.tar
+    entry: body.md
