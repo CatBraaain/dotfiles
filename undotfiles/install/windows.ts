@@ -44,6 +44,8 @@ const customScoopBucketDir = join(import.meta.dir, "scoop", "bucket");
 const bunExe = "bun.exe";
 const gsudoExe = "gsudo.exe";
 const scoopCmd = "scoop.cmd";
+const scoopManifestFile = "scoop-manifest.json";
+const scoopInstallInfoFile = "scoop-install.json";
 const scoopBuckets = ["extras", "sysinternals"] as const;
 const profiles = ["dev", "work", "personal"] as const;
 const scoopAppName = /^[a-z0-9][a-z0-9._-]*$/i;
@@ -265,7 +267,11 @@ function scoopShimExecutable(name: string): string {
 }
 
 function isScoopAppInstalled(app: string): boolean {
-  return existsSync(scoopAppCurrentDir(app));
+  const currentDir = scoopAppCurrentDir(app);
+  return (
+    existsSync(join(currentDir, scoopManifestFile)) &&
+    existsSync(join(currentDir, scoopInstallInfoFile))
+  );
 }
 
 function scoopAppCurrentDir(app: string): string {

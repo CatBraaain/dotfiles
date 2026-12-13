@@ -147,6 +147,8 @@ function windowsFixture(
   function seedScoopApp(app: string): string {
     const currentPath = scoopAppCurrent(app);
     mkdirSync(currentPath, { recursive: true });
+    writeFileSync(join(currentPath, "scoop-manifest.json"), "{}");
+    writeFileSync(join(currentPath, "scoop-install.json"), "{}");
     return currentPath;
   }
 
@@ -429,6 +431,7 @@ function windowsFixture(
     trafilaturaInstall,
     uvUpdateShell,
     scoopShim,
+    scoopAppCurrent,
     seedScoopBucket,
     removeScoopBucket,
     seedScoopApp,
@@ -779,7 +782,7 @@ personal: []
   }
 });
 
-test("treats a Scoop app with only a failed version directory as uninstalled and skips when current exists", async () => {
+test("treats a Scoop app with only a failed version directory as uninstalled and skips a complete install", async () => {
   const fixture = windowsFixture(`dev:
   - scoop: microsoft-coreutils
   - scoop: autologon
@@ -796,6 +799,60 @@ personal: []
       fixture.runningAppsQuery,
       fixture.userScoop("install", "microsoft-coreutils"),
       fixture.userScoop("update", "microsoft-coreutils", "autologon"),
+    ]);
+    assert.deepEqual(errors, []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("reinstalls a Scoop app whose current directory lacks install metadata", async () => {
+  const fixture = windowsFixture(`dev:
+  - scoop: autohotkey
+  - scoop: autologon
+work: []
+personal: []
+`);
+  mkdirSync(join(fixture.scoopAppCurrent("autohotkey"), "installer"), { recursive: true });
+  fixture.seedScoopApp("autologon");
+  try {
+    const { commands, errors } = await fixture.run("dev");
+    assert.deepEqual(commands, [
+      fixture.elevationCheck,
+      refreshPath,
+      fixture.runningAppsQuery,
+      fixture.userScoop("install", "autohotkey"),
+      fixture.userScoop("update", "autohotkey", "autologon"),
+    ]);
+    assert.deepEqual(errors, []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("reinstalls a Scoop app when either scoop-manifest.json or scoop-install.json is missing", async () => {
+  const fixture = windowsFixture(`dev:
+  - scoop: manifest-only
+  - scoop: install-only
+work: []
+personal: []
+`);
+  const manifestOnlyCurrent = fixture.scoopAppCurrent("manifest-only");
+  mkdirSync(manifestOnlyCurrent, { recursive: true });
+  writeFileSync(join(manifestOnlyCurrent, "scoop-manifest.json"), "{}");
+
+  const installOnlyCurrent = fixture.scoopAppCurrent("install-only");
+  mkdirSync(installOnlyCurrent, { recursive: true });
+  writeFileSync(join(installOnlyCurrent, "scoop-install.json"), "{}");
+  try {
+    const { commands, errors } = await fixture.run("dev");
+    assert.deepEqual(commands, [
+      fixture.elevationCheck,
+      refreshPath,
+      fixture.runningAppsQuery,
+      fixture.userScoop("install", "manifest-only"),
+      fixture.userScoop("install", "install-only"),
+      fixture.userScoop("update", "manifest-only", "install-only"),
     ]);
     assert.deepEqual(errors, []);
   } finally {
@@ -880,7 +937,7 @@ personal: []
   }
 });
 
-test("skips Scoop install for apps whose current directory already exists", async () => {
+test("skips Scoop install for apps whose current install metadata exists", async () => {
   const fixture = windowsFixture(`dev:
   - scoop: gh
   - scoop: uv
