@@ -23,7 +23,6 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
-  unlinkSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, win32 } from "node:path";
@@ -56,7 +55,6 @@ const npmArchiveSuffix = /\.(?:tgz|tar\.gz|tar)$/;
 const wingetVersionFlag = "--version";
 const windowsExitCodeMask = 0xff;
 const wingetUpToDateExitCodes = [0x2b, 0x61];
-const uvToolEnvVars = new Set(["UV_TOOL_DIR", "UV_TOOL_BIN_DIR"]);
 const customInstallers = new Map<string, CustomInstaller>([
   ["bun", { install: upgradeBun }],
   ["openserp", { install: installOpenSerp }],
@@ -67,81 +65,8 @@ const customInstallers = new Map<string, CustomInstaller>([
 ]);
 
 async function main(): Promise<void> {
-  if (process.argv[2] === "--cleanup-legacy-github") {
-    if (process.argv.length > 3) {
-      throw new Error("Usage: bun undotfiles/install/windows.ts --cleanup-legacy-github");
-    }
-    cleanupLegacyGitHub();
-    return;
-  }
   const profile = await readInstallProfile(() => Bun.file(markingPath).text());
   await installWindows(profile);
-}
-
-export function cleanupLegacyGitHub(userHome = homedir()): void {
-  const storeDir = join(userHome, ".local", "opt", "github");
-  const cacheDir = join(userHome, ".cache", "dotfiles", "github-releases");
-  const userBinDir = join(userHome, ".local", "bin");
-
-  const hasStore = lstatSync(storeDir, { throwIfNoEntry: false })?.isDirectory() ?? false;
-  const hasCache = lstatSync(cacheDir, { throwIfNoEntry: false })?.isDirectory() ?? false;
-
-  if (hasStore) {
-    removeLegacyGitHubLinks(userBinDir, storeDir);
-    rmSync(storeDir, { recursive: true, force: true });
-    console.log(`Removed directory: ${storeDir}`);
-  }
-  if (hasCache) {
-    rmSync(cacheDir, { recursive: true, force: true });
-    console.log(`Removed directory: ${cacheDir}`);
-  }
-  if (!hasStore && !hasCache) {
-    console.log("No legacy GitHub installer files found.");
-  }
-}
-
-function removeLegacyGitHubLinks(userBinDir: string, storeDir: string): void {
-  if (!lstatSync(userBinDir, { throwIfNoEntry: false })?.isDirectory()) return;
-  const storeIdentities = collectStoreFileIdentities(storeDir);
-  if (!storeIdentities.size) return;
-
-  for (const name of readdirSync(userBinDir).sort()) {
-    const entryPath = join(userBinDir, name);
-    const stat = lstatSync(entryPath, { bigint: true, throwIfNoEntry: false });
-    const identity = stat ? fileIdentityFromStat(stat) : undefined;
-    if (!identity || !storeIdentities.has(identity)) continue;
-    unlinkSync(entryPath);
-    console.log(`Removed hardlink: ${entryPath}`);
-  }
-}
-
-function collectStoreFileIdentities(directory: string): Set<string> {
-  const identities = new Set<string>();
-  const pending = [directory];
-  while (pending.length) {
-    const current = pending.pop()!;
-    for (const name of readdirSync(current)) {
-      const entryPath = join(current, name);
-      const stat = lstatSync(entryPath, { bigint: true, throwIfNoEntry: false });
-      if (!stat) continue;
-      if (stat.isDirectory()) {
-        pending.push(entryPath);
-      } else {
-        const identity = fileIdentityFromStat(stat);
-        if (identity) identities.add(identity);
-      }
-    }
-  }
-  return identities;
-}
-
-function fileIdentityFromStat(stat: {
-  isFile: () => boolean;
-  dev: bigint;
-  ino: bigint;
-}): string | undefined {
-  if (!stat.isFile() || stat.ino === 0n) return undefined;
-  return `${stat.dev}:${stat.ino}`;
 }
 
 function upgradeBun(): void {
@@ -640,22 +565,6 @@ async function installTrafilatura(): Promise<void> {
   const uv = scoopShimExecutable("uv.exe");
   run([uv, "tool", "install", "trafilatura"]);
   run([uv, "tool", "update-shell"]);
-  // Scoop's uv sets UV_TOOL_DIR/UV_TOOL_BIN_DIR to persist, leaving pre-Scoop installs shadowing PATH: https://github.com/ScoopInstaller/Main/blob/master/bucket/uv.json
-  const defaultUvEnv = envWithoutUvToolOverrides();
-  if (!defaultUvEnv) return;
-  const defaultToolDir = output([uv, "tool", "dir"], { env: defaultUvEnv });
-  if (defaultToolDir && existsSync(join(defaultToolDir, "trafilatura"))) {
-    run([uv, "tool", "uninstall", "trafilatura"], { env: defaultUvEnv });
-  }
-}
-
-function envWithoutUvToolOverrides(): NodeJS.ProcessEnv | undefined {
-  const entries = Object.entries(process.env);
-  const hasOverride = entries.some(
-    ([name, value]) => uvToolEnvVars.has(name.toUpperCase()) && Boolean(value),
-  );
-  if (!hasOverride) return undefined;
-  return Object.fromEntries(entries.filter(([name]) => !uvToolEnvVars.has(name.toUpperCase())));
 }
 
 async function installOpenSerp(): Promise<void> {

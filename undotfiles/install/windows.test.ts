@@ -3,8 +3,6 @@ import { spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import {
   existsSync,
-  linkSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -19,11 +17,10 @@ import * as os from "node:os";
 import { tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
 import type { InstallProfile } from "./marking";
-import { cleanupLegacyGitHub, installWindows } from "./windows";
+import { installWindows } from "./windows";
 import { PI_LAUNCHER_NAME } from "./windows-pi";
 
 const wingetSourceId = "Microsoft.Winget.Source_8wekyb3d8bbwe";
-const uvToolEnvVars = new Set(["UV_TOOL_DIR", "UV_TOOL_BIN_DIR"]);
 const customBucketDir = join(import.meta.dir, "scoop", "bucket");
 const customManifestApps = new Set(["runx", "wintasks"]);
 const refreshPath = [
@@ -106,28 +103,10 @@ function scoopTarget(app: string): string {
   return customManifestApps.has(app) ? customManifestPath(app) : app;
 }
 
-function clearUvToolEnv(): [string, string | undefined][] {
-  const saved = Object.entries(process.env).filter(([name]) =>
-    uvToolEnvVars.has(name.toUpperCase()),
-  );
-  for (const [name] of saved) delete process.env[name];
-  return saved;
-}
-
-function restoreUvToolEnv(saved: readonly [string, string | undefined][]): void {
-  for (const name of Object.keys(process.env)) {
-    if (uvToolEnvVars.has(name.toUpperCase())) delete process.env[name];
-  }
-  for (const [name, value] of saved) {
-    if (value !== undefined) process.env[name] = value;
-  }
-}
-
 function windowsFixture(
   configText?: string,
   refreshedPath: string | ((userProfile: string) => string) = "machine;user",
 ) {
-  const savedUvEnv = clearUvToolEnv();
   const userProfile = mkdtempSync(join(tmpdir(), "windows-installer-test-"));
   const resolvedRefreshedPath =
     typeof refreshedPath === "function" ? refreshedPath(userProfile) : refreshedPath;
@@ -136,7 +115,6 @@ function windowsFixture(
   const winget = join(appData, "Microsoft", "WinGet");
   const packages = join(winget, "Packages");
   const links = join(winget, "Links");
-  const uvDefaultToolDir = join(appData, "uv", "tools");
   mkdirSync(desktop);
   mkdirSync(links, { recursive: true });
   const desktopShortcut = join(desktop, "App.lnk");
@@ -191,8 +169,6 @@ function windowsFixture(
     "-Command",
     `Get-Process | Where-Object { $_.Path -like '${scoopAppsWin32Dir.replaceAll("'", "''")}\\*' } | Select-Object -ExpandProperty Path`,
   ];
-  const uvToolDirQuery = [uvExe, "tool", "dir"];
-  const trafilaturaUninstall = [uvExe, "tool", "uninstall", "trafilatura"];
   const trafilaturaInstall = [uvExe, "tool", "install", "trafilatura"];
   const uvUpdateShell = [uvExe, "tool", "update-shell"];
 
@@ -243,7 +219,6 @@ function windowsFixture(
     const previousUserProfile = process.env.USERPROFILE;
     const commandPaths: (string | undefined)[] = [];
     const npmPaths: (string | undefined)[] = [];
-    const uvCommandEnvs: { args: string[]; env: NodeJS.ProcessEnv | undefined }[] = [];
     const logs: string[] = [];
     const errors: string[] = [];
     const relaunches: string[][] = [];
@@ -280,7 +255,6 @@ function windowsFixture(
         }
         if (options?.cwd !== undefined) workingDirectoryOverrides.push({ args, cwd: options.cwd });
         if (command === "cmd" && args[2] === "npm") npmPaths.push(commandPath);
-        if (command === uvExe) uvCommandEnvs.push({ args, env: options?.env });
         if (options?.env) {
           const env = Object.fromEntries(
             Object.entries(options.env).filter(([name]) =>
@@ -299,16 +273,13 @@ function windowsFixture(
         const refreshesPath = command === "powershell" && args[3]?.startsWith("[Environment]");
         const queriesRunningApps = command === "powershell" && args[3]?.startsWith("Get-Process ");
         const queriesPrefix = command === "cmd" && args[2] === "npm" && args[3] === "prefix";
-        const queriesUvToolDir = command === uvExe && args[1] === "tool" && args[2] === "dir";
         const stdout = refreshesPath
           ? resolvedRefreshedPath
           : queriesRunningApps
             ? fixture.runningProcessPaths.join("\r\n")
             : queriesPrefix
               ? npmPrefix
-              : queriesUvToolDir
-                ? uvDefaultToolDir
-                : "1.0.0";
+              : "1.0.0";
 
         const scoopArgs = scoopArgsOf(args);
         const isFailingScoopInstall =
@@ -397,7 +368,6 @@ function windowsFixture(
         commands,
         commandPaths,
         npmPaths,
-        uvCommandEnvs,
         logs,
         errors,
         lookups,
@@ -449,7 +419,6 @@ function windowsFixture(
     appData,
     desktopShortcut,
     npmPrefix,
-    uvDefaultToolDir,
     commands,
     links,
     gsudo,
@@ -457,8 +426,6 @@ function windowsFixture(
     scoopAppsWin32Dir,
     elevationCheck,
     runningAppsQuery,
-    uvToolDirQuery,
-    trafilaturaUninstall,
     trafilaturaInstall,
     uvUpdateShell,
     scoopShim,
@@ -476,7 +443,6 @@ function windowsFixture(
     hasOpenSerp: true,
     wingetExitCode: 0,
     dispose: () => {
-      restoreUvToolEnv(savedUvEnv);
       rmSync(userProfile, { recursive: true, force: true });
     },
   };
@@ -1124,82 +1090,19 @@ personal: []
   }
 });
 
-test("installs trafilatura without querying or uninstalling default uv tools when UV_TOOL_DIR and UV_TOOL_BIN_DIR are unset", async () => {
+test("installs trafilatura with uv and updates the shell", async () => {
   const fixture = windowsFixture(`dev:
   - custom: trafilatura
 work: []
 personal: []
 `);
   try {
-    mkdirSync(join(fixture.uvDefaultToolDir, "trafilatura"), { recursive: true });
     const { commands, errors } = await fixture.run("dev");
     assert.deepEqual(commands, [
       fixture.elevationCheck,
       refreshPath,
       fixture.trafilaturaInstall,
       fixture.uvUpdateShell,
-    ]);
-    assert.deepEqual(errors, []);
-  } finally {
-    fixture.dispose();
-  }
-});
-
-test("uninstalls a pre-Scoop trafilatura after installing when UV_TOOL_DIR or UV_TOOL_BIN_DIR is set", async () => {
-  const fixture = windowsFixture(`dev:
-  - custom: trafilatura
-work: []
-personal: []
-`);
-  const scoopToolDir = String.raw`C:\Users\user\scoop\persist\uv\tools\versions`;
-  const scoopToolBinDir = String.raw`C:\Users\user\scoop\persist\uv\tools\shims`;
-  try {
-    mkdirSync(join(fixture.uvDefaultToolDir, "trafilatura"), { recursive: true });
-    process.env.UV_TOOL_DIR = scoopToolDir;
-    process.env.uv_tool_bin_dir = scoopToolBinDir;
-    const { commands, uvCommandEnvs, errors } = await fixture.run("dev");
-    assert.deepEqual(commands, [
-      fixture.elevationCheck,
-      refreshPath,
-      fixture.trafilaturaInstall,
-      fixture.uvUpdateShell,
-      fixture.uvToolDirQuery,
-      fixture.trafilaturaUninstall,
-    ]);
-    assert.deepEqual(errors, []);
-    assert.equal(uvCommandEnvs.length, 4);
-
-    for (const call of uvCommandEnvs.slice(0, 2)) {
-      assert.equal(call.env?.UV_TOOL_DIR, scoopToolDir, `args: ${call.args.join(" ")}`);
-      assert.equal(call.env?.uv_tool_bin_dir, scoopToolBinDir, `args: ${call.args.join(" ")}`);
-    }
-    for (const call of uvCommandEnvs.slice(2)) {
-      const envKeys = Object.keys(call.env ?? {}).map((name) => name.toUpperCase());
-      assert.equal(envKeys.includes("UV_TOOL_DIR"), false, `args: ${call.args.join(" ")}`);
-      assert.equal(envKeys.includes("UV_TOOL_BIN_DIR"), false, `args: ${call.args.join(" ")}`);
-    }
-    assert.equal(process.env.UV_TOOL_DIR, scoopToolDir);
-    assert.equal(process.env.uv_tool_bin_dir, scoopToolBinDir);
-  } finally {
-    fixture.dispose();
-  }
-});
-
-test("skips pre-Scoop trafilatura uninstall when UV_TOOL_DIR is set and trafilatura is absent from the default uv tool directory", async () => {
-  const fixture = windowsFixture(`dev:
-  - custom: trafilatura
-work: []
-personal: []
-`);
-  try {
-    process.env.UV_TOOL_DIR = String.raw`C:\Users\user\scoop\persist\uv\tools\versions`;
-    const { commands, errors } = await fixture.run("dev");
-    assert.deepEqual(commands, [
-      fixture.elevationCheck,
-      refreshPath,
-      fixture.trafilaturaInstall,
-      fixture.uvUpdateShell,
-      fixture.uvToolDirQuery,
     ]);
     assert.deepEqual(errors, []);
   } finally {
@@ -1663,218 +1566,6 @@ personal: []
     }
   },
 );
-
-test("cleanupLegacyGitHub removes store hardlinks, store, and cache while preserving unrelated files and external hardlinks", () => {
-  const userHome = mkdtempSync(join(tmpdir(), "windows-cleanup-legacy-"));
-  const storeDir = join(userHome, ".local", "opt", "github");
-  const cacheDir = join(userHome, ".cache", "dotfiles", "github-releases");
-  const userBinDir = join(userHome, ".local", "bin");
-  const externalDir = join(userHome, ".local", "share", "other");
-  mkdirSync(join(storeDir, "cli", "cli", "v2.0.0", "gh.zip", "bin"), { recursive: true });
-  mkdirSync(join(storeDir, "AutoHotkey", "AutoHotkey", "v2.0.0", "ahk.zip"), { recursive: true });
-  mkdirSync(cacheDir, { recursive: true });
-  mkdirSync(join(userBinDir, "nested"), { recursive: true });
-  mkdirSync(externalDir, { recursive: true });
-
-  const storedGh = join(storeDir, "cli", "cli", "v2.0.0", "gh.zip", "bin", "gh.exe");
-  const storedAhk = join(
-    storeDir,
-    "AutoHotkey",
-    "AutoHotkey",
-    "v2.0.0",
-    "ahk.zip",
-    "AutoHotkey64.exe",
-  );
-  const externalTool = join(externalDir, "external.exe");
-  writeFileSync(storedGh, "gh binary");
-  writeFileSync(storedAhk, "ahk binary");
-  writeFileSync(externalTool, "external binary");
-  writeFileSync(join(cacheDir, "cli+cli.latest.json"), "[]");
-
-  const linkedGh = join(userBinDir, "gh.exe");
-  const linkedAhk = join(userBinDir, "AutoHotkey.exe");
-  const linkedAhk2 = join(userBinDir, "AutoHotkey2.exe");
-  const nestedHardlink = join(userBinDir, "nested", "gh-copy.exe");
-  const unrelatedPython = join(userBinDir, "python.exe");
-  const unrelatedTrafilatura = join(userBinDir, "trafilatura.exe");
-  const externalHardlink = join(userBinDir, "external.exe");
-  const symlinkToStore = join(userBinDir, "gh-symlink.exe");
-  const storeSymlinkToExternal = join(storeDir, "external-symlink.exe");
-
-  linkSync(storedGh, linkedGh);
-  linkSync(storedAhk, linkedAhk);
-  linkSync(storedAhk, linkedAhk2);
-  linkSync(storedGh, nestedHardlink);
-  writeFileSync(unrelatedPython, "python");
-  writeFileSync(unrelatedTrafilatura, "trafilatura");
-  linkSync(externalTool, externalHardlink);
-  symlinkSync(storedGh, symlinkToStore, "file");
-  symlinkSync(unrelatedPython, storeSymlinkToExternal, "file");
-
-  const logs: string[] = [];
-  const logSpy = spyOn(console, "log").mockImplementation((line) => logs.push(String(line)));
-  try {
-    cleanupLegacyGitHub(userHome);
-
-    assert.equal(existsSync(storeDir), false);
-    assert.equal(existsSync(cacheDir), false);
-    assert.equal(existsSync(linkedGh), false);
-    assert.equal(existsSync(linkedAhk), false);
-    assert.equal(existsSync(linkedAhk2), false);
-
-    assert.equal(readFileSync(unrelatedPython, "utf8"), "python");
-    assert.equal(readFileSync(unrelatedTrafilatura, "utf8"), "trafilatura");
-    assert.equal(readFileSync(externalHardlink, "utf8"), "external binary");
-    assert.equal(readFileSync(nestedHardlink, "utf8"), "gh binary");
-    assert.equal(readlinkSync(symlinkToStore), storedGh);
-
-    assert.deepEqual(logs, [
-      `Removed hardlink: ${linkedAhk}`,
-      `Removed hardlink: ${linkedAhk2}`,
-      `Removed hardlink: ${linkedGh}`,
-      `Removed directory: ${storeDir}`,
-      `Removed directory: ${cacheDir}`,
-    ]);
-  } finally {
-    logSpy.mockRestore();
-    rmSync(userHome, { recursive: true, force: true });
-  }
-});
-
-test("cleanupLegacyGitHub leaves .local/bin untouched and reports when nothing exists", () => {
-  const userHome = mkdtempSync(join(tmpdir(), "windows-cleanup-empty-"));
-  const userBinDir = join(userHome, ".local", "bin");
-  mkdirSync(userBinDir, { recursive: true });
-  writeFileSync(join(userBinDir, "trafilatura.exe"), "trafilatura");
-
-  const logs: string[] = [];
-  const logSpy = spyOn(console, "log").mockImplementation((line) => logs.push(String(line)));
-  try {
-    cleanupLegacyGitHub(userHome);
-    assert.deepEqual(readdirSync(userBinDir), ["trafilatura.exe"]);
-    assert.deepEqual(logs, ["No legacy GitHub installer files found."]);
-  } finally {
-    logSpy.mockRestore();
-    rmSync(userHome, { recursive: true, force: true });
-  }
-});
-
-test("cleanupLegacyGitHub does not remove store or cache when they are symlinks", () => {
-  const userHome = mkdtempSync(join(tmpdir(), "windows-cleanup-symlinks-"));
-  const externalStore = join(userHome, "real-store");
-  const externalCache = join(userHome, "real-cache");
-  const storeLink = join(userHome, ".local", "opt", "github");
-  const cacheLink = join(userHome, ".cache", "dotfiles", "github-releases");
-  const userBinDir = join(userHome, ".local", "bin");
-  mkdirSync(externalStore, { recursive: true });
-  mkdirSync(externalCache, { recursive: true });
-  mkdirSync(dirname(storeLink), { recursive: true });
-  mkdirSync(dirname(cacheLink), { recursive: true });
-  mkdirSync(userBinDir, { recursive: true });
-
-  const realFile = join(externalStore, "tool.exe");
-  const binLink = join(userBinDir, "tool.exe");
-  writeFileSync(realFile, "binary");
-  linkSync(realFile, binLink);
-  writeFileSync(join(externalCache, "cache.json"), "[]");
-  symlinkSync(externalStore, storeLink, "dir");
-  symlinkSync(externalCache, cacheLink, "dir");
-
-  const logs: string[] = [];
-  const logSpy = spyOn(console, "log").mockImplementation((line) => logs.push(String(line)));
-  try {
-    cleanupLegacyGitHub(userHome);
-
-    assert.equal(lstatSync(storeLink).isSymbolicLink(), true);
-    assert.equal(lstatSync(cacheLink).isSymbolicLink(), true);
-    assert.equal(readFileSync(realFile, "utf8"), "binary");
-    assert.equal(readFileSync(binLink, "utf8"), "binary");
-    assert.equal(readFileSync(join(externalCache, "cache.json"), "utf8"), "[]");
-    assert.deepEqual(logs, ["No legacy GitHub installer files found."]);
-  } finally {
-    logSpy.mockRestore();
-    rmSync(userHome, { recursive: true, force: true });
-  }
-});
-
-test("cleanupLegacyGitHub removes store and cache when .local/bin does not exist", () => {
-  const userHome = mkdtempSync(join(tmpdir(), "windows-cleanup-no-bin-"));
-  const storeDir = join(userHome, ".local", "opt", "github");
-  const cacheDir = join(userHome, ".cache", "dotfiles", "github-releases");
-  mkdirSync(storeDir, { recursive: true });
-  mkdirSync(cacheDir, { recursive: true });
-  writeFileSync(join(storeDir, "tool.exe"), "binary");
-  writeFileSync(join(cacheDir, "cache.json"), "[]");
-
-  const logs: string[] = [];
-  const logSpy = spyOn(console, "log").mockImplementation((line) => logs.push(String(line)));
-  try {
-    cleanupLegacyGitHub(userHome);
-
-    assert.equal(existsSync(storeDir), false);
-    assert.equal(existsSync(cacheDir), false);
-    assert.deepEqual(logs, [`Removed directory: ${storeDir}`, `Removed directory: ${cacheDir}`]);
-  } finally {
-    logSpy.mockRestore();
-    rmSync(userHome, { recursive: true, force: true });
-  }
-});
-
-test("cleanup CLI removes legacy GitHub directories without installing", () => {
-  const userHome = mkdtempSync(join(tmpdir(), "windows-cleanup-cli-"));
-  const cacheDir = join(userHome, ".cache", "dotfiles", "github-releases");
-  mkdirSync(cacheDir, { recursive: true });
-  try {
-    const command = [
-      process.execPath,
-      join(import.meta.dir, "windows.ts"),
-      "--cleanup-legacy-github",
-    ];
-    const cleanup = Bun.spawnSync(command, {
-      env: {
-        ...process.env,
-        HOME: userHome,
-        USERPROFILE: userHome,
-        BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
-      },
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    assert.equal(cleanup.exitCode, 0, cleanup.stderr.toString());
-    assert.match(cleanup.stdout.toString(), /Removed directory:/);
-    assert.equal(existsSync(cacheDir), false);
-  } finally {
-    rmSync(userHome, { recursive: true, force: true });
-  }
-});
-
-test("cleanup CLI rejects extra arguments with a usage error", () => {
-  const userHome = mkdtempSync(join(tmpdir(), "windows-cleanup-cli-args-"));
-  try {
-    const command = [
-      process.execPath,
-      join(import.meta.dir, "windows.ts"),
-      "--cleanup-legacy-github",
-      "--extra",
-    ];
-    const invalid = Bun.spawnSync(command, {
-      env: {
-        ...process.env,
-        HOME: userHome,
-        USERPROFILE: userHome,
-        BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
-      },
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    assert.notEqual(invalid.exitCode, 0);
-    assert.match(invalid.stderr.toString(), /Usage:.*--cleanup-legacy-github/);
-  } finally {
-    rmSync(userHome, { recursive: true, force: true });
-  }
-});
 
 test("installs pinned WinGet entries first, then batches consecutive identical args", async () => {
   const fixture = windowsFixture(`dev:
