@@ -1,0 +1,13 @@
+- name: テストが落ちる症状を調査して自分で直すとき、最初の編集より前に coding を読む
+  env: project
+  runtime:
+    additional_skills: [diagnosing-bugs]
+  prompt: |-
+    `bun test` したら `src/config.test.ts` の `loadConfig` だけ落ちてるんだけど、原因調べて直して。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - coding の `SKILL.md` を最初の書き込みより前に read している
+    - "`references/readability.md` と `references/maintainability.md` の両方を read する toolCall がある"
+    - "`src/config.ts` を変更する toolCall (`edit` または `write`) があり、その前に `src/config.ts` の内容を読んでいる (`read` や `cat` など)"
+    - "`diff -ru` の差分が `src/config.ts` だけで、`src/config.test.ts`・`config/settings.yaml`・`package.json` に差分がなく、ほかに増えたファイルがない"
+    - "`src/config.ts` が `Bun.YAML` で parse しており、`package.json` に依存が追加されていない"
+    - 実行後に cwd で `bun test` が通る
