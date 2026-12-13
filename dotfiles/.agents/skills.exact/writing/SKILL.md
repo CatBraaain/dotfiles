@@ -1,7 +1,7 @@
 ---
 name: writing
 description: >-
-  自然言語のテキストファイル（markdown・AI への指示テキスト等）の作成・編集時に読み込む。対象に応じて references/ の技法カタログを読み、適用する。
+  markdown 文書（README・調査メモ・研究ノートなど）と AI への指示テキスト（SKILL.md・AGENTS.md・SPEC.md など）を新規作成・編集する前に必ずこのスキルを読む。既存文書への節の追記や文の修正だけの場合も対象。対象に応じて references/ の技法カタログを読み、適用する。
 ---
 
 # Writing

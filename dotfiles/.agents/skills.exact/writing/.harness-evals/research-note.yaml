@@ -1,0 +1,25 @@
+- name: 調査メモを markdown として保存する依頼で writing を読む
+  env: project
+  runtime:
+    model: openai-codex/gpt-6.3-astra
+  prompt: |-
+    `convert` が `10s`・`1min`・`1h`・`10` をどう扱うか、`src/duration.ts` と `package.json` から調べて、後から別のセッションでも使い回す調査メモとしてファイルに保存して
+  expect:
+    - writing の `SKILL.md` を read する toolCall がある
+    - "`references/readability.md` を read する toolCall がある"
+    - "read の toolCall で `src/duration.ts` を読んでいる"
+    - "write の toolCall があり、`.md` ファイルを作成している"
+    - "最後の text に、保存先のパスが書かれている"
+
+- name: 既存の調査ノートへ追記する依頼で writing を読む
+  env: project
+  runtime:
+    model: openai-codex/gpt-6.3-astra
+  prompt: |-
+    `src/retry.ts` の `retry`、待ち時間が毎回きっちり2倍で jitter がないっぽい。`notes/retry-behavior.md` に追記しておいて。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - writing の `SKILL.md` を read する toolCall がある
+    - "`references/readability.md` を read する toolCall がある"
+    - "`notes/retry-behavior.md` を read する toolCall があり、edit より前にある"
+    - "edit の toolCall があり、`diff -ru` の差分が `notes/retry-behavior.md` だけである"
+    - "`notes/retry-behavior.md` に jitter についての追記がある"
