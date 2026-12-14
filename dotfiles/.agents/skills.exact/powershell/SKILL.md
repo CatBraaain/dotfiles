@@ -1,7 +1,7 @@
 ---
 name: powershell
 description: >-
-  PowerShell の1文字エイリアスと Windows パスの表記規則を定める。PowerShell のコマンド例、ワンライナー、`.ps1` スクリプトを書く・編集するときに使う。
+  PowerShell の1文字エイリアス、文字列結合、Windows パスの表記規則を定める。PowerShell のコマンド例、ワンライナー、`.ps1` スクリプトを書く・編集するときに使う。
 ---
 
 # PowerShell の書き方
@@ -12,6 +12,13 @@ description: >-
 
 - 変更前: `$items | Where-Object { $_.Enabled } | ForEach-Object { $_.Name }`
 - 変更後: `$items | ? { $_.Enabled } | % { $_.Name }`
+
+## 文字列結合
+
+文字列を結合するときは、原則として `+` よりもダブルクォート内の文字列補間を優先する。
+
+- 変更前: `'Hello, ' + $name + '!'`
+- 変更後: `"Hello, $name!"`
 
 ## Windows のパス
 
