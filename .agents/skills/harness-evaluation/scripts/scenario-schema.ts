@@ -99,14 +99,24 @@ function identifier(value: unknown, field: string) {
 }
 
 export function parseScenario(value: unknown, defaults: RuntimeDefaults = {}) {
-  fields(value, ["name", "env", "prompt", "expect", "runtime"]);
+  fields(value, ["name", "env", "prompt", "turns", "expect", "runtime"]);
   const name = requiredString(value.name, "name");
   const env = value.env === undefined ? undefined : identifier(value.env, "env");
-  const prompt = requiredString(value.prompt, "prompt").trim();
+  const prompt =
+    value.prompt === undefined ? undefined : requiredString(value.prompt, "prompt").trim();
+  const turns =
+    value.turns === undefined
+      ? undefined
+      : stringList(value.turns, "turns").map((turn) => turn.trim());
+  assert((prompt === undefined) !== (turns === undefined), "Use either prompt or turns");
+  assert(turns === undefined || turns.length, "Expected at least one item in turns");
+  for (const turn of turns ?? []) {
+    assert(!turn.startsWith("@"), "Invalid turns: pi reads a leading @ as a file path");
+  }
   const expect = stringList(value.expect, "expect");
   assert(expect.length, "Expected at least one item in expect");
   const runtime = runtimeOptions(value.runtime, defaults);
-  return { name, env, prompt, expect, runtime };
+  return { name, env, prompt, turns, expect, runtime };
 }
 
 export function scenarioName(value: unknown) {

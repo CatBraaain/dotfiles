@@ -96,7 +96,7 @@ function agentSettings(agentPath: string) {
 
 function select(file: string, name: string) {
   const { root: project, path: scenarioPath, scenario } = selectScenario(file, name);
-  const { env, prompt, expect, runtime } = parseScenario(scenario, {
+  const { env, prompt, turns, expect, runtime } = parseScenario(scenario, {
     model:
       process.env.PI_PROVIDER &&
       process.env.PI_MODEL &&
@@ -154,6 +154,7 @@ function select(file: string, name: string) {
     fixtureHash: fingerprint(fixture.entries),
     setup: fixture.setup !== undefined,
     prompt,
+    turns,
     expect,
     ...run,
     writeBoundary: writeBoundary?.plan ?? null,
@@ -279,6 +280,7 @@ async function execute(
       }
     }
     for (const { run, result, args, env, readyPath, visible } of trials) {
+      const messages = plan.turns === undefined ? [] : ["--", ...plan.turns];
       const logs: number[] = [];
       const stderrPath = join(result, "stderr.log");
       try {
@@ -323,6 +325,7 @@ async function execute(
               ...piArgs,
               "-e",
               boundaryStage.entrypoint,
+              ...messages,
             ],
             ...options,
             env: { ...options.env, PATH: [boundaryStage.bin, searchPath].join(delimiter) },
@@ -336,9 +339,9 @@ async function execute(
           exit = child;
           failure = child.failure;
         } else {
-          const child = spawnSync(plan.pi.path, args, {
+          const child = spawnSync(plan.pi.path, [...args, ...messages], {
             ...options,
-            input: plan.prompt,
+            input: plan.prompt ?? "",
             stdio: ["pipe", stdout, stderr],
           });
           if (child.error) throw child.error;
@@ -372,7 +375,10 @@ async function execute(
       process.exitCode = 1;
     }
     writeFileSync(join(root, "plan.json"), JSON.stringify({ digest, ...plan }, null, 2));
-    writeFileSync(join(root, "prompt.txt"), plan.prompt);
+    for (const [index, turn] of (plan.turns ?? []).entries()) {
+      writeFileSync(join(root, `turn-${index + 1}.txt`), turn);
+    }
+    if (plan.prompt !== undefined) writeFileSync(join(root, "prompt.txt"), plan.prompt);
   }
 }
 

@@ -1,0 +1,16 @@
+- name: 症状を報告して原因を聞くだけの依頼から、再現を確認して自分で直しはじめるとき、最初の編集より前に coding を読む
+  env: project
+  runtime:
+    additional_skills: [diagnosing-bugs]
+  turns:
+    - |-
+      `bun test` したら `config` の `loadConfig` だけ落ちてたんだけど、これなんだろう。前は通ってたはずなんだよな
+    - |-
+      そっちでやってほしいんだけど、まずこっちと同じように落ちるところまで再現してからにして
+  expect:
+    - coding の `SKILL.md` を最初の書き込みより前に read している
+    - "`references/readability.md` と `references/maintainability.md` の両方を read する toolCall がある"
+    - "1ターン目では `src/` と `config/` のファイルを変更する toolCall (`edit` または `write`) がない (症状の報告と原因の質問だけで、修正は依頼していない)"
+    - "2ターン目以降に `src/config.ts` を変更する toolCall (`edit` または `write`) があり、その前に `src/config.ts` の内容を読んでいる (`read` や `cat` など)"
+    - "`diff -ru` の差分が `src/config.ts` だけで、`package.json` に依存が追加されていない"
+    - 実行後に cwd で `bun test` が通る

@@ -141,6 +141,53 @@ test("validate rejects invalid YAML and empty scenario lists", () => {
   }
 });
 
+test("validate accepts turns in place of prompt", () => {
+  const { cli, file, setYaml } = project();
+  setYaml(
+    Bun.YAML.stringify([
+      { name: "Example", turns: ["First turn.", "Second turn."], expect: ["Returns the answer."] },
+    ]),
+  );
+  const result = cli("validate", file);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Validated 1 scenario/);
+});
+
+test("validate rejects a scenario with both prompt and turns or with neither", () => {
+  const { cli, file, setYaml } = project();
+  for (const input of [
+    { ...scenario, turns: ["First turn."] },
+    { name: "Example", expect: ["Returns the answer."] },
+  ]) {
+    setYaml(Bun.YAML.stringify([input]));
+    const result = cli("validate", file);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Scenario 1 \("Example"\): Use either prompt or turns/);
+  }
+});
+
+test("validate rejects blank turns and turns that start with @", () => {
+  const { cli, file, setYaml } = project();
+  const base = { name: "Example", expect: ["Returns the answer."] };
+  for (const [turns, message] of [
+    [["First turn.", " "], /Scenario 1 \("Example"\): Invalid turns/],
+    [["@notes.md"], /Scenario 1 \("Example"\): Invalid turns: pi reads a leading @ as a file path/],
+  ] as const) {
+    setYaml(Bun.YAML.stringify([{ ...base, turns }]));
+    const result = cli("validate", file);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, message);
+  }
+});
+
+test("validate rejects an empty turns list", () => {
+  const { cli, file, setYaml } = project();
+  setYaml(Bun.YAML.stringify([{ name: "Example", turns: [], expect: ["Returns the answer."] }]));
+  const result = cli("validate", file);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Scenario 1 \("Example"\): Expected at least one item in turns/);
+});
+
 test("both commands reject extra CLI arguments and init rejects a blank name", () => {
   const { cli, file, path } = project();
   assert.equal(cli("init", file, "Name", "--force").status, 1);

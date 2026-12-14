@@ -697,6 +697,82 @@ test("the runner invokes pi for the frozen target and comparison with only the t
   }
 });
 
+test("turns are passed to pi in order as positional messages and saved per turn", () => {
+  const f = sandbox();
+  const turns = ["First turn.\n", "  Second '--example @reference' turn\n"];
+  const expectedTurns = ["First turn.", "Second '--example @reference' turn"];
+  f.setScenarios({
+    ...f.example,
+    prompt: undefined,
+    turns,
+    expect: ["Answers the question"],
+    runtime: { runs: 1, extensions: true },
+  });
+  const plan = f.preview();
+  assert.deepEqual(plan.turns, expectedTurns);
+  assert.equal("prompt" in plan, false);
+  const result = f.run(plan.digest);
+  assert.equal(result.status, 0, result.stderr);
+  const session = JSON.parse(
+    readFileSync(join(result.root, "target", "run-1", "sessions/fake.jsonl"), "utf8"),
+  );
+  assert.deepEqual(session.args.slice(-3), ["--", ...expectedTurns]);
+  assert.equal(session.prompt, "");
+  const savedPlan = JSON.parse(readFileSync(join(result.root, "plan.json"), "utf8"));
+  assert.deepEqual(savedPlan.turns, expectedTurns);
+  assert.equal(readFileSync(join(result.root, "turn-1.txt"), "utf8"), expectedTurns[0]);
+  assert.equal(readFileSync(join(result.root, "turn-2.txt"), "utf8"), expectedTurns[1]);
+  assert.equal(existsSync(join(result.root, "prompt.txt")), false);
+  const finalText = readFileSync(join(result.root, "target", "run-1", "final.txt"), "utf8");
+  assert.equal(finalText, "fake answer\n");
+});
+
+test.skipIf(process.platform !== "linux")(
+  "the guarded trial passes turns as positional messages after the entrypoint and readiness",
+  () => {
+    const f = sandbox();
+    const turns = ["First turn.", "Second turn."];
+    f.setScenarios({
+      ...f.example,
+      prompt: undefined,
+      turns,
+      expect: ["Answers the question"],
+      runtime: { runs: 1 },
+    });
+    const plan = f.preview();
+    const root = f.prepare();
+    const trial = join(root, "target", "run-1");
+    const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
+    const stagedEntrypoint = session.args.at(-4);
+    const protectedArgs = [
+      ...plan.writeBoundary.piArgs,
+      "-e",
+      stagedEntrypoint,
+      "--",
+      ...turns,
+    ];
+    assert.deepEqual(session.args.slice(-protectedArgs.length), protectedArgs);
+    assert(stagedEntrypoint.endsWith(join("write-boundary", plan.writeBoundary.entrypoint)));
+    assert.equal(session.prompt, "");
+    assertUnsentBeforeReadiness(trial, plan.writeBoundary.mode);
+    assert.equal(readFileSync(join(root, "turn-2.txt"), "utf8"), "Second turn.");
+    assert.equal(readFileSync(join(trial, "final.txt"), "utf8"), "fake answer\n");
+    assert.equal(readFileSync(join(trial, "stderr.log"), "utf8"), "fake diagnostic\n");
+  },
+);
+
+test("a reviewed digest cannot select changed turns", () => {
+  const f = sandbox();
+  const scenario = { ...f.example, prompt: undefined, turns: ["First turn."] };
+  f.setScenarios(scenario);
+  const digest = f.preview().digest;
+  f.setScenarios({ ...scenario, turns: ["Different turn."] });
+  const stale = f.run(digest);
+  assert.notEqual(stale.status, 0);
+  assert.match(stale.stderr, /Plan changed/);
+  assert.equal(existsSync(join(f.dir, "work")), false);
+});
+
 for (const kind of ["AGENTS.md", "AGENTS.md.data"] as const) {
   test(`stages ${kind} only for target trials and configures discovery independently`, () => {
     const f = sandbox(kind);

@@ -240,7 +240,7 @@ export async function runGuardedTrial(trial: {
   readyPath: string;
   mode: WriteBoundaryMode;
   readProbes?: { hidden: string[]; visible: string[] };
-  prompt: string;
+  prompt?: string;
 }) {
   const [executable, ...args] = trial.command;
   assert(executable, "Missing evaluation executable");
@@ -270,7 +270,7 @@ export async function runGuardedTrial(trial: {
         throw new Error("Pi exited before confirming Evaluation Guardrails");
       }),
     ]);
-    await sendPrompt(child.stdin!, trial.prompt);
+    await sendPrompt(child.stdin!, trial.prompt ?? "");
   } catch (error) {
     failure = error;
     child.kill("SIGKILL");
