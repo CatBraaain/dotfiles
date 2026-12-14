@@ -20,6 +20,8 @@ export async function preparationFixture(
   options: {
     extension?: typeof recontextExtension;
     mode?: ExtensionContext["mode"];
+    ui?: Partial<ExtensionContext["ui"]>;
+    contextWindow?: number;
     second?: boolean;
   } = {},
 ) {
@@ -28,7 +30,10 @@ export async function preparationFixture(
   const manager = SessionManager.inMemory(directory);
   const seed = seedConversation(manager, 12_500);
   const runtime = await memoryRuntime();
-  const fake = fakeProvider();
+  const fake = fakeProvider(
+    undefined,
+    options.contextWindow === undefined ? {} : { contextWindow: options.contextWindow },
+  );
   runtime.registerNativeProvider(fake.provider);
   const second = fakeProvider("second-memory");
   if (options.second) runtime.registerNativeProvider(second.provider);
@@ -89,6 +94,7 @@ export async function preparationFixture(
     mode: options.mode ?? "rpc",
     uiContext: {
       ...session.extensionRunner.getUIContext(),
+      ...options.ui,
       notify(message) {
         notices.push(message);
       },

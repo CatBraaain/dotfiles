@@ -10,6 +10,7 @@ import { Type } from "typebox";
 import { requestClassChange } from "../agents/class-change.ts";
 import { requestMaxHandoff } from "../agents/max-handoff.ts";
 import { isRunInputBlocked, requestRunRestart } from "../run/restart.ts";
+import { registerManualCompaction } from "./manual-compaction.ts";
 import {
   captureContextBranch,
   createReplacement,
@@ -52,6 +53,7 @@ export default function recontextExtension(pi: ExtensionAPI): void {
     gates?.close();
     gates = installProviderGates(pi, () => currentContext);
   });
+  registerManualCompaction(pi, () => gates);
   pi.on("session_shutdown", (_event, ctx) => {
     delete shared[RECONTEXT_LOADED_KEY];
     const closingGates = gates;

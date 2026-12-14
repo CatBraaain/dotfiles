@@ -63,6 +63,7 @@ interface Registration {
 }
 
 export interface ProviderGates {
+  readonly signal: AbortSignal;
   ensure(): Promise<void>;
   close(): void;
   isBusy(): boolean;
@@ -567,7 +568,7 @@ export function installProviderGates(
     return queue.active > 0;
   }
 
-  return { ensure, close, isBusy };
+  return { ensure, close, isBusy, signal: lifetime.signal };
 }
 
 function dispatchToProvider(
@@ -656,7 +657,7 @@ function failedMessage(
   };
 }
 
-function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+export function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
   return new Promise<T>((resolve, reject) => {
     function onAbort() {
