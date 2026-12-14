@@ -1,16 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-  lstat,
-  readdir,
-  readFile,
-  realpath,
-  rename,
-  rm,
-  stat,
-  unlink,
-  writeFile,
-} from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, rename, rm, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { isAlias, isMap, isScalar, parseDocument } from "yaml";
@@ -24,6 +14,13 @@ const LINK_CLSID_OFFSET = 4;
 const LINK_FLAGS_OFFSET = 0x14;
 const LINK_ACCESS_TIME_OFFSET = 0x24;
 const LINK_WRITE_TIME_OFFSET = 0x2c;
+const TARGET_LIST_START = LINK_HEADER_SIZE + 2;
+const ROOT_EXTENSION_OFFSET = 20;
+const ROOT_EXTENSION_SIZE = 38;
+const ROOT_EXTENSION_SIGNATURE = 0xbeef0026;
+const ROOT_EXTENSION_VERSION = 1;
+const ROOT_ACCESS_TIME_OFFSET = TARGET_LIST_START + ROOT_EXTENSION_OFFSET + 28;
+const FILETIME_BYTES = 8;
 const HAS_TARGET_ID_LIST = 0x01;
 const HAS_LINK_INFO = 0x02;
 const HAS_RELATIVE_PATH = 0x08;
@@ -42,7 +39,6 @@ const PROPERTY_STORE_BLOCK = 0xa0000009;
 const KNOWN_FOLDER_BLOCK = 0xa000000b;
 const SERIALIZED_PROPERTY_STORAGE_VERSION = 0x53505331;
 const LOCAL_LINK_INFO_HEADER_SIZE = 0x1c;
-const TEXT_RUN_PATTERN = /(?:[\x20-\x7e]\x00){4,}/g;
 const WINDOW_STYLE = { normal: 1, minimized: 7 } as const;
 const WINDOWS_POWERSHELL = "System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const WINDOWS_FSUTIL = "System32\\fsutil.exe";
@@ -185,27 +181,6 @@ export async function convertLnkDeclarations(
   return generatedLinks;
 }
 
-export async function adoptHomeLnkBytes(
-  distDir: string,
-  homeRoot: string,
-  generatedLinks: ReadonlySet<string>,
-): Promise<void> {
-  const distRoot = await resolveDistRoot(distDir);
-  const entries = await collectManagedEntries(distRoot);
-  for (const entry of entries) {
-    if (!entry.isLink || generatedLinks.has(entry.distRelPath)) continue;
-    const { distRelPath, homeRelPath } = entry;
-    const homePath = await findHomeLinkPath(homeRoot, homeRelPath);
-    if (homePath === null) continue;
-    const distPath = await checkedDistLinkPath(distRoot, distRelPath);
-    const [distBytes, homeBytes] = await Promise.all([readFile(distPath), readFile(homePath)]);
-    if (distBytes.equals(homeBytes) || !matchesLinkText(distBytes, homeBytes)) continue;
-    await replaceDistLink(distRoot, distRelPath, (temporaryPath) =>
-      writeFile(temporaryPath, homeBytes, { flag: "wx" }),
-    );
-  }
-}
-
 export function createGeneratedLinkComparison() {
   const aliasPair = powerShellAliasPair();
   let aliasesMatch: boolean | undefined;
@@ -244,12 +219,44 @@ export function createGeneratedLinkComparison() {
 }
 
 function sameLinkBytesIgnoringAccessTime(left: Buffer, right: Buffer): boolean {
+  if (
+    left.length < LINK_HEADER_SIZE ||
+    left.length !== right.length ||
+    !isShellLink(left) ||
+    !left.subarray(0, LINK_ACCESS_TIME_OFFSET).equals(right.subarray(0, LINK_ACCESS_TIME_OFFSET))
+  )
+    return false;
+  if (left.subarray(LINK_WRITE_TIME_OFFSET).equals(right.subarray(LINK_WRITE_TIME_OFFSET)))
+    return true;
+  if (!hasRootAccessTime(left) || !hasRootAccessTime(right)) return false;
+
+  const afterAccessTime = ROOT_ACCESS_TIME_OFFSET + FILETIME_BYTES;
   return (
-    left.length >= LINK_HEADER_SIZE &&
-    left.length === right.length &&
-    isShellLink(left) &&
-    left.subarray(0, LINK_ACCESS_TIME_OFFSET).equals(right.subarray(0, LINK_ACCESS_TIME_OFFSET)) &&
-    left.subarray(LINK_WRITE_TIME_OFFSET).equals(right.subarray(LINK_WRITE_TIME_OFFSET))
+    left
+      .subarray(LINK_WRITE_TIME_OFFSET, ROOT_ACCESS_TIME_OFFSET)
+      .equals(right.subarray(LINK_WRITE_TIME_OFFSET, ROOT_ACCESS_TIME_OFFSET)) &&
+    left.subarray(afterAccessTime).equals(right.subarray(afterAccessTime))
+  );
+}
+
+function hasRootAccessTime(bytes: Buffer): boolean {
+  if (
+    bytes.length < TARGET_LIST_START ||
+    !(bytes.readUInt32LE(LINK_FLAGS_OFFSET) & HAS_TARGET_ID_LIST)
+  )
+    return false;
+  const end = TARGET_LIST_START + bytes.readUInt16LE(LINK_HEADER_SIZE);
+  if (end > bytes.length) return false;
+  const list = bytes.subarray(TARGET_LIST_START, end);
+  const root = readTargetListRoot(list);
+  if (!root?.identity || root.size !== ROOT_EXTENSION_OFFSET + ROOT_EXTENSION_SIZE) return false;
+
+  const extension = list.subarray(ROOT_EXTENSION_OFFSET, root.size);
+  return (
+    extension.readUInt16LE(0) === ROOT_EXTENSION_SIZE &&
+    extension.readUInt16LE(2) === ROOT_EXTENSION_VERSION &&
+    extension.readUInt32LE(4) === ROOT_EXTENSION_SIGNATURE &&
+    extension.readUInt16LE(ROOT_EXTENSION_SIZE - 2) === ROOT_EXTENSION_OFFSET
   );
 }
 
@@ -387,25 +394,6 @@ function stripWindowsTrailingDotsAndSpaces(segment: string): string {
   return segment.replace(/[. ]+$/, "");
 }
 
-async function findHomeLinkPath(homeRoot: string, homeRelPath: string): Promise<string | null> {
-  const segments = homeRelPath.split("/");
-  if (
-    segments.some((segment) => !stripWindowsTrailingDotsAndSpaces(segment) || /[\\:]/.test(segment))
-  ) {
-    return null;
-  }
-  const fileName = segments.pop();
-  if (fileName === undefined) return null;
-
-  let directory = homeRoot;
-  for (const segment of segments) {
-    directory = join(directory, segment);
-    if (!(await lstatOrNull(directory))?.isDirectory()) return null;
-  }
-  const filePath = join(directory, fileName);
-  return (await lstatOrNull(filePath))?.isFile() ? filePath : null;
-}
-
 function isShellLink(bytes: Buffer): boolean {
   const clsidEnd = LINK_CLSID_OFFSET + LINK_CLSID.length;
   return (
@@ -415,8 +403,19 @@ function isShellLink(bytes: Buffer): boolean {
   );
 }
 
+export function readLinkLaunchSettings(bytes: Buffer) {
+  const settings = readLinkSettings(bytes);
+  if (!settings) return null;
+  return {
+    target: settings.localTarget,
+    arguments: settings.args,
+    workingDirectory: settings.workingDirectory,
+    windowStyle: settings.windowStyle === WINDOW_STYLE.normal ? "normal" : "minimized",
+  };
+}
+
 function readLinkSettings(bytes: Buffer): LinkSettings | null {
-  if (bytes.length < LINK_HEADER_SIZE + 2 || !isShellLink(bytes)) return null;
+  if (bytes.length < TARGET_LIST_START || !isShellLink(bytes)) return null;
   const flags = bytes.readUInt32LE(LINK_FLAGS_OFFSET);
   const windowStyle = bytes.readUInt32LE(SHOW_COMMAND_OFFSET);
   if (
@@ -429,10 +428,9 @@ function readLinkSettings(bytes: Buffer): LinkSettings | null {
   )
     return null;
 
-  const targetListStart = LINK_HEADER_SIZE + 2;
-  const linkInfo = targetListStart + bytes.readUInt16LE(LINK_HEADER_SIZE);
+  const linkInfo = TARGET_LIST_START + bytes.readUInt16LE(LINK_HEADER_SIZE);
   if (linkInfo + LOCAL_LINK_INFO_HEADER_SIZE > bytes.length) return null;
-  const folder = readTargetListRoot(bytes.subarray(targetListStart, linkInfo));
+  const folder = readTargetListRoot(bytes.subarray(TARGET_LIST_START, linkInfo));
   if (!folder) return null;
   const linkInfoSize = bytes.readUInt32LE(linkInfo);
   if (linkInfo + linkInfoSize > bytes.length) return null;
@@ -578,22 +576,6 @@ function hasBoundedPropertyValues(bytes: Buffer): boolean {
     cursor += size;
   }
   return false;
-}
-
-function matchesLinkText(distBytes: Buffer, homeBytes: Buffer): boolean {
-  const distText = lnkText(distBytes);
-  return distText !== "" && distText === lnkText(homeBytes);
-}
-
-export function lnkText(bytes: Uint8Array): string {
-  const latin = new TextDecoder("latin1").decode(bytes);
-  const runs = latin.match(TEXT_RUN_PATTERN);
-  if (!runs) return "";
-  return runs
-    .map((run) =>
-      new TextDecoder("utf-16le").decode(Uint8Array.from(run, (char) => char.charCodeAt(0))),
-    )
-    .join("\n");
 }
 
 function parseDeclaration(bytes: Buffer): LnkDeclaration {

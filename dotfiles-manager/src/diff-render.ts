@@ -6,6 +6,7 @@ import {
   lstatOrNull,
   readSymlinkTarget,
 } from "./compare.ts";
+import { readLinkLaunchSettings } from "./lnk.ts";
 import { mapSegment } from "./path-mapping.ts";
 import type { DiffEntry, DiffResult } from "./diff.ts";
 
@@ -116,7 +117,7 @@ async function collectInputs(input: DisplayInput): Promise<DisplayInput[]> {
 type FileLeaf = {
   input: DisplayInput;
   kind: "file";
-  bytes: Uint8Array;
+  bytes: Buffer;
   strictText: string | null;
   displayText: string;
   hasNul: boolean;
@@ -151,7 +152,7 @@ async function readLeafContent(input: DisplayInput): Promise<LeafContent> {
     return {
       input,
       kind: "file",
-      bytes: new Uint8Array(),
+      bytes: Buffer.alloc(0),
       strictText: "",
       displayText: "",
       hasNul: false,
@@ -378,7 +379,8 @@ function pairBody(oldContent: LeafContent, newContent: LeafContent): string[] {
       : [];
   if (!pairContentDiffers(oldContent, newContent)) return modeBody;
   if (containsNul(oldContent) || containsNul(newContent)) {
-    return [...modeBody, binaryNotice(oldContent, newContent)];
+    const body = linkDiffLines(oldContent, newContent) ?? [binaryNotice(oldContent, newContent)];
+    return [...modeBody, ...body];
   }
   return truncateBodyLines([...modeBody, ...textDiffLines(oldContent, newContent)]);
 }
@@ -420,6 +422,29 @@ function modeLines(oldFile: FileLeaf, newFile: FileLeaf): string[] {
 
 function fileMode(file: FileLeaf): string {
   return (0o100000 | (file.isExecutable ? 0o755 : 0o644)).toString(8);
+}
+
+function linkDiffLines(oldContent: LeafContent, newContent: LeafContent): string[] | null {
+  if (
+    oldContent.kind !== "file" ||
+    newContent.kind !== "file" ||
+    oldContent.input.homePath !== newContent.input.homePath ||
+    !oldContent.input.homePath.toLowerCase().endsWith(".lnk")
+  )
+    return null;
+  const oldSettings = linkSettingsText(oldContent.bytes);
+  const newSettings = linkSettingsText(newContent.bytes);
+  if (!oldSettings || !newSettings) return null;
+  const marks = diffSequences(oldSettings.lines, newSettings.lines);
+  const body = unifiedBody(marks, oldSettings, newSettings);
+  return body.length ? body : ["Shortcut launch settings match, but file contents differ."];
+}
+
+function linkSettingsText(bytes: Buffer): SplitText | null {
+  const settings = readLinkLaunchSettings(bytes);
+  if (!settings) return null;
+  const lines = Object.entries(settings).map(([key, value]) => `${key}: ${JSON.stringify(value)}`);
+  return { lines, endsWithNewline: true };
 }
 
 function binaryNotice(oldContent: LeafContent, newContent: LeafContent): string {
@@ -464,14 +489,7 @@ function textDiffLines(oldContent: LeafContent, newContent: LeafContent): string
 }
 
 function rawLineKeys(content: LeafContent): string[] {
-  const raw =
-    content.kind === "file"
-      ? Buffer.from(
-          content.bytes.buffer,
-          content.bytes.byteOffset,
-          content.bytes.byteLength,
-        ).toString("latin1")
-      : leafText(content);
+  const raw = content.kind === "file" ? content.bytes.toString("latin1") : leafText(content);
   return raw.match(/[^\n]*\n|[^\n]+$/g) ?? [];
 }
 

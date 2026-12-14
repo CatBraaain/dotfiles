@@ -12,7 +12,7 @@ import { applyExternals, type GitTraceNoticeMode } from "./build-external.ts";
 import { composeMergeTargets, mergeMachineData } from "./build-merge.ts";
 import { applyReplaceSidecars } from "./build-replace.ts";
 import { collectHooks, runHooks, type HookEvent } from "./build-hooks.ts";
-import { adoptHomeLnkBytes, convertLnkDeclarations } from "./lnk.ts";
+import { convertLnkDeclarations } from "./lnk.ts";
 import { resolveGuestPath, resolveWsl, runWsl, uncDistro, type WslConnection } from "./wsl.ts";
 
 export type { Platform };
@@ -61,9 +61,7 @@ export async function main(
   await timed("replace", onPhase, () => applyReplaceSidecars(distDir, homeRoot));
   await runHooks(hooks, distDir, homeRoot, onHookEvent, options.hookLog);
   const wslHome = wsl && win32.join(`\\\\wsl.localhost\\${wsl.distro}`, wsl.home);
-  const generatedLinks = await convertLnkDeclarations(distDir, platform, homeRoot, wslHome);
-  if (platform === "windows") await adoptHomeLnkBytes(distDir, homeRoot, generatedLinks);
-  return generatedLinks;
+  return convertLnkDeclarations(distDir, platform, homeRoot, wslHome);
 }
 
 async function removeDist(distDir: string, wsl: WslConnection | undefined): Promise<void> {

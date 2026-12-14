@@ -14,7 +14,7 @@ import { applyReplacements, applyReplaceSidecars, parseReplaceSidecar } from "./
 import { collectHooks, runHooks } from "./build-hooks.ts";
 import { main } from "./build.ts";
 import { collectDifferences } from "./diff.ts";
-import { adoptHomeLnkBytes, convertLnkDeclarations } from "./lnk.ts";
+import { convertLnkDeclarations } from "./lnk.ts";
 
 let root: string;
 let distRoot: string;
@@ -3335,46 +3335,6 @@ describe("lnk declarations", () => {
       );
     },
   );
-});
-
-describe("lnk adoption", () => {
-  it("does not descend through a linked home directory", async () => {
-    const linkPath = "Menu/Edit.lnk";
-    const distBytes = lnkBytes("pwsh.exe", "-Command menu", 1000n);
-    const outside = join(root, "outside");
-    await put(distRoot, `Tools.exact/${linkPath}`, distBytes);
-    await put(outside, linkPath, lnkBytes("pwsh.exe", "-Command menu", 2000n));
-    await symlink(outside, join(homeRoot, "Tools"), "junction");
-
-    await adoptHomeLnkBytes(distRoot, homeRoot, new Set());
-
-    assert.deepEqual(
-      new Uint8Array(await readFile(join(distRoot, `Tools.exact/${linkPath}`))),
-      distBytes,
-    );
-  });
-
-  it("does not adopt a link through a mapped parent reference", async () => {
-    const distBytes = lnkBytes("pwsh.exe", "-Command menu", 1000n);
-    const distPath = "...exact/Edit.lnk";
-    await put(distRoot, distPath, distBytes);
-    await put(root, "Edit.lnk", lnkBytes("pwsh.exe", "-Command menu", 2000n));
-
-    await adoptHomeLnkBytes(distRoot, homeRoot, new Set());
-
-    assert.deepEqual(new Uint8Array(await readFile(join(distRoot, distPath))), distBytes);
-  });
-
-  it("leaves declaration-generated links as generated during build adoption", async () => {
-    const name = "Edit.lnk";
-    const generated = lnkBytes("pwsh.exe", "-Command menu", 1000n);
-    await put(distRoot, name, generated);
-    await put(homeRoot, name, lnkBytes("pwsh.exe", "-Command menu", 2000n));
-
-    await adoptHomeLnkBytes(distRoot, homeRoot, new Set([name]));
-
-    assert.deepEqual(new Uint8Array(await readFile(join(distRoot, name))), generated);
-  });
 
   it.skipIf(process.platform !== "win32" || process.env.DOTFILES_TEST_PWSH_ALIAS !== "1")(
     "compares generated PowerShell alias settings without replacing matching files",
@@ -3464,32 +3424,29 @@ describe("lnk adoption", () => {
     30000,
   );
 
-  it("adopts matching home link bytes into dist during build", async () => {
-    await put(join(root, "dotfiles"), "Main.ahk.lnk", lnkBytes("pwsh.exe", "-Command main", 1000n));
-    await put(homeRoot, "Main.ahk.lnk", lnkBytes("pwsh.exe", "-Command main", 2000n));
+  it.each([
+    ["Main.ahk.lnk", "Main.ahk.lnk"],
+    ["conf.exact/Menu.lnk", "conf/Menu.lnk"],
+  ])(
+    "preserves %s and reports a byte difference even when the text matches",
+    async (distPath, homePath) => {
+      const sourceBytes = lnkBytes("pwsh.exe", "-Command menu", 1000n);
+      const homeBytes = lnkBytes("pwsh.exe", "-Command menu", 2000n);
+      await put(join(root, "dotfiles"), distPath, sourceBytes);
+      await put(homeRoot, homePath, homeBytes);
 
-    await main(root, "windows", homeRoot);
+      const generated = await main(root, "windows", homeRoot);
 
-    const homeBytes = new Uint8Array(await readFile(join(homeRoot, "Main.ahk.lnk")));
-    assert.deepEqual(new Uint8Array(await readFile(join(distRoot, "Main.ahk.lnk"))), homeBytes);
-  });
-
-  it("adopts a link under an .exact directory through the mapped home path", async () => {
-    await put(
-      join(root, "dotfiles"),
-      "conf.exact/Menu.lnk",
-      lnkBytes("pwsh.exe", "-Command menu", 1000n),
-    );
-    await put(homeRoot, "conf/Menu.lnk", lnkBytes("pwsh.exe", "-Command menu", 2000n));
-
-    await main(root, "windows", homeRoot);
-
-    const homeBytes = new Uint8Array(await readFile(join(homeRoot, "conf/Menu.lnk")));
-    assert.deepEqual(
-      new Uint8Array(await readFile(join(distRoot, "conf.exact/Menu.lnk"))),
-      homeBytes,
-    );
-  });
+      assert.deepEqual(new Uint8Array(await readFile(join(distRoot, distPath))), sourceBytes);
+      assert.deepEqual(new Uint8Array(await readFile(join(homeRoot, homePath))), homeBytes);
+      assert.equal(generated.has(distPath), false);
+      const differences = await collectDifferences(distRoot, homeRoot, "win32", generated);
+      assert.deepEqual(
+        differences.changed.map((entry) => entry.homePath),
+        [homePath],
+      );
+    },
+  );
 
   it("keeps binary link bytes when the readable text differs", async () => {
     const distBytes = lnkBytes("pwsh.exe", "-Command new");
