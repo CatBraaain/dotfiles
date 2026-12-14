@@ -14,12 +14,14 @@ import {
   realpathSync,
   rmSync,
   statSync,
-  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { release, tmpdir, version } from "node:os";
-import { basename, delimiter, dirname, join, relative } from "node:path";
+import { homedir, release, tmpdir, version } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join, sep } from "node:path";
+import { absoluteSearchPath, selectWriteBoundary, stageWriteBoundary } from "./protection.ts";
+
+const agentManifest = join(import.meta.dir, "../../../../dotfiles/.pi/agent/package.json");
 
 const temp: string[] = [];
 afterEach(() => {
@@ -116,6 +118,12 @@ process.exit(process.env.FAKE_EXIT === "1" ? 1 : 0);
   } else {
     put(executable, "#!/usr/bin/env bun\n" + stub);
     chmodSync(executable, 0o755);
+    const bun = join(bin, "installer", "bun");
+    put(
+      bun,
+      '#!/bin/sh\nif [ "$1" != add ]; then exec "$TEST_BUN" "$@"; fi\nif [ "$FAIL_INSTALL" = 1 ]; then echo "install failed" >&2; exit 1; fi\nmkdir node_modules\n',
+    );
+    chmodSync(bun, 0o755);
     const bwrap = join(bin, "bwrap");
     put(
       bwrap,
@@ -155,10 +163,8 @@ function sandbox(kind: "skill" | "AGENTS.md" | "AGENTS.md.data" = "skill") {
   );
   put(join(extensions, "tools", "read.ts"), "export {};\n");
   put(join(extensions, "guardrails", "api.ts"), 'export default "frozen Guardrails";\n');
-  put(join(piSource, "package.json"), "{}");
+  copyFileSync(agentManifest, join(piSource, "package.json"));
   put(join(workspaceRoot, "bun.lock"), "{}");
-  mkdirSync(join(workspaceRoot, "node_modules"));
-  mkdirSync(join(piSource, "node_modules"));
   const target = join(dir, "sand skill");
   const scenarioOwner = kind === "AGENTS.md.data" ? join(target, kind) : target;
   const yaml = join(scenarioOwner, ".harness-evals", "case.yaml");
@@ -177,7 +183,10 @@ function sandbox(kind: "skill" | "AGENTS.md" | "AGENTS.md.data" = "skill") {
     GIT_DIR: join(dir, "parent-repo"),
     GIT_INDEX_FILE: join(dir, "parent-index"),
     PI_CODING_AGENT_DIR: agent,
-    PATH: [bin, dirname(process.execPath), process.env.PATH].join(delimiter),
+    TEST_BUN: process.execPath,
+    PATH: [join(bin, "installer"), bin, dirname(process.execPath), process.env.PATH].join(
+      delimiter,
+    ),
   };
   mkdirSync(scriptsDirectory, { recursive: true });
   for (const name of ["evaluate.ts", "scenario-schema.ts", "fixture.ts", "protection.ts"]) {
@@ -289,7 +298,13 @@ test("preview includes effective defaults and does not prepare trials", () => {
 function realBwrapPath() {
   const executable = Bun.which("bwrap");
   assert(executable, "Missing bwrap");
-  return [dirname(executable), bin, dirname(process.execPath), process.env.PATH].join(delimiter);
+  return [
+    join(bin, "installer"),
+    dirname(executable),
+    bin,
+    dirname(process.execPath),
+    process.env.PATH,
+  ].join(delimiter);
 }
 
 function tmpfsTargets(args: string[]) {
@@ -328,10 +343,10 @@ test.skipIf(process.platform !== "linux")(
     assert.equal(readAllow[0], ".");
     assert.equal(readAllow.includes("*"), false);
     const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
-    const depsRoot = dirname(dirname(dirname(session.agentModules)));
+    const depsRoot = dirname(session.agentModules);
     assert(readAllow.includes(depsRoot));
-    for (const hostRoot of plan.writeBoundary.dependencyRoots)
-      assert(!readAllow.includes(hostRoot));
+    assert(!readAllow.includes(join(f.dir, "dotfiles/node_modules")));
+    assert(!readAllow.includes(join(f.dir, "dotfiles/.pi/agent/node_modules")));
     assert(!existsSync(depsRoot));
     assert(!readdirSync(join(root, "write-boundary")).includes("node_modules"));
     const stagedEntrypoint = session.args.at(-1);
@@ -349,75 +364,93 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
-  "target and baseline import workspace modules from one neutral copy without checkout paths",
+  "only the evaluation packages and their dependencies are installed at the host versions",
+  () => {
+    const boundary = selectWriteBoundary(
+      { agentDir: "isolated", extensions: false },
+      absoluteSearchPath(),
+    );
+    assert(boundary);
+    const staging = mkdtempSync(join(tmpdir(), "trial-"));
+    temp.push(staging);
+    const depsRoot = mkdtempSync(join(tmpdir(), "w-"));
+    temp.push(depsRoot);
+    const stage = stageWriteBoundary(staging, boundary, depsRoot);
+    const modules = join(depsRoot, "node_modules");
+    assert.equal(readlinkSync(join(stage.root, "node_modules")), modules);
+
+    const host = JSON.parse(readFileSync(agentManifest, "utf8"));
+    const expected = {
+      yaml: host.dependencies.yaml,
+      "shell-quote": host.dependencies["shell-quote"],
+      "web-tree-sitter": host.dependencies["web-tree-sitter"],
+      "tree-sitter-bash": host.dependencies["tree-sitter-bash"],
+      wasmagic: host.dependencies.wasmagic,
+      "@earendil-works/pi-coding-agent": host.devDependencies["@earendil-works/pi-coding-agent"],
+    };
+    const manifest = JSON.parse(readFileSync(join(depsRoot, "package.json"), "utf8"));
+    assert.deepEqual(manifest.dependencies, expected);
+    for (const [name, version] of Object.entries(expected)) {
+      const installed = JSON.parse(readFileSync(join(modules, name, "package.json"), "utf8"));
+      assert.equal(installed.version, version, name);
+    }
+
+    const excluded = ["oxfmt", "bun-types", "pi-mux-cli"];
+    for (const entry of readdirSync(depsRoot, { recursive: true, withFileTypes: true })) {
+      const path = join(entry.parentPath, entry.name);
+      if (basename(entry.parentPath) === "node_modules")
+        assert(!excluded.includes(entry.name), path);
+      if (!entry.isSymbolicLink()) continue;
+      const target = readlinkSync(path);
+      assert(!isAbsolute(target), path);
+      assert(!target.includes(homedir()), path);
+      assert(realpathSync(path).startsWith(realpathSync(depsRoot) + sep), path);
+    }
+  },
+  30_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+  "target and baseline share one neutral installation without checkout paths",
   () => {
     const f = sandbox();
     const tmp = mkdtempSync(join(tmpdir(), "trial-"));
     temp.push(tmp);
     const env = { TMPDIR: tmp };
     f.setScenarios({ ...f.example, runtime: { baseline: true, runs: 1 } });
-    const [agent, workspace] = f.preview(env).writeBoundary.dependencyRoots;
-    const pkg = join(workspace, ".bun/sample@1/node_modules/sample");
-    put(join(pkg, "index.js"), 'export default "workspace";');
-    symlinkSync(relative(agent, pkg), join(agent, "sample"));
-    symlinkSync(pkg, join(agent, "alias"));
-    symlinkSync(agent, join(agent, "node_modules"));
-    symlinkSync(relative(workspace, f.target), join(workspace, "pi-mux-cli"));
     put(
       f.entrypoint,
       `
-      import sample from "sample";
-      import alias from "alias";
-      import { readdirSync, readlinkSync, realpathSync } from "node:fs";
+      import { realpathSync } from "node:fs";
       import { join } from "node:path";
-      const modules = join(import.meta.dir, "../../../node_modules");
-      const links = ["sample", "alias", "node_modules"].map(name => readlinkSync(join(modules, name)));
-      const workspace = join(realpathSync(modules), "../../../node_modules");
-      const resolved = realpathSync(join(modules, "sample"));
-      export default { sample, alias, links, resolved, entries: readdirSync(workspace) };
+      export default realpathSync(join(import.meta.dir, "../../../node_modules"));
     `,
     );
-    chmodSync(join(pkg, "index.js"), 0o444);
-    chmodSync(pkg, 0o555);
-    try {
-      const result = f.run(f.preview(env).digest, env);
-      assert.equal(result.status, 0, result.stderr);
-      const copies = new Set<string>();
-      for (const variant of ["target", "baseline"]) {
-        const trial = join(result.root, variant, "run-1");
-        const { agentModules, args, bwrapArgs, protectedSource } = JSON.parse(
-          readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"),
-        );
-        const policy = readFileSync(join(trial, "agent/config/guardrails.yaml"), "utf8");
-        const depsRoot = dirname(dirname(dirname(agentModules)));
-        const stagedEntrypoint = args.at(-1);
-        copies.add(depsRoot);
-        assert.equal(dirname(depsRoot), realpathSync(tmp), variant);
-        const observations = { bwrapArgs, policy, agentModules, protectedSource, stagedEntrypoint };
-        assert(!JSON.stringify(observations).includes(basename(f.dir)), variant);
-        const masked = dirname(dirname(result.root));
-        assert(tmpfsTargets(bwrapArgs).includes(masked), variant);
-        assert.equal(dirname(masked), dirname(depsRoot), variant);
-        assert.deepEqual(
-          protectedSource,
-          {
-            sample: "workspace",
-            alias: "workspace",
-            entries: [".bun"],
-            links: [relative(agent, pkg), relative(agent, pkg), "."],
-            resolved: join(depsRoot, "node_modules", relative(workspace, pkg)),
-          },
-          variant,
-        );
-        assert(!existsSync(depsRoot), variant);
-      }
-      assert.equal(copies.size, 1);
-      assert.deepEqual(readdirSync(tmp), [basename(dirname(dirname(result.root)))]);
-      const archive = readdirSync(result.root, { recursive: true, encoding: "utf8" });
-      assert(!archive.some((path) => basename(path) === "node_modules"));
-    } finally {
-      chmodSync(pkg, 0o755);
+    const result = f.run(f.preview(env).digest, env);
+    assert.equal(result.status, 0, result.stderr);
+    const installations = new Set<string>();
+    for (const variant of ["target", "baseline"]) {
+      const trial = join(result.root, variant, "run-1");
+      const { agentModules, args, bwrapArgs, protectedSource } = JSON.parse(
+        readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"),
+      );
+      const policy = readFileSync(join(trial, "agent/config/guardrails.yaml"), "utf8");
+      const depsRoot = dirname(agentModules);
+      const stagedEntrypoint = args.at(-1);
+      installations.add(depsRoot);
+      assert.equal(dirname(depsRoot), realpathSync(tmp), variant);
+      const observations = { bwrapArgs, policy, agentModules, protectedSource, stagedEntrypoint };
+      assert(!JSON.stringify(observations).includes(basename(f.dir)), variant);
+      const masked = dirname(dirname(result.root));
+      assert(tmpfsTargets(bwrapArgs).includes(masked), variant);
+      assert.equal(dirname(masked), dirname(depsRoot), variant);
+      assert.equal(protectedSource, join(depsRoot, "node_modules"), variant);
+      assert(!existsSync(depsRoot), variant);
     }
+    assert.equal(installations.size, 1);
+    assert.deepEqual(readdirSync(tmp), [basename(dirname(dirname(result.root)))]);
+    const archive = readdirSync(result.root, { recursive: true, encoding: "utf8" });
+    assert(!archive.some((path) => basename(path) === "node_modules"));
   },
 );
 
@@ -447,85 +480,6 @@ test.skipIf(process.platform !== "linux")(
     }
   },
   15_000,
-);
-
-test.skipIf(process.platform !== "linux")(
-  "agent-only dependencies omit external links, broken links and indirect escapes",
-  () => {
-    const f = sandbox();
-    f.setScenarios({ ...f.example, runtime: { runs: 1 } });
-    const [agent, workspace] = f.preview().writeBoundary.dependencyRoots;
-    rmSync(workspace, { recursive: true });
-    const outside = agent + "-outside";
-    put(join(outside, "index.js"), 'export default "external";');
-    put(join(agent, "local/index.js"), 'export default "local";');
-    symlinkSync(outside, join(agent, "absolute"));
-    symlinkSync(relative(agent, outside), join(agent, "relative"));
-    symlinkSync(join(outside, "missing"), join(agent, "broken-absolute"));
-    symlinkSync(relative(agent, join(outside, "missing")), join(agent, "broken-relative"));
-    symlinkSync("absolute/index.js", join(agent, "escape"));
-    symlinkSync("relative/missing", join(agent, "broken-escape"));
-    symlinkSync("loop", join(agent, "loop"));
-    put(
-      f.entrypoint,
-      `
-      import local from "local";
-      import { readdirSync } from "node:fs";
-      import { join } from "node:path";
-      export default { local, entries: readdirSync(join(import.meta.dir, "../../../node_modules")) };
-    `,
-    );
-    const root = f.prepare();
-    const session = JSON.parse(
-      readFileSync(join(root, "target/run-1/sessions/fake.jsonl"), "utf8"),
-    );
-    assert.deepEqual(session.protectedSource, { local: "local", entries: ["local"] });
-  },
-);
-
-test.skipIf(process.platform !== "linux")(
-  "links crossing a symlinked directory and parent segments resolve like the filesystem",
-  () => {
-    const f = sandbox();
-    f.setScenarios({ ...f.example, runtime: { runs: 1 } });
-    const [agent, workspace] = f.preview().writeBoundary.dependencyRoots;
-    mkdirSync(join(workspace, "x/y"), { recursive: true });
-    put(join(workspace, "x/z/index.js"), 'export default "z";');
-    put(join(workspace, "w/index.js"), 'export default "w";');
-    symlinkSync(relative(agent, join(workspace, "x/y")), join(agent, "sub"));
-    symlinkSync("sub/../z", join(agent, "through-parent"));
-    symlinkSync("sub/../../w", join(agent, "back-inside"));
-    put(
-      f.entrypoint,
-      `
-      import z from "through-parent";
-      import w from "back-inside";
-      import { readlinkSync, realpathSync } from "node:fs";
-      import { join } from "node:path";
-      const modules = join(import.meta.dir, "../../../node_modules");
-      const links = ["sub", "through-parent", "back-inside"].map(name => [
-        name,
-        readlinkSync(join(modules, name)),
-      ]);
-      export default { z, w, links, resolved: realpathSync(join(modules, "back-inside")) };
-    `,
-    );
-    const root = f.prepare();
-    const session = JSON.parse(
-      readFileSync(join(root, "target/run-1/sessions/fake.jsonl"), "utf8"),
-    );
-    const depsRoot = dirname(dirname(dirname(session.agentModules)));
-    assert.deepEqual(session.protectedSource, {
-      z: "z",
-      w: "w",
-      links: [
-        ["sub", "../../../node_modules/x/y"],
-        ["through-parent", "../../../node_modules/x/z"],
-        ["back-inside", "../../../node_modules/w"],
-      ],
-      resolved: join(depsRoot, "node_modules", "w"),
-    });
-  },
 );
 
 test.skipIf(process.platform !== "linux")(
@@ -680,15 +634,27 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
-  "missing evaluation dependencies stop before trial creation",
+  "missing package versions stop before trial creation",
   () => {
     const f = sandbox();
     const plan = f.preview();
-    rmSync(join(f.dir, "dotfiles", ".pi", "agent", "node_modules"), { recursive: true });
+    put(join(f.dir, "dotfiles/.pi/agent/package.json"), "{}");
     const result = f.run(plan.digest);
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /Pi extension dependencies are not installed/);
+    assert.match(result.stderr, /Expected an exact version for yaml/);
     assert.equal(existsSync(join(f.dir, "work")), false);
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "a failed bun add stops before launching pi and removes the temporary installation",
+  () => {
+    const f = sandbox();
+    const result = f.run(f.preview().digest, { FAIL_INSTALL: "1" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /install failed/);
+    assert(!existsSync(join(result.root, "target")));
+    assert(!readdirSync(f.dir).some((name) => name.startsWith("w-")));
   },
 );
 

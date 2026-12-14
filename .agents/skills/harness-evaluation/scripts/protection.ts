@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   accessSync,
   constants,
-  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -14,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { release, version } from "node:os";
-import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -22,6 +21,14 @@ import { readRegular } from "./scenario-schema.ts";
 
 const readinessTimeoutMs = 30_000;
 const readinessPollMs = 25;
+const evaluationPackages = [
+  "yaml",
+  "shell-quote",
+  "web-tree-sitter",
+  "tree-sitter-bash",
+  "wasmagic",
+  "@earendil-works/pi-coding-agent",
+];
 const workspaceRoot = fileURLToPath(new URL("../../../../dotfiles/", import.meta.url));
 const agentSource = join(workspaceRoot, ".pi", "agent");
 const extensionDirectory = "extensions.exact/pi-extensions";
@@ -101,16 +108,17 @@ export function selectWriteBoundary(
   }
 
   const sourceFiles = captureEvaluationSources();
-  const dependencies = join(agentSource, "node_modules");
-  assert(
-    statSync(dependencies, { throwIfNoEntry: false })?.isDirectory(),
-    `Pi extension dependencies are not installed: ${dependencies}`,
-  );
-  const workspaceDependencies = join(workspaceRoot, "node_modules");
-  const dependencyRoots = [realpathSync(dependencies)];
-  if (statSync(workspaceDependencies, { throwIfNoEntry: false })?.isDirectory()) {
-    dependencyRoots.push(realpathSync(workspaceDependencies));
-  }
+  const manifest = sourceFiles.find(({ relative }) => relative === "package.json");
+  assert(manifest, "Missing pi agent package.json");
+  const { dependencies, devDependencies } = JSON.parse(manifest.bytes.toString("utf8"));
+  const packages = evaluationPackages.map((name) => {
+    const version = dependencies?.[name] ?? devDependencies?.[name];
+    assert(
+      typeof version === "string" && /^\d+\.\d+\.\d+$/.test(version),
+      `Expected an exact version for ${name} in ${join(agentSource, "package.json")}`,
+    );
+    return `${name}@${version}`;
+  });
   const sources = createHash("sha256");
   for (const path of [
     import.meta.path,
@@ -130,7 +138,7 @@ export function selectWriteBoundary(
       readBoundary: "trial-files",
       ticketHome: "cwd/.ticket-home",
       sourceRoot: agentSource,
-      dependencyRoots,
+      packages,
       sourcePaths: sourceFiles.map(({ relative }) => relative),
       sources: sources.digest("hex"),
       entrypoint,
@@ -166,47 +174,10 @@ function captureEvaluationSources() {
 
 type WriteBoundary = NonNullable<ReturnType<typeof selectWriteBoundary>>;
 
-function copyDependencies(dependencyRoots: string[], depsRoot: string) {
-  const agentModules = join(depsRoot, "a", "b", "node_modules");
-  const roots = dependencyRoots.map((source, index) => ({
-    source,
-    destination: index === 0 ? agentModules : join(depsRoot, "node_modules"),
-  }));
-
-  function mapTarget(path: string) {
-    for (const { source, destination } of roots) {
-      if (path === source || path.startsWith(source + sep))
-        return join(destination, relative(source, path));
-    }
-  }
-
-  function copyLink(source: string, destination: string) {
-    let resolved: string;
-    try {
-      resolved = realpathSync(source);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return;
-      throw error;
-    }
-    const target = mapTarget(resolved);
-    if (!target) return;
-    symlinkSync(relative(dirname(destination), target) || ".", destination);
-  }
-
-  function copyDirectory(source: string, destination: string) {
-    mkdirSync(destination, { recursive: true, mode: 0o700 });
-    for (const entry of readdirSync(source, { withFileTypes: true })) {
-      const from = join(source, entry.name);
-      const to = join(destination, entry.name);
-      if (entry.isSymbolicLink()) copyLink(from, to);
-      else if (entry.isDirectory()) copyDirectory(from, to);
-      else if (entry.isFile()) copyFileSync(from, to);
-    }
-  }
-
-  for (const { source, destination } of roots) copyDirectory(source, destination);
-  return agentModules;
+function installDependencies(plan: WriteBoundary["plan"], depsRoot: string) {
+  const manifest = { name: "eval-deps", private: true };
+  writeFileSync(join(depsRoot, "package.json"), JSON.stringify(manifest), { flag: "wx" });
+  execFileSync(plan.executables.bun.path, ["add", ...plan.packages], { cwd: depsRoot });
 }
 
 export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary, depsRoot: string) {
@@ -222,8 +193,8 @@ export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary, dep
   symlinkSync(boundary.plan.executables.bun.path, join(bin, "bun"), "file");
   const ticket = boundary.plan.executables.ticket;
   if (ticket) symlinkSync(ticket.path, join(bin, "ticket"), "file");
-  const agentModules = copyDependencies(boundary.plan.dependencyRoots, depsRoot);
-  symlinkSync(agentModules, join(stage, "node_modules"), "dir");
+  installDependencies(boundary.plan, depsRoot);
+  symlinkSync(join(depsRoot, "node_modules"), join(stage, "node_modules"), "dir");
   return { root: stage, depsRoot, entrypoint: join(stage, boundary.plan.entrypoint), bin };
 }
 
