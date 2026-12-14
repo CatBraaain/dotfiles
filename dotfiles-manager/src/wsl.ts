@@ -15,6 +15,8 @@ type WslProcessResult = ProcessResult & GitTraceNotice;
 
 const wslLoginShell = "bash";
 export const externalCopyAction = "copy-external";
+// wsl.exe lists Docker Desktop's internal docker-desktop* distros, which are not for user consumption (https://github.com/microsoft/terminal/pull/4156).
+const dockerDesktopDistroPattern = /^docker-desktop(?:-|$)/i;
 
 export async function resolveWsl(sourceRoot: string): Promise<WslConnection | undefined> {
   if (process.platform !== "win32") return undefined;
@@ -60,7 +62,7 @@ async function hasInstalledDistro(): Promise<boolean> {
     .replaceAll("\0", "")
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter(Boolean);
+    .filter((line) => line !== "" && !dockerDesktopDistroPattern.test(line));
   return utf16DistroNames.length > 0;
 }
 

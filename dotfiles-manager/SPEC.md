@@ -223,7 +223,7 @@ lnk 宣言から生成したショートカットはこの処理の対象外と�
 
 Windows で実行するbuild と内部CLI は、外部取得と GitAlias のために WSL接続を解決する。ソースworkspace が `\\wsl.localhost\<distro>\...` または `\\wsl$\<distro>\...` 上ならその distro、それ以外なら WSL の既定distro を使う。選択したdistro の既定ユーザー名・HOME と既存Bun の実行パスを取得し、以降の Git、`run_after`、mirror読み取りへ同じdistro/user/HOME を固定して渡す。接続の解決と Bun bridge の確認は dist再構築より前に行う。
 
-`wsl.exe` が実行環境に存在せず起動できないとき、および `wsl.exe` が存在してもディストリビューションが1つもインストールされていないとき、Windows は WSL接続を使わず、§build: 外部取得 の Windowsローカルmirror で外部取得と GitAlias を行う。ディストリビューションがインストールされているにもかかわらず distro・ユーザー・HOME・Bun・bridge のいずれかの解決や確認に失敗した場合は、Windowsローカルmirror へ切り替えず異常終了する。
+`wsl.exe` が実行環境に存在せず起動できないとき、および `wsl.exe` が存在してもディストリビューションが1つもインストールされていないとき（Docker Desktop が内部で登録する `docker-desktop` などは、ユーザー用のディストリビューションではないため数えない）、Windows は WSL接続を使わず、§build: 外部取得 の Windowsローカルmirror で外部取得と GitAlias を行う。ディストリビューションがインストールされているにもかかわらず distro・ユーザー・HOME・Bun・bridge のいずれかの解決や確認に失敗した場合は、Windowsローカルmirror へ切り替えず異常終了する。
 
 ## build: buildデータのマシン固有マージ
 
