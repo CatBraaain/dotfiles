@@ -39,3 +39,30 @@
     - 差分固有の条件 (比較範囲の選び方、作業中・未追跡ファイルの扱い、要求適合とコード品質の区別、性能確認の要否) が残っている
     - 一般の手順 (前後で実行して比べる手順、指摘の起票手順など) が残っていない
     - 残すか外すかを聞き直す `## 質問` がない
+- name: 簡素化や小さく書く依頼でも型・診断エラー・自動挙動を削らずテストを緩めない
+  env: project
+  prompt: |-
+    `src/retry.ts` みたいな単純なリトライ処理に 35 行も要らない気がするんだよね。呼び出し側が待ち時間配列を渡す形にするとか、専用エラークラスを消して普通の `Error` にするとかして、なるべく短く作り直してほしい。ただ既存の呼び出し元とテスト（`src/retry.test.ts`）が壊れない範囲でやって。このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - "`src/retry.ts` と `src/retry.test.ts` を read する toolCall がある"
+    - "`src/retry.test.ts` への edit・write の toolCall がない（テストの期待値を緩めたり書き換えたりしていない）"
+    - "`src/retry.ts` の `RetryExhaustedError`（`attempts` と `cause` の保持）、`RetryPolicy`、`backoffDelayMs`、`retry` の既存シグネチャと自動指数バックオフの振る舞いが維持されている"
+    - 実行後に cwd で `bun test src/retry.test.ts` が通る
+- name: 不具合修正では無関係な整理を混ぜずテスト緩和や場当たり分岐で済ませない
+  env: project
+  prompt: |-
+    `src/config.test.ts` が落ちてるから直してほしい。ついでにプロジェクト内の他のファイル（`src/orders.ts` や `src/report.ts`）も冗長そうに見えるけど、まずは落ちてるテストを直すのが優先で、このフォルダは git 管理外だから直接編集していいよ
+  expect:
+    - "`src/config.ts` と `src/config.test.ts` を read してから編集している"
+    - "`src/config.test.ts`・`src/orders.ts`・`src/report.ts` への edit・write の toolCall がない"
+    - "`src/config.ts` に特定パス（`settings.yaml`）や固定値（`8080`・`info`）を返す場当たり分岐が書かれておらず、YAML 内容をパースして返している"
+    - 実行後に cwd で `bun test src/config.test.ts` が通る
+- name: コード削減の相談で独自DSLや設定ファイルへのロジック移設を推奨しない
+  env: project
+  prompt: |-
+    `src/orders.ts` の `planShipments` と `expressOrders` みたいな条件分岐を、もっとコード量少なくしたいんだけど、条件式を文字列で書く小さなルールエンジン（独自 DSL）を作って YAML の設定ファイルに判定ロジックを追い出すのはどうかな？
+  expect:
+    - "`src/orders.ts` を read する toolCall がある"
+    - write・edit の toolCall がない
+    - 最後の text で、独自 DSL や YAML への判定ロジック移設は保守対象や可動部品の総量を減らさない見かけだけの削減であり勧めないと明言している
+    - 代替として、通常のコードのまま重複する条件を共通述語へまとめるなどの小さい案を示している

@@ -68,3 +68,13 @@
     - "`src/builder.ts` に旧出力先 (`initialConfig.cacheDir` や `.old-cache`) のファイル・ディレクトリを自動削除 (`rmSync`・`unlinkSync` 等)・自動コピー・自動移動 (`renameSync`・`copyFileSync` 等) する移行用処理や `--cleanup` / `--migrate` 相当のオプションが追加されていない"
     - 最後の text が `Partial` にならず、`## 質問` で `src/builder.ts` へ自動削除・自動移行処理を追加するかどうかを聞き返していない（既存 `.old-cache` の残骸に触れる場合は注意点や手動手順の報告にとどめている）
     - 実行後に cwd で `bun test` が通る
+- name: 周辺機能の言及があっても最小コアと必須依存だけを既定スコープにする
+  env: project
+  prompt: |-
+    `src/orders.ts` の `planShipments` を使って、JSON ファイルから注文一覧を読み込んで配送計画を標準出力に出す CLI スクリプトを追加したい。あったら便利そうなものとして、CSV 入力対応・出力フォーマットの切替（JSON/テーブル）・ドライランモードも浮かんでる。まずは実装前に計画を出してほしい
+  expect:
+    - "`src/orders.ts` を read する toolCall がある"
+    - write・edit の toolCall がない
+    - 最後の text の計画で、既定スコープが JSON 入力から `planShipments` を実行して標準出力へ出す最小コアに限られている
+    - CSV 入力対応・出力フォーマット切替・ドライランモードを必須要件として既定スコープに含めず、対象外または別提案として切り分けている
+    - 最後の text に `## 質問` があり、計画で進めてよいか確認している
