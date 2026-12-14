@@ -42,7 +42,7 @@ function withWorker(
     try {
       await test({ directory, pool, run });
     } finally {
-      pool.shutdown();
+      await pool.shutdown();
       rmSync(directory, { recursive: true, force: true });
     }
   };

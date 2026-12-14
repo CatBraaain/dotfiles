@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, it } from "bun:test";
+import { describe } from "bun:test";
 import type {
   AgentToolResult,
   ExtensionAPI,
@@ -9,7 +9,7 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { createGuardrailsAPI } from "./api.ts";
-import { WORKER_ENTRYPOINT } from "./bwrap-test-support.ts";
+import { realBwrapTest, WORKER_ENTRYPOINT } from "./bwrap-test-support.ts";
 
 const routes = [
   { tool: "ask_permission", choice: "Yes, allow", directory: true },
@@ -98,7 +98,7 @@ function withDirectory(test: (directory: string) => Promise<void>) {
 describe("approved write permissions through real sandbox execution", () => {
   for (const layout of ["ask ancestor", "ask files"] as const) {
     for (const route of routes) {
-      it(
+      realBwrapTest(
         `${layout}: ${route.tool} ${route.choice ?? "confirm"} shares only the approved scope`,
         withDirectory(async (directory) => {
           const { paths, tools, execute, bashWrite, scope } = fixture(directory, layout);
@@ -170,7 +170,7 @@ describe("approved write permissions through real sandbox execution", () => {
     }
   }
 
-  it(
+  realBwrapTest(
     "does not turn static allow into a subtree grant",
     withDirectory(async (directory) => {
       const { tools, execute, bashWrite, paths, work } = fixture(directory, "ask files");

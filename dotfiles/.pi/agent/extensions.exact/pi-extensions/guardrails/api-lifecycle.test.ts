@@ -251,10 +251,10 @@ describe("guardrails API lifetime", () => {
       const { api } = fixture(
         directory,
         [
-          '  - deny: "' + alias + '/blocked"',
-          '  - ask: "' + target + '/blocked/exception"',
+          `  - deny: ${JSON.stringify(join(alias, "blocked"))}`,
+          `  - ask: ${JSON.stringify(join(target, "blocked", "exception"))}`,
           "credentials:",
-          '  - "' + alias + '/**/token.*"',
+          `  - ${JSON.stringify(join(alias, "**", "token.*"))}`,
           "",
         ].join("\n"),
       );
@@ -781,7 +781,7 @@ function fixture(directory: string, protection = "", commands = "") {
   const config = join(directory, "config.yaml");
   writeFileSync(
     config,
-    `read:\n  - allow: "*"\nwrite:\n  - ask: "${directory}/requested"\n${protection}commands:\n  - echo:\n      - ask_with_reason: []\n  - file|bwrap:\n      - allow: []\n${commands}`,
+    `read:\n  - allow: "*"\nwrite:\n  - ask: ${JSON.stringify(join(directory, "requested"))}\n${protection}commands:\n  - echo:\n      - ask_with_reason: []\n  - file|bwrap:\n      - allow: []\n${commands}`,
   );
   const { extension, tools, handlers } = extensionFixture();
   return { api: createGuardrailsAPI(extension, { configPath: config }), tools, handlers };

@@ -393,7 +393,7 @@ describe("codemode nested AgentSession pipeline without a model request", () => 
         if (entry === "rebind") await session.bindExtensions({});
         else await session.prompt("Local fixture message");
         const guidelines = session.getToolDefinition("ask_permission")?.promptGuidelines;
-        assert.ok(guidelines?.some((line) => line.includes(nextPath)));
+        assert.ok(guidelines?.some((line) => line.includes(JSON.stringify(nextPath))));
         assert.equal(existsSync(nextPath), true);
       }),
     );

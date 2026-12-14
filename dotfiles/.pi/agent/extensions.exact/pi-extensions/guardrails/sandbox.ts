@@ -239,7 +239,7 @@ function warnWriteDirectory(path: string, error: unknown): void {
 
 function addParentDirectories(args: string[], targetPath: string): void {
   const parents: string[] = [];
-  for (let parent = dirname(targetPath); parent !== "/"; parent = dirname(parent))
+  for (let parent = dirname(targetPath); parent !== dirname(parent); parent = dirname(parent))
     parents.push(parent);
   parents.reverse();
   for (const parent of parents) args.push("--dir", parent);

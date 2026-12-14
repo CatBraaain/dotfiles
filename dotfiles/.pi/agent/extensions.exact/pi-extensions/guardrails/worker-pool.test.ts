@@ -129,7 +129,7 @@ function withFixtureWorker(
       });
     } finally {
       launch.mockRestore();
-      pool.shutdown();
+      await pool.shutdown();
       rmSync(directory, { recursive: true, force: true });
     }
   };
@@ -162,7 +162,7 @@ function withSandboxedPool(
     } finally {
       launch.mockRestore();
       buildArgs.mockRestore();
-      pool.shutdown();
+      await pool.shutdown();
       rmSync(directory, { recursive: true, force: true });
     }
   };
@@ -177,9 +177,10 @@ function textOf(result: AgentToolResult<unknown>): string {
 
 function isRunning(pid: number): boolean {
   try {
-    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0] !== "Z";
-  } catch {
-    return false;
+    return process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
   }
 }
 
@@ -332,7 +333,7 @@ describe("WorkerPool reuse", () => {
     withFixtureWorker(async ({ entrypoint, pool }) => {
       const result = await pool.runTool("read", {}, { mode: "fs", executor: { entrypoint } });
       const pid = (result.details as { pid: number }).pid;
-      pool.shutdown();
+      await pool.shutdown();
       await waitUntil(() => !isRunning(pid));
     }),
   );
@@ -378,7 +379,8 @@ describe("WorkerPool failure handling", () => {
         { mode: "fs", executor: { entrypoint } },
       );
       assert.equal(textOf(result), "ok");
-      await waitUntil(() => !existsSync(`/proc/${(result.details as { pid: number }).pid}`));
+      const pid = (result.details as { pid: number }).pid;
+      await waitUntil(() => !isRunning(pid));
       const next = await pool.runTool("read", {}, { mode: "fs", executor: { entrypoint } });
       assert.equal(textOf(next), "ok");
       assert.equal(spawnCount(), 2);

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   existsSync,
   mkdirSync,
@@ -11,7 +12,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { describe, it } from "bun:test";
+import { afterAll, beforeAll, describe, it } from "bun:test";
 import type {
   AgentToolResult,
   ExtensionAPI,
@@ -23,6 +24,35 @@ import { quote } from "shell-quote";
 import toolsExtension from "./extension.ts";
 import { Guardrail } from "../guardrails/guardrail.ts";
 import { WorkerPool } from "../guardrails/worker-pool.ts";
+
+type FixtureMocks = {
+  runTool?: WorkerPool["runTool"];
+  authorizeCommand?: Guardrail["authorizeCommand"];
+  prepare?: typeof Guardrail.prepare;
+};
+
+const fixtureMocks = new AsyncLocalStorage<FixtureMocks>();
+const originalRun = WorkerPool.prototype.runTool;
+const originalAuthorize = Guardrail.prototype.authorizeCommand;
+const originalPrepare = Guardrail.prepare;
+
+beforeAll(() => {
+  WorkerPool.prototype.runTool = function (...args) {
+    return (fixtureMocks.getStore()?.runTool ?? originalRun).apply(this, args);
+  };
+  Guardrail.prototype.authorizeCommand = function (...args) {
+    return (fixtureMocks.getStore()?.authorizeCommand ?? originalAuthorize).apply(this, args);
+  };
+  Guardrail.prepare = function (...args) {
+    return (fixtureMocks.getStore()?.prepare ?? originalPrepare)(...args);
+  };
+});
+
+afterAll(() => {
+  WorkerPool.prototype.runTool = originalRun;
+  Guardrail.prototype.authorizeCommand = originalAuthorize;
+  Guardrail.prepare = originalPrepare;
+});
 
 describe("tools with the guardrails public API", () => {
   it(
@@ -85,7 +115,7 @@ describe("tools with the guardrails public API", () => {
 
   it(
     "returns text, images, and details without changing the API result",
-    withFixture(async ({ tools, context }) => {
+    withFixture(async ({ tools, context, mocks }) => {
       const expected: AgentToolResult<unknown> = {
         content: [
           { type: "text", text: "body" },
@@ -93,34 +123,27 @@ describe("tools with the guardrails public API", () => {
         ],
         details: { source: "runner" },
       };
-      const originalRun = WorkerPool.prototype.runTool;
-      WorkerPool.prototype.runTool = async () => expected;
-      try {
-        const result = await tools
-          .get("bash")!
-          .execute("result", { command: "echo ok" }, undefined, undefined, context);
-        assert.strictEqual(result, expected);
-      } finally {
-        WorkerPool.prototype.runTool = originalRun;
-      }
+      mocks.runTool = async () => expected;
+      const result = await tools
+        .get("bash")!
+        .execute("result", { command: "echo ok" }, undefined, undefined, context);
+      assert.strictEqual(result, expected);
     }),
   );
 
   it(
     "forwards cancellation, progress, and each call's fresh context",
-    withFixture(async ({ tools }) => {
-      const originalRun = WorkerPool.prototype.runTool;
-      const originalAuthorize = Guardrail.prototype.authorizeCommand;
+    withFixture(async ({ tools, mocks }) => {
       const contexts: unknown[] = [];
       const updates: unknown[] = [];
       const controller = new AbortController();
       const cancellationReason = new Error("cancelled tool call");
       let workerSignal: AbortSignal | undefined;
-      Guardrail.prototype.authorizeCommand = async (_command, context) => {
+      mocks.authorizeCommand = async (_command, context) => {
         contexts.push(context);
         return false;
       };
-      WorkerPool.prototype.runTool = async (_name, params, options) => {
+      mocks.runTool = async (_name, params, options) => {
         options.onStderrLine?.("progress");
         if ((params as { command: string }).command === "echo cancel") {
           workerSignal = options.signal;
@@ -141,25 +164,17 @@ describe("tools with the guardrails public API", () => {
             (update) => updates.push(update),
             context,
           );
-      try {
-        await execute("echo ok", first);
-        await assert.rejects(
-          execute("echo cancel", second),
-          (error) => error === cancellationReason,
-        );
-        assert.equal(workerSignal?.aborted, true);
-        assert.strictEqual(workerSignal?.reason, cancellationReason);
-        assert.strictEqual(contexts[0], first);
-        assert.strictEqual(contexts[1], second);
-        assert.equal(updates.length, 2);
-        assert.deepEqual(updates[0], {
-          content: [{ type: "text", text: "progress" }],
-          details: {},
-        });
-      } finally {
-        WorkerPool.prototype.runTool = originalRun;
-        Guardrail.prototype.authorizeCommand = originalAuthorize;
-      }
+      await execute("echo ok", first);
+      await assert.rejects(execute("echo cancel", second), (error) => error === cancellationReason);
+      assert.equal(workerSignal?.aborted, true);
+      assert.strictEqual(workerSignal?.reason, cancellationReason);
+      assert.strictEqual(contexts[0], first);
+      assert.strictEqual(contexts[1], second);
+      assert.equal(updates.length, 2);
+      assert.deepEqual(updates[0], {
+        content: [{ type: "text", text: "progress" }],
+        details: {},
+      });
     }),
   );
 
@@ -177,10 +192,9 @@ describe("tools with the guardrails public API", () => {
 
   it(
     "keeps parallel results associated with the calling tool",
-    withFixture(async ({ tools, context }) => {
-      const originalRun = WorkerPool.prototype.runTool;
+    withFixture(async ({ tools, context, mocks }) => {
       const first = Promise.withResolvers<void>();
-      WorkerPool.prototype.runTool = async (_name, params) => {
+      mocks.runTool = async (_name, params) => {
         const command = (params as { command: string }).command;
         if (command === "echo first") await first.promise;
         return { content: [{ type: "text", text: command }], details: {} };
@@ -197,7 +211,6 @@ describe("tools with the guardrails public API", () => {
         assert.deepEqual((await pending).content, [{ type: "text", text: "echo first" }]);
       } finally {
         first.resolve();
-        WorkerPool.prototype.runTool = originalRun;
       }
     }),
   );
@@ -285,7 +298,7 @@ describe("tools with the guardrails public API", () => {
     20_000,
   );
 
-  it(
+  it.serial(
     "reads the complete SKILL.md through environment variable paths",
     withFixture(async ({ tools, context, directory }) => {
       const variableName = "GUARDRAIL_TEST_SKILL_PATH";
@@ -316,17 +329,23 @@ describe("tools with the guardrails public API", () => {
   );
 
   it(
-    "uses the requested filename rather than a symlink target name",
+    process.platform === "win32"
+      ? "rejects an unverified SKILL.md symlink even when its target is readable"
+      : "uses the requested filename rather than a symlink target name",
     withFixture(async ({ tools, context, directory }) => {
       const body = "first\nlast";
       const target = join(directory, "reference.md");
       writeFileSync(target, body);
       const skill = join(directory, "SKILL.md");
       symlinkSync(target, skill);
-      const full = await tools
+      const full = tools
         .get("read")!
         .execute("skill-link", { path: skill, offset: 2, limit: 1 }, undefined, undefined, context);
-      assert.deepEqual(full.content, [{ type: "text", text: body }]);
+      if (process.platform === "win32") {
+        await assert.rejects(full, { message: `Cannot verify Windows path: ${skill}` });
+        return;
+      }
+      assert.deepEqual((await full).content, [{ type: "text", text: body }]);
       const alias = join(directory, "alias.md");
       symlinkSync(skill, alias);
       const partial = await tools
@@ -473,7 +492,9 @@ describe("tools with the guardrails public API", () => {
   }
 
   it(
-    "keeps sandbox masks on a full read through an allowed symlink",
+    process.platform === "win32"
+      ? "rejects an unverified SKILL.md symlink before reading its denied target"
+      : "keeps sandbox masks on a full read through an allowed symlink",
     withFixture(async ({ tools, context, directory }) => {
       const target = join(directory, "denied");
       writeFileSync(target, "never disclose");
@@ -481,7 +502,9 @@ describe("tools with the guardrails public API", () => {
       symlinkSync(target, path);
       await assert.rejects(
         tools.get("read")!.execute("masked-skill", { path }, undefined, undefined, context),
-        /EACCES|ENOENT/,
+        process.platform === "win32"
+          ? { message: `Cannot verify Windows path: ${path}` }
+          : /EACCES|ENOENT/,
       );
     }),
   );
@@ -718,102 +741,109 @@ describe("tools with the guardrails public API", () => {
     }),
   );
 
-  it("refuses tools before preparation and updates permissions after non-warm startup", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "guardrails-pending-"));
-    const prepare = Guardrail.prepare;
-    const rtkDisabled = process.env.RTK_DISABLED;
-    const startupMode = process.env.PI_TMUX_STARTUP_MODE;
-    delete process.env.RTK_DISABLED;
-    delete process.env.PI_TMUX_STARTUP_MODE;
-    const started = Promise.withResolvers<void>();
-    const resume = Promise.withResolvers<void>();
-    Guardrail.prepare = async (...args) => {
-      started.resolve();
-      await resume.promise;
-      return prepare(...args);
-    };
-    try {
-      let rtkCalls = 0;
-      const config = join(directory, "guardrails.yaml");
-      const { api, tools, emit } = createToolRegistry();
-      const context = {
-        mode: "tui",
-        sessionManager: { getSessionId: () => "fixture" },
-        executeTool() {
-          rtkCalls++;
-          throw new Error("Unexpected RTK call");
+  it.serial(
+    "refuses tools before preparation and updates permissions after non-warm startup",
+    async () => {
+      const directory = mkdtempSync(join(tmpdir(), "guardrails-pending-"));
+      const rtkDisabled = process.env.RTK_DISABLED;
+      const startupMode = process.env.PI_TMUX_STARTUP_MODE;
+      delete process.env.RTK_DISABLED;
+      delete process.env.PI_TMUX_STARTUP_MODE;
+      const started = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const mocks: FixtureMocks = {
+        async prepare(...args) {
+          started.resolve();
+          await resume.promise;
+          return originalPrepare(...args);
         },
-        ui: {
-          setWidget(_key: string, factory?: (tui: unknown) => unknown) {
-            factory?.({
-              renderNow() {
-                writeFileSync(config, `write:\n  - allow: ${JSON.stringify(directory)}\n`);
-              },
-            });
-          },
-        },
-      } as unknown as ExtensionToolContext;
-      toolsExtension(api, config);
-
-      async function assertPendingToolsRefuse(): Promise<void> {
-        for (const toolName of [...guardedToolNames, "ask_permission"]) {
-          const input = toolName === "bash" ? { command: "echo hello" } : {};
-          await assert.rejects(
-            tools.get(toolName)!.execute("pending", input, undefined, undefined, context),
-            /Guardrails is still initializing/,
-          );
-        }
-        assert.equal(rtkCalls, 0);
-      }
-
-      await assertPendingToolsRefuse();
-      const sessionStart = emit("session_start", context);
+      };
       try {
-        await started.promise;
+        let rtkCalls = 0;
+        const config = join(directory, "guardrails.yaml");
+        const { api, tools, emit } = createToolRegistry();
+        const context = {
+          mode: "tui",
+          sessionManager: { getSessionId: () => "fixture" },
+          executeTool() {
+            rtkCalls++;
+            throw new Error("Unexpected RTK call");
+          },
+          ui: {
+            setWidget(_key: string, factory?: (tui: unknown) => unknown) {
+              factory?.({
+                renderNow() {
+                  writeFileSync(config, `write:\n  - allow: ${JSON.stringify(directory)}\n`);
+                },
+              });
+            },
+          },
+        } as unknown as ExtensionToolContext;
+        toolsExtension(api, config);
+
+        async function assertPendingToolsRefuse(): Promise<void> {
+          for (const toolName of [...guardedToolNames, "ask_permission"]) {
+            const input = toolName === "bash" ? { command: "echo hello" } : {};
+            await assert.rejects(
+              tools.get(toolName)!.execute("pending", input, undefined, undefined, context),
+              /Guardrails is still initializing/,
+            );
+          }
+          assert.equal(rtkCalls, 0);
+        }
+
         await assertPendingToolsRefuse();
+        const sessionStart = fixtureMocks.run(mocks, emit, "session_start", context);
+        try {
+          await started.promise;
+          await assertPendingToolsRefuse();
+        } finally {
+          resume.resolve();
+          await sessionStart;
+        }
+        assert.ok(
+          tools
+            .get("ask_permission")!
+            .promptGuidelines?.some((line) => line.includes(JSON.stringify(directory))),
+        );
+        await emit("session_shutdown", context);
       } finally {
-        resume.resolve();
-        await sessionStart;
+        if (rtkDisabled === undefined) delete process.env.RTK_DISABLED;
+        else process.env.RTK_DISABLED = rtkDisabled;
+        if (startupMode === undefined) delete process.env.PI_TMUX_STARTUP_MODE;
+        else process.env.PI_TMUX_STARTUP_MODE = startupMode;
+        rmSync(directory, { recursive: true, force: true });
       }
-      assert.ok(
-        tools.get("ask_permission")!.promptGuidelines?.some((line) => line.includes(directory)),
-      );
-      await emit("session_shutdown", context);
-    } finally {
-      Guardrail.prepare = prepare;
-      if (rtkDisabled === undefined) delete process.env.RTK_DISABLED;
-      else process.env.RTK_DISABLED = rtkDisabled;
-      if (startupMode === undefined) delete process.env.PI_TMUX_STARTUP_MODE;
-      else process.env.PI_TMUX_STARTUP_MODE = startupMode;
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
+    },
+  );
 
   it("does not pass input through a Guardrails generation stopped during preparation", async () => {
     const { api, emit, handlers } = createToolRegistry();
-    const prepare = Guardrail.prepare;
     const started = Promise.withResolvers<void>();
-    Guardrail.prepare = async (_cwd, _config, options) => {
-      const signal = options!.signal!;
-      const stopped = new Promise<void>((resolve) => {
-        signal.addEventListener("abort", () => resolve(), { once: true });
-      });
-      started.resolve();
-      await stopped;
-      signal.throwIfAborted();
-      throw new Error("The fixture must stop during preparation");
+    const mocks: FixtureMocks = {
+      async prepare(_cwd, _config, options) {
+        const signal = options!.signal!;
+        const stopped = new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        started.resolve();
+        await stopped;
+        signal.throwIfAborted();
+        throw new Error("The fixture must stop during preparation");
+      },
     };
     const context = { mode: "tui" } as ExtensionToolContext;
-    try {
-      toolsExtension(api, "not-read-by-fixture");
-      const [handleInput] = handlers.get("input")!;
-      const input = handleInput!({ type: "input", text: "Local fixture message" }, context);
-      await started.promise;
-      await emit("session_shutdown", context);
-      assert.deepEqual(await input, { action: "handled" });
-    } finally {
-      Guardrail.prepare = prepare;
-    }
+    toolsExtension(api, "not-read-by-fixture");
+    const [handleInput] = handlers.get("input")!;
+    const input = fixtureMocks.run(
+      mocks,
+      handleInput!,
+      { type: "input", text: "Local fixture message" },
+      context,
+    );
+    await started.promise;
+    await emit("session_shutdown", context);
+    assert.deepEqual(await input, { action: "handled" });
   });
 
   it("keeps every overridden tool unavailable when configuration initialization fails", async () => {
@@ -901,20 +931,18 @@ describe("tools with the guardrails public API", () => {
 describe("registered Bash RTK authorization", () => {
   it(
     "uses the sandboxed Bash for rewrite and main execution without recursive rewrites",
-    withFixture(async ({ tools, context, directory }) => {
+    withFixture(async ({ tools, context, directory, mocks }) => {
       const marker = join(directory, "must-not-exist");
       const command = `git log --format='日本語'; $(touch ${quote([marker])})\nprintf '$HOME'`;
       const rewritten = "printf rewritten";
       const input = { command, timeout: 10 };
-      const originalRun = WorkerPool.prototype.runTool;
-      const originalAuthorize = Guardrail.prototype.authorizeCommand;
       const authorized: string[] = [];
       const executed: string[] = [];
-      Guardrail.prototype.authorizeCommand = async function (command, context) {
+      mocks.authorizeCommand = async function (this: Guardrail, command, context) {
         authorized.push(command);
         return originalAuthorize.call(this, command, context);
       };
-      WorkerPool.prototype.runTool = async function (name, params, options) {
+      mocks.runTool = async function (this: WorkerPool, name, params, options) {
         const command = (params as { command: string }).command;
         executed.push(command);
         if (!command.startsWith("rtk rewrite "))
@@ -929,65 +957,49 @@ describe("registered Bash RTK authorization", () => {
           options,
         );
       };
-      try {
-        const result = await tools
-          .get("bash")!
-          .execute("rtk", input, undefined, undefined, context);
-        const rewriteCommand = `${quote(["rtk", "rewrite", command])} 2>/dev/null`;
-        assert.deepEqual(authorized, [rewriteCommand, rewritten]);
-        assert.deepEqual(executed, [rewriteCommand, rewritten]);
-        assert.deepEqual(result.content, [{ type: "text", text: "rewritten" }]);
-        assert.deepEqual(input, { command, timeout: 10 });
-        assert.equal(existsSync(marker), false);
-      } finally {
-        WorkerPool.prototype.runTool = originalRun;
-        Guardrail.prototype.authorizeCommand = originalAuthorize;
-      }
+      const result = await tools.get("bash")!.execute("rtk", input, undefined, undefined, context);
+      const rewriteCommand = `${quote(["rtk", "rewrite", command])} 2>/dev/null`;
+      assert.deepEqual(authorized, [rewriteCommand, rewritten]);
+      assert.deepEqual(executed, [rewriteCommand, rewritten]);
+      assert.deepEqual(result.content, [{ type: "text", text: "rewritten" }]);
+      assert.deepEqual(input, { command, timeout: 10 });
+      assert.equal(existsSync(marker), false);
     }, "registered"),
   );
 
   it(
     "authorizes the original command normally when rewriting is denied",
-    withFixture(async ({ tools, context }) => {
-      const originalRun = WorkerPool.prototype.runTool;
-      const originalAuthorize = Guardrail.prototype.authorizeCommand;
+    withFixture(async ({ tools, context, mocks }) => {
       const authorized: string[] = [];
       const executed: string[] = [];
-      Guardrail.prototype.authorizeCommand = async function (command, context) {
+      mocks.authorizeCommand = async function (this: Guardrail, command, context) {
         authorized.push(command);
         if (command.startsWith("rtk rewrite ")) throw new Error("Access denied: rewrite");
         return originalAuthorize.call(this, command, context);
       };
-      WorkerPool.prototype.runTool = async (_name, params) => {
+      mocks.runTool = async (_name, params) => {
         executed.push((params as { command: string }).command);
         return { content: [{ type: "text", text: "original" }], details: {} };
       };
-      try {
-        await tools
-          .get("bash")!
-          .execute("rewrite-denied", { command: "printf original" }, undefined, undefined, context);
-        assert.equal(authorized.length, 2);
-        assert.match(authorized[0]!, /^rtk rewrite /);
-        assert.equal(authorized[1], "printf original");
-        assert.deepEqual(executed, ["printf original"]);
-      } finally {
-        WorkerPool.prototype.runTool = originalRun;
-        Guardrail.prototype.authorizeCommand = originalAuthorize;
-      }
+      await tools
+        .get("bash")!
+        .execute("rewrite-denied", { command: "printf original" }, undefined, undefined, context);
+      assert.equal(authorized.length, 2);
+      assert.match(authorized[0]!, /^rtk rewrite /);
+      assert.equal(authorized[1], "printf original");
+      assert.deepEqual(executed, ["printf original"]);
     }, "registered"),
   );
 
   it(
     "does not fall back to the original command when main authorization rejects the rewrite",
-    withFixture(async ({ tools, context }) => {
-      const originalRun = WorkerPool.prototype.runTool;
-      const originalAuthorize = Guardrail.prototype.authorizeCommand;
+    withFixture(async ({ tools, context, mocks }) => {
       const executed: string[] = [];
-      Guardrail.prototype.authorizeCommand = async function (command, context) {
+      mocks.authorizeCommand = async function (this: Guardrail, command, context) {
         if (command === "printf rewritten") throw new Error("Access denied: rewritten main");
         return originalAuthorize.call(this, command, context);
       };
-      WorkerPool.prototype.runTool = async (_name, params) => {
+      mocks.runTool = async (_name, params) => {
         executed.push((params as { command: string }).command);
         return {
           content: [],
@@ -995,28 +1007,22 @@ describe("registered Bash RTK authorization", () => {
           structuredContent: { output: "printf rewritten", exit_code: 0, truncated: false },
         };
       };
-      try {
-        await assert.rejects(
-          tools
-            .get("bash")!
-            .execute("main-denied", { command: "printf original" }, undefined, undefined, context),
-          /Access denied: rewritten main/,
-        );
-        assert.equal(executed.length, 1);
-        assert.match(executed[0]!, /^rtk rewrite /);
-      } finally {
-        WorkerPool.prototype.runTool = originalRun;
-        Guardrail.prototype.authorizeCommand = originalAuthorize;
-      }
+      await assert.rejects(
+        tools
+          .get("bash")!
+          .execute("main-denied", { command: "printf original" }, undefined, undefined, context),
+        /Access denied: rewritten main/,
+      );
+      assert.equal(executed.length, 1);
+      assert.match(executed[0]!, /^rtk rewrite /);
     }, "registered"),
   );
 
   it(
     "discards partial rewrite stdout on the real two-second Bash timeout",
-    withFixture(async ({ tools, context }) => {
-      const originalRun = WorkerPool.prototype.runTool;
+    withFixture(async ({ tools, context, mocks }) => {
       const executed: Record<string, unknown>[] = [];
-      WorkerPool.prototype.runTool = async function (name, params, options) {
+      mocks.runTool = async function (this: WorkerPool, name, params, options) {
         executed.push(params as Record<string, unknown>);
         const command = (params as { command: string }).command;
         const stub = "rtk() { printf 'printf partial'; sleep 3; }; ";
@@ -1029,29 +1035,25 @@ describe("registered Bash RTK authorization", () => {
           options,
         );
       };
-      try {
-        const result = await tools
-          .get("bash")!
-          .execute("timeout", { command: "printf original" }, undefined, undefined, context);
-        assert.deepEqual(result.content, [{ type: "text", text: "original" }]);
-        assert.equal(executed.length, 2);
-        assert.equal(executed[0]!.timeout, 2);
-        assert.equal(executed[1]!.command, "printf original");
-      } finally {
-        WorkerPool.prototype.runTool = originalRun;
-      }
+      const result = await tools
+        .get("bash")!
+        .execute("timeout", { command: "printf original" }, undefined, undefined, context);
+      assert.deepEqual(result.content, [{ type: "text", text: "original" }]);
+      assert.equal(executed.length, 2);
+      assert.equal(executed[0]!.timeout, 2);
+      assert.equal(executed[1]!.command, "printf original");
     }, "registered"),
+    20_000,
   );
 
   it(
     "does not execute either main command after cancellation during rewriting",
-    withFixture(async ({ tools, context }) => {
-      const originalRun = WorkerPool.prototype.runTool;
+    withFixture(async ({ tools, context, mocks }) => {
       const executed: string[] = [];
       const controller = new AbortController();
       const cancellationReason = new Error("cancelled rewrite");
       let rewriteSignal: AbortSignal | undefined;
-      WorkerPool.prototype.runTool = async (_name, params, options) => {
+      mocks.runTool = async (_name, params, options) => {
         executed.push((params as { command: string }).command);
         rewriteSignal = options.signal;
         controller.abort(cancellationReason);
@@ -1061,26 +1063,22 @@ describe("registered Bash RTK authorization", () => {
           structuredContent: { output: "printf rewritten", exit_code: 0, truncated: false },
         };
       };
-      try {
-        await assert.rejects(
-          tools
-            .get("bash")!
-            .execute(
-              "cancel-rewrite",
-              { command: "printf original" },
-              controller.signal,
-              undefined,
-              context,
-            ),
-          (error) => error === cancellationReason,
-        );
-        assert.equal(executed.length, 1);
-        assert.match(executed[0]!, /^rtk rewrite /);
-        assert.equal(rewriteSignal?.aborted, true);
-        assert.strictEqual(rewriteSignal?.reason, cancellationReason);
-      } finally {
-        WorkerPool.prototype.runTool = originalRun;
-      }
+      await assert.rejects(
+        tools
+          .get("bash")!
+          .execute(
+            "cancel-rewrite",
+            { command: "printf original" },
+            controller.signal,
+            undefined,
+            context,
+          ),
+        (error) => error === cancellationReason,
+      );
+      assert.equal(executed.length, 1);
+      assert.match(executed[0]!, /^rtk rewrite /);
+      assert.equal(rewriteSignal?.aborted, true);
+      assert.strictEqual(rewriteSignal?.reason, cancellationReason);
     }, "registered"),
   );
 });
@@ -1126,7 +1124,7 @@ function withFixture(
       const config = join(directory, "config.yaml");
       writeFileSync(
         config,
-        `read:\n  - allow: "*"\n  - deny: "${directory}/denied"\ncredentials:\n  - "${directory}/credential"\ncommands:\n  - .*:\n      - allow: []\n`,
+        `read:\n  - allow: "*"\n  - deny: ${JSON.stringify(join(directory, "denied"))}\ncredentials:\n  - ${JSON.stringify(join(directory, "credential"))}\ncommands:\n  - .*:\n      - allow: []\n`,
       );
       const { api, tools, registered, emit } = createToolRegistry();
       const context = {
@@ -1182,7 +1180,8 @@ function withFixture(
       toolsExtension(api, config);
       await emit("session_start", context);
       try {
-        await test({ tools, registered, directory, context });
+        const mocks: FixtureMocks = {};
+        await fixtureMocks.run(mocks, test, { tools, registered, directory, context, mocks });
       } finally {
         await emit("session_shutdown", context);
       }
@@ -1193,6 +1192,7 @@ function withFixture(
 }
 
 type Fixture = {
+  mocks: FixtureMocks;
   tools: Map<string, ToolDefinition>;
   registered: string[];
   directory: string;

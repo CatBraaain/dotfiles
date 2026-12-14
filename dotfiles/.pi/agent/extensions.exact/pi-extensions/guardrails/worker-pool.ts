@@ -153,12 +153,20 @@ export class WorkerPool {
     }
   }
 
-  shutdown(): void {
+  async shutdown(): Promise<void> {
+    const exits: Promise<void>[] = [];
     for (const worker of this.workers.values()) {
       worker.retiring = true;
+      if (!worker.exited) {
+        const exit = Promise.withResolvers<void>();
+        worker.child.once("exit", exit.resolve);
+        worker.child.once("close", exit.resolve);
+        exits.push(exit.promise);
+      }
       this.stop(worker);
     }
     this.workers.clear();
+    await Promise.all(exits);
   }
 
   /** Command line of one worker process; tests replace this to skip bwrap. */

@@ -10,9 +10,9 @@ import { WorkerPool } from "./worker-pool.ts";
 describe("scoped execution without bwrap", () => {
   it("runs the fixed command through the resident bash worker with its own cwd", async () => {
     const directory = mkdtempSync(join(tmpdir(), "scoped-fallback-"));
+    const buildArgs = (): string[] => assert.fail("Fallback must not construct bwrap mounts");
+    const pool = new WorkerPool(directory, buildArgs, () => false);
     try {
-      const buildArgs = (): string[] => assert.fail("Fallback must not construct bwrap mounts");
-      const pool = new WorkerPool(directory, buildArgs, () => false);
       const runner = new SandboxRunner(directory, buildArgs, pool);
       const target = "fixture's result";
       const executor = { entrypoint: WORKER_ENTRYPOINT };
@@ -58,6 +58,7 @@ describe("scoped execution without bwrap", () => {
         [directory, directory, directory],
       );
     } finally {
+      await pool.shutdown();
       rmSync(directory, { recursive: true, force: true });
     }
   }, 10_000);

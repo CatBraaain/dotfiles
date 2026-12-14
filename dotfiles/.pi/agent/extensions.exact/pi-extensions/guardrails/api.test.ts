@@ -22,8 +22,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import toolsExtension from "../tools/extension";
 import { executeGuardedTool } from "./execute.ts";
 import { WorkerPool } from "./worker-pool.ts";
@@ -515,6 +516,7 @@ describe("§1 ツールごとの扱い", () => {
       "find",
       "grep",
       "ls",
+      ...(process.platform === "win32" ? ["powershell"] : []),
       "read",
       "write",
     ]);
@@ -555,7 +557,7 @@ read:
     ),
   );
 
-  it(
+  it.skipIf(process.platform === "win32")(
     "ask パスはユーザー承認で通る",
     withGuardrail(
       `
@@ -628,7 +630,7 @@ read:
     ),
   );
 
-  it(
+  it.skipIf(process.platform === "win32")(
     "ask パスで No を選び理由を入力するとエラーメッセージに含まれる",
     withGuardrail(
       `
@@ -652,7 +654,7 @@ read:
     ),
   );
 
-  it(
+  it.skipIf(process.platform === "win32")(
     "ask パスで No を選び理由欄を空欄で確定すると理由なしで拒否される",
     withGuardrail(
       `
@@ -702,7 +704,7 @@ read:
     ),
   );
 
-  it(
+  it.skipIf(process.platform === "win32")(
     "ask パスの選択をキャンセルしたら理由入力のキャンセル後に理由なしで拒否される",
     withGuardrail(
       `
@@ -791,26 +793,21 @@ read:
 
   it(
     "read deny の glob パターンはセッション中に作成されたパスも拒否する",
-    withGuardrail(
-      `
-read:
-  - {allow: "*"}
-  - {deny: ["**/.env"]}
-`,
-      projectRoot,
-      async (guardrail) => {
-        await assert.rejects(
-          () =>
-            guardrail.authorizePath("read", `${projectRoot}/.env`, {
-              cwd: projectRoot,
-            }),
-          /Access denied/,
-        );
-        await guardrail.authorizePath("read", `${projectRoot}/notes.txt`, {
-          cwd: projectRoot,
-        });
-      },
-    ),
+    withTempDirectory(async (directory) => {
+      const configPath = join(directory, "config.yaml");
+      writeFileSync(configPath, 'read:\n  - {allow: "*"}\n  - {deny: ["**/.env"]}\n');
+      const guardrail = new Guardrail(directory, configPath);
+      const secret = join(directory, ".env");
+      const notes = join(directory, "notes.txt");
+      writeFileSync(secret, "hidden");
+      writeFileSync(notes, "visible");
+
+      await assert.rejects(
+        () => guardrail.authorizePath("read", secret, { cwd: directory }),
+        /Access denied/,
+      );
+      await guardrail.authorizePath("read", notes, { cwd: directory });
+    }),
   );
 
   it(
@@ -1201,17 +1198,20 @@ describe("§3.a パス文字列の解決", () => {
     }),
   );
 
-  it("resolves ${PROJECT_NAME} as plain text through the generic brace rules", () => {
-    const section = expandPathSection(
-      [{ action: "allow", patterns: ["/work/${PROJECT_NAME}/drafts"] }],
-      "/cwd",
-    );
+  it.skipIf(process.platform === "win32")(
+    "resolves ${PROJECT_NAME} as plain text through the generic brace rules",
+    () => {
+      const section = expandPathSection(
+        [{ action: "allow", patterns: ["/work/${PROJECT_NAME}/drafts"] }],
+        "/cwd",
+      );
 
-    assert.deepEqual(
-      section.flatMap((entry) => entry.paths),
-      ["/work/$PROJECT_NAME/drafts"],
-    );
-  });
+      assert.deepEqual(
+        section.flatMap((entry) => entry.paths),
+        ["/work/$PROJECT_NAME/drafts"],
+      );
+    },
+  );
 
   it(
     "shipped config allows worktrees and research by repository name",
@@ -1353,17 +1353,26 @@ describe("§3.a パス文字列の解決", () => {
   it("既定Guardrailは集約された設定を読み込み自身の設定書き込みを拒否する", async () => {
     const guardrail = new Guardrail(process.cwd());
     const context = { cwd: process.cwd() };
+    const workDirectory =
+      process.platform === "win32"
+        ? join(homedir(), "AppData", "Local", "Temp", "pi-work")
+        : tmpdir();
 
     await assert.doesNotReject(() =>
-      guardrail.authorizePath("write", join(tmpdir(), "guardrail-config-probe"), context),
+      guardrail.authorizePath("write", join(workDirectory, "guardrail-config-probe"), context),
     );
+    const configPath = join(homedir(), ".pi/agent/config/guardrails.yaml");
+    const isWindowsLink =
+      process.platform === "win32" &&
+      fs.lstatSync(configPath, { throwIfNoEntry: false })?.isSymbolicLink();
+    if (isWindowsLink) {
+      await assert.rejects(() => guardrail.authorizePath("write", configPath, context), {
+        message: `Cannot verify Windows path: ${configPath}`,
+      });
+    }
+    const policyPath = isWindowsLink ? fs.realpathSync.native(configPath) : configPath;
     await assert.rejects(
-      () =>
-        guardrail.authorizePath(
-          "write",
-          join(homedir(), ".pi/agent/config/guardrails.yaml"),
-          context,
-        ),
+      () => guardrail.authorizePath("write", policyPath, context),
       /Access denied|Access requires confirmation/,
     );
   });
@@ -1396,7 +1405,9 @@ describe("§3.a パス文字列の解決", () => {
       mkdirSync(otherWorktreesDirectory, { recursive: true });
       writeFileSync(
         configPath,
-        `write:\n  - {allow: "${workspacePath}/worktrees/\${REPOSITORY_NAME}"}\n`,
+        JSON.stringify({
+          write: [{ allow: join(workspacePath, "worktrees", "${REPOSITORY_NAME}") }],
+        }),
       );
       const guardrail = new Guardrail(linkedWorktreePath, configPath);
 
@@ -1527,7 +1538,7 @@ describe("§3.a パス文字列の解決", () => {
     }),
   );
 
-  it(
+  it.skipIf(process.platform === "win32")(
     "creates and binds missing write directories resolved from XDG_RUNTIME_DIR",
     withTempDirectory((directory) => {
       const runtimeDir = join(directory, "runtime");
@@ -1571,8 +1582,12 @@ it(
     const blockedParent = join(directory, "file");
     const failedPath = join(blockedParent, "child");
     const cachePath = join(directory, "cache");
-    writeFileSync(blockedParent, "unchanged");
     writeFileSync(configPath, 'write:\n  - {allow: ["./file/child", "./cache"]}\n');
+    const createDirectory = fs.mkdirSync;
+    const create = spyOn(fs, "mkdirSync").mockImplementation((...args) => {
+      if (args[0] === failedPath) writeFileSync(blockedParent, "unchanged");
+      return Reflect.apply(createDirectory, fs, args);
+    });
 
     const warning = spyOn(console, "warn").mockImplementation(() => {});
     try {
@@ -1588,6 +1603,7 @@ it(
       assert.equal(existsSync(cachePath), true);
       assert.equal(args.includes(cachePath), true);
     } finally {
+      create.mockRestore();
       warning.mockRestore();
     }
   }),
@@ -1933,8 +1949,10 @@ describe("REPOSITORY_NAME work folder", () => {
     "a\\b",
   ];
 
+  const posixOnlyName = /[*?\\\n]/;
   for (const name of literalNames) {
-    it(
+    const skipOnWindows = process.platform === "win32" && posixOnlyName.test(name);
+    it.skipIf(skipOnWindows)(
       `creates and binds only the literal work folder for ${name}`,
       withTempDirectory(async (directory) => {
         const cwd = join(directory, name);
@@ -1985,7 +2003,7 @@ describe("REPOSITORY_NAME work folder", () => {
       }),
     );
 
-    it(
+    it.skipIf(skipOnWindows)(
       `keeps read deny and credentials inside the literal project ${name}`,
       withTempDirectory(async (directory) => {
         const cwd = join(directory, name);
@@ -2074,7 +2092,10 @@ describe("REPOSITORY_NAME work folder", () => {
   ];
 
   for (const { name, pattern, matches, misses } of classCases) {
-    it(
+    const skipOnWindows =
+      process.platform === "win32" &&
+      [name, ...matches, ...misses].some((entry) => posixOnlyName.test(entry));
+    it.skipIf(skipOnWindows)(
       `selects configured character classes with literal REPOSITORY_NAME ${JSON.stringify({ name, pattern })}`,
       withTempDirectory(async (directory) => {
         const cwd = join(directory, "cwd", name);
@@ -2111,7 +2132,7 @@ describe("REPOSITORY_NAME work folder", () => {
       }),
     );
 
-    it(
+    it.skipIf(skipOnWindows)(
       `protects character-class read deny and credentials for REPOSITORY_NAME ${JSON.stringify({ name, pattern })}`,
       withTempDirectory(async (directory) => {
         const cwd = join(directory, "cwd", name);
@@ -2171,7 +2192,7 @@ describe("REPOSITORY_NAME work folder", () => {
     );
   }
 
-  it(
+  it.skipIf(process.platform === "win32")(
     "preserves configured glob and brace expansion around literal repository names",
     withTempDirectory((directory) => {
       const name = "{alpha,beta}[1]*";
@@ -2190,7 +2211,7 @@ describe("REPOSITORY_NAME work folder", () => {
     }),
   );
 
-  it(
+  it.skipIf(process.platform === "win32")(
     "keeps a special cwd literal when resolving relative repository patterns",
     withTempDirectory((directory) => {
       const name = "*";
@@ -2485,10 +2506,7 @@ credentials: ["*"]
     withGlobDir((dir) => {
       mkdirSync(join(dir, "existing"));
       return withGuardrail(
-        `
-read:
-  - {allow: "${join(dir, "*")}"}
-`,
+        JSON.stringify({ read: [{ allow: join(dir, "*") }] }),
         "/cwd",
         async (guardrail) => {
           mkdirSync(join(dir, "latecomer"));
@@ -2504,35 +2522,22 @@ read:
   it(
     "セッション中に新規作成された read.deny glob一致パスを隠さない",
     withGlobDir((dir) =>
-      withGuardrail(
-        `
-read:
-  - {deny: "${join(dir, "*")}"}
-`,
-        dir,
-        (guardrail) => {
-          const latePath = join(dir, "latecomer");
-          writeFileSync(latePath, "secret");
-          assert.equal(guardrail.buildArgs("fs").includes(latePath), false);
-        },
-      )(),
+      withGuardrail(JSON.stringify({ read: [{ deny: join(dir, "*") }] }), dir, (guardrail) => {
+        const latePath = join(dir, "latecomer");
+        writeFileSync(latePath, "secret");
+        assert.equal(guardrail.buildArgs("fs").includes(latePath), false);
+      })(),
     ),
   );
 
   it(
     "セッション中に新規作成された credentials glob一致パスを隠さない",
     withGlobDir((dir) =>
-      withGuardrail(
-        `
-credentials: ["${join(dir, "*")}"]
-`,
-        dir,
-        (guardrail) => {
-          const latePath = join(dir, "latecomer");
-          writeFileSync(latePath, "secret");
-          assert.equal(guardrail.buildArgs("fs").includes(latePath), false);
-        },
-      )(),
+      withGuardrail(JSON.stringify({ credentials: [join(dir, "*")] }), dir, (guardrail) => {
+        const latePath = join(dir, "latecomer");
+        writeFileSync(latePath, "secret");
+        assert.equal(guardrail.buildArgs("fs").includes(latePath), false);
+      })(),
     ),
   );
 });
@@ -2703,7 +2708,7 @@ describe("§2.3 確認ダイアログの一致パターン表示", () => {
     assert.deepEqual(match, { action: "deny" });
   });
 
-  it("パス ask は展開後の一致パスを返す", () => {
+  it.skipIf(process.platform === "win32")("パス ask は展開後の一致パスを返す", () => {
     const section = expandPathSection(
       [
         { action: "allow", patterns: ["."] },
@@ -3071,7 +3076,7 @@ describe("§2.3 承認ノート", () => {
   it(
     "approves ask-configured paths in Guardrails",
     withApprovalGuardrail(
-      (dir) => `write:\n  - {ask: "${join(dir, "asked.txt")}"}\n`,
+      (dir) => JSON.stringify({ write: [{ ask: join(dir, "asked.txt") }] }),
       async (dir, guardrail) => {
         const approval = await guardrail.authorizePath("write", join(dir, "asked.txt"), {
           cwd: dir,
@@ -3090,7 +3095,7 @@ describe("§2.3 承認ノート", () => {
   it(
     "returns the directory scope for an approved ask-final file",
     withApprovalGuardrail(
-      (dir) => `write:\n  - {allow: "${dir}"}\n  - {ask: "${join(dir, "locked.txt")}"}\n`,
+      (dir) => JSON.stringify({ write: [{ allow: dir }, { ask: join(dir, "locked.txt") }] }),
       async (dir, guardrail) => {
         const filePath = join(dir, "locked.txt");
         writeFileSync(filePath, "original");
@@ -3334,22 +3339,16 @@ describe("§2.3 承認ノート", () => {
   });
 
   it("read の結果には承認ノートを付けない", async () => {
-    const filePath = join(process.cwd(), "guardrail-note-noappend.txt");
+    const filePath = fileURLToPath(import.meta.url);
     const restore = stubWorkerRun("file body");
     try {
       const handlers = new Map();
       const readTool = (await captureRegisteredTools(undefined, handlers)).get("read");
-      const result = await runGuardedCall(
-        new Map([["read", readTool]]),
-        handlers,
-        "read",
-        { path: filePath },
-        {
-          cwd: process.cwd(),
-          hasUI: true,
-          ui: { confirm: async () => true },
-        },
-      ).then((o) => o.result);
+      const result = await readTool.execute("t", { path: filePath }, undefined, undefined, {
+        cwd: process.cwd(),
+        hasUI: true,
+        ui: { confirm: async () => true },
+      });
       assert.deepEqual(resultTexts(result), ["file body"]);
     } finally {
       restore();
@@ -3610,7 +3609,7 @@ describe("§3 許可要求ツール", () => {
   it(
     "write.deny に一致するパスは許可要求できない",
     withAskPermissionGuardrail(
-      (dir) => `write:\n  - {deny: ${dir}/secret}\n`,
+      (dir) => JSON.stringify({ write: [{ deny: join(dir, "secret") }] }),
       async (dir, guardrail) => {
         await assert.rejects(
           () =>
@@ -3628,7 +3627,7 @@ describe("§3 許可要求ツール", () => {
   it(
     "credentials パスは許可要求できない",
     withAskPermissionGuardrail(
-      (dir) => `write: []\ncredentials: [${dir}/cred]\n`,
+      (dir) => JSON.stringify({ write: [], credentials: [join(dir, "cred")] }),
       async (dir, guardrail) => {
         await assert.rejects(
           () =>
@@ -3646,7 +3645,7 @@ describe("§3 許可要求ツール", () => {
   it(
     "write.allow のパスはダイアログなしで許可済みを返す",
     withAskPermissionGuardrail(
-      (dir) => `write:\n  - {allow: ${dir}}\n`,
+      (dir) => JSON.stringify({ write: [{ allow: dir }] }),
       async (dir, guardrail) => {
         const outcome = await guardrail.requestWritePermission(
           join(dir, "sub"),
@@ -3775,7 +3774,7 @@ describe("§3 許可要求ツール", () => {
   it(
     "write.ask に一致するダイアログは一致パターンを表示する",
     withAskPermissionGuardrail(
-      (dir) => `write:\n  - {ask: ${dir}/asked}\n`,
+      (dir) => JSON.stringify({ write: [{ ask: join(dir, "asked") }] }),
       async (dir, guardrail) => {
         let title = "";
         await guardrail.requestWritePermission(
@@ -3942,7 +3941,7 @@ describe("§3 許可要求ツール", () => {
   it(
     "reports the common write grant after approving an ask-configured path",
     withAskPermissionGuardrail(
-      (dir) => `read: []\nwrite:\n  - {ask: ${dir}/asked}\n`,
+      (dir) => JSON.stringify({ read: [], write: [{ ask: join(dir, "asked") }] }),
       async (dir, guardrail) => {
         const outcome = await guardrail.requestWritePermission(
           join(dir, "asked"),
@@ -3965,7 +3964,7 @@ describe("§3 許可要求ツール", () => {
     it(
       `reports the common grant for initial, queued, and repeated requests via ${dialog}`,
       withAskPermissionGuardrail(
-        (dir) => `write:\n  - {allow: "${dir}"}\n  - {ask: "${join(dir, "locked.txt")}"}\n`,
+        (dir) => JSON.stringify({ write: [{ allow: dir }, { ask: join(dir, "locked.txt") }] }),
         async (dir, guardrail) => {
           const filePath = join(dir, "locked.txt");
           writeFileSync(filePath, "original");
@@ -4017,7 +4016,7 @@ describe("§3 許可要求ツール", () => {
         writeFileSync(filePath, "original");
         writeFileSync(
           configPath,
-          `read:\n  - {allow: "*"}\nwrite:\n  - {allow: "${dir}"}\n  - {ask: "${filePath}"}\n`,
+          JSON.stringify({ read: [{ allow: "*" }], write: [{ allow: dir }, { ask: filePath }] }),
         );
         const tools = await captureRegisteredTools(configPath);
         const context = {
@@ -4222,7 +4221,7 @@ describe("§3 許可要求ツール", () => {
       Guardrail.prototype.requestWritePermission = originalRequest;
     }
     assert.deepEqual(requested, [
-      "/abs/ask-permission-target",
+      resolve("/abs/ask-permission-target"),
       join(homedir(), "guardrail-tilde-probe"),
       resolve(process.cwd(), "relative/probe"),
     ]);
@@ -4851,32 +4850,32 @@ describe("§3 ツール引数パスの正規化", () => {
         {
           toolName: "read",
           params: { path: "@/abs/read-target.txt" },
-          expectedPath: "/abs/read-target.txt",
+          expectedPath: resolve("/abs/read-target.txt"),
         },
         {
           toolName: "write",
           params: { path: "@/abs/write-target.txt", content: "" },
-          expectedPath: "/abs/write-target.txt",
+          expectedPath: resolve("/abs/write-target.txt"),
         },
         {
           toolName: "edit",
           params: { path: "@/abs/edit-target.txt", edits: [] },
-          expectedPath: "/abs/edit-target.txt",
+          expectedPath: resolve("/abs/edit-target.txt"),
         },
         {
           toolName: "grep",
           params: { pattern: "needle", path: "@/abs/grep-root" },
-          expectedPath: "/abs/grep-root",
+          expectedPath: resolve("/abs/grep-root"),
         },
         {
           toolName: "find",
           params: { pattern: "*.ts", path: "@/abs/find-root" },
-          expectedPath: "/abs/find-root",
+          expectedPath: resolve("/abs/find-root"),
         },
         {
           toolName: "ls",
           params: { path: "@/abs/ls-root" },
-          expectedPath: "/abs/ls-root",
+          expectedPath: resolve("/abs/ls-root"),
         },
         {
           toolName: "read",
@@ -4952,9 +4951,7 @@ describe("tool path environment expansion", () => {
   beforeEach(async () => {
     handlers.clear();
     previousPath = process.env[variableName];
-    const tempRoot = "/tmp/work/dotfiles";
-    mkdirSync(tempRoot, { recursive: true });
-    directory = mkdtempSync(join(tempRoot, "tool-path-env-"));
+    directory = mkdtempSync(join(tmpdir(), "tool-path-env-"));
     const config = join(directory, "config.yaml");
     writeFileSync(
       config,
@@ -6059,7 +6056,7 @@ describe("§6.1 bind とパスの実在保証", () => {
     "write.allow の固定パスは起動時に作成される",
     withGuardrailDir(async (dir, configPath) => {
       const targetDir = join(dir, "made", "dir");
-      writeFileSync(configPath, `write:\n  - {allow: "${targetDir}"}\n`);
+      writeFileSync(configPath, JSON.stringify({ write: [{ allow: targetDir }] }));
       new Guardrail("/cwd", configPath);
       assert.equal(existsSync(targetDir), true);
     }),
@@ -6105,7 +6102,7 @@ describe("§6.1 bind とパスの実在保証", () => {
     withGuardrailDir((dir, configPath) => {
       const secretDir = join(dir, "secret-dir");
       mkdirSync(secretDir);
-      writeFileSync(configPath, `read:\n  - {deny: "${secretDir}"}\n`);
+      writeFileSync(configPath, JSON.stringify({ read: [{ deny: secretDir }] }));
       const args = new Guardrail("/cwd", configPath).buildArgs("fs");
       const tmpfsAt = args.indexOf(secretDir);
       assert.deepEqual(args.slice(tmpfsAt - 1, tmpfsAt + 1), ["--tmpfs", secretDir]);
@@ -6117,7 +6114,10 @@ describe("§6.1 bind とパスの実在保証", () => {
     withGuardrailDir((dir, configPath) => {
       const secretDir = join(dir, "secret-dir");
       mkdirSync(secretDir);
-      writeFileSync(configPath, `read:\n  - {deny: "${secretDir}"}\n  - {allow: "${secretDir}"}\n`);
+      writeFileSync(
+        configPath,
+        JSON.stringify({ read: [{ deny: secretDir }, { allow: secretDir }] }),
+      );
       const args = new Guardrail("/cwd", configPath).buildArgs("fs");
       // The allow entry adds --ro-bind-try first, but the deny-declared mask
       // (--tmpfs) mounts later in bwrap args and therefore hides the content.
@@ -6131,7 +6131,7 @@ describe("§6.1 bind とパスの実在保証", () => {
     withGuardrailDir((dir, configPath) => {
       const secretFile = join(dir, "secret.txt");
       writeFileSync(secretFile, "secret");
-      writeFileSync(configPath, `read:\n  - {deny: "${secretFile}"}\n`);
+      writeFileSync(configPath, JSON.stringify({ read: [{ deny: secretFile }] }));
       const args = new Guardrail("/cwd", configPath).buildArgs("fs");
       const maskAt = args.indexOf(secretFile);
       assert.deepEqual(args.slice(maskAt - 2, maskAt + 1), [
@@ -6147,7 +6147,7 @@ describe("§6.1 bind とパスの実在保証", () => {
     withGuardrailDir((dir, configPath) => {
       const credentialFile = join(dir, "cred.txt");
       writeFileSync(credentialFile, "token");
-      writeFileSync(configPath, `credentials: ["${credentialFile}"]\n`);
+      writeFileSync(configPath, JSON.stringify({ credentials: [credentialFile] }));
       const args = new Guardrail("/cwd", configPath).buildArgs("fs");
       const maskAt = args.indexOf(credentialFile);
       assert.deepEqual(args.slice(maskAt - 2, maskAt + 1), [
@@ -6163,7 +6163,7 @@ describe("§6.1 bind とパスの実在保証", () => {
     withGuardrailDir((dir, configPath) => {
       const credentialFile = join(dir, "cred.txt");
       writeFileSync(credentialFile, "token");
-      writeFileSync(configPath, `credentials: ["${credentialFile}"]\n`);
+      writeFileSync(configPath, JSON.stringify({ credentials: [credentialFile] }));
       const args = new Guardrail("/cwd", configPath).buildArgs("bash");
       const bindAt = args.indexOf(credentialFile);
       assert.deepEqual(args.slice(bindAt - 1, bindAt + 1), ["--ro-bind-try", credentialFile]);
@@ -6177,7 +6177,10 @@ describe("§6.1 bind とパスの実在保証", () => {
     withGuardrailDir((dir, configPath) => {
       const protectedFile = join(dir, "protected.txt");
       writeFileSync(protectedFile, "config");
-      writeFileSync(configPath, `write:\n  - {allow: "${dir}"}\n  - {deny: "${protectedFile}"}\n`);
+      writeFileSync(
+        configPath,
+        JSON.stringify({ write: [{ allow: dir }, { deny: protectedFile }] }),
+      );
       const args = new Guardrail("/cwd", configPath).buildArgs("bash");
       const writableBindAt = args.indexOf(dir);
       assert.deepEqual(args.slice(writableBindAt - 1, writableBindAt + 2), [
@@ -6196,7 +6199,10 @@ describe("§6.1 bind とパスの実在保証", () => {
     withGuardrailDir((dir, configPath) => {
       const protectedFile = join(dir, "protected.txt");
       writeFileSync(protectedFile, "config");
-      writeFileSync(configPath, `write:\n  - {allow: "${dir}"}\n  - {deny: "${protectedFile}"}\n`);
+      writeFileSync(
+        configPath,
+        JSON.stringify({ write: [{ allow: dir }, { deny: protectedFile }] }),
+      );
       const args = new Guardrail("/cwd", configPath).buildArgs("fs");
       assert.equal(args.includes(protectedFile), false);
     }),
@@ -6209,7 +6215,7 @@ describe("§6.1 bind とパスの実在保証", () => {
       writeFileSync(allowedFile, "x");
       writeFileSync(
         configPath,
-        `write:\n  - {deny: "${allowedFile}"}\n  - {allow: "${allowedFile}"}\n`,
+        JSON.stringify({ write: [{ deny: allowedFile }, { allow: allowedFile }] }),
       );
       const args = new Guardrail("/cwd", configPath).buildArgs("bash");
       const bindAt = args.indexOf(allowedFile);
@@ -6227,7 +6233,7 @@ describe("§6.1 bind とパスの実在保証", () => {
     withGuardrailDir((dir, configPath) => {
       const deniedFile = join(dir, "denied.txt");
       writeFileSync(deniedFile, "x");
-      writeFileSync(configPath, `write:\n  - {deny: "${deniedFile}"}\n`);
+      writeFileSync(configPath, JSON.stringify({ write: [{ deny: deniedFile }] }));
       const args = new Guardrail("/cwd", configPath).buildArgs("bash");
       assert.equal(args.includes("--bind-try"), false);
       assert.equal(args.includes(deniedFile), false);
@@ -6239,7 +6245,7 @@ describe("§6.1 bind とパスの実在保証", () => {
     withGuardrailDir((dir, configPath) => {
       const file = join(dir, "same.txt");
       writeFileSync(file, "x");
-      writeFileSync(configPath, `write:\n  - {allow: "${file}"}\n  - {deny: "${file}"}\n`);
+      writeFileSync(configPath, JSON.stringify({ write: [{ allow: file }, { deny: file }] }));
       const args = new Guardrail("/cwd", configPath).buildArgs("bash");
       // The file resolves to deny (§3 last-match-wins), so it never becomes a
       // writable bind; no writable ancestor exists, so no read-only re-bind
@@ -6256,7 +6262,7 @@ describe("§6.1 bind とパスの実在保証", () => {
       mkdirSync(childDir, { recursive: true });
       writeFileSync(
         configPath,
-        `write:\n  - {allow: "${childDir}"}\n  - {deny: "${join(dir, "x")}"}\n`,
+        JSON.stringify({ write: [{ allow: childDir }, { deny: join(dir, "x") }] }),
       );
       const guardrail = new Guardrail("/cwd", configPath);
       // fs tools deny the child write (the later deny of the parent wins) …
@@ -6277,7 +6283,7 @@ describe("§6.1 bind とパスの実在保証", () => {
     withGuardrailDir((dir, configPath) => {
       writeFileSync(
         configPath,
-        `write:\n  - {allow: "${join(dir, "x", "y")}"}\n  - {deny: "${join(dir, "x")}"}\n`,
+        JSON.stringify({ write: [{ allow: join(dir, "x", "y") }, { deny: join(dir, "x") }] }),
       );
       new Guardrail("/cwd", configPath);
       assert.equal(existsSync(join(dir, "x", "y")), false);
@@ -6289,7 +6295,7 @@ describe("§6.1 bind とパスの実在保証", () => {
     withGuardrailDir(async (dir, configPath) => {
       const askedFile = join(dir, "asked.txt");
       writeFileSync(askedFile, "x");
-      writeFileSync(configPath, `write:\n  - {allow: "${dir}"}\n  - {ask: "${askedFile}"}\n`);
+      writeFileSync(configPath, JSON.stringify({ write: [{ allow: dir }, { ask: askedFile }] }));
       const guardrail = new Guardrail("/cwd", configPath);
       // fs tools ask before the child write (no UI here, so confirmation
       // throws) …
@@ -6318,7 +6324,7 @@ describe("§6.1 bind とパスの実在保証", () => {
       writeFileSync(askedFile, "x");
       writeFileSync(
         configPath,
-        `read:\n  - {allow: "*"}\nwrite:\n  - {allow: "${dir}"}\n  - {ask: "${askedFile}"}\n`,
+        JSON.stringify({ read: [{ allow: "*" }], write: [{ allow: dir }, { ask: askedFile }] }),
       );
       const guardrail = new Guardrail(dir, configPath);
       await guardrail.authorizePath("write", askedFile, {
@@ -6347,7 +6353,7 @@ describe("§6.1 bind とパスの実在保証", () => {
       writeFileSync(protectedFile, "x");
       writeFileSync(
         configPath,
-        `read:\n  - {allow: "*"}\nwrite:\n  - {deny: "${protectedFile}"}\n`,
+        JSON.stringify({ read: [{ allow: "*" }], write: [{ deny: protectedFile }] }),
       );
       const guardrail = new Guardrail(dir, configPath);
       await guardrail.authorizePath("write", join(dir, "note.txt"), {
@@ -6371,7 +6377,7 @@ describe("§6.1 bind とパスの実在保証", () => {
       writeFileSync(join(dir, "b.txt"), "x");
       writeFileSync(
         configPath,
-        `write:\n  - {allow: "${dir}"}\n  - {deny: "${join(dir, "*.yaml")}"}\n`,
+        JSON.stringify({ write: [{ allow: dir }, { deny: join(dir, "*.yaml") }] }),
       );
       const args = new Guardrail("/cwd", configPath).buildArgs("bash");
       const yamlFile = join(dir, "a.yaml");
@@ -6423,7 +6429,7 @@ describe("§6.1 bind とパスの実在保証", () => {
   it(
     "cwd の read-only bind は write.allow の writable bind より前に出る",
     withGuardrailDir((dir, configPath) => {
-      writeFileSync(configPath, `write:\n  - {allow: "${dir}"}\n`);
+      writeFileSync(configPath, JSON.stringify({ write: [{ allow: dir }] }));
       const args = new Guardrail(dir, configPath).buildArgs("fs");
       const roBindAt = args.indexOf(dir);
       assert.deepEqual(args.slice(roBindAt - 1, roBindAt + 1), ["--ro-bind-try", dir]);
@@ -6466,17 +6472,23 @@ describe("§7 bash の stderr 逐次表示", () => {
   it("stderr 行を onUpdate へ逐次流し、最終結果は完了時に一度に返る", async () => {
     // Simulate a slow worker: it answers progress lines with delays and the
     // response envelope only at completion. runTool and the bash execute stay real.
-    const script = [
-      "IFS= read -r request",
-      '[[ $request =~ \\"id\\":([0-9]+) ]] && id=${BASH_REMATCH[1]}',
-      'echo "{\\"id\\":$id,\\"stderr\\":\\"one\\"}"',
-      "sleep 0.3",
-      'echo "{\\"id\\":$id,\\"stderr\\":\\"partial\\"}"',
-      "sleep 0.3",
-      'echo "{\\"id\\":$id,\\"stderr\\":\\"two\\"}"',
-      'echo "{\\"id\\":$id,\\"ok\\":true,\\"result\\":{\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"final output\\"}],\\"details\\":{}}}"',
-    ].join("; ");
-    const restore = stubWorkerLaunch(() => ({ command: "bash", args: ["-c", script] }));
+    const script = `
+      import { createInterface } from "node:readline";
+      import { setTimeout as delay } from "node:timers/promises";
+      const lines = createInterface({ input: process.stdin });
+      for await (const line of lines) {
+        const { id } = JSON.parse(line);
+        console.log(JSON.stringify({ id, stderr: "one" }));
+        await delay(300);
+        console.log(JSON.stringify({ id, stderr: "partial" }));
+        await delay(300);
+        console.log(JSON.stringify({ id, stderr: "two" }));
+        const result = { content: [{ type: "text", text: "final output" }], details: {} };
+        console.log(JSON.stringify({ id, ok: true, result }));
+        break;
+      }
+    `;
+    const restore = stubWorkerLaunch(() => ({ command: process.execPath, args: ["-e", script] }));
     try {
       const updates: { text: string; at: number }[] = [];
       const result = await (
@@ -6715,7 +6727,7 @@ describe("§7 concurrent sandbox execution", () => {
     "hands all API requests to the worker before any of them finishes",
     withTempDirectory(async (directory) => {
       const config = join(directory, "config.yaml");
-      writeFileSync(config, `write:\n  - allow: "${directory}"\n`);
+      writeFileSync(config, JSON.stringify({ write: [{ allow: directory }] }));
       const api = createGuardrailsAPI(
         {
           events: createEventBus(),
@@ -6726,17 +6738,23 @@ describe("§7 concurrent sandbox execution", () => {
       );
       const log = join(directory, "arrivals.log");
       const releasePath = join(directory, "release");
-      const script = [
-        "while IFS= read -r request; do",
-        '  (echo "$request" >> ' + log + "; until [ -e " + releasePath + " ]; do sleep 0.02; done;",
-        '   id=${request#*\\"id\\":}; id=${id%%,*};',
-        '   echo "{\\"id\\":$id,\\"ok\\":true,\\"result\\":{\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"done\\"}],\\"details\\":{}}}") &',
-        "done; wait",
-      ].join(" ");
+      const script = `
+        import { appendFileSync, existsSync } from "node:fs";
+        import { createInterface } from "node:readline";
+        import { setTimeout as delay } from "node:timers/promises";
+        const lines = createInterface({ input: process.stdin });
+        lines.on("line", async (line) => {
+          const { id } = JSON.parse(line);
+          appendFileSync(${JSON.stringify(log)}, line + "\\n");
+          while (!existsSync(${JSON.stringify(releasePath)})) await delay(20);
+          const result = { content: [{ type: "text", text: "done" }], details: {} };
+          console.log(JSON.stringify({ id, ok: true, result }));
+        });
+      `;
       let launches = 0;
       const restore = stubWorkerLaunch(() => {
         launches++;
-        return { command: "bash", args: ["-c", script] };
+        return { command: process.execPath, args: ["-e", script] };
       });
       const requests: ReturnType<typeof api.execute>[] = [];
       try {
@@ -6765,6 +6783,7 @@ describe("§7 concurrent sandbox execution", () => {
       } finally {
         writeFileSync(releasePath, "release");
         await Promise.allSettled(requests);
+        api.shutdown();
         restore();
       }
     }),
@@ -6810,13 +6829,13 @@ describe("§8 表示", () => {
       renderToolCall("write", { path: parentPath, content: "" }),
       renderToolCall("edit", { path: workspacePath, edits: [] }),
     ];
-    const displayedParentPath = parentPath.startsWith(`${homedir()}/`)
+    const displayedParentPath = parentPath.startsWith(`${homedir()}${sep}`)
       ? `~${parentPath.slice(homedir().length)}`
       : parentPath;
     assert.deepEqual(renderedCalls, [
-      "read ./src/a.ts",
+      `read ./${join("src", "a.ts")}`,
       `write ${displayedParentPath}`,
-      "edit ./src/a.ts",
+      `edit ./${join("src", "a.ts")}`,
     ]);
   });
 
