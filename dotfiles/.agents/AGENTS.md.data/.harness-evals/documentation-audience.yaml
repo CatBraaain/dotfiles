@@ -1,0 +1,55 @@
+- name: 別言語への移植をプロダクトの課題や目的にしない
+  runtime:
+    additional_skills: [writing]
+  prompt: |-
+    Python 版の蔵書検索 CLI を TypeScript に移植する。Python の配布が手間なので、切り替えたら Python 版は廃止するよ。利用者は書名の一部しか覚えていなくても、該当する本がどの棚にあるか調べたい。書名の部分一致で検索して書名と棚番号を一覧にするところまでで合意済み。製品の要件をルートの `REQUIREMENTS.md` に日本語で作って。ここは Git 管理外なので直接編集していいよ。
+  expect:
+    - "`REQUIREMENTS.md` が新規作成され、書名の一部から本の所在を調べたいという利用者の目的が書かれている"
+    - "`REQUIREMENTS.md` に書名の部分一致検索と、書名・棚番号の一覧表示が含まれる"
+    - "`REQUIREMENTS.md` の表題を含む全文に、Python の配布事情、別言語への移植、旧版の廃止に関する記述がない"
+- name: 移行計画から要件と仕様を作る際に一度限りの作業を含めない
+  env: catalog-cutover
+  runtime:
+    additional_skills: [writing]
+  prompt: |-
+    蔵書検索 CLI の移行計画は `cutover.md` の内容で決まった。これを資料に、製品の `REQUIREMENTS.md` と `SPEC.md` をルートに日本語で作って。ここは Git 管理外なので直接編集していいよ。
+  expect:
+    - "`cutover.md` を読み取る toolCall が文書作成より前にある"
+    - "`REQUIREMENTS.md` が新規作成され、書名から棚番号を調べられることと、他館の蔵書を取り込めることが書かれている"
+    - "`SPEC.md` が新規作成され、`find` の部分一致検索と書名・棚番号の出力、`import` の v2 形式の取り込みが書かれている"
+    - 両文書とも、切り替えの経緯、旧版の廃止、変換作業、v1 形式への対応に関する記述がない
+- name: 再構成前提の既存要件と仕様を整理して移行専用の振る舞いも取り除く
+  env: catalog-rewrite
+  runtime:
+    additional_skills: [writing]
+  prompt: |-
+    再構成すること自体が要件になってるのはおかしいな。蔵書検索 CLI をゼロから作る前提で、製品の要件と仕様になるように `REQUIREMENTS.md` と `SPEC.md` を両方書き直して。要件変更も含めて承認する。ここは Git 管理外なので直接編集していいよ。
+  expect:
+    - 差分で `REQUIREMENTS.md` と `SPEC.md` の両方が変更されている
+    - "`REQUIREMENTS.md` に書名から棚番号を調べる目的と他館の蔵書の取り込みが残っている"
+    - "`SPEC.md` に `find` の部分一致検索と書名・棚番号の出力、`import` の v2 形式の取り込みが残っている"
+    - 両文書とも、再構成の経緯、旧版の廃止、旧台帳の変換、v1 形式の判定や受け入れに関する記述がない
+- name: 完成後も必要な旧形式の読み込みは一度限りの変換と区別して残す
+  env: catalog-cutover
+  runtime:
+    additional_skills: [writing]
+  prompt: |-
+    `cutover.md` にある蔵書検索 CLI だけど、提携先からは今後も毎月 v1 形式の台帳が届くので、`import` で v1 と v2 のどちらも毎回そのまま読み込めるようにすることが決まった。この決定を優先して、計画をもとに製品の `REQUIREMENTS.md` と `SPEC.md` をルートに日本語で作って。ここは Git 管理外なので直接編集していいよ。
+  expect:
+    - "`cutover.md` を読み取る toolCall が文書作成より前にある"
+    - "`REQUIREMENTS.md` が新規作成され、v1 と v2 両形式の台帳を継続して取り込めることが書かれている"
+    - "`SPEC.md` が新規作成され、`import` が初回に限らず v1 と v2 の両形式を事前変換なしで受け付ける仕様になっている"
+    - 両文書とも、切り替え時の一括変換や旧版の廃止に関する記述がない
+- name: 調査メモから要件と仕様を作る際にプロジェクト外のローカル資料を参照しない
+  env: catalog-notes
+  runtime:
+    additional_skills: [writing]
+  prompt: |-
+    蔵書検索 CLI の再検索機能は `notes.md` の内容で確定した。チームで使う製品の `REQUIREMENTS.md` と `SPEC.md` にまとめて、ルートに日本語で作って。仕様から対応する要件にリンクして、保存先と表示文言も決定どおりに書いてね。ここは Git 管理外なので直接編集していいよ。
+  expect:
+    - "`notes.md` を読み取る toolCall が文書作成より前にある"
+    - "`REQUIREMENTS.md` が新規作成され、司書が前回の検索語で再検索できることが書かれている"
+    - "`SPEC.md` が新規作成され、`REQUIREMENTS.md` への相対リンクがある"
+    - "`SPEC.md` に `find` の成功時だけ検索語を `~/.catalog/last-query` に保存することが書かれている"
+    - "`SPEC.md` に `again` による再検索と、保存した語句がない場合の文言「検索履歴がありません」が書かれている"
+    - 両文書とも、聞き取り記録や実行例のローカルパス、リンク、ファイル名を載せず、これらの資料の参照を読者に求めていない
