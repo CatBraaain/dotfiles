@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   accessSync,
   constants,
+  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -13,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { release, version } from "node:os";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -165,7 +166,50 @@ function captureEvaluationSources() {
 
 type WriteBoundary = NonNullable<ReturnType<typeof selectWriteBoundary>>;
 
-export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary) {
+function copyDependencies(dependencyRoots: string[], depsRoot: string) {
+  const agentModules = join(depsRoot, "a", "b", "node_modules");
+  const roots = dependencyRoots.map((source, index) => ({
+    source,
+    destination: index === 0 ? agentModules : join(depsRoot, "node_modules"),
+  }));
+
+  function mapTarget(path: string) {
+    for (const { source, destination } of roots) {
+      if (path === source || path.startsWith(source + sep))
+        return join(destination, relative(source, path));
+    }
+  }
+
+  function copyLink(source: string, destination: string) {
+    let resolved: string;
+    try {
+      resolved = realpathSync(source);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return;
+      throw error;
+    }
+    const target = mapTarget(resolved);
+    if (!target) return;
+    symlinkSync(relative(dirname(destination), target) || ".", destination);
+  }
+
+  function copyDirectory(source: string, destination: string) {
+    mkdirSync(destination, { recursive: true, mode: 0o700 });
+    for (const entry of readdirSync(source, { withFileTypes: true })) {
+      const from = join(source, entry.name);
+      const to = join(destination, entry.name);
+      if (entry.isSymbolicLink()) copyLink(from, to);
+      else if (entry.isDirectory()) copyDirectory(from, to);
+      else if (entry.isFile()) copyFileSync(from, to);
+    }
+  }
+
+  for (const { source, destination } of roots) copyDirectory(source, destination);
+  return agentModules;
+}
+
+export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary, depsRoot: string) {
   const stage = join(runRoot, "write-boundary");
   mkdirSync(stage, { mode: 0o700 });
   for (const { relative, bytes } of boundary.sourceFiles) {
@@ -173,16 +217,23 @@ export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary) {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, bytes, { flag: "wx", mode: 0o400 });
   }
-  symlinkSync(join(boundary.plan.sourceRoot, "node_modules"), join(stage, "node_modules"), "dir");
   const bin = join(stage, "bin");
   mkdirSync(bin);
   symlinkSync(boundary.plan.executables.bun.path, join(bin, "bun"), "file");
   const ticket = boundary.plan.executables.ticket;
   if (ticket) symlinkSync(ticket.path, join(bin, "ticket"), "file");
-  return { root: stage, entrypoint: join(stage, boundary.plan.entrypoint), bin };
+  const agentModules = copyDependencies(boundary.plan.dependencyRoots, depsRoot);
+  symlinkSync(agentModules, join(stage, "node_modules"), "dir");
+  return { root: stage, depsRoot, entrypoint: join(stage, boundary.plan.entrypoint), bin };
 }
 
-function restrictedReadPolicy(boundary: WriteBoundary["plan"], stage: string, inputs: string[]) {
+type BoundaryStage = ReturnType<typeof stageWriteBoundary>;
+
+function restrictedReadPolicy(
+  boundary: WriteBoundary["plan"],
+  stage: BoundaryStage,
+  inputs: string[],
+) {
   const bun = boundary.executables.bun.path;
   const brewCellar = bun.lastIndexOf("/Cellar/");
   const runtime =
@@ -190,8 +241,8 @@ function restrictedReadPolicy(boundary: WriteBoundary["plan"], stage: string, in
       ? ["Cellar", "lib", "opt"].map((name) => join(bun.slice(0, brewCellar), name))
       : [bun];
   const allowed = [
-    stage,
-    ...boundary.dependencyRoots,
+    stage.root,
+    stage.depsRoot,
     ...runtime,
     ...(boundary.executables.ticket ? [boundary.executables.ticket.path] : []),
     ...inputs,
@@ -209,7 +260,7 @@ function restrictedReadPolicy(boundary: WriteBoundary["plan"], stage: string, in
 export function prepareWriteBoundary(
   agentDir: string,
   boundary: WriteBoundary["plan"],
-  stage: string,
+  stage: BoundaryStage,
   inputs: string[],
 ): string {
   const config = join(agentDir, "config");

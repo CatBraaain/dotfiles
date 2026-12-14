@@ -206,8 +206,13 @@ async function execute(
     readyPath?: string;
     visible: string[];
   }[] = [];
+  let depsRoot: string | undefined;
+  let boundaryStage: ReturnType<typeof stageWriteBoundary> | undefined;
   try {
-    const boundaryStage = writeBoundary ? stageWriteBoundary(staging, writeBoundary) : undefined;
+    if (writeBoundary) {
+      depsRoot = mkdtempSync(join(temp, "w-"));
+      boundaryStage = stageWriteBoundary(staging, writeBoundary, depsRoot);
+    }
     const setup = saveFixtureSetup(fixture, staging);
     const targetSkill = join("target", basename(plan.targetPath));
     for (const { name, slot } of variants) {
@@ -264,12 +269,7 @@ async function execute(
           : skillPaths;
         const readyPath =
           plan.writeBoundary && boundaryStage
-            ? prepareWriteBoundary(
-                join(run, "agent"),
-                plan.writeBoundary,
-                boundaryStage.root,
-                inputs,
-              )
+            ? prepareWriteBoundary(join(run, "agent"), plan.writeBoundary, boundaryStage, inputs)
             : undefined;
         const visible = [
           ...(withTarget && target.bytes ? [join(cwd, "AGENTS.md")] : []),
@@ -317,7 +317,7 @@ async function execute(
             command: [
               ...launchPrefix,
               "--tmpfs",
-              root,
+              dirname(dirname(root)),
               ...trialReadMounts(run, variantDirectories),
               "--",
               plan.pi.path,
@@ -361,6 +361,13 @@ async function execute(
     }
   } finally {
     try {
+      if (depsRoot) rmSync(depsRoot, { recursive: true, force: true });
+    } catch (error) {
+      console.error(`Could not remove evaluation dependencies from ${depsRoot}: ${error}`);
+      process.exitCode = 1;
+    }
+    try {
+      if (boundaryStage) rmSync(join(boundaryStage.root, "node_modules"), { force: true });
       for (const name of readdirSync(staging)) archivePath(join(staging, name), join(root, name));
       rmSync(staging, { recursive: true });
     } catch (error) {

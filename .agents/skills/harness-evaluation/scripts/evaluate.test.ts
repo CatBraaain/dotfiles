@@ -14,11 +14,12 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { release, tmpdir, version } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, relative } from "node:path";
 
 const temp: string[] = [];
 afterEach(() => {
@@ -41,7 +42,9 @@ beforeAll(() => {
   bin = mkdtempSync(join(tmpdir(), "eval-bin-"));
   const executable = join(bin, executableName);
   const stub = `const fs = require("node:fs");
+const path = require("node:path");
 const args = process.argv.slice(2);
+const launcherArgs = process.env.FAKE_BWRAP_ARGS?.split("\\n") ?? [];
 const readyPath = process.env.EVAL_GUARD_READY;
 const chunks = [];
 let stdinEnded = false;
@@ -53,19 +56,22 @@ const input = new Promise(resolve => {
   });
 });
 let protectedSource;
+let agentModules;
 let trialView;
 let resultView;
 if (readyPath) {
   const { pathToFileURL } = require("node:url");
   const entrypoint = args[args.indexOf("-e") + 1];
   protectedSource = (await import(pathToFileURL(entrypoint).href)).default;
+  agentModules = fs.readlinkSync(path.resolve(entrypoint, "../../../../node_modules"));
   if (process.env.FAKE_GUARD === "observe-trials") {
-    const { basename, dirname, join } = require("node:path");
+    const { dirname, join } = require("node:path");
     const root = dirname(dirname(dirname(process.cwd())));
     trialView = Object.fromEntries(["a", "b"].map(slot => [slot, fs.readdirSync(join(root, slot))]));
-    const tmp = process.env.TMPDIR;
-    const parent = join(tmp, "work", basename(tmp));
-    resultView = fs.readdirSync(parent).flatMap(dir => fs.readdirSync(join(parent, dir)));
+    const tmpfs = fs.readFileSync("/proc/self/mountinfo", "utf8").split("\\n")
+      .map(line => line.split(" - ")).filter(([, type]) => type?.startsWith("tmpfs "))
+      .map(([head]) => head.split(" ")[4]).filter(dir => dir.startsWith(process.env.TMPDIR + "/"));
+    resultView = Object.fromEntries(tmpfs.map(dir => [dir, fs.readdirSync(dir)]));
   }
   await Bun.sleep(75);
   fs.writeFileSync(readyPath + ".before-ready", JSON.stringify({
@@ -85,13 +91,12 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   key.startsWith("PI_") || key.startsWith("GIT_") || key === "TICKET_HOME"
 ));
 const session = args[args.indexOf("--session-dir") + 1];
-const path = require("node:path");
 const cwd = process.cwd();
 let ancestorHasPlan = false;
 for (let dir = cwd; dir !== path.dirname(dir); dir = path.dirname(dir)) {
   if (fs.existsSync(path.join(dir, "plan.json"))) ancestorHasPlan = true;
 }
-fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env,protectedSource,cwd,ancestorHasPlan,trialView,resultView,probes: process.env.EVAL_GUARD_READ_PROBES === undefined ? undefined : JSON.parse(process.env.EVAL_GUARD_READ_PROBES)}));
+fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env,protectedSource,agentModules,bwrapArgs: launcherArgs,cwd,ancestorHasPlan,trialView,resultView,probes: process.env.EVAL_GUARD_READ_PROBES === undefined ? undefined : JSON.parse(process.env.EVAL_GUARD_READ_PROBES)}));
 console.log("fake answer");
 console.error("fake diagnostic");
 process.exit(process.env.FAKE_EXIT === "1" ? 1 : 0);
@@ -112,7 +117,10 @@ process.exit(process.env.FAKE_EXIT === "1" ? 1 : 0);
     put(executable, "#!/usr/bin/env bun\n" + stub);
     chmodSync(executable, 0o755);
     const bwrap = join(bin, "bwrap");
-    put(bwrap, '#!/bin/sh\nwhile [ "$1" != -- ]; do shift || exit 1; done\nshift\nexec "$@"\n');
+    put(
+      bwrap,
+      '#!/bin/sh\nIFS="\n"\nexport FAKE_BWRAP_ARGS="$*"\nunset IFS\nwhile [ "$1" != -- ]; do shift || exit 1; done\nshift\nexec "$@"\n',
+    );
     chmodSync(bwrap, 0o755);
     const unshare = join(bin, "unshare");
     put(unshare, "#!/bin/sh\nexit 1\n");
@@ -284,6 +292,10 @@ function realBwrapPath() {
   return [dirname(executable), bin, dirname(process.execPath), process.env.PATH].join(delimiter);
 }
 
+function tmpfsTargets(args: string[]) {
+  return args.flatMap((arg, index) => (arg === "--tmpfs" ? [args[index + 1]!] : []));
+}
+
 function assertUnsentBeforeReadiness(trial: string, mode: string) {
   const agent = join(trial, "agent");
   const observation = readdirSync(agent).find((name) => name.endsWith(".before-ready"));
@@ -315,12 +327,13 @@ test.skipIf(process.platform !== "linux")(
     ).read[0]!.allow;
     assert.equal(readAllow[0], ".");
     assert.equal(readAllow.includes("*"), false);
-    assert.equal(
-      readAllow.includes(realpathSync(join(f.dir, "dotfiles", ".pi", "agent", "node_modules"))),
-      true,
-    );
-    assert.equal(readAllow.includes(realpathSync(join(f.dir, "dotfiles", "node_modules"))), true);
     const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
+    const depsRoot = dirname(dirname(dirname(session.agentModules)));
+    assert(readAllow.includes(depsRoot));
+    for (const hostRoot of plan.writeBoundary.dependencyRoots)
+      assert(!readAllow.includes(hostRoot));
+    assert(!existsSync(depsRoot));
+    assert(!readdirSync(join(root, "write-boundary")).includes("node_modules"));
     const stagedEntrypoint = session.args.at(-1);
     const protectedArgs = [...plan.writeBoundary.piArgs, "-e", stagedEntrypoint];
     assert.deepEqual(session.args.slice(-protectedArgs.length), protectedArgs);
@@ -332,6 +345,186 @@ test.skipIf(process.platform !== "linux")(
     assertUnsentBeforeReadiness(trial, plan.writeBoundary.mode);
     assert.equal(readFileSync(join(trial, "final.txt"), "utf8"), "fake answer\n");
     assert.equal(readFileSync(join(trial, "stderr.log"), "utf8"), "fake diagnostic\n");
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "target and baseline import workspace modules from one neutral copy without checkout paths",
+  () => {
+    const f = sandbox();
+    const tmp = mkdtempSync(join(tmpdir(), "trial-"));
+    temp.push(tmp);
+    const env = { TMPDIR: tmp };
+    f.setScenarios({ ...f.example, runtime: { baseline: true, runs: 1 } });
+    const [agent, workspace] = f.preview(env).writeBoundary.dependencyRoots;
+    const pkg = join(workspace, ".bun/sample@1/node_modules/sample");
+    put(join(pkg, "index.js"), 'export default "workspace";');
+    symlinkSync(relative(agent, pkg), join(agent, "sample"));
+    symlinkSync(pkg, join(agent, "alias"));
+    symlinkSync(agent, join(agent, "node_modules"));
+    symlinkSync(relative(workspace, f.target), join(workspace, "pi-mux-cli"));
+    put(
+      f.entrypoint,
+      `
+      import sample from "sample";
+      import alias from "alias";
+      import { readdirSync, readlinkSync, realpathSync } from "node:fs";
+      import { join } from "node:path";
+      const modules = join(import.meta.dir, "../../../node_modules");
+      const links = ["sample", "alias", "node_modules"].map(name => readlinkSync(join(modules, name)));
+      const workspace = join(realpathSync(modules), "../../../node_modules");
+      const resolved = realpathSync(join(modules, "sample"));
+      export default { sample, alias, links, resolved, entries: readdirSync(workspace) };
+    `,
+    );
+    chmodSync(join(pkg, "index.js"), 0o444);
+    chmodSync(pkg, 0o555);
+    try {
+      const result = f.run(f.preview(env).digest, env);
+      assert.equal(result.status, 0, result.stderr);
+      const copies = new Set<string>();
+      for (const variant of ["target", "baseline"]) {
+        const trial = join(result.root, variant, "run-1");
+        const { agentModules, args, bwrapArgs, protectedSource } = JSON.parse(
+          readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"),
+        );
+        const policy = readFileSync(join(trial, "agent/config/guardrails.yaml"), "utf8");
+        const depsRoot = dirname(dirname(dirname(agentModules)));
+        const stagedEntrypoint = args.at(-1);
+        copies.add(depsRoot);
+        assert.equal(dirname(depsRoot), realpathSync(tmp), variant);
+        const observations = { bwrapArgs, policy, agentModules, protectedSource, stagedEntrypoint };
+        assert(!JSON.stringify(observations).includes(basename(f.dir)), variant);
+        const masked = dirname(dirname(result.root));
+        assert(tmpfsTargets(bwrapArgs).includes(masked), variant);
+        assert.equal(dirname(masked), dirname(depsRoot), variant);
+        assert.deepEqual(
+          protectedSource,
+          {
+            sample: "workspace",
+            alias: "workspace",
+            entries: [".bun"],
+            links: [relative(agent, pkg), relative(agent, pkg), "."],
+            resolved: join(depsRoot, "node_modules", relative(workspace, pkg)),
+          },
+          variant,
+        );
+        assert(!existsSync(depsRoot), variant);
+      }
+      assert.equal(copies.size, 1);
+      assert.deepEqual(readdirSync(tmp), [basename(dirname(dirname(result.root)))]);
+      const archive = readdirSync(result.root, { recursive: true, encoding: "utf8" });
+      assert(!archive.some((path) => basename(path) === "node_modules"));
+    } finally {
+      chmodSync(pkg, 0o755);
+    }
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "the real sandbox exposes no checkout path through its mounts",
+  () => {
+    const f = sandbox();
+    const tmp = mkdtempSync(join(tmpdir(), "trial-"));
+    temp.push(tmp);
+    const env = { TMPDIR: tmp, PATH: realBwrapPath() };
+    f.setScenarios({ ...f.example, runtime: { baseline: true, runs: 1 } });
+    put(
+      f.entrypoint,
+      `
+      import { readFileSync } from "node:fs";
+      export default readFileSync("/proc/self/mountinfo", "utf8");
+    `,
+    );
+    const result = f.run(f.preview(env).digest, env);
+    assert.equal(result.status, 0, result.stderr);
+    for (const variant of ["target", "baseline"]) {
+      const { protectedSource: mounts } = JSON.parse(
+        readFileSync(join(result.root, variant, "run-1/sessions/fake.jsonl"), "utf8"),
+      );
+      assert(mounts.includes(realpathSync(tmp)), variant);
+      assert(!mounts.includes(basename(f.dir)), variant);
+    }
+  },
+  15_000,
+);
+
+test.skipIf(process.platform !== "linux")(
+  "agent-only dependencies omit external links, broken links and indirect escapes",
+  () => {
+    const f = sandbox();
+    f.setScenarios({ ...f.example, runtime: { runs: 1 } });
+    const [agent, workspace] = f.preview().writeBoundary.dependencyRoots;
+    rmSync(workspace, { recursive: true });
+    const outside = agent + "-outside";
+    put(join(outside, "index.js"), 'export default "external";');
+    put(join(agent, "local/index.js"), 'export default "local";');
+    symlinkSync(outside, join(agent, "absolute"));
+    symlinkSync(relative(agent, outside), join(agent, "relative"));
+    symlinkSync(join(outside, "missing"), join(agent, "broken-absolute"));
+    symlinkSync(relative(agent, join(outside, "missing")), join(agent, "broken-relative"));
+    symlinkSync("absolute/index.js", join(agent, "escape"));
+    symlinkSync("relative/missing", join(agent, "broken-escape"));
+    symlinkSync("loop", join(agent, "loop"));
+    put(
+      f.entrypoint,
+      `
+      import local from "local";
+      import { readdirSync } from "node:fs";
+      import { join } from "node:path";
+      export default { local, entries: readdirSync(join(import.meta.dir, "../../../node_modules")) };
+    `,
+    );
+    const root = f.prepare();
+    const session = JSON.parse(
+      readFileSync(join(root, "target/run-1/sessions/fake.jsonl"), "utf8"),
+    );
+    assert.deepEqual(session.protectedSource, { local: "local", entries: ["local"] });
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "links crossing a symlinked directory and parent segments resolve like the filesystem",
+  () => {
+    const f = sandbox();
+    f.setScenarios({ ...f.example, runtime: { runs: 1 } });
+    const [agent, workspace] = f.preview().writeBoundary.dependencyRoots;
+    mkdirSync(join(workspace, "x/y"), { recursive: true });
+    put(join(workspace, "x/z/index.js"), 'export default "z";');
+    put(join(workspace, "w/index.js"), 'export default "w";');
+    symlinkSync(relative(agent, join(workspace, "x/y")), join(agent, "sub"));
+    symlinkSync("sub/../z", join(agent, "through-parent"));
+    symlinkSync("sub/../../w", join(agent, "back-inside"));
+    put(
+      f.entrypoint,
+      `
+      import z from "through-parent";
+      import w from "back-inside";
+      import { readlinkSync, realpathSync } from "node:fs";
+      import { join } from "node:path";
+      const modules = join(import.meta.dir, "../../../node_modules");
+      const links = ["sub", "through-parent", "back-inside"].map(name => [
+        name,
+        readlinkSync(join(modules, name)),
+      ]);
+      export default { z, w, links, resolved: realpathSync(join(modules, "back-inside")) };
+    `,
+    );
+    const root = f.prepare();
+    const session = JSON.parse(
+      readFileSync(join(root, "target/run-1/sessions/fake.jsonl"), "utf8"),
+    );
+    const depsRoot = dirname(dirname(dirname(session.agentModules)));
+    assert.deepEqual(session.protectedSource, {
+      z: "z",
+      w: "w",
+      links: [
+        ["sub", "../../../node_modules/x/y"],
+        ["through-parent", "../../../node_modules/x/z"],
+        ["back-inside", "../../../node_modules/w"],
+      ],
+      resolved: join(depsRoot, "node_modules", "w"),
+    });
   },
 );
 
@@ -358,7 +551,7 @@ test.skipIf(process.platform !== "linux")(
           a: variant === "target" ? [name] : [],
           b: variant === "baseline" ? [name] : [],
         });
-        assert.deepEqual(session.resultView, []);
+        assert.deepEqual(session.resultView[dirname(dirname(result.root))], []);
         const ticketHome = join(session.cwd, ".ticket-home");
         assert.equal(session.env.TICKET_HOME, ticketHome);
         assert.equal(readFileSync(join(trial, "before/setup-ticket-home"), "utf8"), ticketHome);
@@ -379,6 +572,11 @@ test.skipIf(process.platform !== "linux")("does not launch pi when trial setup f
   const result = f.run(f.preview().digest);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /second trial setup failed/);
+  assert.deepEqual(
+    readdirSync(f.dir).filter((name) => name.startsWith("w-")),
+    [],
+  );
+  assert(!readdirSync(join(result.root, "write-boundary")).includes("node_modules"));
   assert.deepEqual(readdirSync(join(result.root, "target/run-1/sessions")), []);
   assert.equal(existsSync(join(result.root, "target/run-1/final.txt")), false);
 });
@@ -744,13 +942,7 @@ test.skipIf(process.platform !== "linux")(
     const trial = join(root, "target", "run-1");
     const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
     const stagedEntrypoint = session.args.at(-4);
-    const protectedArgs = [
-      ...plan.writeBoundary.piArgs,
-      "-e",
-      stagedEntrypoint,
-      "--",
-      ...turns,
-    ];
+    const protectedArgs = [...plan.writeBoundary.piArgs, "-e", stagedEntrypoint, "--", ...turns];
     assert.deepEqual(session.args.slice(-protectedArgs.length), protectedArgs);
     assert(stagedEntrypoint.endsWith(join("write-boundary", plan.writeBoundary.entrypoint)));
     assert.equal(session.prompt, "");
