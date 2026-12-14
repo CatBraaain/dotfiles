@@ -21,14 +21,6 @@ import { readRegular } from "./scenario-schema.ts";
 
 const readinessTimeoutMs = 30_000;
 const readinessPollMs = 25;
-const evaluationPackages = [
-  "yaml",
-  "shell-quote",
-  "web-tree-sitter",
-  "tree-sitter-bash",
-  "wasmagic",
-  "@earendil-works/pi-coding-agent",
-];
 const workspaceRoot = fileURLToPath(new URL("../../../../dotfiles/", import.meta.url));
 const agentSource = join(workspaceRoot, ".pi", "agent");
 const extensionDirectory = "extensions.exact/pi-extensions";
@@ -110,15 +102,7 @@ export function selectWriteBoundary(
   const sourceFiles = captureEvaluationSources();
   const manifest = sourceFiles.find(({ relative }) => relative === "package.json");
   assert(manifest, "Missing pi agent package.json");
-  const { dependencies, devDependencies } = JSON.parse(manifest.bytes.toString("utf8"));
-  const packages = evaluationPackages.map((name) => {
-    const version = dependencies?.[name] ?? devDependencies?.[name];
-    assert(
-      typeof version === "string" && /^\d+\.\d+\.\d+$/.test(version),
-      `Expected an exact version for ${name} in ${join(agentSource, "package.json")}`,
-    );
-    return `${name}@${version}`;
-  });
+  const { installManifest, packages } = prepareDependencyManifest(manifest.bytes);
   const sources = createHash("sha256");
   for (const path of [
     import.meta.path,
@@ -133,6 +117,7 @@ export function selectWriteBoundary(
   const mode: WriteBoundaryMode = isWsl ? "cwd-only-no-windows-interop" : "cwd-only";
   return {
     sourceFiles,
+    installManifest,
     plan: {
       mode,
       readBoundary: "trial-files",
@@ -172,12 +157,36 @@ function captureEvaluationSources() {
   ];
 }
 
+function prepareDependencyManifest(bytes: Buffer) {
+  const manifest = JSON.parse(bytes.toString("utf8"));
+  assert(
+    manifest && typeof manifest === "object" && !Array.isArray(manifest),
+    "Invalid pi agent package.json",
+  );
+  const packages: string[] = [];
+  for (const field of ["dependencies", "devDependencies"]) {
+    const dependencies = manifest[field];
+    if (dependencies === undefined) continue;
+    assert(
+      dependencies && typeof dependencies === "object" && !Array.isArray(dependencies),
+      `Invalid ${field} in pi agent package.json`,
+    );
+    for (const [name, version] of Object.entries(dependencies)) {
+      assert(typeof version === "string", `Invalid ${field}.${name} in pi agent package.json`);
+      if (version.startsWith("workspace:")) delete dependencies[name];
+      else packages.push(`${name}@${version}`);
+    }
+  }
+  return { installManifest: JSON.stringify(manifest), packages };
+}
+
 type WriteBoundary = NonNullable<ReturnType<typeof selectWriteBoundary>>;
 
-function installDependencies(plan: WriteBoundary["plan"], depsRoot: string) {
-  const manifest = { name: "eval-deps", private: true };
-  writeFileSync(join(depsRoot, "package.json"), JSON.stringify(manifest), { flag: "wx" });
-  execFileSync(plan.executables.bun.path, ["add", ...plan.packages], { cwd: depsRoot });
+function installDependencies(boundary: WriteBoundary, depsRoot: string) {
+  writeFileSync(join(depsRoot, "package.json"), boundary.installManifest, { flag: "wx" });
+  execFileSync(boundary.plan.executables.bun.path, ["install", "--ignore-scripts"], {
+    cwd: depsRoot,
+  });
 }
 
 export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary, depsRoot: string) {
@@ -193,7 +202,7 @@ export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary, dep
   symlinkSync(boundary.plan.executables.bun.path, join(bin, "bun"), "file");
   const ticket = boundary.plan.executables.ticket;
   if (ticket) symlinkSync(ticket.path, join(bin, "ticket"), "file");
-  installDependencies(boundary.plan, depsRoot);
+  installDependencies(boundary, depsRoot);
   symlinkSync(join(depsRoot, "node_modules"), join(stage, "node_modules"), "dir");
   return { root: stage, depsRoot, entrypoint: join(stage, boundary.plan.entrypoint), bin };
 }

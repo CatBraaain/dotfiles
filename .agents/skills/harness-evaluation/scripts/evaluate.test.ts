@@ -121,7 +121,12 @@ process.exit(process.env.FAKE_EXIT === "1" ? 1 : 0);
     const bun = join(bin, "installer", "bun");
     put(
       bun,
-      '#!/bin/sh\nif [ "$1" != add ]; then exec "$TEST_BUN" "$@"; fi\nif [ "$FAIL_INSTALL" = 1 ]; then echo "install failed" >&2; exit 1; fi\nmkdir node_modules\n',
+      `#!/bin/sh
+if [ "$1" != install ]; then exec "$TEST_BUN" "$@"; fi
+if [ "$*" != "install --ignore-scripts" ]; then echo "unexpected install options" >&2; exit 1; fi
+if [ "$FAIL_INSTALL" = 1 ]; then echo "install failed" >&2; exit 1; fi
+cp package.json "$HOME/installed.json" && mkdir node_modules
+`,
     );
     chmodSync(bun, 0o755);
     const bwrap = join(bin, "bwrap");
@@ -364,7 +369,7 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
-  "only the evaluation packages and their dependencies are installed at the host versions",
+  "the neutral installation uses the pi agent manifest without workspace dependencies",
   () => {
     const boundary = selectWriteBoundary(
       { agentDir: "isolated", extensions: false },
@@ -375,31 +380,30 @@ test.skipIf(process.platform !== "linux")(
     temp.push(staging);
     const depsRoot = mkdtempSync(join(tmpdir(), "w-"));
     temp.push(depsRoot);
+    const source = readFileSync(agentManifest, "utf8");
     const stage = stageWriteBoundary(staging, boundary, depsRoot);
     const modules = join(depsRoot, "node_modules");
     assert.equal(readlinkSync(join(stage.root, "node_modules")), modules);
+    assert.equal(readFileSync(agentManifest, "utf8"), source);
+    assert.equal(readFileSync(join(stage.root, "package.json"), "utf8"), source);
 
-    const host = JSON.parse(readFileSync(agentManifest, "utf8"));
-    const expected = {
-      yaml: host.dependencies.yaml,
-      "shell-quote": host.dependencies["shell-quote"],
-      "web-tree-sitter": host.dependencies["web-tree-sitter"],
-      "tree-sitter-bash": host.dependencies["tree-sitter-bash"],
-      wasmagic: host.dependencies.wasmagic,
-      "@earendil-works/pi-coding-agent": host.devDependencies["@earendil-works/pi-coding-agent"],
-    };
-    const manifest = JSON.parse(readFileSync(join(depsRoot, "package.json"), "utf8"));
-    assert.deepEqual(manifest.dependencies, expected);
-    for (const [name, version] of Object.entries(expected)) {
-      const installed = JSON.parse(readFileSync(join(modules, name, "package.json"), "utf8"));
-      assert.equal(installed.version, version, name);
+    const expected = JSON.parse(source);
+    for (const group of [expected.dependencies, expected.devDependencies]) {
+      for (const [name, version] of Object.entries<string>(group ?? {})) {
+        if (version.startsWith("workspace:")) {
+          delete group[name];
+          assert(!existsSync(join(modules, name)), name);
+          continue;
+        }
+        const installed = JSON.parse(readFileSync(join(modules, name, "package.json"), "utf8"));
+        if (/^\d+\.\d+\.\d+$/.test(version)) assert.equal(installed.version, version, name);
+      }
     }
+    const manifest = JSON.parse(readFileSync(join(depsRoot, "package.json"), "utf8"));
+    assert.deepEqual(manifest, expected);
 
-    const excluded = ["oxfmt", "bun-types", "pi-mux-cli"];
     for (const entry of readdirSync(depsRoot, { recursive: true, withFileTypes: true })) {
       const path = join(entry.parentPath, entry.name);
-      if (basename(entry.parentPath) === "node_modules")
-        assert(!excluded.includes(entry.name), path);
       if (!entry.isSymbolicLink()) continue;
       const target = readlinkSync(path);
       assert(!isAbsolute(target), path);
@@ -634,20 +638,44 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
-  "missing package versions stop before trial creation",
+  "preview and install follow dependency additions and removals in the pi agent manifest",
   () => {
     const f = sandbox();
-    const plan = f.preview();
-    put(join(f.dir, "dotfiles/.pi/agent/package.json"), "{}");
-    const result = f.run(plan.digest);
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /Expected an exact version for yaml/);
-    assert.equal(existsSync(join(f.dir, "work")), false);
+    f.setScenarios({ ...f.example, runtime: { runs: 1 } });
+    const source = join(f.dir, "dotfiles/.pi/agent/package.json");
+    const installed = join(f.dir, "installed.json");
+    put(source, JSON.stringify({ dependencies: { previous: "1.0.0" } }));
+    const original = f.preview();
+    assert.deepEqual(original.writeBoundary.packages, ["previous@1.0.0"]);
+
+    const manifest = {
+      name: "test-agent",
+      dependencies: { added: "^2.0.0", local: "workspace:^" },
+      devDependencies: { "@types/added": "latest", helper: "workspace:*" },
+    };
+    put(source, JSON.stringify(manifest));
+    const updated = f.preview({ FAIL_INSTALL: "1" });
+    assert.deepEqual(updated.writeBoundary.packages, ["added@^2.0.0", "@types/added@latest"]);
+    assert.notEqual(updated.digest, original.digest);
+    const stale = f.run(original.digest);
+    assert.notEqual(stale.status, 0);
+    assert.match(stale.stderr, /Plan changed/);
+    assert(!existsSync(installed));
+    assert(!existsSync(join(f.dir, "work")));
+
+    const result = f.run(updated.digest);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(installed, "utf8")), {
+      name: manifest.name,
+      dependencies: { added: "^2.0.0" },
+      devDependencies: { "@types/added": "latest" },
+    });
+    assert.equal(readFileSync(source, "utf8"), JSON.stringify(manifest));
   },
 );
 
 test.skipIf(process.platform !== "linux")(
-  "a failed bun add stops before launching pi and removes the temporary installation",
+  "a failed bun install stops before launching pi and removes the temporary installation",
   () => {
     const f = sandbox();
     const result = f.run(f.preview().digest, { FAIL_INSTALL: "1" });
