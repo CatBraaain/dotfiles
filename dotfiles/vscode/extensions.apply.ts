@@ -6,9 +6,11 @@ import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/pro
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, sep, win32 } from "node:path";
 
-const extensionsForWindows = ["ms-vscode-remote.remote-wsl", "tomoki1207.pdf"];
+const nonWslExtensions = ["tomoki1207.pdf"];
+const remoteWslExtension = "ms-vscode-remote.remote-wsl";
+const linuxOnlyExtensions = ["jnoortheen.nix-ide"];
 
-const extensionsForLinux = [
+const commonExtensions = [
   "alefragnani.bookmarks",
   "apaya.webm-player",
   "bierner.markdown-yaml-preamble",
@@ -28,7 +30,6 @@ const extensionsForLinux = [
   "ionutvmi.reg",
   "jinliming2.vscode-go-template",
   "jkillian.custom-local-formatters",
-  "jnoortheen.nix-ide",
   "joshbolduc.commitlint",
   "mark-wiemer.vscode-autohotkey-plus-plus",
   "mechatroner.rainbow-csv",
@@ -48,9 +49,17 @@ const extensionsForLinux = [
   "takumii.markdowntable",
   "tamasfe.even-better-toml",
   "tombonnike.vscode-status-bar-format-toggle",
-  // tomoki1207.pdf is for Linux, but not for WSL.
   "yzhang.markdown-all-in-one",
 ];
+
+export type MarketplaceProfile = "linux" | "wsl" | "windows-wsl" | "windows-standalone";
+
+const marketplaceExtensionsByProfile: Record<MarketplaceProfile, readonly string[]> = {
+  "windows-wsl": [remoteWslExtension, ...nonWslExtensions],
+  "windows-standalone": [...commonExtensions, ...nonWslExtensions],
+  wsl: [...commonExtensions, ...linuxOnlyExtensions],
+  linux: [...commonExtensions, ...linuxOnlyExtensions, ...nonWslExtensions],
+};
 
 const todoLspId = "todo-lsp.todo";
 const agentKitId = "agent-kit.agent-kit";
@@ -80,6 +89,14 @@ type RunOptions = {
   ignoreFailure?: (stderr: string) => boolean;
 };
 type Run = (argv: string[], options?: RunOptions) => Promise<string>;
+type WslListCommand = {
+  executable: string;
+  arguments: string[];
+};
+type WslDetectionOptions = {
+  command?: WslListCommand;
+  timeoutMs?: number;
+};
 
 async function main() {
   const platform = process.platform;
@@ -110,6 +127,7 @@ export async function applyExtensions(
     installUnbundled = installUnbundledExtension,
     run = runCommand,
     findPowerShell = findWindowsPowerShell,
+    hasWsl = hasWslDistro,
   } = {},
 ) {
   async function syncPrimaryTarget() {
@@ -123,7 +141,8 @@ export async function applyExtensions(
       return;
     }
     if (target.label !== "windows") await installLocal(target);
-    await syncMarketplaceExtensions(target, run);
+    const profile = await resolveMarketplaceProfile(target.label, platform, isWsl, hasWsl);
+    await syncMarketplaceExtensions(target, profile, run);
     if (platform === "win32" && !isWsl && target.label === "windows") {
       await installWindowsAgentKit(target, run);
     }
@@ -147,6 +166,96 @@ export async function applyExtensions(
   if (errors.length > 0) throw new AggregateError(errors, "Could not sync VS Code extensions");
 }
 
+async function resolveMarketplaceProfile(
+  label: Target["label"],
+  platform: NodeJS.Platform,
+  isWsl: boolean,
+  hasWsl: () => Promise<boolean>,
+): Promise<MarketplaceProfile> {
+  switch (label) {
+    case "linux":
+      return "linux";
+    case "wsl":
+      return "wsl";
+    case "windows": {
+      if (platform === "win32" && !isWsl) {
+        return (await hasWsl()) ? "windows-wsl" : "windows-standalone";
+      }
+      return "windows-wsl";
+    }
+    default: {
+      const _exhaustive: never = label;
+      return _exhaustive;
+    }
+  }
+}
+
+const defaultWslTimeoutMs = 5000;
+// wsl.exe lists Docker Desktop internal distros even without user distros (https://github.com/microsoft/vscode/issues/276253).
+const dockerDesktopDistroPattern = /^docker-desktop(?:-|$)/i;
+
+export async function hasWslDistro({
+  command = { executable: "wsl.exe", arguments: ["--list", "--quiet"] },
+  timeoutMs = defaultWslTimeoutMs,
+}: WslDetectionOptions = {}): Promise<boolean> {
+  const child = spawnWslListCommand(command);
+  if (!child) return false;
+
+  const completed = Promise.allSettled([
+    child.exited,
+    new Response(child.stdout).arrayBuffer(),
+    new Response(child.stderr).arrayBuffer(),
+  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutError = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      if (!child.killed) child.kill("SIGKILL");
+      child.unref();
+      reject(
+        new Error(
+          `Timed out after ${timeoutMs}ms while running "${command.executable} ${command.arguments.join(" ")}"`,
+        ),
+      );
+    }, timeoutMs);
+  });
+
+  try {
+    const [exitResult, stdoutResult, stderrResult] = await Promise.race([completed, timeoutError]);
+    if (exitResult.status === "rejected") throw exitResult.reason;
+    if (stdoutResult.status === "rejected") throw stdoutResult.reason;
+    if (stderrResult.status === "rejected") throw stderrResult.reason;
+    if (exitResult.value !== 0) return false;
+    return parseWslDistros(new Uint8Array(stdoutResult.value)).length > 0;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function spawnWslListCommand({ executable, arguments: args }: WslListCommand) {
+  try {
+    return Bun.spawn([executable, ...args], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, WSL_UTF8: "1" },
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function parseWslDistros(stdoutBytes: Uint8Array): string[] {
+  const encoding = stdoutBytes.includes(0) ? "utf16le" : "utf8";
+  const decoded = Buffer.from(stdoutBytes)
+    .toString(encoding)
+    .replace(/[\uFEFF\0]/g, "");
+  return decoded
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !dockerDesktopDistroPattern.test(line));
+}
+
 function findWindowsPowerShell() {
   const onPath = Bun.which("powershell.exe");
   if (onPath) return onPath;
@@ -159,8 +268,10 @@ async function syncWindowsExtensionsFromWsl(powershell: string | undefined, run:
     console.warn("[windows] Windows PowerShell not found; skipping");
     return;
   }
-  await syncMarketplaceExtensions({ label: "windows", code: powershell }, (argv, options) =>
-    runWindowsCode(argv, options, run),
+  await syncMarketplaceExtensions(
+    { label: "windows", code: powershell },
+    "windows-wsl",
+    (argv, options) => runWindowsCode(argv, options, run),
   );
 }
 
@@ -478,15 +589,17 @@ async function readReceipt(path: string): Promise<string | undefined> {
   }
 }
 
-export async function syncMarketplaceExtensions(target: Target, run: Run = runCommand) {
+export async function syncMarketplaceExtensions(
+  target: Target,
+  profile: MarketplaceProfile,
+  run: Run = runCommand,
+) {
   const { label } = target;
-  const desired = label === "windows" ? extensionsForWindows : extensionsForLinux;
+  const desired = marketplaceExtensionsByProfile[profile];
   const entries = await readExtensionEntries(target, label !== "linux", run);
   const installed = entries.map(([id]) => id);
-  const marketplace = (extensions: string[]) =>
-    [...new Set(extensions.filter((extension) => !localExtensionIds.includes(extension)))].sort();
-  const installedMarketplace = marketplace(installed);
-  const desiredMarketplace = marketplace(desired);
+  const installedMarketplace = selectMarketplaceExtensions(installed);
+  const desiredMarketplace = selectMarketplaceExtensions(desired);
 
   for (const extension of desiredMarketplace) {
     if (!installedMarketplace.includes(extension)) {
@@ -502,6 +615,12 @@ export async function syncMarketplaceExtensions(target: Target, run: Run = runCo
       });
     }
   }
+}
+
+function selectMarketplaceExtensions(extensions: readonly string[]): string[] {
+  return [
+    ...new Set(extensions.filter((extension) => !localExtensionIds.includes(extension))),
+  ].sort();
 }
 
 function isExtensionAlreadyUninstalled(stderr: string, extension: string): boolean {
