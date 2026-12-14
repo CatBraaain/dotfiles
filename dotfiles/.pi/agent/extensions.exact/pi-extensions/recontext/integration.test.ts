@@ -20,9 +20,12 @@ import { sumSessionCostUsd } from "../footer/extension.ts";
 interface FixtureOptions {
   virtual?: boolean;
   transform?: boolean;
+  transformBlocks?: boolean;
   warming?: boolean;
   counter?: number;
   largeTool?: boolean;
+  loopTool?: boolean;
+  emptySeed?: boolean;
   expandedInput?: boolean;
   legacySummary?: boolean;
 }
@@ -33,8 +36,9 @@ async function fixture(options: FixtureOptions = {}) {
   const directory = mkdtempSync(`${root}/sdk-`);
   mkdirSync(`${directory}/.git`);
   const manager = SessionManager.inMemory(directory);
-  const seed = seedConversation(manager, 12_500);
-  if (options.legacySummary) manager.appendCompaction("LEGACY STANDARD SUMMARY", seed.old, 1);
+  const seed = options.emptySeed ? undefined : seedConversation(manager, 12_500);
+  if (options.legacySummary && seed)
+    manager.appendCompaction("LEGACY STANDARD SUMMARY", seed.old, 1);
   if (options.counter !== undefined)
     manager.appendCustomEntry("handoff-session-counter", {
       type: "handoff-session-counter",
@@ -120,6 +124,24 @@ async function fixture(options: FixtureOptions = {}) {
               };
             },
           });
+        if (options.loopTool)
+          pi.registerTool({
+            name: "step_tool",
+            label: "Step tool",
+            description: "Return a medium-sized step result.",
+            parameters: Type.Object({ step: Type.Number() }),
+            async execute(_toolCallId, params) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: `STEP_RESULT_${params.step}:` + "s".repeat(12_000),
+                  },
+                ],
+                details: undefined,
+              };
+            },
+          });
         pi.on("session_start", (_event, ctx) => {
           context = ctx;
         });
@@ -130,6 +152,21 @@ async function fixture(options: FixtureOptions = {}) {
               messages: event.messages.map((message) =>
                 message.role === "user" && JSON.stringify(message.content).includes("EXPAND INPUT")
                   ? { ...message, content: "EXPANDED INPUT" + "x".repeat(150_000) }
+                  : message,
+              ),
+            };
+          if (options.transformBlocks)
+            return {
+              messages: event.messages.map((message) =>
+                message.role === "user" && Array.isArray(message.content)
+                  ? {
+                      ...message,
+                      content: message.content.map((block) =>
+                        block.type === "text" && block.text.includes("LOOP_TASK")
+                          ? { ...block, text: `HOOK_TRANSFORMED ${block.text}` }
+                          : block,
+                      ),
+                    }
                   : message,
               ),
             };
@@ -181,7 +218,10 @@ async function fixture(options: FixtureOptions = {}) {
     settingsManager: settings,
     sessionManager: manager,
     resourceLoader: loader,
-    tools: options.largeTool ? ["large_result"] : [],
+    tools: [
+      ...(options.largeTool ? ["large_result"] : []),
+      ...(options.loopTool ? ["step_tool"] : []),
+    ],
   });
   await session.bindExtensions({
     mode: "rpc",
@@ -601,6 +641,101 @@ describe("real AgentSession automatic compaction", () => {
         false,
       );
       assert.equal(h.state.maxActive, 1);
+      assert.deepEqual(h.errors, []);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("compacts and re-compacts mid-turn tool rounds in a single-turn AgentSession loop", async () => {
+    const h = await fixture({ emptySeed: true, loopTool: true });
+    try {
+      let normalCount = 0;
+      let summaryCount = 0;
+      h.state.beforeReply = (capture) => {
+        if (capture.kind === "summary") {
+          summaryCount++;
+          h.state.summaryText = `LOOP_SUMMARY_${summaryCount}`;
+          return;
+        }
+        normalCount++;
+        if (normalCount <= 4) {
+          h.state.normalReason = "toolUse";
+          h.state.normalContent = [
+            {
+              type: "toolCall",
+              id: `step-${normalCount}`,
+              name: "step_tool",
+              arguments: { step: normalCount },
+            },
+          ];
+          return;
+        }
+        h.state.normalReason = "stop";
+        h.state.normalContent = undefined;
+      };
+
+      await h.session.prompt("SINGLE_TURN_TASK", { source: "extension" });
+      const summaries = h.state.requests.filter((request) => request.kind === "summary");
+      const normals = h.state.requests.filter((request) => request.kind === "normal");
+      assert.ok(summaries.length >= 2, `expected at least 2 summaries, got ${summaries.length}`);
+      assert.equal(normals.length, 5);
+      const finalNormalText = JSON.stringify(normals.at(-1)!.context.messages);
+      assert.match(finalNormalText, /SINGLE_TURN_TASK/);
+      assert.match(finalNormalText, new RegExp(`LOOP_SUMMARY_${summaries.length}`));
+      assert.doesNotMatch(finalNormalText, /LOOP_SUMMARY_1/);
+      assert.match(finalNormalText, /STEP_RESULT_4:/);
+      assert.doesNotMatch(finalNormalText, /STEP_RESULT_1:|STEP_RESULT_2:/);
+      assert.equal(stateCount(h), summaries.length);
+      assert.match(currentModelText(h), /SINGLE_TURN_TASK/);
+      assert.match(currentModelText(h), new RegExp(`LOOP_SUMMARY_${summaries.length}`));
+      assert.doesNotMatch(currentModelText(h), /LOOP_SUMMARY_1|STEP_RESULT_1:/);
+      assert.match(JSON.stringify(h.manager.getEntries()), /STEP_RESULT_1:/);
+      assert.deepEqual(h.errors, []);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("preserves context hook transformations on the ongoing input during tool-round compaction", async () => {
+    const h = await fixture({ emptySeed: true, loopTool: true, transformBlocks: true });
+    try {
+      let normalCount = 0;
+      h.state.beforeReply = (capture) => {
+        if (capture.kind === "summary") {
+          h.state.summaryText = "TRANSFORMED_LOOP_SUMMARY";
+          return;
+        }
+        normalCount++;
+        if (normalCount <= 2) {
+          h.state.normalReason = "toolUse";
+          h.state.normalContent = [
+            {
+              type: "toolCall",
+              id: `step-${normalCount}`,
+              name: "step_tool",
+              arguments: { step: normalCount },
+            },
+          ];
+          return;
+        }
+        h.state.normalReason = "stop";
+        h.state.normalContent = undefined;
+      };
+
+      await h.session.prompt("LOOP_TASK", { source: "extension" });
+      const summaries = h.state.requests.filter((request) => request.kind === "summary");
+      const normals = h.state.requests.filter((request) => request.kind === "normal");
+      assert.equal(summaries.length, 1);
+      assert.equal(normals.length, 3);
+      assert.match(JSON.stringify(summaries[0]!.context.messages), /HOOK_TRANSFORMED LOOP_TASK/);
+      assert.match(JSON.stringify(normals[2]!.context.messages), /HOOK_TRANSFORMED LOOP_TASK/);
+      assert.match(JSON.stringify(normals[2]!.context.messages), /TRANSFORMED_LOOP_SUMMARY/);
+      assert.doesNotMatch(JSON.stringify(normals[2]!.context.messages), /STEP_RESULT_1:/);
+      assert.match(JSON.stringify(normals[2]!.context.messages), /STEP_RESULT_2:/);
+      assert.doesNotMatch(currentModelText(h), /HOOK_TRANSFORMED LOOP_TASK/);
+      assert.match(currentModelText(h), /LOOP_TASK/);
+      assert.match(currentModelText(h), /TRANSFORMED_LOOP_SUMMARY/);
       assert.deepEqual(h.errors, []);
     } finally {
       h.dispose();

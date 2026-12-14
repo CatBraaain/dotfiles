@@ -12,6 +12,7 @@ import {
   applyProjectionEdits,
   createReplacement,
   isEditable,
+  isReplacementCurrent,
   matchMessageSources,
   pendingProjection,
   projectPendingMessages,
@@ -20,7 +21,7 @@ import {
   replaceRequestMessages,
   summaryContent,
 } from "./projection.ts";
-import { assistant, commitDrafts, seedConversation } from "./test-fixture.ts";
+import { appendToolRound, assistant, commitDrafts, seedConversation } from "./test-fixture.ts";
 
 mkdirSync("/tmp/work/dotfiles/cache-preserving-compaction-qa", { recursive: true });
 
@@ -351,5 +352,90 @@ describe("raw and TUI history preservation", () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe("tool-round replacement projection", () => {
+  it("projects and re-compacts uncommitted tool-round states cleanly through commit", () => {
+    const manager = SessionManager.inMemory();
+    const anchor = manager.appendMessage({ role: "user", content: "BASE_PROMPT", timestamp: 1 });
+    const round1 = appendToolRound(manager, { callIds: ["c1"], label: "ROUND_1", timestamp: 2 });
+    const round2 = appendToolRound(manager, { callIds: ["c2"], label: "ROUND_2", timestamp: 4 });
+    const firstState = createReplacement(
+      manager,
+      pendingProjection(manager).entries,
+      new Set([anchor, round1.callId, ...round1.resultIds]),
+      "SUMMARY_ONE",
+      { anchorId: anchor, guardedIds: new Set() },
+    );
+    manager.appendCustomEntry(REPLACEMENT_STATE, firstState);
+
+    const pendingFirst = convertToLlm(
+      projectPendingMessages(manager.buildSessionProjection().messages, manager),
+    );
+    assert.match(JSON.stringify(pendingFirst), /BASE_PROMPT/);
+    assert.match(JSON.stringify(pendingFirst), /SUMMARY_ONE/);
+    assert.doesNotMatch(JSON.stringify(pendingFirst), /ROUND_1:c1:/);
+
+    appendToolRound(manager, { callIds: ["c3"], label: "ROUND_3", timestamp: 6 });
+    const secondState = createReplacement(
+      manager,
+      pendingProjection(manager).entries,
+      new Set([anchor, round2.callId, ...round2.resultIds]),
+      "SUMMARY_TWO",
+      { anchorId: anchor, guardedIds: new Set([round1.callId, ...round1.resultIds]) },
+    );
+    assert.equal(secondState.toolSummary?.replaced, true);
+    assert.equal(secondState.toolSummary?.baseBlocks, 1);
+    manager.appendCustomEntry(REPLACEMENT_STATE, secondState);
+
+    commitDrafts(manager, pendingProjection(manager).drafts);
+    assert.deepEqual(pendingProjection(manager).drafts, []);
+    const finalText = JSON.stringify(convertToLlm(manager.buildSessionProjection().messages));
+    assert.match(finalText, /BASE_PROMPT/);
+    assert.match(finalText, /SUMMARY_TWO/);
+    assert.match(finalText, /ROUND_3:c3:/);
+    assert.doesNotMatch(finalText, /SUMMARY_ONE|ROUND_1:c1:|ROUND_2:c2:/);
+  });
+
+  it("refuses a pending tool-round state when an earlier guarded prefix entry changes and ignores malformed states", () => {
+    const manager = SessionManager.inMemory();
+    const earlierUser = manager.appendMessage({
+      role: "user",
+      content: "EARLIER_USER",
+      timestamp: 1,
+    });
+    const earlierReply = manager.appendMessage(assistant(undefined, "EARLIER_REPLY", "stop", 2));
+    const anchor = manager.appendMessage({ role: "user", content: "CURRENT", timestamp: 3 });
+    const round1 = appendToolRound(manager, { callIds: ["c1"], label: "ROUND_1", timestamp: 4 });
+    appendToolRound(manager, { callIds: ["c2"], label: "ROUND_2", timestamp: 6 });
+
+    const state = createReplacement(
+      manager,
+      pendingProjection(manager).entries,
+      new Set([anchor, round1.callId, ...round1.resultIds]),
+      "SUMMARY",
+      { anchorId: anchor, guardedIds: new Set([earlierUser, earlierReply]) },
+    );
+    manager.appendCustomEntry(REPLACEMENT_STATE, state);
+    manager.appendContextEdit(earlierUser, { content: "MUTATED_EARLIER_USER" });
+    manager.appendCustomEntry(REPLACEMENT_STATE, {
+      version: 1,
+      id: "bad-1",
+      sessionId: manager.getSessionId(),
+      targets: [{ id: anchor, fingerprint: "wrong" }],
+      suppressed: [],
+      anchorId: anchor,
+      content: [{ type: "text", text: "only-one" }],
+      toolSummary: { baseBlocks: 1, replaced: false, resultFingerprint: "fp" },
+    });
+
+    assert.equal(
+      isReplacementCurrent(manager, manager.buildSessionProjection().entries, state),
+      false,
+    );
+    assert.deepEqual(pendingProjection(manager).drafts, []);
+    assert.match(JSON.stringify(manager.buildSessionProjection().messages), /MUTATED_EARLIER_USER/);
+    assert.match(JSON.stringify(manager.buildSessionProjection().messages), /ROUND_1:c1:/);
   });
 });

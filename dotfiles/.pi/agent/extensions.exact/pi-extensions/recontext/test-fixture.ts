@@ -222,6 +222,42 @@ export function withTotalTokens(reply: AssistantMessage, totalTokens: number): A
   return reply;
 }
 
+export function appendToolRound(
+  manager: SessionManager,
+  options: {
+    callIds: string[];
+    resultOrder?: string[];
+    resultChars?: number;
+    label: string;
+    timestamp: number;
+    model?: Model<Api>;
+    totalTokens?: number;
+  },
+) {
+  const call = assistant(options.model, "", "toolUse", options.timestamp);
+  call.content = options.callIds.map((id) => ({
+    type: "toolCall" as const,
+    id,
+    name: "read",
+    arguments: { label: options.label },
+  }));
+  if (options.totalTokens !== undefined) withTotalTokens(call, options.totalTokens);
+  const callId = manager.appendMessage(call);
+  const order = options.resultOrder ?? options.callIds;
+  const padding = "r".repeat(options.resultChars ?? 0);
+  const resultIds = order.map((toolCallId, index) =>
+    manager.appendMessage({
+      role: "toolResult",
+      toolName: "read",
+      toolCallId,
+      content: [{ type: "text", text: `${options.label}:${toolCallId}:${padding}` }],
+      isError: false,
+      timestamp: options.timestamp + 1 + index,
+    }),
+  );
+  return { callId, resultIds };
+}
+
 export function seedConversation(manager: SessionManager, oldChars = 12_000) {
   const system = manager.appendMessage({
     role: "system",

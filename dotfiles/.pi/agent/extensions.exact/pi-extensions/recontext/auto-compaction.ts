@@ -13,13 +13,16 @@ import {
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
+  activeToolSummaryBaseBlocks,
   committedPriorReplacementEditIndices,
-  createReplacement,
+  isEditable,
+  isUserAnchor,
   mapMessageSources,
   matchMessageSources,
-  replaceRequestMessages,
+  previewReplacedMessages,
   replacementTargetIds,
   type ProjectionManager,
+  type ToolRoundTarget,
 } from "./projection.ts";
 
 export const SUMMARY_INSTRUCTION =
@@ -46,7 +49,9 @@ interface ScopedEstimateCache {
 
 export interface CompactionCandidate {
   keptExchanges: number;
+  keptToolRounds?: number;
   targetIds: Set<string>;
+  toolRound?: ToolRoundTarget;
   summaryContext: TranscriptContext;
 }
 
@@ -86,6 +91,7 @@ export function compactionCandidates(
   const cache = buildScopedEstimateCache(branch, entries);
   const complete = completedExchanges(context.messages);
   const requiredRemaining = requiredRemainingTokens(model);
+  const scopeBase = { sessionId, branch, entries };
   const candidates: CompactionCandidate[] = [];
   for (let keptExchanges = 1; keptExchanges <= complete.length; keptExchanges++) {
     const cut = complete[complete.length - keptExchanges]!;
@@ -97,43 +103,47 @@ export function compactionCandidates(
         .filter((entry) => entry !== undefined)
         .map((entry) => entry!.sourceEntry.id),
     );
-    const hasAnchor = entries.some(
+    const anchor = entries.find(
       ({ sourceEntry, messages }) =>
         targetIds.has(sourceEntry.id) &&
-        messages.length > 0 &&
-        (sourceEntry.type === "custom_message" ||
-          (sourceEntry.type === "message" && sourceEntry.message.role === "user")),
+        messages.some((message) => message.role !== "system") &&
+        isUserAnchor(sourceEntry),
     );
-    if (!hasAnchor) continue;
-    const emptyReplacement = createReplacement(manager, entries, targetIds, "");
-    const laterSystems = context.messages.slice(cut).filter((message) => message.role === "system");
-    const summaryPrompt: Message = {
-      role: "user",
-      content: SUMMARY_INSTRUCTION,
-      timestamp: Date.now(),
-    };
-    const summaryContext = {
-      ...context,
-      messages: [...prefix, ...laterSystems, summaryPrompt],
-    };
-    const summarySources: ReadonlyArray<ProjectedSessionEntry | undefined> = [
-      ...sources.slice(0, cut),
-      ...laterSystems.map(() => undefined),
-      undefined,
-    ];
-    const summaryInputTokens = estimateScopedInput(
-      model,
-      summaryContext.messages,
-      { sessionId, branch, entries, sources: summarySources },
-      cache,
+    if (!anchor) continue;
+    const { summaryContext, summarySources } = buildSummaryContext(context, sources, cut);
+    const compressed = previewReplacedMessages(
+      context.messages,
+      sources,
+      targetIds,
+      anchor.sourceEntry.id,
+      "",
     );
-    const summaryRemaining = model.contextWindow - summaryInputTokens;
-    const compressed = replaceRequestMessages(context.messages, sources, emptyReplacement);
-    const compressedRemaining = remainingTokens(model, compressed);
-    if (summaryRemaining >= requiredRemaining && compressedRemaining > requiredRemaining)
+    if (
+      fitsCompactionBudget(
+        model,
+        summaryContext.messages,
+        { ...scopeBase, sources: summarySources },
+        cache,
+        compressed,
+        requiredRemaining,
+      )
+    ) {
       candidates.push({ keptExchanges, targetIds, summaryContext });
+    }
   }
-  return candidates;
+  if (candidates.length > 0) return candidates;
+  return findToolRoundCandidate(
+    manager,
+    branch,
+    entries,
+    model,
+    context,
+    sources,
+    complete,
+    scopeBase,
+    cache,
+    requiredRemaining,
+  );
 }
 
 export function estimateInput(messages: Message[]): number {
@@ -143,6 +153,170 @@ export function estimateInput(messages: Message[]): number {
 function assertUsableContextWindow(model: Model<Api>): void {
   if (!Number.isFinite(model.contextWindow) || model.contextWindow <= 0)
     throw new Error("The model has no usable context window");
+}
+
+function buildSummaryContext(
+  context: TranscriptContext,
+  sources: ReadonlyArray<ProjectedSessionEntry | undefined>,
+  cut: number,
+): {
+  summaryContext: TranscriptContext;
+  summarySources: ReadonlyArray<ProjectedSessionEntry | undefined>;
+} {
+  const prefix = context.messages.slice(0, cut);
+  const laterSystems = context.messages.slice(cut).filter((message) => message.role === "system");
+  const summaryPrompt: Message = {
+    role: "user",
+    content: SUMMARY_INSTRUCTION,
+    timestamp: Date.now(),
+  };
+  return {
+    summaryContext: { ...context, messages: [...prefix, ...laterSystems, summaryPrompt] },
+    summarySources: [...sources.slice(0, cut), ...laterSystems.map(() => undefined), undefined],
+  };
+}
+
+function fitsCompactionBudget(
+  model: Model<Api>,
+  summaryMessages: Message[],
+  summaryScope: InputEstimateScope,
+  cache: ScopedEstimateCache,
+  compressedMessages: Message[],
+  requiredRemaining: number,
+): boolean {
+  const summaryRemaining =
+    model.contextWindow - estimateScopedInput(model, summaryMessages, summaryScope, cache);
+  const compressedRemaining = remainingTokens(model, compressedMessages);
+  return summaryRemaining >= requiredRemaining && compressedRemaining > requiredRemaining;
+}
+
+function findToolRoundCandidate(
+  manager: ProjectionManager,
+  branch: readonly SessionEntry[],
+  entries: ProjectedSessionEntry[],
+  model: Model<Api>,
+  context: TranscriptContext,
+  sources: ReadonlyArray<ProjectedSessionEntry | undefined>,
+  complete: readonly number[],
+  scopeBase: Omit<InputEstimateScope, "sources">,
+  cache: ScopedEstimateCache,
+  requiredRemaining: number,
+): CompactionCandidate[] {
+  const latestInputIndex = context.messages.findLastIndex((message) => message.role === "user");
+  if (latestInputIndex < 0 || complete.at(-1) === latestInputIndex) return [];
+  const anchorEntry = sources[latestInputIndex];
+  if (!anchorEntry || !isUserAnchor(anchorEntry.sourceEntry)) return [];
+  if (!hasClosedTools(context.messages.slice(0, latestInputIndex + 1))) return [];
+
+  const roundLastIndices = consecutiveEditableToolRoundEnds(
+    context.messages,
+    sources,
+    latestInputIndex + 1,
+  );
+  if (roundLastIndices.length <= 1) return [];
+
+  const anchorId = anchorEntry.sourceEntry.id;
+  const priorBaseBlocks = activeToolSummaryBaseBlocks(manager, anchorEntry, branch);
+  for (let keptToolRounds = 1; keptToolRounds < roundLastIndices.length; keptToolRounds++) {
+    const cut = roundLastIndices[roundLastIndices.length - keptToolRounds - 1]! + 1;
+    const targetIds = new Set<string>([anchorId]);
+    for (let index = latestInputIndex + 1; index < cut; index++) {
+      const source = sources[index];
+      if (source) targetIds.add(source.sourceEntry.id);
+    }
+    const { summaryContext, summarySources } = buildSummaryContext(context, sources, cut);
+    const compressed = previewReplacedMessages(context.messages, sources, targetIds, anchorId, "", {
+      priorBaseBlocks,
+    });
+    if (
+      !fitsCompactionBudget(
+        model,
+        summaryContext.messages,
+        { ...scopeBase, sources: summarySources },
+        cache,
+        compressed,
+        requiredRemaining,
+      )
+    ) {
+      continue;
+    }
+    const guardedIds = collectPrefixGuardedIds(entries, targetIds);
+    return [
+      {
+        keptExchanges: 0,
+        keptToolRounds,
+        targetIds,
+        toolRound: { anchorId, guardedIds },
+        summaryContext,
+      },
+    ];
+  }
+  return [];
+}
+
+function consecutiveEditableToolRoundEnds(
+  messages: readonly Message[],
+  sources: ReadonlyArray<ProjectedSessionEntry | undefined>,
+  startIndex: number,
+): number[] {
+  const lastIndices: number[] = [];
+  let pending: Set<string> | undefined;
+  for (let index = startIndex; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (message.role === "system") continue;
+    const source = sources[index];
+    if (!source || !isEditable(source.sourceEntry)) break;
+    if (!pending) {
+      if (message.role !== "assistant" || message.stopReason !== "toolUse") break;
+      const callIds = extractToolCallIds(message);
+      if (!callIds) break;
+      pending = callIds;
+      continue;
+    }
+    if (message.role !== "toolResult" || !pending.delete(message.toolCallId)) break;
+    if (pending.size === 0) {
+      lastIndices.push(index);
+      pending = undefined;
+    }
+  }
+  return lastIndices;
+}
+
+function extractToolCallIds(message: AssistantMessage): Set<string> | undefined {
+  const callIds = new Set<string>();
+  for (const block of message.content) {
+    if (block.type !== "toolCall") continue;
+    if (!block.id || callIds.has(block.id)) return undefined;
+    callIds.add(block.id);
+  }
+  return callIds.size > 0 ? callIds : undefined;
+}
+
+function collectPrefixGuardedIds(
+  entries: readonly ProjectedSessionEntry[],
+  targetIds: ReadonlySet<string>,
+): Set<string> {
+  const lastPrefixEntryIndex = entries.findLastIndex((entry) =>
+    targetIds.has(entry.sourceEntry.id),
+  );
+  const guardedIds = new Set<string>();
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index]!.sourceEntry;
+    if (targetIds.has(entry.id)) continue;
+    if (index <= lastPrefixEntryIndex) {
+      if (
+        entry.type === "message" ||
+        entry.type === "custom_message" ||
+        entry.type === "compaction" ||
+        entry.type === "branch_summary"
+      ) {
+        guardedIds.add(entry.id);
+      }
+    } else if (entry.type === "message" && entry.message.role === "system") {
+      guardedIds.add(entry.id);
+    }
+  }
+  return guardedIds;
 }
 
 function buildScopedEstimateCache(
@@ -266,6 +440,7 @@ function sameNonSystemMessage(actual: Message, projected: Message): boolean {
     if (actual.toolCallId !== projected.toolCallId || actual.isError !== projected.isError)
       return false;
   }
+  if (actual.content === projected.content) return true;
   if (typeof actual.content === "string" && typeof projected.content === "string")
     return actual.content === projected.content;
   return JSON.stringify(actual.content) === JSON.stringify(projected.content);

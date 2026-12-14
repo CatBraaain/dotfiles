@@ -8,7 +8,7 @@ import {
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Message } from "@earendil-works/pi-ai";
+import type { ImageContent, Message, TextContent, UserMessage } from "@earendil-works/pi-ai";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 
@@ -18,6 +18,7 @@ export const REPLACEMENT_STATE = "recontext-projection";
 export const HANDOFF_COUNTER_STATE = "handoff-session-counter";
 const REPLACEMENT_COMMITTED = "recontext-committed";
 const STATE_VERSION = 1;
+const EMPTY_MESSAGES_FINGERPRINT = createHash("sha256").update("[]").digest("hex");
 
 interface ContextBranch {
   sessionId: string;
@@ -60,18 +61,41 @@ function isContextNeutralMetadata(entry: SessionEntry): boolean {
   );
 }
 
+const targetRefSchema = Type.Object({ id: Type.String(), fingerprint: Type.String() });
+const contentBlockSchema = Type.Union([
+  Type.Object({
+    type: Type.Literal("text"),
+    text: Type.String(),
+    textSignature: Type.Optional(Type.String()),
+  }),
+  Type.Object({
+    type: Type.Literal("image"),
+    data: Type.String(),
+    mimeType: Type.String(),
+  }),
+]);
+const toolSummarySchema = Type.Object({
+  baseBlocks: Type.Integer({ minimum: 0 }),
+  replaced: Type.Boolean(),
+  resultFingerprint: Type.String(),
+});
 const replacementSchema = Type.Object({
   version: Type.Literal(STATE_VERSION),
   id: Type.String(),
   sessionId: Type.String(),
-  targets: Type.Array(Type.Object({ id: Type.String(), fingerprint: Type.String() }), {
-    minItems: 1,
-  }),
-  suppressed: Type.Array(Type.Object({ id: Type.String(), fingerprint: Type.String() })),
+  targets: Type.Array(targetRefSchema, { minItems: 1 }),
+  suppressed: Type.Array(targetRefSchema),
+  guarded: Type.Optional(Type.Array(targetRefSchema)),
   anchorId: Type.Union([Type.String(), Type.Null()]),
-  content: Type.String(),
+  content: Type.Union([Type.String(), Type.Array(contentBlockSchema, { minItems: 1 })]),
+  toolSummary: Type.Optional(toolSummarySchema),
 });
 export type ReplacementState = Static<typeof replacementSchema>;
+
+export interface ToolRoundTarget {
+  anchorId: string;
+  guardedIds: ReadonlySet<string>;
+}
 
 export interface ReplacementProjection {
   entries: ProjectedSessionEntry[];
@@ -84,6 +108,20 @@ export function createReplacement(
   entries: ProjectedSessionEntry[],
   targetIds: ReadonlySet<string>,
   summary: string,
+): ReplacementState & { content: string };
+export function createReplacement(
+  manager: ProjectionManager,
+  entries: ProjectedSessionEntry[],
+  targetIds: ReadonlySet<string>,
+  summary: string,
+  toolRound?: ToolRoundTarget,
+): ReplacementState;
+export function createReplacement(
+  manager: ProjectionManager,
+  entries: ProjectedSessionEntry[],
+  targetIds: ReadonlySet<string>,
+  summary: string,
+  toolRound?: ToolRoundTarget,
 ): ReplacementState {
   const selected = entries.filter(
     (entry) =>
@@ -93,22 +131,88 @@ export function createReplacement(
   const targets = selected.filter((entry) => isEditable(entry.sourceEntry));
   if (targets.length === 0) throw new Error("No editable message can hold the replacement");
   const suppressed = selected.filter((entry) => !isEditable(entry.sourceEntry));
-  const anchor = targets.find((entry) => isUserAnchor(entry.sourceEntry));
+  const targetRefs = targets.map((entry) => ({
+    id: entry.sourceEntry.id,
+    fingerprint: fingerprint(entry.messages),
+  }));
+  if (!toolRound) {
+    const anchor = targets.find((entry) => isUserAnchor(entry.sourceEntry));
+    return {
+      version: STATE_VERSION,
+      id: randomUUID(),
+      sessionId: manager.getSessionId(),
+      targets: targetRefs,
+      suppressed: suppressed.map((entry) => ({
+        id: entry.sourceEntry.id,
+        fingerprint: fingerprint(entry.messages),
+      })),
+      anchorId: anchor?.sourceEntry.id ?? null,
+      content: summaryContent(summary),
+    };
+  }
+  const anchor = targets.find((entry) => entry.sourceEntry.id === toolRound.anchorId);
+  const anchorMessage = anchor?.messages[0];
+  if (
+    !anchor ||
+    !isUserAnchor(anchor.sourceEntry) ||
+    !anchorMessage ||
+    (anchorMessage.role !== "user" && anchorMessage.role !== "custom") ||
+    targets.length < 2 ||
+    suppressed.length > 0
+  ) {
+    throw new Error(`Invalid tool-round replacement target for anchor: ${toolRound.anchorId}`);
+  }
+  const priorBaseBlocks = activeToolSummaryBaseBlocks(manager, anchor);
+  const summaryBlock: TextContent = { type: "text", text: summaryContent(summary) };
+  const content = appendToolSummaryBlock(anchorMessage.content, summaryBlock, priorBaseBlocks);
+  const resultMessages = anchor.messages.map((message) => replaceContent(message, content));
+  const targetIdSet = new Set(targetRefs.map((target) => target.id));
+  const expectedGuardedIds = new Set(
+    [...toolRound.guardedIds].filter((id) => !targetIdSet.has(id)),
+  );
+  const guarded = entries
+    .filter((entry) => expectedGuardedIds.has(entry.sourceEntry.id))
+    .map((entry) => ({
+      id: entry.sourceEntry.id,
+      fingerprint: fingerprint(entry.messages),
+    }));
+  if (guarded.length !== expectedGuardedIds.size) {
+    throw new Error("Summarized prefix entry disappeared before tool-round replacement");
+  }
   return {
     version: STATE_VERSION,
     id: randomUUID(),
     sessionId: manager.getSessionId(),
-    targets: targets.map((entry) => ({
-      id: entry.sourceEntry.id,
-      fingerprint: fingerprint(entry.messages),
-    })),
-    suppressed: suppressed.map((entry) => ({
-      id: entry.sourceEntry.id,
-      fingerprint: fingerprint(entry.messages),
-    })),
-    anchorId: anchor?.sourceEntry.id ?? null,
-    content: summaryContent(summary),
+    targets: targetRefs,
+    suppressed: [],
+    ...(guarded.length > 0 ? { guarded } : {}),
+    anchorId: toolRound.anchorId,
+    content,
+    toolSummary: {
+      baseBlocks: content.length - 1,
+      replaced: priorBaseBlocks !== undefined,
+      resultFingerprint: fingerprint(resultMessages),
+    },
   };
+}
+
+export function activeToolSummaryBaseBlocks(
+  manager: ProjectionManager,
+  anchorEntry: ProjectedSessionEntry,
+  branch: readonly SessionEntry[] = manager.getBranch(),
+): number | undefined {
+  const sessionId = manager.getSessionId();
+  const anchorId = anchorEntry.sourceEntry.id;
+  let anchorFingerprint: string | undefined;
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const state = readReplacementState(branch[index]!, sessionId);
+    if (!state || state.anchorId !== anchorId || !state.toolSummary) continue;
+    anchorFingerprint ??= fingerprint(anchorEntry.messages);
+    if (state.toolSummary.resultFingerprint === anchorFingerprint) {
+      return state.toolSummary.baseBlocks;
+    }
+  }
+  return undefined;
 }
 
 export function replacementTargetIds(entry: SessionEntry, sessionId: string): string[] | undefined {
@@ -202,7 +306,7 @@ export function isReplacementCurrent(
 ): boolean {
   if (manager.getSessionId() !== state.sessionId) return false;
   const byId = new Map(entries.map((entry) => [entry.sourceEntry.id, entry]));
-  return [...state.targets, ...state.suppressed].every((target) => {
+  return [...state.targets, ...state.suppressed, ...(state.guarded ?? [])].every((target) => {
     const entry = byId.get(target.id);
     return entry && fingerprint(entry.messages) === target.fingerprint;
   });
@@ -302,18 +406,34 @@ export function matchMessageSources(
   return mapped;
 }
 
+export function previewReplacedMessages(
+  messages: Message[],
+  sources: ReadonlyArray<ProjectedSessionEntry | undefined>,
+  targetIds: ReadonlySet<string>,
+  anchorId: string | null,
+  summary: string,
+  toolSummary?: { priorBaseBlocks?: number },
+): Message[] {
+  const text = summaryContent(summary);
+  return applyRequestReplacement(messages, sources, targetIds, anchorId, (content) =>
+    toolSummary
+      ? appendToolSummaryBlock(content, { type: "text", text }, toolSummary.priorBaseBlocks)
+      : text,
+  );
+}
+
 export function replaceRequestMessages(
   messages: Message[],
-  sources: Array<ProjectedSessionEntry | undefined>,
+  sources: ReadonlyArray<ProjectedSessionEntry | undefined>,
   state: ReplacementState,
 ): Message[] {
-  const targets = new Set([...state.targets, ...state.suppressed].map((target) => target.id));
-  return messages.flatMap((message, index) => {
-    const id = sources[index]?.sourceEntry.id;
-    if (!id || !targets.has(id)) return [message];
-    return id === state.anchorId && message.role === "user"
-      ? [{ ...message, content: state.content }]
-      : [];
+  const targetIds = new Set([...state.targets, ...state.suppressed].map((target) => target.id));
+  return applyRequestReplacement(messages, sources, targetIds, state.anchorId, (content) => {
+    if (!state.toolSummary || !Array.isArray(state.content)) return state.content;
+    const summaryBlock = state.content[state.toolSummary.baseBlocks];
+    if (summaryBlock?.type !== "text") return state.content;
+    const priorBaseBlocks = state.toolSummary.replaced ? state.toolSummary.baseBlocks : undefined;
+    return appendToolSummaryBlock(content, summaryBlock, priorBaseBlocks);
   });
 }
 
@@ -337,10 +457,43 @@ export function summaryContent(summary: string): string {
         .join("");
 }
 
-function isUserAnchor(entry: SessionEntry): boolean {
+export function isUserAnchor(entry: SessionEntry): boolean {
   return (
     entry.type === "custom_message" || (entry.type === "message" && entry.message.role === "user")
   );
+}
+
+function applyRequestReplacement(
+  messages: Message[],
+  sources: ReadonlyArray<ProjectedSessionEntry | undefined>,
+  targetIds: ReadonlySet<string>,
+  anchorId: string | null,
+  buildAnchorContent: (content: UserMessage["content"]) => UserMessage["content"],
+): Message[] {
+  return messages.flatMap((message, index) => {
+    const id = sources[index]?.sourceEntry.id;
+    if (!id || !targetIds.has(id)) return [message];
+    if (id !== anchorId || message.role !== "user") return [];
+    return [{ ...message, content: buildAnchorContent(message.content) }];
+  });
+}
+
+function appendToolSummaryBlock(
+  content: UserMessage["content"],
+  summaryBlock: TextContent,
+  priorBaseBlocks?: number,
+): (TextContent | ImageContent)[] {
+  if (
+    priorBaseBlocks !== undefined &&
+    Array.isArray(content) &&
+    content.length === priorBaseBlocks + 1 &&
+    content[priorBaseBlocks]?.type === "text"
+  ) {
+    return [...content.slice(0, priorBaseBlocks), summaryBlock];
+  }
+  const baseBlocks =
+    typeof content === "string" ? [{ type: "text" as const, text: content }] : content;
+  return [...baseBlocks, summaryBlock];
 }
 
 function replaceContent(
@@ -371,6 +524,7 @@ function messageKey(message: AgentMessage | Message): string {
 }
 
 function fingerprint(messages: AgentMessage[]): string {
+  if (messages.length === 0) return EMPTY_MESSAGES_FINGERPRINT;
   return createHash("sha256").update(JSON.stringify(messages)).digest("hex");
 }
 
@@ -398,8 +552,16 @@ function matchesContextEdit(entry: SessionEntry, expected: ContextEditEntryDraft
 }
 
 function isReplacementState(value: unknown): value is ReplacementState {
+  if (!Value.Check(replacementSchema, value)) return false;
+  if (value.anchorId !== null && !value.targets.some((target) => target.id === value.anchorId))
+    return false;
+  if (!value.toolSummary) return typeof value.content === "string";
+  const { baseBlocks } = value.toolSummary;
   return (
-    Value.Check(replacementSchema, value) &&
-    (value.anchorId === null || value.targets.some((target) => target.id === value.anchorId))
+    value.anchorId !== null &&
+    value.targets.length >= 2 &&
+    Array.isArray(value.content) &&
+    value.content.length === baseBlocks + 1 &&
+    value.content[baseBlocks]?.type === "text"
   );
 }

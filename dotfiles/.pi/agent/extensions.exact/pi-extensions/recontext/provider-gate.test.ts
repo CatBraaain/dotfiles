@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "bun:test";
-import { convertToLlm } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, SessionManager } from "@earendil-works/pi-coding-agent";
 import {
   createAssistantMessageEventStream,
+  getCurrentSystemPrompt,
+  getCurrentTools,
   normalizeContext,
   type Api,
   type SimpleStreamOptions,
@@ -14,9 +19,10 @@ import {
   registerProviderDispatchLayer,
   type AutoCompactionRequest,
 } from "./provider-gate.ts";
-import { pendingProjection, REPLACEMENT_STATE } from "./projection.ts";
+import { createReplacement, pendingProjection, REPLACEMENT_STATE } from "./projection.ts";
 import { SUMMARY_INSTRUCTION, estimateInput, remainingTokens } from "./auto-compaction.ts";
 import {
+  appendToolRound,
   assistant,
   commitDrafts,
   fakeProvider,
@@ -1428,6 +1434,396 @@ describe("observed usage and summary output room regressions", () => {
       );
       assert.notStrictEqual(dispatched.messages, callerContext.messages);
       assert.equal(callerReply.usage.totalTokens, 269_007);
+    } finally {
+      h.gates.close();
+    }
+  });
+});
+
+function resumeFromMemory(manager: SessionManager): {
+  resumed: SessionManager;
+  cleanup: () => void;
+} {
+  const root = join(tmpdir(), "work", "dotfiles", "cache-preserving-compaction-qa");
+  mkdirSync(root, { recursive: true });
+  const directory = mkdtempSync(join(root, "tool-round-resume-"));
+  const file = join(directory, "session.jsonl");
+  try {
+    writeFileSync(
+      file,
+      [manager.getHeader(), ...manager.getBranch()]
+        .map((entry) => JSON.stringify(entry))
+        .join("\n") + "\n",
+    );
+    return {
+      resumed: SessionManager.open(file),
+      cleanup: () => rmSync(directory, { recursive: true, force: true }),
+    };
+  } catch (error) {
+    rmSync(directory, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+describe("completed tool-round fallback preflight", () => {
+  const loopModel = {
+    api: "openai-codex-responses" as const,
+    contextWindow: 272_000,
+    maxTokens: 128_000,
+  };
+
+  it("compacts older tool rounds with zero completed exchanges, preserves image, resumes cleanly, and reuses post-compaction usage", async () => {
+    const h = await gateFixture(loopModel);
+    try {
+      const images = Array.from({ length: 58 }, () => ({
+        type: "image" as const,
+        mimeType: "image/png",
+        data: "opaque-image-bytes",
+      }));
+      h.manager.appendMessage({ role: "system", content: "SYSTEM_BASE", timestamp: 1 });
+      h.manager.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "USER_TASK_WITH_IMAGE" }, ...images],
+        timestamp: 2,
+      });
+      appendToolRound(h.manager, {
+        callIds: ["c1"],
+        resultChars: 12_000,
+        label: "ROUND_1",
+        timestamp: 3,
+        model: h.model,
+        totalTokens: 100_000,
+      });
+      appendToolRound(h.manager, {
+        callIds: ["c2"],
+        resultChars: 12_000,
+        label: "ROUND_2",
+        timestamp: 5,
+        model: h.model,
+        totalTokens: 180_000,
+      });
+      appendToolRound(h.manager, {
+        callIds: ["c3"],
+        resultChars: 1_000,
+        label: "ROUND_3",
+        timestamp: 7,
+        model: h.model,
+        totalTokens: 250_000,
+      });
+      h.state.summaryText = "TOOL_SUMMARY_1";
+
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["summary", "normal"],
+      );
+      const [summary, normal] = h.state.requests;
+      assert.match(JSON.stringify(summary!.context.messages), /USER_TASK_WITH_IMAGE/);
+      assert.match(JSON.stringify(summary!.context.messages), /ROUND_1:c1:/);
+      assert.match(JSON.stringify(summary!.context.messages), /ROUND_2:c2:/);
+      assert.doesNotMatch(JSON.stringify(summary!.context.messages), /ROUND_3:c3:/);
+      assert.equal(summary!.context.messages.at(-1)?.content, SUMMARY_INSTRUCTION);
+
+      const normalUser = normal!.context.messages.find((message) => message.role === "user");
+      assert.ok(normalUser && normalUser.role === "user" && Array.isArray(normalUser.content));
+      assert.deepEqual(normalUser.content[0], { type: "text", text: "USER_TASK_WITH_IMAGE" });
+      assert.deepEqual(normalUser.content[1], images[0]);
+      assert.equal(normalUser.content.at(-1)?.type, "text");
+      assert.match(
+        (normalUser.content.at(-1) as { type: "text"; text: string }).text,
+        /TOOL_SUMMARY_1/,
+      );
+      const normalText = JSON.stringify(normal!.context.messages);
+      assert.doesNotMatch(normalText, /ROUND_1:c1:|ROUND_2:c2:/);
+      assert.match(normalText, /ROUND_3:c3:/);
+      assert.match(JSON.stringify(h.manager.getEntries()), /ROUND_1:c1:|ROUND_2:c2:/);
+
+      commitDrafts(h.manager, pendingProjection(h.manager).drafts);
+      assert.deepEqual(
+        convertToLlm(h.manager.buildSessionProjection().messages),
+        normal!.context.messages,
+      );
+      const { resumed, cleanup } = resumeFromMemory(h.manager);
+      try {
+        assert.deepEqual(
+          convertToLlm(resumed.buildSessionProjection().messages),
+          normal!.context.messages,
+        );
+      } finally {
+        cleanup();
+      }
+      assert.equal(requestLogs(h)[0]?.outcome, "success");
+      assert.equal(requestLogs(h)[0]?.reason, "applied");
+
+      appendToolRound(h.manager, {
+        callIds: ["c4"],
+        resultChars: 1_000,
+        label: "ROUND_4",
+        timestamp: 9,
+        model: h.model,
+        totalTokens: 120_000,
+      });
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["summary", "normal", "normal"],
+      );
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("keeps the latest completed exchange and ongoing prompt when falling back to tool rounds after one exchange", async () => {
+    const h = await gateFixture(loopModel);
+    try {
+      h.manager.appendMessage({ role: "user", content: "FIRST_USER", timestamp: 1 });
+      h.manager.appendMessage(
+        withTotalTokens(assistant(h.model, "FIRST_ANSWER", "stop", 2), 60_000),
+      );
+      h.manager.appendMessage({ role: "user", content: "SECOND_ONGOING_TASK", timestamp: 3 });
+      appendToolRound(h.manager, {
+        callIds: ["c1"],
+        resultChars: 12_000,
+        label: "ROUND_1",
+        timestamp: 4,
+        model: h.model,
+        totalTokens: 160_000,
+      });
+      appendToolRound(h.manager, {
+        callIds: ["c2"],
+        resultChars: 1_000,
+        label: "ROUND_2",
+        timestamp: 6,
+        model: h.model,
+        totalTokens: 250_000,
+      });
+      h.state.summaryText = "SECOND_TURN_TOOLS_SUMMARY";
+
+      assert.equal((await send(h)).stopReason, "stop");
+      const [summary, normal] = h.state.requests;
+      assert.match(JSON.stringify(summary!.context.messages), /FIRST_USER.*FIRST_ANSWER/);
+      assert.doesNotMatch(JSON.stringify(summary!.context.messages), /ROUND_2:c2:/);
+      const normalText = JSON.stringify(normal!.context.messages);
+      assert.match(normalText, /FIRST_USER/);
+      assert.match(normalText, /FIRST_ANSWER/);
+      assert.match(normalText, /SECOND_ONGOING_TASK/);
+      assert.match(normalText, /SECOND_TURN_TOOLS_SUMMARY/);
+      assert.doesNotMatch(normalText, /ROUND_1:c1:/);
+      assert.match(normalText, /ROUND_2:c2:/);
+
+      commitDrafts(h.manager, pendingProjection(h.manager).drafts);
+      assert.deepEqual(
+        convertToLlm(h.manager.buildSessionProjection().messages),
+        normal!.context.messages,
+      );
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("inherits and replaces the previous tool-round summary on re-compaction without accumulating or resurrecting raw", async () => {
+    const h = await gateFixture(loopModel);
+    try {
+      const originalUserId = h.manager.appendMessage({
+        role: "user",
+        content: "RAW_SECRET_OLD_TASK",
+        timestamp: 1,
+      });
+      const handoffState = createReplacement(
+        h.manager,
+        h.manager.buildSessionProjection().entries,
+        new Set([originalUserId]),
+        "PHASE_TWO_HANDOFF",
+      );
+      h.manager.appendCustomEntry(REPLACEMENT_STATE, handoffState);
+      commitDrafts(h.manager, pendingProjection(h.manager).drafts);
+
+      appendToolRound(h.manager, {
+        callIds: ["c1"],
+        resultChars: 10_000,
+        label: "ROUND_1",
+        timestamp: 2,
+        model: h.model,
+        totalTokens: 150_000,
+      });
+      appendToolRound(h.manager, {
+        callIds: ["c2"],
+        resultChars: 1_000,
+        label: "ROUND_2",
+        timestamp: 4,
+        model: h.model,
+        totalTokens: 250_000,
+      });
+      h.state.summaryText = "FIRST_TOOL_SUMMARY";
+      assert.equal((await send(h)).stopReason, "stop");
+      commitDrafts(h.manager, pendingProjection(h.manager).drafts);
+
+      appendToolRound(h.manager, {
+        callIds: ["c3"],
+        resultChars: 10_000,
+        label: "ROUND_3",
+        timestamp: 6,
+        model: h.model,
+        totalTokens: 160_000,
+      });
+      appendToolRound(h.manager, {
+        callIds: ["c4"],
+        resultChars: 1_000,
+        label: "ROUND_4",
+        timestamp: 8,
+        model: h.model,
+        totalTokens: 250_000,
+      });
+      h.state.summaryText = "SECOND_TOOL_SUMMARY";
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["summary", "normal", "summary", "normal"],
+      );
+
+      const secondSummaryText = JSON.stringify(h.state.requests[2]!.context.messages);
+      assert.match(secondSummaryText, /PHASE_TWO_HANDOFF/);
+      assert.match(secondSummaryText, /FIRST_TOOL_SUMMARY/);
+      assert.doesNotMatch(secondSummaryText, /RAW_SECRET_OLD_TASK|ROUND_4:c4:/);
+
+      const secondNormal = h.state.requests[3]!;
+      const secondNormalText = JSON.stringify(secondNormal.context.messages);
+      assert.match(secondNormalText, /PHASE_TWO_HANDOFF/);
+      assert.match(secondNormalText, /SECOND_TOOL_SUMMARY/);
+      assert.match(secondNormalText, /ROUND_4:c4:/);
+      assert.doesNotMatch(
+        secondNormalText,
+        /RAW_SECRET_OLD_TASK|FIRST_TOOL_SUMMARY|ROUND_1:c1:|ROUND_2:c2:|ROUND_3:c3:/,
+      );
+      const anchorUser = secondNormal.context.messages.find((message) => message.role === "user");
+      assert.ok(anchorUser && anchorUser.role === "user" && Array.isArray(anchorUser.content));
+      assert.equal(anchorUser.content.length, 2);
+
+      commitDrafts(h.manager, pendingProjection(h.manager).drafts);
+      const { resumed, cleanup } = resumeFromMemory(h.manager);
+      try {
+        assert.deepEqual(
+          convertToLlm(resumed.buildSessionProjection().messages),
+          secondNormal.context.messages,
+        );
+      } finally {
+        cleanup();
+      }
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("handles custom_message input, parallel out-of-order tool results, and interleaved system messages", async () => {
+    const h = await gateFixture(loopModel);
+    try {
+      h.manager.appendMessage({
+        role: "system",
+        content: "SYS_0",
+        toolsAdded: [{ name: "old_tool", description: "old", parameters: {} }],
+        timestamp: 1,
+      });
+      h.manager.appendCustomMessageEntry(
+        "recontext-handoff",
+        [
+          { type: "text", text: "CUSTOM_ONGOING" },
+          { type: "image", mimeType: "image/png", data: "custom-img" },
+        ],
+        false,
+      );
+      h.manager.appendMessage({ role: "system", content: "SYS_1", timestamp: 2 });
+      appendToolRound(h.manager, {
+        callIds: ["a", "b"],
+        resultOrder: ["b", "a"],
+        resultChars: 10_000,
+        label: "PARALLEL_1",
+        timestamp: 3,
+        model: h.model,
+        totalTokens: 160_000,
+      });
+      h.manager.appendMessage({
+        role: "system",
+        content: "SYS_2",
+        toolsAdded: [{ name: "new_tool", description: "new", parameters: {} }],
+        toolsRemoved: [{ name: "old_tool" }],
+        timestamp: 6,
+      });
+      appendToolRound(h.manager, {
+        callIds: ["c", "d"],
+        resultOrder: ["d", "c"],
+        resultChars: 1_000,
+        label: "PARALLEL_2",
+        timestamp: 7,
+        model: h.model,
+        totalTokens: 250_000,
+      });
+      h.state.summaryText = "PARALLEL_SUMMARY";
+      const beforeMessages = convertToLlm(h.manager.buildSessionProjection().messages);
+
+      assert.equal((await send(h)).stopReason, "stop");
+      const [summary, normal] = h.state.requests;
+      assert.equal(
+        getCurrentSystemPrompt(summary!.context.messages),
+        getCurrentSystemPrompt(beforeMessages),
+      );
+      assert.deepEqual(getCurrentTools(summary!.context.messages), getCurrentTools(beforeMessages));
+      const normalText = JSON.stringify(normal!.context.messages);
+      assert.match(normalText, /SYS_0.*SYS_1.*SYS_2/);
+      assert.match(normalText, /CUSTOM_ONGOING/);
+      assert.match(normalText, /custom-img/);
+      assert.match(normalText, /PARALLEL_SUMMARY/);
+      assert.doesNotMatch(normalText, /PARALLEL_1:a:|PARALLEL_1:b:/);
+      assert.match(normalText, /PARALLEL_2:c:.*PARALLEL_2:d:|PARALLEL_2:d:.*PARALLEL_2:c:/);
+
+      commitDrafts(h.manager, pendingProjection(h.manager).drafts);
+      assert.deepEqual(
+        convertToLlm(h.manager.buildSessionProjection().messages),
+        normal!.context.messages,
+      );
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("rejects a tool-round summary when an earlier preserved prefix entry changes during summarization", async () => {
+    const h = await gateFixture(loopModel);
+    try {
+      const firstUserId = h.manager.appendMessage({
+        role: "user",
+        content: "EARLIER_USER",
+        timestamp: 1,
+      });
+      h.manager.appendMessage(
+        withTotalTokens(assistant(h.model, "EARLIER_ANSWER", "stop", 2), 60_000),
+      );
+      h.manager.appendMessage({ role: "user", content: "ONGOING_USER", timestamp: 3 });
+      appendToolRound(h.manager, {
+        callIds: ["c1"],
+        resultChars: 10_000,
+        label: "ROUND_1",
+        timestamp: 4,
+        model: h.model,
+        totalTokens: 160_000,
+      });
+      appendToolRound(h.manager, {
+        callIds: ["c2"],
+        resultChars: 1_000,
+        label: "ROUND_2",
+        timestamp: 6,
+        model: h.model,
+        totalTokens: 250_000,
+      });
+      h.state.beforeReply = (capture) => {
+        if (capture.kind !== "summary") return;
+        h.manager.appendContextEdit(firstUserId, { content: "MUTATED_EARLIER_USER" });
+      };
+
+      assert.equal((await send(h)).stopReason, "aborted");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["summary"],
+      );
+      assert.deepEqual(states(h), []);
     } finally {
       h.gates.close();
     }

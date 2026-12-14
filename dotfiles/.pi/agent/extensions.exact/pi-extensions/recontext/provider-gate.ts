@@ -494,7 +494,13 @@ export function installProviderGates(
       if (!isCurrentContextBranch(manager, baseline))
         throw new Error("The session or branch changed during summarization");
       reason = "prefix_changed";
-      const state = createReplacement(manager, projection, candidate.targetIds, text);
+      const state = createReplacement(
+        manager,
+        projection,
+        candidate.targetIds,
+        text,
+        candidate.toolRound,
+      );
       if (!isReplacementCurrent(manager, pendingProjection(manager).entries, state))
         throw new Error("The summarized prefix changed before replacement");
       const compressed = {

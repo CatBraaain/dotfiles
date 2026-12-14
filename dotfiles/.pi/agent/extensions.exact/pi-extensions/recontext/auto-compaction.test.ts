@@ -17,6 +17,7 @@ import {
 } from "./auto-compaction.ts";
 import { createReplacement, pendingProjection, REPLACEMENT_STATE } from "./projection.ts";
 import {
+  appendToolRound,
   assistant,
   commitDrafts,
   fakeModel,
@@ -494,6 +495,237 @@ describe("finite verbatim retention", () => {
     manager.appendMessage({ role: "user", content: "x".repeat(100_000), timestamp: 1 });
     assert.deepEqual(candidates(manager), []);
     assert.equal(manager.getEntries().length, 1);
+  });
+});
+
+describe("completed tool-round fallback", () => {
+  it("prefers completed-exchange boundaries over tool-round fallback whenever an exchange candidate fits", () => {
+    const manager = SessionManager.inMemory();
+    const oldId = exchange(manager, "OLD_EXCHANGE", 12_000, 1);
+    const recentId = exchange(manager, "RECENT_EXCHANGE", 500, 3);
+    manager.appendMessage({ role: "user", content: "ONGOING", timestamp: 5 });
+    const round1 = appendToolRound(manager, {
+      callIds: ["c1"],
+      resultChars: 500,
+      label: "R1",
+      timestamp: 6,
+    });
+    appendToolRound(manager, { callIds: ["c2"], resultChars: 500, label: "R2", timestamp: 8 });
+    const available = candidates(manager, 16_000);
+    assert.equal(available[0]?.keptExchanges, 1);
+    assert.equal(available[0]?.toolRound, undefined);
+    assert.ok(available[0]!.targetIds.has(oldId));
+    assert.equal(available[0]!.targetIds.has(recentId), false);
+    assert.equal(available[0]!.targetIds.has(round1.callId), false);
+  });
+
+  it("expands kept tool rounds until the summary fits and returns only the first valid candidate", () => {
+    const manager = SessionManager.inMemory();
+    const model = fakeModel({ contextWindow: 272_000, maxTokens: 128_000 });
+    manager.appendMessage({ role: "user", content: "LONG_LOOP", timestamp: 1 });
+    const round1 = appendToolRound(manager, {
+      callIds: ["c1"],
+      resultChars: Math.floor(100_000 * 3.5),
+      label: "R1",
+      timestamp: 2,
+      model,
+    });
+    const round2 = appendToolRound(manager, {
+      callIds: ["c2"],
+      resultChars: Math.floor(50_000 * 3.5),
+      label: "R2",
+      timestamp: 4,
+      model,
+    });
+    const round3 = appendToolRound(manager, {
+      callIds: ["c3"],
+      resultChars: Math.floor(115_000 * 3.5),
+      label: "R3",
+      timestamp: 6,
+      model,
+    });
+    const round4 = appendToolRound(manager, {
+      callIds: ["c4"],
+      resultChars: 1_000,
+      label: "R4",
+      timestamp: 8,
+      model,
+    });
+    const projection = manager.buildSessionProjection();
+    const available = compactionCandidates(
+      manager,
+      projection.entries,
+      model,
+      normalizeContext({ messages: convertToLlm(projection.messages) }),
+    );
+    assert.equal(available.length, 1);
+    assert.equal(available[0]?.keptToolRounds, 2);
+    assert.ok(available[0]!.targetIds.has(round1.callId));
+    assert.ok(available[0]!.targetIds.has(round2.callId));
+    assert.equal(available[0]!.targetIds.has(round3.callId), false);
+    assert.equal(available[0]!.targetIds.has(round4.callId), false);
+    assert.ok(
+      remainingTokens(model, available[0]!.summaryContext.messages) >=
+        requiredRemainingTokens(model),
+    );
+  });
+
+  it("does not split an incomplete parallel call or cross a non-tool interruption or earlier unresolved batch", () => {
+    const partial = SessionManager.inMemory();
+    partial.appendMessage({ role: "user", content: "TASK", timestamp: 1 });
+    appendToolRound(partial, { callIds: ["c1"], resultChars: 12_000, label: "R1", timestamp: 2 });
+    const unfinished = assistant(undefined, "", "toolUse", 4);
+    unfinished.content = [
+      { type: "toolCall", id: "c2a", name: "read", arguments: {} },
+      { type: "toolCall", id: "c2b", name: "read", arguments: {} },
+    ];
+    partial.appendMessage(unfinished);
+    partial.appendMessage({
+      role: "toolResult",
+      toolName: "read",
+      toolCallId: "c2a",
+      content: [{ type: "text", text: "partial" }],
+      isError: false,
+      timestamp: 5,
+    });
+    assert.deepEqual(candidates(partial, 18_000), []);
+
+    const interrupted = SessionManager.inMemory();
+    interrupted.appendMessage({ role: "user", content: "TASK", timestamp: 1 });
+    appendToolRound(interrupted, {
+      callIds: ["c1"],
+      resultChars: 8_000,
+      label: "R1",
+      timestamp: 2,
+    });
+    interrupted.appendMessage(assistant(undefined, "partial text", "length", 4));
+    appendToolRound(interrupted, {
+      callIds: ["c2"],
+      resultChars: 1_000,
+      label: "R2",
+      timestamp: 5,
+    });
+    assert.deepEqual(candidates(interrupted, 18_000), []);
+
+    const unresolvedBefore = SessionManager.inMemory();
+    unresolvedBefore.appendMessage({ role: "user", content: "BROKEN", timestamp: 1 });
+    const orphan = assistant(undefined, "", "toolUse", 2);
+    orphan.content = [{ type: "toolCall", id: "missing", name: "read", arguments: {} }];
+    unresolvedBefore.appendMessage(orphan);
+    unresolvedBefore.appendMessage({ role: "user", content: "ONGOING", timestamp: 3 });
+    appendToolRound(unresolvedBefore, {
+      callIds: ["c1"],
+      resultChars: 8_000,
+      label: "R1",
+      timestamp: 4,
+    });
+    appendToolRound(unresolvedBefore, {
+      callIds: ["c2"],
+      resultChars: 1_000,
+      label: "R2",
+      timestamp: 6,
+    });
+    assert.deepEqual(candidates(unresolvedBefore, 18_000), []);
+  });
+
+  it("does not compact inside a completed exchange or after non-editable compaction/bash inputs", () => {
+    const completed = SessionManager.inMemory();
+    completed.appendMessage({ role: "user", content: "DONE_TASK", timestamp: 1 });
+    appendToolRound(completed, { callIds: ["c1"], resultChars: 12_000, label: "R1", timestamp: 2 });
+    appendToolRound(completed, { callIds: ["c2"], resultChars: 12_000, label: "R2", timestamp: 4 });
+    completed.appendMessage(assistant(undefined, "final answer", "stop", 6));
+    assert.deepEqual(candidates(completed, 18_000), []);
+
+    const compacted = SessionManager.inMemory();
+    compacted.appendCompaction("LEGACY", null, 1);
+    appendToolRound(compacted, { callIds: ["c1"], resultChars: 12_000, label: "R1", timestamp: 2 });
+    appendToolRound(compacted, { callIds: ["c2"], resultChars: 1_000, label: "R2", timestamp: 4 });
+    assert.deepEqual(candidates(compacted, 18_000), []);
+
+    const bashed = SessionManager.inMemory();
+    bashed.appendMessage({
+      role: "bashExecution",
+      command: "ls",
+      output: "ok",
+      exitCode: 0,
+      cancelled: false,
+      truncated: false,
+      timestamp: 1,
+    });
+    appendToolRound(bashed, { callIds: ["c1"], resultChars: 12_000, label: "R1", timestamp: 2 });
+    appendToolRound(bashed, { callIds: ["c2"], resultChars: 1_000, label: "R2", timestamp: 4 });
+    assert.deepEqual(candidates(bashed, 18_000), []);
+  });
+
+  it("replaces a large previous tool-round summary during capacity evaluation on re-compaction", () => {
+    const manager = SessionManager.inMemory();
+    const model = fakeModel({ contextWindow: 24_000, maxTokens: 8_000 });
+    const anchor = manager.appendMessage({ role: "user", content: "RECOMPACT_TASK", timestamp: 1 });
+    const round1 = appendToolRound(manager, {
+      callIds: ["c1"],
+      resultChars: 2_000,
+      label: "R1",
+      timestamp: 2,
+      model,
+    });
+    const round2 = appendToolRound(manager, {
+      callIds: ["c2"],
+      resultChars: 1_000,
+      label: "R2",
+      timestamp: 4,
+      model,
+    });
+    const largePriorSummary = "p".repeat(Math.floor(14_500 * 3.5));
+    const firstState = createReplacement(
+      manager,
+      pendingProjection(manager).entries,
+      new Set([anchor, round1.callId, ...round1.resultIds]),
+      largePriorSummary,
+      { anchorId: anchor, guardedIds: new Set() },
+    );
+    manager.appendCustomEntry(REPLACEMENT_STATE, firstState);
+    commitDrafts(manager, pendingProjection(manager).drafts);
+
+    const round3 = appendToolRound(manager, {
+      callIds: ["c3"],
+      resultChars: 3_500,
+      label: "R3",
+      timestamp: 6,
+      model,
+    });
+    const projection = pendingProjection(manager).entries;
+    const messages = convertToLlm(projection.flatMap((entry) => entry.messages));
+    const available = compactionCandidates(
+      manager,
+      projection,
+      model,
+      normalizeContext({ messages }),
+    );
+    assert.equal(available.length, 1);
+    assert.equal(available[0]?.keptToolRounds, 1);
+    assert.ok(available[0]!.targetIds.has(round2.callId));
+    assert.equal(available[0]!.targetIds.has(round3.callId), false);
+    assert.match(
+      JSON.stringify(available[0]!.summaryContext.messages),
+      new RegExp(largePriorSummary.slice(0, 40)),
+    );
+  });
+
+  it("accounts for attached images on the ongoing input when sizing the compressed request", () => {
+    const manager = SessionManager.inMemory();
+    const images = Array.from({ length: 12 }, () => ({
+      type: "image" as const,
+      mimeType: "image/png",
+      data: "opaque",
+    }));
+    manager.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "IMAGE_TASK" }, ...images],
+      timestamp: 1,
+    });
+    appendToolRound(manager, { callIds: ["c1"], resultChars: 1_000, label: "R1", timestamp: 2 });
+    appendToolRound(manager, { callIds: ["c2"], resultChars: 1_000, label: "R2", timestamp: 4 });
+    assert.deepEqual(candidates(manager, 18_000), []);
   });
 });
 
