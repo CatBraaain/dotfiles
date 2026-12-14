@@ -1,4 +1,5 @@
 // Materialize external.data.yaml entries from GitHub mirrors after all path maps.
+import { dlopen, ptr } from "bun:ffi";
 import { type Dirent, existsSync, statSync } from "node:fs";
 import {
   copyFile,
@@ -124,6 +125,43 @@ export async function syncGithubMirror(repo: string, connection?: WslConnection)
   return sync.mirrorDir;
 }
 
+function preserveConsoleMode(): Disposable | undefined {
+  const kernel = dlopen("kernel32.dll", {
+    CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "ptr"], returns: "i64" },
+    GetConsoleMode: { args: ["i64", "ptr"], returns: "i32" },
+    SetConsoleMode: { args: ["i64", "u32"], returns: "i32" },
+    CloseHandle: { args: ["i64"], returns: "i32" },
+  });
+  const { CreateFileW, GetConsoleMode, SetConsoleMode, CloseHandle } = kernel.symbols;
+  const genericReadWrite = 0xc0000000;
+  const shareReadWrite = 3;
+  const openExisting = 3;
+  const device = Buffer.from("CONOUT$\0", "utf16le");
+  const output = CreateFileW(
+    ptr(device),
+    genericReadWrite,
+    shareReadWrite,
+    null,
+    openExisting,
+    0,
+    null,
+  );
+  if (output === -1n) {
+    kernel.close();
+    return;
+  }
+  const mode = new Uint32Array(1);
+  const captured = GetConsoleMode(output, ptr(mode));
+  return {
+    [Symbol.dispose]() {
+      if (captured && !SetConsoleMode(output, mode[0]!))
+        console.error("warning: failed to restore the Windows console output mode");
+      CloseHandle(output);
+      kernel.close();
+    },
+  };
+}
+
 export async function applyExternals(
   distDir: string,
   connection: WslConnection | undefined,
@@ -147,6 +185,7 @@ export async function applyExternals(
   await collect(distDir);
   const context = await defaultContext(connection, gitTraceNotices);
   const { wsl } = context;
+  using consoleMode = wsl && process.platform === "win32" ? preserveConsoleMode() : undefined;
   const wslCopy = wsl && isInWslDistro(distDir, wsl) ? wsl : undefined;
   const tracePulls =
     (platform === "linux" && process.platform === "linux") ||
@@ -154,17 +193,19 @@ export async function applyExternals(
   for (const configPath of configPaths) {
     if (!existsSync(configPath)) continue;
     const config = await loadExternalConfig(configPath, platform);
-    const copies = await Promise.all(
-      config.repos.map(async (repo) => {
-        const sync = await syncMirror(repo.repo, repo.ttlMs, context, tracePulls);
-        if (sync.changed && repo.runAfter.length > 0)
-          await runAfterCommands(repo.repo, sync.mirrorDir, repo.runAfter, context);
-        const destinationDir = join(dirname(configPath), repo.destination);
-        const copy: RepoCopy = { mirrorDir: sync.mirrorDir, destinationDir, repo };
-        if (wslCopy && isInWslDistro(destinationDir, wslCopy)) return copy;
-        await copyRepoLocally(copy);
-      }),
-    );
+    const pending = config.repos.map(async (repo) => {
+      const sync = await syncMirror(repo.repo, repo.ttlMs, context, tracePulls);
+      if (sync.changed && repo.runAfter.length > 0)
+        await runAfterCommands(repo.repo, sync.mirrorDir, repo.runAfter, context);
+      const destinationDir = join(dirname(configPath), repo.destination);
+      const copy: RepoCopy = { mirrorDir: sync.mirrorDir, destinationDir, repo };
+      if (wslCopy && isInWslDistro(destinationDir, wslCopy)) return copy;
+      await copyRepoLocally(copy);
+    });
+    const copies = await Promise.all(pending).catch(async (error) => {
+      if (consoleMode) await Promise.allSettled(pending);
+      throw error;
+    });
     const wslCopies = copies.filter((copy) => copy !== undefined);
     if (!wslCopy || wslCopies.length === 0) continue;
     const copied = await tryCopyReposInWsl(wslCopy, configPath, wslCopies);

@@ -250,7 +250,7 @@ Git Trace2 の保存先と警告は、内部CLI の `apply`（`--dry-run` を含
 
 同じフォルダの `external.machine-data.yaml` があればリポジトリ単位で共有設定を置き換える。このマシン固有ファイルは `dotfiles/` 内の設置階層によらずgitignore の対象となる。置換は 前段のマシン固有マージ後の `external.data.yaml`→ `external.{platform}-data.yaml`（対応するOS のとき）→ `external.machine-data.yaml` の順に行い、後段ほど優先する。
 
-同じ設定の repo は並列に処理し、失敗時は build を中断する。外部取得はローカルフックの実行ログに現れない。
+同じ設定の repo は並列に処理し、失敗時は build を中断する。Windows で WSL を使う場合は、外部取得の成功・失敗にかかわらず、後続のログを出力する前にコンソールの改行動作を外部取得前の状態に戻す。外部取得はローカルフックの実行ログに現れない。
 
 ルートの `.gitconfig.build.ts` は Linux と Windows で `GitAlias/gitalias` の同じGitHub mirror・既定6時間の更新規則を使い、`gitalias.txt` を dist の `.gitconfig` に追記する。Windows では `context.syncGithubMirror` を使い、WSL が使えるなら §Windows の WSL接続 の mirror を、WSL接続を解決できなければ Windowsローカルmirror を使う。Linux ではフック内のローカル同期が home直下の mirror を同じ規則で同期する。同名の alias が `.gitconfig` に手書きされている場合は手書きの値を有効にする。macOS では追記しない。`.gitconfig` は別ファイルの `.gitconfig.alias` を includeしない。
 
