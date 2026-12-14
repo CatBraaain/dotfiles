@@ -331,9 +331,7 @@ export function installProviderGates(
           if (closed || normalOptions.signal.aborted || prepared.fallbackSignal?.aborted)
             throw new Error("The request was cancelled before normal dispatch");
           delegated = true;
-          return simple
-            ? base.streamSimple(model, prepared.context, normalOptions as SimpleStreamOptions)
-            : base.stream(model, prepared.context, normalOptions as ApiStreamOptions<Api>);
+          return dispatchToProvider(base, model, prepared.context, normalOptions, simple);
         }
         const stream = dispatchThroughLayers(model, normalOptions, send);
         for await (const event of stream) output.push(event);
@@ -448,13 +446,7 @@ export function installProviderGates(
         assertPreparationHealthy();
         if (closed || signal.aborted)
           throw new Error("The request was cancelled before summary dispatch");
-        return simple
-          ? base.streamSimple(
-              model,
-              candidate.summaryContext,
-              summaryOptions as SimpleStreamOptions,
-            )
-          : base.stream(model, candidate.summaryContext, summaryOptions as ApiStreamOptions<Api>);
+        return dispatchToProvider(base, model, candidate.summaryContext, summaryOptions, simple);
       });
       const result = summaryStream.result();
       let settled = false;
@@ -572,6 +564,56 @@ export function installProviderGates(
   return { ensure, close, isBusy };
 }
 
+function dispatchToProvider(
+  base: Provider,
+  model: Model<Api>,
+  context: TranscriptContext,
+  options: ApiStreamOptions<Api> | SimpleStreamOptions,
+  simple: boolean,
+): AssistantMessageEventStream {
+  const dispatchContext = clearCrossModelAssistantUsage(model, context);
+  return simple
+    ? base.streamSimple(model, dispatchContext, options as SimpleStreamOptions)
+    : base.stream(model, dispatchContext, options as ApiStreamOptions<Api>);
+}
+
+// pi-ai sizes max_output_tokens from the latest assistant usage regardless of its model: https://github.com/earendil-works/pi/blob/v1.10.0/packages/ai/src/utils/estimate.ts
+function clearCrossModelAssistantUsage(
+  model: Model<Api>,
+  context: TranscriptContext,
+): TranscriptContext {
+  const hasCrossModelUsage = context.messages.some((message) =>
+    isCrossModelAssistantWithUsage(message, model),
+  );
+  if (!hasCrossModelUsage) return context;
+  const messages = context.messages.map((message) =>
+    isCrossModelAssistantWithUsage(message, model) ? { ...message, usage: zeroUsage() } : message,
+  );
+  return { ...context, messages };
+}
+
+function isCrossModelAssistantWithUsage(
+  message: TranscriptContext["messages"][number],
+  model: Model<Api>,
+): message is AssistantMessage {
+  if (message.role !== "assistant") return false;
+  if (message.provider === model.provider && message.model === model.id) return false;
+  if (!message.usage) return false;
+  const { input, output, cacheRead, cacheWrite, totalTokens } = message.usage;
+  return input !== 0 || output !== 0 || cacheRead !== 0 || cacheWrite !== 0 || totalTokens !== 0;
+}
+
+function zeroUsage(): AssistantMessage["usage"] {
+  return {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+}
+
 function requestUsage(message: AssistantMessage): AssistantMessage["usage"] {
   const { input, output, cacheRead, cacheWrite, totalTokens, cost } = message.usage;
   return {
@@ -604,14 +646,7 @@ function failedMessage(
     timestamp: Date.now(),
     stopReason,
     errorMessage: `recontext extension: ${error instanceof Error ? error.message : String(error)}`,
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
+    usage: zeroUsage(),
   };
 }
 

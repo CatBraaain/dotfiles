@@ -7,6 +7,7 @@ import {
   type Api,
   type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
+import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import {
   AUTO_COMPACTION_REQUEST,
   installProviderGates,
@@ -1260,6 +1261,173 @@ describe("observed usage and summary output room regressions", () => {
         h.state.requests.map(({ kind }) => kind),
         ["summary", "normal", "normal"],
       );
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("clears cross-model assistant usage on normal dispatch so pi-ai does not clamp output tokens", async () => {
+    const h = await gateFixture(codexModel);
+    try {
+      const otherModel = { ...h.model, provider: "zai", id: "glm-5.4", contextWindow: 1_000_000 };
+      h.manager.appendMessage({ role: "user", content: "old task", timestamp: 1 });
+      const otherReplyId = h.manager.appendMessage(
+        withTotalTokens(assistant(otherModel, "other model reply", "stop", 2), 269_007),
+      );
+      h.manager.appendMessage({ role: "user", content: "continue on codex", timestamp: 3 });
+
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["normal"],
+      );
+      const dispatched = h.state.requests[0]!.context;
+      assert.ok(clampMaxTokensToContext(h.model, dispatched, h.model.maxTokens) >= 32_768);
+      const dispatchedReply = dispatched.messages.find((message) => message.role === "assistant");
+      assert.ok(dispatchedReply && dispatchedReply.role === "assistant");
+      assert.equal(dispatchedReply.usage.totalTokens, 0);
+      assert.equal(dispatchedReply.usage.input, 0);
+
+      const persisted = h.manager.getBranch().find((entry) => entry.id === otherReplyId);
+      assert.ok(persisted?.type === "message" && persisted.message.role === "assistant");
+      assert.equal(persisted.message.usage.totalTokens, 269_007);
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("clears cross-model assistant usage exposed in a summary prefix before lower dispatch", async () => {
+    const h = await gateFixture(codexModel);
+    try {
+      const otherModel = { ...h.model, provider: "zai", id: "glm-5.4", contextWindow: 1_000_000 };
+      h.manager.appendMessage({ role: "user", content: "old task", timestamp: 1 });
+      const otherReplyId = h.manager.appendMessage(
+        withTotalTokens(assistant(otherModel, "other model reply", "stop", 2), 269_007),
+      );
+      h.manager.appendMessage({ role: "user", content: "recent task", timestamp: 3 });
+      h.manager.appendMessage(
+        withTotalTokens(assistant(h.model, "same model reply", "stop", 4), 245_000),
+      );
+      h.manager.appendMessage({ role: "user", content: "next step", timestamp: 5 });
+
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["summary", "normal"],
+      );
+      const summaryContext = h.state.requests[0]!.context;
+      assert.ok(clampMaxTokensToContext(h.model, summaryContext, h.model.maxTokens) >= 32_768);
+      const summaryReply = summaryContext.messages.find((message) => message.role === "assistant");
+      assert.ok(summaryReply && summaryReply.role === "assistant");
+      assert.equal(summaryReply.usage.totalTokens, 0);
+
+      const persisted = h.manager.getBranch().find((entry) => entry.id === otherReplyId);
+      assert.ok(persisted?.type === "message" && persisted.message.role === "assistant");
+      assert.equal(persisted.message.usage.totalTokens, 269_007);
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("preserves same-model assistant usage while zeroing later different-model assistant usage", async () => {
+    const h = await gateFixture(codexModel);
+    try {
+      const otherModel = { ...h.model, provider: "zai", id: "glm-5.4", contextWindow: 1_000_000 };
+      h.manager.appendMessage({ role: "user", content: "turn one", timestamp: 1 });
+      h.manager.appendMessage(
+        withTotalTokens(assistant(h.model, "same model reply", "stop", 2), 120_000),
+      );
+      h.manager.appendMessage({ role: "user", content: "turn two", timestamp: 3 });
+      h.manager.appendMessage(
+        withTotalTokens(assistant(otherModel, "other model reply", "stop", 4), 269_007),
+      );
+      h.manager.appendMessage({ role: "user", content: "turn three", timestamp: 5 });
+
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["normal"],
+      );
+      const dispatched = h.state.requests[0]!.context;
+      const replies = dispatched.messages.filter((message) => message.role === "assistant");
+      assert.equal(replies.length, 2);
+      assert.equal(replies[0]!.usage.totalTokens, 120_000);
+      assert.equal(replies[1]!.usage.totalTokens, 0);
+      assert.ok(clampMaxTokensToContext(h.model, dispatched, h.model.maxTokens) >= 100_000);
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("clears same-provider different-model usage with cache and cost while keeping the persisted usage", async () => {
+    const h = await gateFixture(codexModel);
+    try {
+      const sameProviderModel = { ...h.model, id: "gpt-6.2-sol", contextWindow: 500_000 };
+      h.manager.appendMessage({ role: "user", content: "old task", timestamp: 1 });
+      const reply = assistant(sameProviderModel, "sol reply", "stop", 2);
+      reply.usage = {
+        ...reply.usage,
+        cacheRead: 260_000,
+        output: 40,
+        totalTokens: 0,
+        cost: { ...reply.usage.cost, input: 1.5, output: 0.25, total: 1.75 },
+      };
+      const replyId = h.manager.appendMessage(reply);
+      h.manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
+
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["normal"],
+      );
+      const dispatched = h.state.requests[0]!.context;
+      const dispatchedReply = dispatched.messages.find((message) => message.role === "assistant");
+      assert.ok(dispatchedReply && dispatchedReply.role === "assistant");
+      assert.deepEqual(dispatchedReply.usage, {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      });
+      assert.ok(clampMaxTokensToContext(h.model, dispatched, h.model.maxTokens) >= 32_768);
+      const persisted = h.manager.getBranch().find((entry) => entry.id === replyId);
+      assert.ok(persisted?.type === "message" && persisted.message.role === "assistant");
+      assert.equal(persisted.message.usage.cacheRead, 260_000);
+      assert.equal(persisted.message.usage.cost.total, 1.75);
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("clears cross-model assistant usage on raw stream dispatch without mutating the caller context", async () => {
+    const h = await gateFixture(codexModel);
+    try {
+      const otherModel = { ...h.model, provider: "zai", id: "glm-5.4", contextWindow: 1_000_000 };
+      h.manager.appendMessage({ role: "user", content: "old task", timestamp: 1 });
+      h.manager.appendMessage(
+        withTotalTokens(assistant(otherModel, "other model reply", "stop", 2), 269_007),
+      );
+      h.manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
+      const callerContext = normalizeContext({
+        messages: convertToLlm(h.manager.buildSessionProjection().messages),
+      });
+      const callerReply = callerContext.messages.find((message) => message.role === "assistant");
+      assert.ok(callerReply && callerReply.role === "assistant");
+
+      const stream = h.registry.stream(h.model, callerContext, {
+        sessionId: h.manager.getSessionId(),
+      });
+      assert.equal((await stream.result()).stopReason, "stop");
+      const dispatched = h.state.requests[0]!.context;
+      assert.ok(clampMaxTokensToContext(h.model, dispatched, h.model.maxTokens) >= 32_768);
+      assert.strictEqual(
+        callerContext.messages.find((message) => message.role === "assistant"),
+        callerReply,
+      );
+      assert.notStrictEqual(dispatched.messages, callerContext.messages);
+      assert.equal(callerReply.usage.totalTokens, 269_007);
     } finally {
       h.gates.close();
     }
