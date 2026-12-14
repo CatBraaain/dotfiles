@@ -9,8 +9,9 @@ const MAX_PAYLOAD_BYTES = 512 * 1024;
 const TAG_BYTES = 16;
 const ADMISSION_BYTES = 1;
 const IV = Buffer.alloc(12);
+const SEQUENCE_BYTES = 8;
 const PROOF = 1;
-const DECISIONS = ["retired", "accepted", "busy", "expired"] as const;
+const DECISIONS = ["retired", "accepted", "busy"] as const;
 type Decline = Exclude<(typeof DECISIONS)[number], "accepted">;
 export type Admission = Decline | Promise<unknown>;
 
@@ -78,12 +79,19 @@ export async function serveLocalQuery(
   key: Buffer,
   handshakeDeadlineMs: number,
   admit: (request: unknown) => Admission,
+  subscribe?: (ticket: Buffer) => boolean,
 ): Promise<void> {
   socket.setNoDelay(true);
   const wire = new Wire(socket);
   const clearHandshakeDeadline = destroyAt(socket, handshakeDeadlineMs);
   try {
     const clientNonce = await wire.read(KEY_BYTES);
+    if (subscribe?.(clientNonce)) {
+      clearHandshakeDeadline();
+      await wire.read(1);
+      socket.destroy();
+      return;
+    }
     const serverNonce = randomBytes(KEY_BYTES);
     const keys = deriveSessionKeys(key, clientNonce, serverNonce);
     const proof = seal(keys.proof, Buffer.from([PROOF]));
@@ -109,7 +117,7 @@ export async function serveLocalQuery(
 function deriveSessionKeys(key: Buffer, clientNonce: Buffer, serverNonce: Buffer) {
   const salt = Buffer.concat([clientNonce, serverNonce]);
   function derive(label: string): Buffer {
-    return Buffer.from(hkdfSync("sha256", key, salt, `usage-ipc/v3/${label}`, KEY_BYTES));
+    return Buffer.from(hkdfSync("sha256", key, salt, `usage-ipc/v4/${label}`, KEY_BYTES));
   }
   return {
     proof: derive("proof"),
@@ -119,8 +127,18 @@ function deriveSessionKeys(key: Buffer, clientNonce: Buffer, serverNonce: Buffer
   };
 }
 
-function seal(singleUseKey: Buffer, plaintext: Buffer): Buffer {
-  const cipher = createCipheriv("aes-256-gcm", singleUseKey, IV);
+export function subscriptionWriter(socket: Socket, key: Buffer) {
+  let sequence = 0n;
+  return (rows: unknown) => {
+    const iv = Buffer.alloc(IV.length);
+    iv.writeBigUInt64BE(sequence++, iv.length - SEQUENCE_BYTES);
+    const frame = encodeFrame(key, Buffer.from(JSON.stringify(rows), "utf8"), iv);
+    if (!socket.write(frame)) socket.destroy();
+  };
+}
+
+function seal(key: Buffer, plaintext: Buffer, iv = IV): Buffer {
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
   return Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
 }
 
@@ -130,11 +148,11 @@ function unseal(singleUseKey: Buffer, frame: Buffer): Buffer {
   return Buffer.concat([decipher.update(frame.subarray(0, -TAG_BYTES)), decipher.final()]);
 }
 
-function encodeFrame(key: Buffer, payload: Buffer): Buffer {
+function encodeFrame(key: Buffer, payload: Buffer, iv = IV): Buffer {
   if (payload.length > MAX_PAYLOAD_BYTES) throw new Error("Oversized local query frame.");
   const length = Buffer.alloc(FRAME_LENGTH_BYTES);
   length.writeUInt32BE(payload.length + TAG_BYTES);
-  return Buffer.concat([length, seal(key, payload)]);
+  return Buffer.concat([length, seal(key, payload, iv)]);
 }
 
 async function decodeFrame(wire: Wire, key: Buffer): Promise<Buffer> {

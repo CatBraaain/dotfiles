@@ -51,7 +51,9 @@ const simulatedAdapters = ADAPTERS.map((adapter): UsageProviderAdapter => ({
               unit: "percent",
               windowMinutes: 10_080,
               remaining: token.startsWith("alternate-") ? 25 : 75,
-              resetsAt: Date.parse("2026-06-21T00:00:00") / 1_000,
+              resetsAt: token.startsWith("reset-")
+                ? (Date.now() + 500) / 1_000
+                : Date.parse("2026-06-21T00:00:00") / 1_000,
             },
           ],
       metrics: token.startsWith("large-")
@@ -72,7 +74,7 @@ function trace(event: string): void {
 const cohort = workerInvocation(args);
 if (cohort) {
   try {
-    await runQueryWorker(cohort, directory, simulatedAdapters, { settled: () => trace("settled") });
+    await runQueryWorker(cohort, directory, simulatedAdapters, 3_000);
     process.exit(0);
   } catch {
     process.exit(1);
@@ -80,9 +82,9 @@ if (cohort) {
 }
 process.exit(
   await run(args, {
+    queryDirectory: directory,
     query: (requests) =>
       queryShared(requests, directory, {
-        accepted: () => trace("accepted"),
         busy: () => trace("busy"),
       }),
   }),

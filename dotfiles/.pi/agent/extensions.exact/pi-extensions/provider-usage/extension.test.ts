@@ -6,7 +6,6 @@ import providerUsageExtension, {
   formatRelativeTime,
   formatUsageLine,
   parseUsageJson,
-  refreshUsageWidget,
   type UsageEntry,
 } from "./extension";
 
@@ -239,68 +238,22 @@ describe("parseUsageJson", () => {
   });
 });
 
-function staleUICtx(): ExtensionContext {
-  return {
-    get hasUI(): boolean {
-      throw new Error("This extension ctx is stale after session replacement or reload.");
-    },
-  } as unknown as ExtensionContext;
-}
-
-function recordingUICtx(calls: unknown[][]): ExtensionContext {
-  return {
-    hasUI: true,
-    ui: {
-      setWidget: (...args: unknown[]) => {
-        calls.push(args);
-      },
-    },
-  } as unknown as ExtensionContext;
-}
-
-describe("refreshUsageWidget", () => {
-  it("does not throw when the ctx is stale after a successful fetch", async () => {
-    await assert.doesNotThrow(() =>
-      refreshUsageWidget(staleUICtx(), async () => [entryWith({})], new AbortController().signal),
-    );
-  });
-
-  it("does not throw when the ctx is stale in the fetch-failure fallback", async () => {
-    await assert.doesNotThrow(() =>
-      refreshUsageWidget(
-        staleUICtx(),
-        async () => {
-          throw new Error("usage-cli unavailable");
-        },
-        new AbortController().signal,
-      ),
-    );
-  });
-
-  it("does not throw when removing the widget on a stale ctx", async () => {
-    await assert.doesNotThrow(() =>
-      refreshUsageWidget(staleUICtx(), async () => [], new AbortController().signal),
-    );
-  });
-
-  it("still updates the widget when the ctx is active", async () => {
-    const calls: unknown[][] = [];
-    await refreshUsageWidget(
-      recordingUICtx(calls),
-      async () => [entryWith({})],
-      new AbortController().signal,
-    );
-    assert.equal(calls.length, 1);
-  });
-});
-
 function createLifecycleHarness() {
   const timers = new Map<ReturnType<typeof setInterval>, () => void>();
+  const retries = new Map<ReturnType<typeof setTimeout>, () => void>();
   const timerDelays: (number | undefined)[] = [];
   function scheduleInterval(callback: () => void, delay?: number) {
     timerDelays.push(delay);
     const timer = {} as ReturnType<typeof setInterval>;
-    timers.set(timer, callback as () => void);
+    timers.set(timer, callback);
+    return timer;
+  }
+  function scheduleRetry(callback: () => void) {
+    const timer = {} as ReturnType<typeof setTimeout>;
+    retries.set(timer, () => {
+      retries.delete(timer);
+      callback();
+    });
     return timer;
   }
   const setTimer = spyOn(globalThis, "setInterval").mockImplementation(
@@ -309,23 +262,39 @@ function createLifecycleHarness() {
   const clearTimer = spyOn(globalThis, "clearInterval").mockImplementation((timer) => {
     timers.delete(timer as ReturnType<typeof setInterval>);
   });
+  const setRetry = spyOn(globalThis, "setTimeout").mockImplementation(
+    scheduleRetry as typeof setTimeout,
+  );
+  const clearRetry = spyOn(globalThis, "clearTimeout").mockImplementation((timer) => {
+    retries.delete(timer as ReturnType<typeof setTimeout>);
+  });
+  const now = spyOn(Date, "now").mockReturnValue(NOW);
 
-  function createRuntime({ hasUI = true } = {}) {
+  function createRuntime(mode: ExtensionContext["mode"] = "tui") {
     const handlers = new Map<string, (event: { reason: string }, ctx: ExtensionContext) => void>();
-    const requests: PromiseWithResolvers<UsageEntry[]>[] = [];
+    const requests: {
+      receive: (entries: UsageEntry[]) => void;
+      signal: AbortSignal;
+      close: () => void;
+      fail: (reason: Error) => void;
+    }[] = [];
     const widgets: unknown[][] = [];
     let isStale = false;
     let contextReads = 0;
     const ctx = {
       get hasUI() {
         contextReads++;
-        assert.equal(isStale, false, "Stopped runtime must not read its old context");
-        return hasUI;
+        return mode === "tui" || mode === "rpc";
       },
-      ui: {
-        setWidget(...args: unknown[]) {
-          widgets.push(args);
-        },
+      mode,
+      get ui() {
+        contextReads++;
+        if (isStale) throw new Error("This extension context is stale");
+        return {
+          setWidget(...args: unknown[]) {
+            widgets.push(args);
+          },
+        };
       },
     } as unknown as ExtensionContext;
     const pi = {
@@ -333,19 +302,20 @@ function createLifecycleHarness() {
         handlers.set(name, handler);
       },
     } as unknown as ExtensionAPI;
-
-    function fetchEntries() {
-      const request = Promise.withResolvers<UsageEntry[]>();
-      requests.push(request);
-      return request.promise;
-    }
-    providerUsageExtension(pi, fetchEntries);
+    providerUsageExtension(pi, (_pi, signal, receive) => {
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      requests.push({ signal, receive, close: resolve, fail: reject });
+      return promise;
+    });
 
     return {
       requests,
       widgets,
       get contextReads() {
         return contextReads;
+      },
+      markStale() {
+        isStale = true;
       },
       start(reason = "startup") {
         handlers.get("session_start")?.({ reason }, ctx);
@@ -360,48 +330,157 @@ function createLifecycleHarness() {
   return {
     timers,
     timerDelays,
+    retries,
+    now,
     createRuntime,
     restore() {
       setTimer.mockRestore();
       clearTimer.mockRestore();
+      setRetry.mockRestore();
+      clearRetry.mockRestore();
+      now.mockRestore();
     },
   };
 }
 
-async function drainRefresh(): Promise<void> {
-  await new Promise<void>((resolve) => setImmediate(resolve));
+function renderWidget(widget: unknown): string[] {
+  const factory = widget as (
+    ui: unknown,
+    theme: { fg: (color: string, text: string) => string },
+  ) => { render: (width: number) => string[] };
+  return factory(undefined, { fg: (_color, text) => text }).render(80);
 }
 
 describe("provider usage lifecycle", () => {
   for (const reason of ["startup", "reload"]) {
-    it(`does not fetch usage or schedule a refresh without a UI after ${reason}`, () => {
-      const harness = createLifecycleHarness();
-      try {
-        const runtime = harness.createRuntime({ hasUI: false });
-        runtime.start(reason);
-        assert.equal(runtime.requests.length, 0);
-        assert.equal(harness.timers.size, 0);
-      } finally {
-        harness.restore();
-      }
-    });
+    for (const mode of ["print", "json"] as const) {
+      it(`does not subscribe in ${mode} mode after ${reason}`, () => {
+        const harness = createLifecycleHarness();
+        try {
+          const runtime = harness.createRuntime(mode);
+          runtime.start(reason);
+          assert.equal(runtime.requests.length, 0);
+          assert.equal(harness.timers.size, 0);
+        } finally {
+          harness.restore();
+        }
+      });
+    }
 
-    it(`refreshes immediately and every minute after ${reason}`, async () => {
+    it(`subscribes once on ${reason} and recalculates the countdown locally every second`, () => {
       const harness = createLifecycleHarness();
       try {
         const runtime = harness.createRuntime();
         runtime.start(reason);
         assert.equal(runtime.requests.length, 1);
         assert.equal(harness.timers.size, 1);
-        assert.deepEqual(harness.timerDelays, [60_000]);
-        runtime.requests[0]!.resolve([entryWith({})]);
-        await drainRefresh();
-        assert.equal(runtime.widgets.length, 1);
-        for (const callback of harness.timers.values()) callback();
-        assert.equal(runtime.requests.length, 2);
-        runtime.requests[1]!.resolve([entryWith({})]);
-        await drainRefresh();
+        assert.deepEqual(harness.timerDelays, [1_000]);
+        const request = runtime.requests[0]!;
+        request.receive([entryWith({ shortResetsAt: minutesLater(1 / 60) })]);
+        assert.deepEqual(renderWidget(runtime.widgets[0]![1]), [
+          "zai | short  88% ↻ 1m | long  98% ↻ 7d00h00m",
+        ]);
+        const tick = [...harness.timers.values()][0]!;
+        harness.now.mockReturnValue(NOW + 1_000);
+        tick();
+        assert.deepEqual(renderWidget(runtime.widgets[1]![1]), [
+          "zai | short  88% ↻ 0m | long  98% ↻ 7d00h00m",
+        ]);
+        harness.now.mockReturnValue(NOW + 2_000);
+        tick();
         assert.equal(runtime.widgets.length, 2);
+        request.receive([entryWith({ short: 2 })]);
+        assert.deepEqual(renderWidget(runtime.widgets[2]![1]), [
+          "zai | short   2% ↻ 2h30m | long  98% ↻ 7d00h00m",
+        ]);
+        assert.equal(runtime.requests.length, 1);
+        runtime.shutdown();
+        assert.equal(request.signal.aborted, true);
+      } finally {
+        harness.restore();
+      }
+    });
+  }
+
+  it("uses lines in RPC mode and clears the widget on an empty snapshot", () => {
+    const harness = createLifecycleHarness();
+    try {
+      const runtime = harness.createRuntime("rpc");
+      runtime.start();
+      const request = runtime.requests[0]!;
+      request.receive([entryWith({})]);
+      request.receive([]);
+      assert.deepEqual(runtime.widgets, [
+        [
+          "provider-usage",
+          ["zai | short  88% ↻ 2h30m | long  98% ↻ 7d00h00m"],
+          { placement: "belowEditor" },
+        ],
+        ["provider-usage", undefined, { placement: "belowEditor" }],
+      ]);
+      runtime.shutdown();
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it("clears the widget even when the first snapshot is empty", () => {
+    const harness = createLifecycleHarness();
+    try {
+      const runtime = harness.createRuntime();
+      runtime.start();
+      runtime.requests[0]!.receive([]);
+      assert.equal(runtime.widgets.length, 1);
+      assert.equal(runtime.widgets[0]![1], undefined);
+      runtime.shutdown();
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it("ignores stale UI errors on updates, clears, and failures", async () => {
+    const harness = createLifecycleHarness();
+    try {
+      const runtime = harness.createRuntime();
+      runtime.start();
+      runtime.markStale();
+      const request = runtime.requests[0]!;
+      request.receive([entryWith({})]);
+      request.receive([]);
+      request.fail(new Error("Fixture failure"));
+      await Promise.resolve();
+      assert.equal(runtime.widgets.length, 0);
+      assert.equal(harness.retries.size, 1);
+      runtime.shutdown();
+    } finally {
+      harness.restore();
+    }
+  });
+
+  for (const outcome of ["failure", "disconnect"]) {
+    it(`reconnects after ${outcome} without redisplaying stale data`, async () => {
+      const harness = createLifecycleHarness();
+      try {
+        const runtime = harness.createRuntime();
+        runtime.start();
+        const request = runtime.requests[0]!;
+        if (outcome === "failure") request.fail(new Error("Fixture failure"));
+        else {
+          request.receive([entryWith({})]);
+          request.close();
+        }
+        await Promise.resolve();
+        assert.deepEqual(renderWidget(runtime.widgets.at(-1)![1]), ["usage-cli unavailable"]);
+        assert.equal(harness.retries.size, 1);
+        for (const tick of harness.timers.values()) tick();
+        assert.deepEqual(renderWidget(runtime.widgets.at(-1)![1]), ["usage-cli unavailable"]);
+        const retry = [...harness.retries.values()][0]!;
+        retry();
+        assert.equal(runtime.requests.length, 2);
+        runtime.requests[1]!.receive([entryWith({ short: 3 })]);
+        assert.deepEqual(renderWidget(runtime.widgets.at(-1)![1]), [
+          "zai | short   3% ↻ 2h30m | long  98% ↻ 7d00h00m",
+        ]);
         runtime.shutdown();
       } finally {
         harness.restore();
@@ -409,36 +488,18 @@ describe("provider usage lifecycle", () => {
     });
   }
 
-  it("keeps the unavailable message for an active runtime fetch failure", async () => {
+  it("cancels a pending retry and ignores its queued callback after shutdown", async () => {
     const harness = createLifecycleHarness();
     try {
       const runtime = harness.createRuntime();
       runtime.start();
-      runtime.requests[0]!.reject(new Error("Fixture fetch failed"));
-      await drainRefresh();
-      assert.equal(runtime.widgets.length, 1);
-      const widget = runtime.widgets[0]![1] as (
-        ui: unknown,
-        theme: { fg: (color: string, text: string) => string },
-      ) => { render: (width: number) => string[] };
-      const component = widget(undefined, { fg: (_color, text) => text });
-      assert.deepEqual(component.render(80), ["usage-cli unavailable"]);
+      runtime.requests[0]!.close();
+      await Promise.resolve();
+      const retry = [...harness.retries.values()][0]!;
       runtime.shutdown();
-    } finally {
-      harness.restore();
-    }
-  });
-
-  it("removes the widget when an active runtime receives no providers", async () => {
-    const harness = createLifecycleHarness();
-    try {
-      const runtime = harness.createRuntime();
-      runtime.start();
-      runtime.requests[0]!.resolve([]);
-      await drainRefresh();
-      assert.equal(runtime.widgets.length, 1);
-      assert.equal(runtime.widgets[0]![1], undefined);
-      runtime.shutdown();
+      retry();
+      assert.equal(harness.retries.size, 0);
+      assert.equal(runtime.requests.length, 1);
     } finally {
       harness.restore();
     }
@@ -466,13 +527,16 @@ describe("provider usage lifecycle", () => {
           const runtime = harness.createRuntime();
           runtime.start();
           runtime.shutdown(reason);
+          assert.equal(runtime.requests[0]!.signal.aborted, true);
+          assert.equal(harness.retries.size, 0);
           const contextReadsAtShutdown = runtime.contextReads;
           const request = runtime.requests[0]!;
-          if (outcome === "error") request.reject(new Error("Fixture fetch failed"));
-          else request.resolve(outcome === "empty" ? [] : [entryWith({})]);
-          await drainRefresh();
+          if (outcome === "error") request.fail(new Error("Fixture fetch failed"));
+          else request.receive(outcome === "empty" ? [] : [entryWith({})]);
+          await Promise.resolve();
           assert.equal(runtime.contextReads, contextReadsAtShutdown);
           assert.equal(runtime.widgets.length, 0);
+          assert.equal(harness.retries.size, 0);
           assert.equal(harness.timers.size, 0);
         } finally {
           harness.restore();
@@ -493,8 +557,8 @@ describe("provider usage lifecycle", () => {
       callback();
       assert.equal(runtime.requests.length, 1);
       assert.equal(harness.timers.size, 0);
-      runtime.requests[0]!.resolve([entryWith({})]);
-      await drainRefresh();
+      runtime.requests[0]!.receive([entryWith({})]);
+      await Promise.resolve();
       assert.equal(runtime.contextReads, contextReadsAtShutdown);
     } finally {
       harness.restore();
@@ -510,10 +574,10 @@ describe("provider usage lifecycle", () => {
       const oldContextReadsAtShutdown = oldRuntime.contextReads;
       const newRuntime = harness.createRuntime();
       newRuntime.start("reload");
-      newRuntime.requests[0]!.resolve([entryWith({})]);
-      await drainRefresh();
-      oldRuntime.requests[0]!.resolve([]);
-      await drainRefresh();
+      newRuntime.requests[0]!.receive([entryWith({})]);
+      await Promise.resolve();
+      oldRuntime.requests[0]!.receive([]);
+      await Promise.resolve();
       assert.equal(oldRuntime.contextReads, oldContextReadsAtShutdown);
       assert.equal(oldRuntime.widgets.length, 0);
       assert.equal(newRuntime.widgets.length, 1);

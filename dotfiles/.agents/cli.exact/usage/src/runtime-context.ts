@@ -54,7 +54,7 @@ export function runtimeContext(): string {
   const trustRoots = createHash("sha256");
   for (const certificate of getCACertificates("default")) trustRoots.update(certificate);
   return JSON.stringify([
-    "usage-ipc-v3",
+    "usage-ipc-v4",
     Bun.version,
     entry,
     builtAt,

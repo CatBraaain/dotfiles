@@ -1,6 +1,6 @@
 import { afterAll, describe, it } from "bun:test";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, createDecipheriv, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
   chmod,
@@ -14,22 +14,23 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
-import { createServer, type AddressInfo } from "node:net";
+import { createConnection, createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ADAPTERS } from "./adapters";
 import { connectToPeer, LOOPBACK, serveLocalQuery } from "./local-channel";
-import { queryBatch } from "./query-batch";
+import { QueryCache, queryRequestedProvider, type ProviderRequest } from "./query-cache";
 import {
   openQueryDirectory,
   posixQueryStatePath,
   publishPeer,
   readPeer,
   removePeer,
+  tryAcquireLock,
+  waitFor,
 } from "./query-rendezvous";
 import { runtimeContext } from "./runtime-context";
-import { queryRequestedProviders, type ProviderRequest } from "./shared-query";
 import type { UsageResult } from "./summary";
 import { isPhysicalWindowsDriveRoot } from "./windows-query-directory";
 
@@ -115,6 +116,42 @@ async function waitForAudit(audit: string, pattern: RegExp): Promise<void> {
   assert.fail(`Missing fixture event: ${pattern}`);
 }
 
+function subscribe(stdout: string) {
+  const connection = JSON.parse(stdout);
+  const key = Buffer.from(connection.key, "hex");
+  const socket = createConnection({ host: LOOPBACK, port: connection.port });
+  socket.write(createHash("sha256").update(key).digest());
+  const chunks = socket[Symbol.asyncIterator]();
+  let sequence = 0n;
+  let buffered = Buffer.alloc(0);
+
+  async function take(length: number) {
+    while (buffered.length < length) {
+      const chunk = await chunks.next();
+      if (chunk.done) throw new Error("Stream disconnected");
+      buffered = Buffer.concat([buffered, chunk.value]);
+    }
+    const packet = buffered.subarray(0, length);
+    buffered = buffered.subarray(length);
+    return packet;
+  }
+
+  return {
+    socket,
+    async read() {
+      const size = (await take(4)).readUInt32BE();
+      if (size <= 16 || size > 524_304) throw new Error("Invalid frame size");
+      const packet = await take(size);
+      const iv = Buffer.alloc(12);
+      iv.writeBigUInt64BE(sequence++, 4);
+      const decipher = createDecipheriv("aes-256-gcm", key, iv);
+      decipher.setAuthTag(packet.subarray(-16));
+      const plaintext = Buffer.concat([decipher.update(packet.subarray(0, -16)), decipher.final()]);
+      return JSON.parse(plaintext.toString("utf8"));
+    },
+  };
+}
+
 function zaiRequest(key: string): ProviderRequest {
   const authorization = `Bearer ${key}`;
   return {
@@ -136,8 +173,23 @@ async function saveAuth(home: string, credentials: Record<string, unknown>) {
 }
 
 afterAll(async () => {
-  await Bun.sleep(1_100);
-  await Promise.all(fixtureRoots.map((root) => rm(root, { recursive: true, force: true })));
+  await Promise.all(
+    fixtureRoots.map(async (root) => {
+      const directory = join(root, "private");
+      const files = await readdir(directory).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+        throw error;
+      });
+      for (const name of files.filter((name) => name.endsWith(".lifetime"))) {
+        const lock = await waitFor(
+          () => tryAcquireLock(join(directory, name)),
+          performance.now() + 5_000,
+        );
+        lock.close();
+      }
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    }),
+  );
 });
 
 describe("query rendezvous location", () => {
@@ -207,7 +259,7 @@ describe("query rendezvous location", () => {
   });
 });
 
-describe("short-lived usage helper processes", () => {
+describe("shared usage server processes", () => {
   it(
     "shares canonical aliases, provider order and output formats across simultaneous callers",
     async () => {
@@ -235,42 +287,26 @@ describe("short-lived usage helper processes", () => {
   );
 
   it(
-    "reuses an all-success result from final settlement without extending its lifetime",
+    "refreshes a single expired provider without discarding a slower result",
     async () => {
-      const { home, call, calls, audit } = await setup();
+      const { home, call, calls } = await setup();
       const path = await home({
         commandcode: authKey("slow-fixture-command"),
-        zai: authKey("empty-fixture-zai"),
+        zai: authKey("reset-fixture-zai"),
       });
       const first = await call(path, ["--json"]);
       assert.equal(first.code, 0, first.stderr);
-      const firstExitAtMs = Date.now();
-      await Bun.sleep(150);
-      const hitLaunchAtMs = Date.now();
-      const reused = await call(path, ["--json"]);
-      const hitTrace = await readFile(audit, "utf8");
-      const settledAtMs = Number(/^settled (\d+)$/m.exec(hitTrace)?.[1]);
-      const acceptTimes = Array.from(hitTrace.matchAll(/^accepted (\d+)$/gm), (entry) =>
-        Number(entry[1]),
-      );
-      const hitAtMs = acceptTimes[1] ?? NaN;
-      const ageMs = hitAtMs - settledAtMs;
-      const trace = `settled=${settledAtMs} first-exit=+${firstExitAtMs - settledAtMs}ms hit-launch=+${hitLaunchAtMs - settledAtMs}ms hit-accepted=+${ageMs}ms`;
-      if (process.env.USAGE_TEST_TIMING === "1") console.log(trace);
-      assert.deepEqual(reused, first);
-      assert.equal(await calls("zai"), 1, trace);
-      assert.ok(ageMs >= 0 && ageMs < 1_000, trace);
-      await Bun.sleep(Math.max(0, settledAtMs + 1_050 - Date.now()));
-      const fresh = await call(path, ["--json"]);
-      assert.deepEqual(fresh, first);
+      assert.equal(await calls("zai"), 1);
+      const second = await call(path, ["--json"]);
+      assert.equal(second.code, 0, second.stderr);
       assert.equal(await calls("zai"), 2);
-      assert.equal(await calls("commandcode"), 2);
+      assert.equal(await calls("commandcode"), 1);
     },
     processTimeoutMs,
   );
 
   it(
-    "gives all waiters a partial failure but never reuses it for a new caller",
+    "shares both partial failures and successful results with later callers",
     async () => {
       const { home, call, calls } = await setup();
       const path = await home({
@@ -285,8 +321,8 @@ describe("short-lived usage helper processes", () => {
       assert.equal(await calls("commandcode"), 1);
       const fresh = await call(path, ["--json"]);
       assert.deepEqual(fresh, first);
-      assert.equal(await calls("commandcode"), 2);
-      assert.equal(await calls("zai"), 2);
+      assert.equal(await calls("commandcode"), 1);
+      assert.equal(await calls("zai"), 1);
     },
     processTimeoutMs,
   );
@@ -397,7 +433,7 @@ describe("short-lived usage helper processes", () => {
   );
 
   it(
-    "keeps different provider sets independent",
+    "shares in-flight providers across different provider sets",
     async () => {
       const { home, call, calls } = await setup();
       const path = await home({
@@ -412,7 +448,7 @@ describe("short-lived usage helper processes", () => {
       assert.equal(both.code, 0, both.stderr);
       assert.equal(JSON.parse(one.stdout).length, 1);
       assert.equal(JSON.parse(both.stdout).length, 2);
-      assert.equal(await calls("commandcode"), 2);
+      assert.equal(await calls("commandcode"), 1);
       assert.equal(await calls("zai"), 1);
     },
     processTimeoutMs,
@@ -682,12 +718,12 @@ describe("short-lived usage helper processes", () => {
       const [list, empty, invalid] = await Promise.all([
         call(path, ["list", "--json"]),
         call(path, ["--json"]),
-        call(path, ["--usage-query-worker-v3"]),
+        call(path, ["--usage-query-worker-v4"]),
       ]);
       assert.equal(list.code, 0, list.stderr);
       assert.deepEqual(empty, { code: 0, stdout: "[]\n", stderr: "" });
       assert.equal(invalid.code, 2);
-      assert.match(invalid.stderr, /unknown option: --usage-query-worker-v3/);
+      assert.match(invalid.stderr, /unknown option: --usage-query-worker-v4/);
       await assert.rejects(readdir(directory), { code: "ENOENT" });
     },
     processTimeoutMs,
@@ -715,7 +751,144 @@ describe("short-lived usage helper processes", () => {
   );
 });
 
-describe("shared batch admission", () => {
+describe("direct usage subscriptions", () => {
+  it(
+    "shares one live server and in-flight results with CLI callers without exposing credentials",
+    async () => {
+      const { home, call, calls, audit, directory } = await setup();
+      const path = await home({ commandcode: authKey("pending-fixture-command") }, "zai");
+      const env = { ZAI_API_KEY: "alternate-fixture-env" };
+      const bootstrap = await call(path, ["--json", "subscribe"], env);
+      assert.equal(bootstrap.code, 0, bootstrap.stderr);
+      assert.doesNotMatch(bootstrap.stdout, /alternate-fixture-env|pending-fixture-command/);
+      const ticket = JSON.parse(bootstrap.stdout);
+      assert.match(ticket.key, /^[0-9a-f]{64}$/);
+      assert.ok(ticket.expiresAtMs > Date.now() && ticket.expiresAtMs <= Date.now() + 10_000);
+      assert.equal(await calls("commandcode"), 0);
+      const first = subscribe(bootstrap.stdout);
+      try {
+        await waitForAudit(audit, /^commandcode started$/m);
+        const [cli, another] = await Promise.all([
+          call(path, ["--json"], env),
+          call(path, ["subscribe", "--json"], env),
+        ]);
+        assert.equal(cli.code, 0, cli.stderr);
+        assert.equal(another.code, 0, another.stderr);
+        assert.equal(JSON.parse(another.stdout).port, ticket.port);
+        const second = subscribe(another.stdout);
+        try {
+          const expected = JSON.parse(cli.stdout);
+          assert.equal(expected[0].provider, "zai");
+          assert.equal(expected[0].long, 25);
+          assert.deepEqual(await first.read(), expected);
+          assert.deepEqual(await second.read(), expected);
+          assert.equal(await calls("commandcode"), 1);
+          assert.equal(await calls("zai"), 1);
+          assert.equal(
+            (await readdir(directory)).filter((name) => name.endsWith(".peer")).length,
+            1,
+          );
+        } finally {
+          second.socket.destroy();
+        }
+        const replay = subscribe(bootstrap.stdout);
+        try {
+          await assert.rejects(replay.read());
+        } finally {
+          replay.socket.destroy();
+        }
+      } finally {
+        first.socket.destroy();
+      }
+    },
+    processTimeoutMs,
+  );
+
+  it(
+    "drops an obsolete in-flight result after account rotation",
+    async () => {
+      const { home, call, calls, audit } = await setup();
+      const oauth = {
+        type: "oauth",
+        access: "fixture-access",
+        refresh: "refresh",
+        expires: Date.now() + 60_000,
+      };
+      const path = await home({ "openai-codex": { ...oauth, accountId: "first" } });
+      const initial = await call(path, ["--json"]);
+      assert.equal(initial.code, 0, initial.stderr);
+      await saveAuth(path, {
+        "openai-codex": { ...oauth, accountId: "second" },
+        zai: authKey("slow-fixture-zai"),
+      });
+      const bootstrap = await call(path, ["subscribe", "--json"]);
+      assert.equal(bootstrap.code, 0, bootstrap.stderr);
+      const stream = subscribe(bootstrap.stdout);
+      try {
+        await waitForAudit(audit, /^zai started$/m);
+        await saveAuth(path, { zai: authKey("alternate-fixture-zai") });
+        const rows = await stream.read();
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].long, 25);
+        assert.equal(await calls("openai-codex"), 2);
+        assert.equal(await calls("zai"), 2);
+      } finally {
+        stream.socket.destroy();
+      }
+    },
+    processTimeoutMs,
+  );
+
+  it(
+    "renews on reset, rechecks saved auth and publishes an empty list after removal",
+    async () => {
+      const { home, call, calls } = await setup();
+      const path = await home({ zai: authKey("reset-fixture-zai") });
+      const bootstrap = await call(path, ["subscribe", "--json"]);
+      assert.equal(bootstrap.code, 0, bootstrap.stderr);
+      const stream = subscribe(bootstrap.stdout);
+      try {
+        assert.equal((await stream.read())[0].long, 75);
+        assert.equal((await stream.read())[0].long, 75);
+        assert.equal(await calls("zai"), 2);
+        await saveAuth(path, {});
+        assert.deepEqual(await stream.read(), []);
+        assert.equal(await calls("zai"), 2);
+      } finally {
+        stream.socket.destroy();
+      }
+    },
+    processTimeoutMs,
+  );
+
+  it(
+    "stops periodic queries after disconnect and retires the idle server",
+    async () => {
+      const { home, call, calls, directory } = await setup();
+      const path = await home({ zai: authKey("reset-fixture-zai") });
+      const bootstrap = await call(path, ["subscribe", "--json"]);
+      assert.equal(bootstrap.code, 0, bootstrap.stderr);
+      const stream = subscribe(bootstrap.stdout);
+      try {
+        assert.equal((await stream.read())[0].long, 75);
+      } finally {
+        stream.socket.destroy();
+      }
+      const peer = (await readdir(directory)).find((name) => name.endsWith(".peer"));
+      assert.ok(peer);
+      await waitFor(
+        () => (readPeer(join(directory, peer)) ? undefined : true),
+        performance.now() + 6_000,
+      );
+      assert.equal(await calls("zai"), 1);
+      assert.equal((await call(path, ["--json"])).code, 0);
+      assert.equal(await calls("zai"), 2);
+    },
+    processTimeoutMs,
+  );
+});
+
+describe("shared provider deadlines", () => {
   const sample: UsageResult = {
     provider: "zai",
     status: "ready",
@@ -726,54 +899,52 @@ describe("shared batch admission", () => {
     longWindowMinutes: 10_080,
   };
 
-  for (const status of ["ready", "query-failed"] as const) {
-    it(`decides ${status} eligibility when the complete authenticated request arrives`, async () => {
+  for (const { name, overrides, ttlMs } of [
+    { name: "normal", overrides: { short: 3 }, ttlMs: 60_000 },
+    { name: "unknown", overrides: { long: null }, ttlMs: 60_000 },
+    { name: "low short", overrides: { short: 2 }, ttlMs: 10_000 },
+    { name: "empty long", overrides: { long: 0 }, ttlMs: 10_000 },
+    { name: "first future reset", overrides: { shortResetsAt: 8, longResetsAt: 5 }, ttlMs: 3_000 },
+    { name: "reset before low deadline", overrides: { short: 1, shortResetsAt: 3 }, ttlMs: 1_000 },
+    {
+      name: "past and current resets",
+      overrides: { shortResetsAt: 1, longResetsAt: 2 },
+      ttlMs: 60_000,
+    },
+    { name: "failure", overrides: { status: "query-failed" as const, long: null }, ttlMs: 60_000 },
+    {
+      name: "unavailable",
+      overrides: { status: "auth-unavailable" as const, long: null },
+      ttlMs: 60_000,
+    },
+  ]) {
+    it(`shares ${name} outcomes from completion up to but not including the deadline`, async () => {
       let nowMs = 0;
-      const key = randomBytes(32);
-      const query = Promise.withResolvers<UsageResult[]>();
-      const settled = Promise.withResolvers<void>();
-      const batch = queryBatch(
-        () => query.promise,
-        () => settled.resolve(),
+      const pending = Promise.withResolvers<UsageResult>();
+      let calls = 0;
+      const cache = new QueryCache(
+        async () => {
+          calls++;
+          if (calls > 1) return sample;
+          return pending.promise;
+        },
         () => nowMs,
       );
-      const first = batch.accept({});
-      const server = createServer((socket) => {
-        void serveLocalQuery(socket, key, performance.now() + 2_500, batch.accept);
-      });
-      try {
-        server.listen(0, LOOPBACK);
-        await once(server, "listening");
-        const { port } = server.address() as AddressInfo;
-        const deadlineMs = performance.now() + 2_500;
-        const joined = await (
-          await connectToPeer({ port, key }, deadlineMs)
-        ).submit({}, deadlineMs);
-        if (joined.status !== "accepted") assert.fail("Request did not join the in-flight batch");
-        if (status === "query-failed") {
-          const delayed = await connectToPeer({ port, key }, deadlineMs);
-          query.resolve([{ ...sample, status }]);
-          await settled.promise;
-          assert.deepEqual(await delayed.submit({}, deadlineMs), { status: "retired" });
-        } else {
-          query.resolve([sample]);
-          await settled.promise;
-          nowMs = 999;
-          const fresh = await (
-            await connectToPeer({ port, key }, deadlineMs)
-          ).submit({}, deadlineMs);
-          if (fresh.status !== "accepted") assert.fail("Fresh result was not reusable at 999ms");
-          assert.deepEqual(await fresh.result(deadlineMs), [sample]);
-          const delayed = await connectToPeer({ port, key }, deadlineMs);
-          nowMs = 1_000;
-          assert.deepEqual(await delayed.submit({}, deadlineMs), { status: "retired" });
-        }
-        const expected = [{ ...sample, status }];
-        assert.deepEqual(await first, expected);
-        assert.deepEqual(await joined.result(deadlineMs), expected);
-      } finally {
-        server.close();
-      }
+      const request = zaiRequest("fixture-key");
+      const first = cache.lookup(request);
+      nowMs = 2_000;
+      const joined = cache.lookup(request);
+      assert.equal(calls, 1);
+      const result = { ...sample, ...overrides };
+      pending.resolve(result);
+      assert.deepEqual(await first.outcome, result);
+      assert.deepEqual(await joined.outcome, result);
+      nowMs += ttlMs - 1;
+      assert.deepEqual(await cache.lookup(request).outcome, result);
+      assert.equal(calls, 1);
+      nowMs++;
+      assert.deepEqual(await cache.lookup(request).outcome, sample);
+      assert.equal(calls, 2);
     });
   }
 
@@ -804,7 +975,9 @@ describe("shared batch admission", () => {
         };
       },
     }));
-    const results = await queryRequestedProviders(requests, adapters, () => nowMs);
+    const results = await Promise.all(
+      requests.map((request) => queryRequestedProvider(request, adapters, () => nowMs)),
+    );
     assert.deepEqual(
       results.map(({ status }) => status),
       ["ready", "ready", "auth-unavailable"],

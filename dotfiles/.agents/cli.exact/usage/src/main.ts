@@ -10,22 +10,20 @@ import {
 import { renderUsageResults, renderUsageTable } from "./format";
 import { formatUsageResultJson, summarizeProviderUsageJson, type UsageResult } from "./summary";
 import { queryProviders } from "./query";
-import {
-  queryShared,
-  runQueryWorker,
-  workerInvocation,
-  type ProviderRequest,
-} from "./shared-query";
+import { queryShared, subscribeShared, runQueryWorker, workerInvocation } from "./shared-query";
+import type { ProviderRequest } from "./query-cache";
 import type { ProviderUsageState, UsageProviderAdapter } from "./types";
 import { errorMessage, redactUsageError } from "./util";
 
 export { THIRD_PARTY_LICENSE };
 
 const USAGE = `usage: usage [<provider> ...] [--json]
-       usage list [--json]`;
+       usage list [--json]
+       usage subscribe --json`;
 
 export interface RunEnv extends AuthOptions {
   adapters?: readonly UsageProviderAdapter[];
+  queryDirectory?: string;
   renderProviderState?: (state: ProviderUsageState) => string;
   query?: (requests: readonly ProviderRequest[]) => Promise<UsageResult[]>;
   stdout?: (text: string) => void;
@@ -52,6 +50,11 @@ export async function run(argv: string[], env: RunEnv = {}): Promise<number> {
   }
   try {
     const context = await loadAuthContext(env);
+    if (options.positional[0] === "subscribe") {
+      const connection = await subscribeShared(env, env.queryDirectory);
+      stdout(JSON.stringify(connection, null, 2));
+      return 0;
+    }
     if (options.positional[0] === "list") {
       const rows = adapters.map((adapter) => {
         const resolution = resolveAuth(adapter.id, context);
@@ -127,6 +130,9 @@ function parseArgs(argv: string[]): Options {
     else if (arg.startsWith("-")) throw new Error(`unknown option: ${arg}`);
     else options.positional.push(arg);
   }
+  if (options.positional[0] === "subscribe" && (!options.json || argv.length !== 2)) {
+    throw new Error("subscribe requires --json and accepts no other arguments");
+  }
   return options;
 }
 
@@ -135,6 +141,7 @@ function validateProviders(
   adapters: readonly UsageProviderAdapter[],
   useRegistry: boolean,
 ): void {
+  if (options.positional[0] === "subscribe") return;
   if (options.positional[0] === "list") {
     if (options.positional.length !== 1) throw new Error("list does not accept provider arguments");
     return;

@@ -3,13 +3,22 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { ADAPTERS, adapterForProvider } from "./adapters";
-import { authAt, PROVIDER_ENV_VARS, type AuthResolution } from "./auth";
-import { MAX_SUCCESS_BODY_BYTES } from "./http";
+import { PROVIDER_ENV_VARS, type AuthOptions, type AuthResolution } from "./auth";
 import { connectToPeer, LOOPBACK, serveLocalQuery } from "./local-channel";
-import { queryProviders } from "./query";
-import { queryBatch } from "./query-batch";
+import {
+  projectResolution,
+  QueryCache,
+  queryRequestedProvider,
+  type ProviderRequest,
+} from "./query-cache";
 import { isCompiled, networkFlags, runtimeContext } from "./runtime-context";
-import { summarizeResult, type UsageResult } from "./summary";
+import {
+  subscriptionRequest,
+  isSubscriptionRequest,
+  streamUsage,
+  SubscriptionTickets,
+} from "./subscription";
+import type { UsageResult } from "./summary";
 import {
   acquireLock,
   cohortId,
@@ -26,25 +35,17 @@ import {
 } from "./query-rendezvous";
 import type { UsageProviderAdapter } from "./types";
 
-const INTERNAL_ARG = "--usage-query-worker-v3";
+const INTERNAL_ARG = "--usage-query-worker-v4";
 const COHORT_VARIABLE = "USAGE_IPC_LOCAL_COHORT";
 const HANDSHAKE_TIMEOUT_MS = 2_000;
 const STARTUP_TIMEOUT_MS = 10_000;
-const UNUSED_WORKER_TIMEOUT_MS = 5_000;
-const WORKER_TIMEOUT_MS = 40_000;
+const IDLE_TIMEOUT_MS = 60_000;
 const CLIENT_TIMEOUT_MS = 46_000;
 const MAX_ACCEPTED = 64;
 const MAX_PENDING = 16;
 const BUSY_POLL_MS = 25;
 
-export interface ProviderRequest {
-  providerId: string;
-  resolution: AuthResolution;
-}
-
 interface QueryObserver {
-  settled?: () => void;
-  accepted?: () => void;
   busy?: () => void;
 }
 
@@ -53,31 +54,47 @@ export async function queryShared(
   directoryOverride?: string,
   observer?: QueryObserver,
 ): Promise<UsageResult[]> {
+  const projected = requests.map(({ providerId, resolution }) => ({
+    providerId,
+    resolution: projectResolution(resolution),
+  }));
+  const { response } = await requestShared(projected, directoryOverride, observer);
+  return parseResponse(response, requests);
+}
+
+export async function subscribeShared(options: AuthOptions, directoryOverride?: string) {
+  const { port, response } = await requestShared(subscriptionRequest(options), directoryOverride);
+  if (
+    !isRecord(response) ||
+    typeof response.key !== "string" ||
+    !COHORT_ID_PATTERN.test(response.key) ||
+    typeof response.expiresAtMs !== "number" ||
+    !Number.isSafeInteger(response.expiresAtMs) ||
+    response.expiresAtMs <= Date.now()
+  ) {
+    throw new Error("Invalid usage subscription ticket.");
+  }
+  return { port, key: response.key, expiresAtMs: response.expiresAtMs };
+}
+
+async function requestShared(
+  request: unknown,
+  directoryOverride?: string,
+  observer?: QueryObserver,
+) {
   try {
     const deadlineMs = performance.now() + CLIENT_TIMEOUT_MS;
     const startupDeadlineMs = performance.now() + STARTUP_TIMEOUT_MS;
     const directory = openQueryDirectory(directoryOverride);
-    const runtime = runtimeContext();
+    const id = cohortId(directory, runtimeContext());
+    const paths = cohortPaths(directory, id);
     let busy = false;
     while (performance.now() < (busy ? deadlineMs : startupDeadlineMs)) {
-      const nowMs = Date.now();
-      const resolved = requests.map(({ providerId, resolution }) => ({
-        providerId,
-        resolution: projectResolution(authAt(resolution, nowMs)),
-      }));
-      const id = requestCohort(directory, runtime, resolved);
-      const paths = cohortPaths(directory, id);
       const admissionDeadlineMs = busy ? deadlineMs : startupDeadlineMs;
-      const { peer, admission } = await submitQuery(paths, id, resolved, admissionDeadlineMs);
+      const { peer, admission } = await submitQuery(paths, id, request, admissionDeadlineMs);
       switch (admission.status) {
         case "accepted":
-          observer?.accepted?.();
-          return parseResponse(await admission.result(deadlineMs), resolved);
-        case "expired":
-          if (resolved.every(({ resolution }) => authAt(resolution, Date.now()) === resolution)) {
-            throw new Error("Unexpected expiration reported by the query helper.");
-          }
-          break;
+          return { port: peer.port, response: await admission.result(deadlineMs) };
         case "busy":
           observer?.busy?.();
           busy = true;
@@ -97,18 +114,13 @@ export async function queryShared(
   }
 }
 
-async function submitQuery(
-  paths: Cohort,
-  id: string,
-  requests: readonly ProviderRequest[],
-  deadlineMs: number,
-) {
+async function submitQuery(paths: Cohort, id: string, request: unknown, deadlineMs: number) {
   const gate = await acquireLock(paths.admissionPath, deadlineMs);
   try {
     const peer = await locatePeer(paths, id, deadlineMs);
     const handshakeDeadlineMs = Math.min(deadlineMs, performance.now() + HANDSHAKE_TIMEOUT_MS);
     const channel = await connectToPeer(peer, handshakeDeadlineMs);
-    const admission = await channel.submit(requests, handshakeDeadlineMs);
+    const admission = await channel.submit(request, handshakeDeadlineMs);
     return { peer, admission };
   } finally {
     gate.close();
@@ -127,101 +139,101 @@ export async function runQueryWorker(
   id: string,
   directoryOverride?: string,
   adapters: readonly UsageProviderAdapter[] = ADAPTERS,
-  observer?: QueryObserver,
+  idleTimeoutMs = IDLE_TIMEOUT_MS,
 ): Promise<void> {
   const directory = openQueryDirectory(directoryOverride);
   const paths = cohortPaths(directory, id);
   const runtime = runtimeContext();
-  let lifetime = tryAcquireLock(paths.lifetimePath);
+  if (cohortId(directory, runtime) !== id) throw new Error("Unexpected usage server context.");
+  const lifetime = tryAcquireLock(paths.lifetimePath);
   if (!lifetime) return;
 
   const key = randomBytes(KEY_BYTES);
+  const tickets = new SubscriptionTickets();
   const sockets = new Set<Socket>();
-  const retirement = Promise.withResolvers<boolean>();
-  const workerDeadlineMs = performance.now() + WORKER_TIMEOUT_MS;
-  const hardStop = setTimeout(() => {
-    for (const socket of sockets) socket.destroy();
-    retirement.resolve(false);
-  }, WORKER_TIMEOUT_MS);
-  let acceptedSockets = 0;
+  const retirement = Promise.withResolvers<void>();
   let retiring = false;
-  let expiryTimer = setTimeout(retire, UNUSED_WORKER_TIMEOUT_MS);
+  let active = 0;
+  let subscribers = 0;
+  let idleTimer = setTimeout(retire, idleTimeoutMs);
+
   function retire() {
     retiring = true;
-    retirement.resolve(true);
+    retirement.resolve();
   }
-  function scheduleRetirement(expiresAtMs: number) {
-    observer?.settled?.();
-    scheduleExpiry(expiresAtMs);
+
+  async function track<T>(action: () => Promise<T>): Promise<T> {
+    clearTimeout(idleTimer);
+    active++;
+    try {
+      return await action();
+    } finally {
+      active--;
+      if (active === 0) idleTimer = setTimeout(retire, idleTimeoutMs);
+    }
   }
-  function scheduleExpiry(expiresAtMs: number) {
-    const remainingMs = Math.ceil(expiresAtMs - performance.now());
-    if (remainingMs <= 0) retire();
-    else expiryTimer = setTimeout(() => scheduleExpiry(expiresAtMs), remainingMs);
+
+  const cache = new QueryCache((request) =>
+    track(async () => {
+      if (runtimeContext() !== runtime)
+        throw new Error("Runtime context changed before the query.");
+      return queryRequestedProvider(request, adapters);
+    }),
+  );
+
+  let accepted = 0;
+  function admit(request: unknown) {
+    if (retiring) return "retired";
+    if (accepted >= MAX_ACCEPTED) return "busy";
+    return track(async () => {
+      if (isSubscriptionRequest(request)) return tickets.issue(request);
+      const requests = parseRequest(request);
+      accepted++;
+      try {
+        return await Promise.all(requests.map((item) => cache.lookup(item).outcome));
+      } finally {
+        accepted--;
+      }
+    });
   }
-  const batch = queryBatch((requests: ProviderRequest[]) => {
-    if (runtimeContext() !== runtime) throw new Error("Runtime context changed before the query.");
-    clearTimeout(expiryTimer);
-    return queryRequestedProviders(requests, adapters);
-  }, scheduleRetirement);
+
   const server = createServer((socket) => {
-    if (sockets.size >= MAX_ACCEPTED + MAX_PENDING) {
+    if (sockets.size >= MAX_ACCEPTED + MAX_PENDING + subscribers) {
       socket.destroy();
       return;
     }
-    let accepted = false;
     sockets.add(socket);
-    socket.once("close", () => {
-      sockets.delete(socket);
-      if (accepted) acceptedSockets -= 1;
-    });
-    void serveLocalQuery(socket, key, performance.now() + HANDSHAKE_TIMEOUT_MS, (unsafeRequest) => {
-      const requests = parseRequest(unsafeRequest);
-      if (requestCohort(directory, runtime, requests) !== id) {
-        throw new Error("Local query context does not match the helper.");
-      }
-      if (retiring) return "retired";
-      const nowMs = Date.now();
-      if (requests.some(({ resolution }) => authAt(resolution, nowMs) !== resolution))
-        return "expired";
-      if (acceptedSockets >= MAX_ACCEPTED) return "busy";
-      const result = batch.accept(requests);
-      if (result === "retired") return result;
-      accepted = true;
-      acceptedSockets += 1;
-      return result;
+    socket.once("close", () => sockets.delete(socket));
+    void serveLocalQuery(socket, key, performance.now() + HANDSHAKE_TIMEOUT_MS, admit, (nonce) => {
+      const ticket = tickets.consume(nonce);
+      if (!ticket || retiring) return false;
+      subscribers++;
+      void track(() => streamUsage(socket, ticket, adapters, cache))
+        .catch(() => socket.destroy())
+        .finally(() => {
+          subscribers--;
+        });
+      return true;
     });
   });
-  let draining: Promise<void> | undefined;
-  function stopAccepting(): Promise<void> {
-    draining ??= new Promise<void>((done) => server.close(() => done()));
-    return draining;
-  }
 
+  let gate: ReturnType<typeof tryAcquireLock>;
   try {
     const listening = once(server, "listening");
     server.listen(0, LOOPBACK);
     await listening;
-    server.on("error", () => retirement.resolve(false));
+    server.on("error", retire);
     const { port } = server.address() as AddressInfo;
     publishPeer(paths.peerPath, { key, port });
-    if (await retirement.promise) {
-      const gate = await acquireLock(paths.admissionPath, workerDeadlineMs);
-      try {
-        stopAccepting();
-        removePeer(paths.peerPath);
-        lifetime.close();
-        lifetime = undefined;
-      } finally {
-        gate.close();
-      }
-    }
+    await retirement.promise;
+    gate = await acquireLock(paths.admissionPath, performance.now() + STARTUP_TIMEOUT_MS);
+    removePeer(paths.peerPath);
   } finally {
-    const closed = stopAccepting();
-    lifetime?.close();
-    clearTimeout(expiryTimer);
-    await closed;
-    clearTimeout(hardStop);
+    clearTimeout(idleTimer);
+    server.close();
+    for (const socket of sockets) socket.destroy();
+    lifetime.close();
+    gate?.close();
   }
 }
 
@@ -254,45 +266,6 @@ async function startWorker(id: string): Promise<void> {
   });
   await once(child, "spawn");
   child.unref();
-}
-
-function projectResolution(resolution: AuthResolution): AuthResolution {
-  if (resolution.status !== "resolved") return resolution;
-  const { auth } = resolution;
-  return {
-    ...resolution,
-    auth: {
-      ...auth,
-      secrets: auth.secrets.filter((secret) => secret.length <= MAX_SUCCESS_BODY_BYTES),
-    },
-  };
-}
-
-function requestCohort(
-  directory: string,
-  runtime: string,
-  requests: readonly ProviderRequest[],
-): string {
-  return cohortId(directory, JSON.stringify([runtime, requests]));
-}
-
-export async function queryRequestedProviders(
-  requests: readonly ProviderRequest[],
-  adapters: readonly UsageProviderAdapter[],
-  now: () => number = Date.now,
-): Promise<UsageResult[]> {
-  const resolutions = new Map(
-    requests.map(({ providerId, resolution }) => [providerId, resolution]),
-  );
-  const states = await queryProviders(
-    adapters.filter(({ id }) => resolutions.has(id)),
-    {
-      resolveAuth: (id) => resolutions.get(id)!,
-      displayState: () => "configured",
-      authClock: now,
-    },
-  );
-  return states.map(summarizeResult);
 }
 
 function parseRequest(request: unknown): ProviderRequest[] {

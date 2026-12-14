@@ -324,6 +324,9 @@ describe("run", () => {
     ["first", "unknown"],
     ["list", "first"],
     ["first", "list"],
+    ["subscribe"],
+    ["subscribe", "first", "--json"],
+    ["--json", "subscribe", "--json"],
   ]) {
     it(`returns usage error 2 without querying for ${argv.join(" ")}`, async () => {
       await withCli(async ({ env, calls, stdout, stderr }) => {
@@ -333,7 +336,7 @@ describe("run", () => {
         assert.match(stderr[0]!, /^usage: /);
         assert.equal(
           stderr[1],
-          "usage: usage [<provider> ...] [--json]\n       usage list [--json]",
+          "usage: usage [<provider> ...] [--json]\n       usage list [--json]\n       usage subscribe --json",
         );
       });
     });

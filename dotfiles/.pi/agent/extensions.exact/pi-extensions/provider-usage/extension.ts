@@ -1,28 +1,14 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { execFile } from "node:child_process";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { promisify } from "node:util";
-import { Type, type Static } from "typebox";
-import { Value } from "typebox/value";
+import { isDeepStrictEqual } from "node:util";
+import { subscribeUsage, type UsageEntry } from "./subscription.ts";
 
-const execFileAsync = promisify(execFile);
+export { parseUsageJson, usageCliPath, usageEntrySchema, type UsageEntry } from "./subscription.ts";
 
 const USAGE_WIDGET_KEY = "provider-usage";
 const USAGE_WIDGET_PLACEMENT = "belowEditor" as const;
-const REFRESH_INTERVAL_MS = 60_000;
-const USAGE_CLI_TIMEOUT_MS = 10 * 1000;
-
-export const usageEntrySchema = Type.Object({
-  provider: Type.String(),
-  short: Type.Union([Type.Number(), Type.Null()]),
-  shortResetsAt: Type.Union([Type.String(), Type.Null()]),
-  long: Type.Union([Type.Number(), Type.Null()]),
-  longResetsAt: Type.Union([Type.String(), Type.Null()]),
-});
-
-export type UsageEntry = Static<typeof usageEntrySchema>;
+const COUNTDOWN_INTERVAL_MS = 1_000;
+const RECONNECT_DELAY_MS = 1_000;
 
 const PROVIDER_LABELS: Record<string, string> = {
   "openai-codex": "codex",
@@ -35,21 +21,6 @@ const PERCENT_WIDTH = "100%".length;
 const RESET_SEPARATOR = " ↻ ";
 
 const UNAVAILABLE_MESSAGE = "usage-cli unavailable";
-
-export function usageCliPath(): string {
-  return join(homedir(), ".agents", "cli", "usage");
-}
-
-export function parseUsageJson(stdout: string): UsageEntry[] {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(stdout);
-  } catch {
-    return [];
-  }
-  const entriesSchema = Type.Array(usageEntrySchema);
-  return Value.Check(entriesSchema, parsed) ? (parsed as UsageEntry[]) : [];
-}
 
 export function formatRelativeTime(resetsAt: string, now: number): string {
   const resetsAtMs = Date.parse(resetsAt);
@@ -127,92 +98,82 @@ function resetColumnWidth(
   );
 }
 
-async function fetchUsageEntries(): Promise<UsageEntry[]> {
-  const { stdout } = await execFileAsync(usageCliPath(), ["--json"], {
-    timeout: USAGE_CLI_TIMEOUT_MS,
-    encoding: "utf8",
-  });
-  return parseUsageJson(stdout);
-}
-
-function setUsageWidget(ctx: ExtensionContext, lines: string[]): void {
-  if (!ctx.hasUI) return;
+function setUsageWidget(ctx: ExtensionContext, lines: string[] | undefined): void {
+  const options = { placement: USAGE_WIDGET_PLACEMENT };
+  if (!lines || ctx.mode === "rpc") {
+    ctx.ui.setWidget(USAGE_WIDGET_KEY, lines, options);
+    return;
+  }
   ctx.ui.setWidget(
     USAGE_WIDGET_KEY,
     (_ui, theme) => ({
       render: (width) => lines.map((line) => truncateToWidth(theme.fg("dim", line), width)),
       invalidate: () => {},
     }),
-    { placement: USAGE_WIDGET_PLACEMENT },
+    options,
   );
 }
 
-function removeUsageWidget(ctx: ExtensionContext): void {
-  if (!ctx.hasUI) return;
-  ctx.ui.setWidget(USAGE_WIDGET_KEY, undefined, { placement: USAGE_WIDGET_PLACEMENT });
-}
-
-// The extension ctx becomes stale after session replacement or reload, and any
-// later UI update through the old ctx throws. A widget update is cosmetic, so
-// swallow the error and wait for the next refresh tick. Throwing here would
-// escape the `void refreshUsageWidget(...)` call in `session_start` and crash
-// the process (for example a short-lived subagent child process) with an
-// unhandled rejection.
-function updateUsageWidget(ctx: ExtensionContext, update: () => void): void {
-  try {
-    update();
-  } catch {
-    // Ignore: the ctx may be stale after session replacement or reload.
-  }
-}
-
-export async function refreshUsageWidget(
+function startUsageWidget(
+  pi: ExtensionAPI,
   ctx: ExtensionContext,
-  fetchEntries: () => Promise<UsageEntry[]>,
-  signal: AbortSignal,
-): Promise<void> {
-  if (signal.aborted) return;
-  try {
-    const entries = await fetchEntries();
-    if (signal.aborted) return;
-    const lines = buildUsageWidgetLines(entries, Date.now());
-    if (lines === undefined) {
-      updateUsageWidget(ctx, () => removeUsageWidget(ctx));
+  subscribe: typeof subscribeUsage,
+): () => void {
+  const controller = new AbortController();
+  const { signal } = controller;
+  let entries: UsageEntry[] | undefined;
+  let displayed: string[] | undefined | null = null;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+
+  function display(lines: string[] | undefined): void {
+    if (signal.aborted || isDeepStrictEqual(lines, displayed)) return;
+    try {
+      setUsageWidget(ctx, lines);
+      displayed = lines;
+    } catch {
       return;
     }
-    updateUsageWidget(ctx, () => setUsageWidget(ctx, lines));
-  } catch {
-    if (signal.aborted) return;
-    updateUsageWidget(ctx, () => setUsageWidget(ctx, [UNAVAILABLE_MESSAGE]));
   }
+
+  function refreshCountdown(): void {
+    if (entries && !signal.aborted) display(buildUsageWidgetLines(entries, Date.now()));
+  }
+
+  function receive(snapshot: UsageEntry[]): void {
+    if (signal.aborted) return;
+    entries = snapshot;
+    refreshCountdown();
+  }
+
+  function disconnected(): void {
+    if (signal.aborted) return;
+    entries = undefined;
+    display([UNAVAILABLE_MESSAGE]);
+    retry = setTimeout(connect, RECONNECT_DELAY_MS);
+  }
+
+  function connect(): void {
+    if (!signal.aborted) void subscribe(pi, signal, receive).then(disconnected, disconnected);
+  }
+
+  connect();
+  const countdown = setInterval(refreshCountdown, COUNTDOWN_INTERVAL_MS);
+  return () => {
+    controller.abort();
+    clearInterval(countdown);
+    clearTimeout(retry);
+  };
 }
 
-export default function providerUsageExtension(
-  pi: ExtensionAPI,
-  fetchEntries: () => Promise<UsageEntry[]> = fetchUsageEntries,
-): void {
-  let refreshTimer: ReturnType<typeof setInterval> | undefined;
-  let refreshController: AbortController | undefined;
-
-  function stopRefreshing(): void {
-    refreshController?.abort();
-    refreshController = undefined;
-    if (refreshTimer !== undefined) clearInterval(refreshTimer);
-    refreshTimer = undefined;
-  }
-
+export default function providerUsageExtension(pi: ExtensionAPI, subscribe = subscribeUsage): void {
+  let stop: (() => void) | undefined;
   pi.on("session_start", (event, ctx) => {
     if (event.reason !== "startup" && event.reason !== "reload") return;
-    stopRefreshing();
-    if (!ctx.hasUI) return;
-    const controller = new AbortController();
-    refreshController = controller;
-    void refreshUsageWidget(ctx, fetchEntries, controller.signal);
-    refreshTimer = setInterval(
-      () => void refreshUsageWidget(ctx, fetchEntries, controller.signal),
-      REFRESH_INTERVAL_MS,
-    );
+    stop?.();
+    stop = ctx.hasUI ? startUsageWidget(pi, ctx, subscribe) : undefined;
   });
-
-  pi.on("session_shutdown", stopRefreshing);
+  pi.on("session_shutdown", () => {
+    stop?.();
+    stop = undefined;
+  });
 }
