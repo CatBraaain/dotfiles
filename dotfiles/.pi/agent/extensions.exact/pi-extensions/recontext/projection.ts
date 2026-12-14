@@ -111,6 +111,49 @@ export function createReplacement(
   };
 }
 
+export function replacementTargetIds(entry: SessionEntry, sessionId: string): string[] | undefined {
+  const state = readReplacementState(entry, sessionId);
+  if (!state) return undefined;
+  return [
+    ...state.targets.map((target) => target.id),
+    ...state.suppressed.map((target) => target.id),
+  ];
+}
+
+export function committedPriorReplacementEditIndices(
+  branch: readonly SessionEntry[],
+  usageBranchIndex: number,
+  sessionId: string,
+): Set<number> {
+  const priorStates = new Map<string, ReplacementState>();
+  for (let index = 0; index < usageBranchIndex; index++) {
+    const state = readReplacementState(branch[index]!, sessionId);
+    if (state) priorStates.set(state.id, state);
+  }
+  const exempt = new Set<number>();
+  if (priorStates.size === 0) return exempt;
+  for (let index = usageBranchIndex + 1; index < branch.length; index++) {
+    const entry = branch[index]!;
+    if (
+      entry.type !== "custom" ||
+      entry.customType !== REPLACEMENT_COMMITTED ||
+      typeof entry.data !== "string"
+    )
+      continue;
+    const state = priorStates.get(entry.data);
+    if (!state) continue;
+    const expectedEdits = replacementEdits(state);
+    const editStart = index - expectedEdits.length;
+    if (editStart <= usageBranchIndex) continue;
+    const matchesAll = expectedEdits.every((expected, offset) =>
+      matchesContextEdit(branch[editStart + offset]!, expected),
+    );
+    if (!matchesAll) continue;
+    for (let editIndex = editStart; editIndex < index; editIndex++) exempt.add(editIndex);
+  }
+  return exempt;
+}
+
 export function pendingProjection(
   manager: ProjectionManager,
   initial = manager.buildSessionProjection().entries,
@@ -129,14 +172,8 @@ export function pendingProjection(
   const drafts: SessionBoundaryDraft[] = [];
   let modelChanged = false;
   for (const entry of branch) {
-    if (
-      entry.type !== "custom" ||
-      entry.customType !== REPLACEMENT_STATE ||
-      !isReplacementState(entry.data)
-    )
-      continue;
-    const state = entry.data;
-    if (state.sessionId !== manager.getSessionId()) continue;
+    const state = readReplacementState(entry, manager.getSessionId());
+    if (!state) continue;
     if (!committed.has(state.id)) {
       if (!isReplacementCurrent(manager, entries, state)) continue;
       const edits = replacementEdits(state);
@@ -224,11 +261,11 @@ export function projectPendingMessages(
   });
 }
 
-export function matchMessageSources(
+export function mapMessageSources(
   messages: AgentMessage[] | Message[],
   entries: ProjectedSessionEntry[],
   llm = true,
-): Array<ProjectedSessionEntry | undefined> {
+): Array<ProjectedSessionEntry | undefined> | undefined {
   const sources = new Map<string, ProjectedSessionEntry[]>();
   for (const entry of entries) {
     const projected = llm ? convertToLlm(entry.messages) : entry.messages;
@@ -247,12 +284,22 @@ export function matchMessageSources(
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   for (const [key, count] of counts) {
-    if (sources.get(key)?.length !== count)
-      throw new Error("Request messages cannot be mapped unambiguously to the active session");
+    if (sources.get(key)?.length !== count) return undefined;
   }
   return messages.map((message) =>
     message.role === "system" ? undefined : sources.get(messageKey(message))?.shift(),
   );
+}
+
+export function matchMessageSources(
+  messages: AgentMessage[] | Message[],
+  entries: ProjectedSessionEntry[],
+  llm = true,
+): Array<ProjectedSessionEntry | undefined> {
+  const mapped = mapMessageSources(messages, entries, llm);
+  if (!mapped)
+    throw new Error("Request messages cannot be mapped unambiguously to the active session");
+  return mapped;
 }
 
 export function replaceRequestMessages(
@@ -325,6 +372,29 @@ function messageKey(message: AgentMessage | Message): string {
 
 function fingerprint(messages: AgentMessage[]): string {
   return createHash("sha256").update(JSON.stringify(messages)).digest("hex");
+}
+
+function readReplacementState(
+  entry: SessionEntry,
+  sessionId: string,
+): ReplacementState | undefined {
+  if (
+    entry.type !== "custom" ||
+    entry.customType !== REPLACEMENT_STATE ||
+    !isReplacementState(entry.data) ||
+    entry.data.sessionId !== sessionId
+  )
+    return undefined;
+  return entry.data;
+}
+
+function matchesContextEdit(entry: SessionEntry, expected: ContextEditEntryDraft): boolean {
+  if (entry.type !== "context_edit" || entry.targetId !== expected.targetId) return false;
+  if (expected.replacement === null) return entry.replacement === null;
+  return (
+    entry.replacement !== null &&
+    JSON.stringify(entry.replacement) === JSON.stringify(expected.replacement)
+  );
 }
 
 function isReplacementState(value: unknown): value is ReplacementState {

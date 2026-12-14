@@ -46,6 +46,7 @@ async function fixture(options: FixtureOptions = {}) {
     undefined,
     options.warming
       ? {
+          contextWindow: 80_000,
           promptCache: { short: 11 },
           cost: { input: 10, output: 1, cacheRead: 0.01, cacheWrite: 0 },
         }

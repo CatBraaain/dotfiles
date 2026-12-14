@@ -216,7 +216,7 @@ describe("provider preparation lifecycle", () => {
     try {
       await until(() => h.wrappedProviderIds().length > 0);
       h.fake.state.pendingModels = [
-        { ...h.fake.state.models[0]!, id: "physical-v2", contextWindow: 12_100 },
+        { ...h.fake.state.models[0]!, id: "physical-v2", contextWindow: 16_100 },
       ];
       h.fake.state.authRevision = "synthetic-v2";
       await h.runtime.setRuntimeApiKey(h.fake.provider.id, "synthetic-key-v2");

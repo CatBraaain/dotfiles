@@ -21,6 +21,7 @@ import {
   fakeProvider,
   gateFixture,
   seedConversation,
+  withTotalTokens,
 } from "./test-fixture.ts";
 
 async function send(
@@ -357,7 +358,7 @@ describe("final provider preflight", () => {
 });
 
 describe("model-independent compaction", () => {
-  const model = { api: "anthropic-messages", contextWindow: 12_000, maxTokens: 8_000 } as const;
+  const model = { api: "anthropic-messages", contextWindow: 24_000, maxTokens: 8_000 } as const;
 
   for (const fits of [true, false]) {
     it(`checks the actual summary for reply room: ${fits ? "applies" : "rejects"}`, async () => {
@@ -365,7 +366,7 @@ describe("model-independent compaction", () => {
       try {
         seedConversation(h.manager, 14_800);
         h.manager.appendMessage({ role: "user", content: "p".repeat(24_500), timestamp: 7 });
-        h.state.summaryText = "s".repeat(fits ? 10_000 : 17_500);
+        h.state.summaryText = "s".repeat(fits ? 10_000 : 31_500);
         const options = { maxTokens: 7_000, samplingParams: { max_output_tokens: 6_500 } };
         const result = await send(h, options);
         assert.deepEqual(
@@ -677,7 +678,7 @@ describe("session serialization and provider wrapper restoration", () => {
     const h = await gateFixture();
     try {
       seedConversation(h.manager, 12_500);
-      h.state.pendingModels = [{ ...h.model, id: "physical-v2", contextWindow: 12_100 }];
+      h.state.pendingModels = [{ ...h.model, id: "physical-v2", contextWindow: 16_100 }];
       h.state.authRevision = "synthetic-v2";
       await h.runtime.setRuntimeApiKey(h.provider.id, "runtime-key-v2");
       await h.registry.refresh({ providers: [h.provider.id], allowNetwork: false });
@@ -692,7 +693,7 @@ describe("session serialization and provider wrapper restoration", () => {
         .result();
       assert.equal(result.stopReason, "stop");
       assert.equal(h.state.requests[0]!.model.id, "physical-v2");
-      assert.equal(h.state.requests[0]!.model.contextWindow, 12_100);
+      assert.equal(h.state.requests[0]!.model.contextWindow, 16_100);
       assert.equal(h.state.requests[0]!.options.apiKey, "runtime-key-v2");
       assert.equal(h.state.requests[0]!.options.headers?.["X-Auth-Revision"], "synthetic-v2");
     } finally {
@@ -1075,6 +1076,190 @@ describe("provider dispatch layers", () => {
       assert.equal(result.errorMessage, message);
       assert.deepEqual(h.notices, [message]);
       assert.deepEqual(h.state.requests, []);
+    } finally {
+      h.gates.close();
+    }
+  });
+});
+
+describe("observed usage and summary output room regressions", () => {
+  const codexModel = {
+    api: "openai-codex-responses" as const,
+    contextWindow: 272_000,
+    maxTokens: 128_000,
+  };
+
+  it("triggers auto-compaction from same-model observed usage even when character estimate is low", async () => {
+    const h = await gateFixture(codexModel);
+    try {
+      h.manager.appendMessage({ role: "user", content: "old task", timestamp: 1 });
+      h.manager.appendMessage(withTotalTokens(assistant(h.model, "old reply", "stop", 2), 120_000));
+      h.manager.appendMessage({ role: "user", content: "recent task", timestamp: 3 });
+      h.manager.appendMessage(
+        withTotalTokens(assistant(h.model, "recent reply", "stop", 4), 245_000),
+      );
+      h.manager.appendMessage({ role: "user", content: "next step", timestamp: 5 });
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["summary", "normal"],
+      );
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("avoids premature auto-compaction when same-model observed usage has sufficient room despite many images", async () => {
+    const h = await gateFixture(codexModel);
+    try {
+      const images = Array.from({ length: 58 }, () => ({
+        type: "image" as const,
+        mimeType: "image/png",
+        data: "opaque",
+      }));
+      h.manager.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "x".repeat(560_000) }, ...images],
+        timestamp: 1,
+      });
+      h.manager.appendMessage(
+        withTotalTokens(assistant(h.model, "analyzed images", "stop", 2), 180_000),
+      );
+      h.manager.appendMessage({ role: "user", content: "follow up", timestamp: 3 });
+      h.manager.appendMessage(
+        withTotalTokens(assistant(h.model, "second reply", "stop", 4), 204_062),
+      );
+      h.manager.appendMessage({ role: "user", content: "continue", timestamp: 5 });
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["normal"],
+      );
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("aborts an uncompactable single exchange when same-model observed usage exceeds the context window", async () => {
+    const h = await gateFixture(codexModel);
+    try {
+      h.manager.appendMessage({ role: "user", content: "x".repeat(700_000), timestamp: 1 });
+      h.manager.appendMessage(
+        withTotalTokens(assistant(h.model, "large reply", "stop", 2), 320_184),
+      );
+      h.manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
+      assert.equal((await send(h)).stopReason, "aborted");
+      assert.deepEqual(h.state.requests, []);
+      assert.equal(h.notices.length, 1);
+      assert.match(h.notices[0]!, /context limit/);
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("skips a tight summary prefix that leaves no usable output room and expands retention", async () => {
+    const h = await gateFixture(codexModel);
+    try {
+      const oldChars = Math.floor(200_000 * 3.5);
+      const middleChars = Math.floor(70_000 * 3.5);
+      h.manager.appendMessage({
+        role: "user",
+        content: "OLD " + "x".repeat(oldChars),
+        timestamp: 1,
+      });
+      h.manager.appendMessage(assistant(h.model, "old reply", "stop", 2));
+      h.manager.appendMessage({
+        role: "user",
+        content: "MIDDLE " + "m".repeat(middleChars),
+        timestamp: 3,
+      });
+      h.manager.appendMessage(assistant(h.model, "middle reply", "stop", 4));
+      h.manager.appendMessage({ role: "user", content: "RECENT", timestamp: 5 });
+      h.manager.appendMessage(assistant(h.model, "recent reply", "stop", 6));
+      h.manager.appendMessage({ role: "user", content: "pending", timestamp: 7 });
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["summary", "normal"],
+      );
+      const [summary, normal] = h.state.requests;
+      assert.ok(remainingTokens(h.model, summary!.context.messages) >= 12_288);
+      assert.doesNotMatch(JSON.stringify(summary!.context), /MIDDLE /);
+      assert.match(JSON.stringify(normal!.context), /MIDDLE /);
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("rejects a generated summary whose compressed request leaves no usable reply room", async () => {
+    const h = await gateFixture(codexModel);
+    try {
+      const oldChars = Math.floor(100_000 * 3.5);
+      const recentChars = Math.floor(200_000 * 3.5);
+      h.manager.appendMessage({
+        role: "user",
+        content: "OLD " + "x".repeat(oldChars),
+        timestamp: 1,
+      });
+      h.manager.appendMessage(assistant(h.model, "old reply", "stop", 2));
+      h.manager.appendMessage({
+        role: "user",
+        content: "RECENT " + "r".repeat(recentChars),
+        timestamp: 3,
+      });
+      h.manager.appendMessage(assistant(h.model, "recent reply", "stop", 4));
+      h.manager.appendMessage({ role: "user", content: "pending", timestamp: 5 });
+      h.state.summaryText = "s".repeat(Math.floor(68_000 * 3.5));
+      assert.equal((await send(h)).stopReason, "aborted");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["summary"],
+      );
+      assert.deepEqual(states(h), []);
+      assert.equal(requestLogs(h)[0]?.reason, "summary_over_budget");
+    } finally {
+      h.gates.close();
+    }
+  });
+
+  it("reuses post-compaction usage on the next turn after turn_end commits the replacement", async () => {
+    const h = await gateFixture(codexModel);
+    try {
+      const images = Array.from({ length: 58 }, () => ({
+        type: "image" as const,
+        mimeType: "image/png",
+        data: "opaque",
+      }));
+      h.manager.appendMessage({
+        role: "user",
+        content: "OLD " + "x".repeat(200_000),
+        timestamp: 1,
+      });
+      h.manager.appendMessage(withTotalTokens(assistant(h.model, "old reply", "stop", 2), 120_000));
+      h.manager.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: "r".repeat(560_000) }, ...images],
+        timestamp: 3,
+      });
+      h.manager.appendMessage(
+        withTotalTokens(assistant(h.model, "recent reply", "stop", 4), 245_000),
+      );
+      h.manager.appendMessage({ role: "user", content: "next step", timestamp: 5 });
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["summary", "normal"],
+      );
+      h.manager.appendMessage(
+        withTotalTokens(assistant(h.model, "post-compact reply", "stop", 6), 190_000),
+      );
+      commitDrafts(h.manager, pendingProjection(h.manager).drafts);
+      h.manager.appendMessage({ role: "user", content: "follow up", timestamp: 7 });
+      assert.equal((await send(h)).stopReason, "stop");
+      assert.deepEqual(
+        h.state.requests.map(({ kind }) => kind),
+        ["summary", "normal", "normal"],
+      );
     } finally {
       h.gates.close();
     }

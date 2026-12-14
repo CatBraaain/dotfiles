@@ -217,6 +217,11 @@ export function assistant(
   };
 }
 
+export function withTotalTokens(reply: AssistantMessage, totalTokens: number): AssistantMessage {
+  reply.usage = { ...reply.usage, input: totalTokens, output: 0, totalTokens };
+  return reply;
+}
+
 export function seedConversation(manager: SessionManager, oldChars = 12_000) {
   const system = manager.appendMessage({
     role: "system",

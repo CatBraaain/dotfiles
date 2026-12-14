@@ -20,6 +20,7 @@ import {
   compactionCandidates,
   COMPACTION_THRESHOLD_TOKENS,
   remainingTokens,
+  requiredRemainingTokens,
 } from "./auto-compaction.ts";
 import {
   captureContextBranch,
@@ -367,11 +368,16 @@ export function installProviderGates(
     const ctx = getContext();
     const manager = ctx.sessionManager;
     if (options.sessionId !== manager.getSessionId()) return { context };
-    const remaining = remainingTokens(model, context.messages);
+    const branch = manager.getBranch();
+    const projection = pendingProjection(manager).entries;
+    const remaining = remainingTokens(model, context.messages, {
+      sessionId: manager.getSessionId(),
+      branch,
+      entries: projection,
+    });
     if (remaining >= COMPACTION_THRESHOLD_TOKENS) return { context };
     const baseline = captureContextBranch(manager);
     const { sessionId, leafId } = baseline;
-    const projection = pendingProjection(manager).entries;
     const candidates = compactionCandidates(manager, projection, model, context);
     const candidate = candidates[0];
     if (!candidate) {
@@ -508,7 +514,7 @@ export function installProviderGates(
         ),
       };
       reason = "summary_over_budget";
-      if (remainingTokens(model, compressed.messages) <= 0)
+      if (remainingTokens(model, compressed.messages) < requiredRemainingTokens(model))
         throw new Error("The generated summary leaves no room for a reply");
       reason = "replacement_failed";
       pi.appendEntry(REPLACEMENT_STATE, state);

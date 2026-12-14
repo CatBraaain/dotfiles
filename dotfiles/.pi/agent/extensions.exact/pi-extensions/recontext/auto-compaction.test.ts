@@ -12,11 +12,19 @@ import {
   compactionCandidates,
   estimateInput,
   remainingTokens,
+  requiredRemainingTokens,
   SUMMARY_INSTRUCTION,
 } from "./auto-compaction.ts";
-import { assistant, fakeModel, seedConversation } from "./test-fixture.ts";
+import { createReplacement, pendingProjection, REPLACEMENT_STATE } from "./projection.ts";
+import {
+  assistant,
+  commitDrafts,
+  fakeModel,
+  seedConversation,
+  withTotalTokens,
+} from "./test-fixture.ts";
 
-function candidates(manager: SessionManager, contextWindow = 12_000) {
+function candidates(manager: SessionManager, contextWindow = 16_000) {
   const projection = manager.buildSessionProjection();
   return compactionCandidates(
     manager,
@@ -24,6 +32,18 @@ function candidates(manager: SessionManager, contextWindow = 12_000) {
     fakeModel({ contextWindow }),
     normalizeContext({ messages: convertToLlm(projection.messages) }),
   );
+}
+
+function scopedRemaining(
+  manager: SessionManager,
+  model = fakeModel(),
+  messages = convertToLlm(pendingProjection(manager).entries.flatMap((entry) => entry.messages)),
+) {
+  return remainingTokens(model, messages, {
+    sessionId: manager.getSessionId(),
+    branch: manager.getBranch(),
+    entries: pendingProjection(manager).entries,
+  });
 }
 
 function exchange(manager: SessionManager, label: string, chars: number, timestamp: number) {
@@ -166,13 +186,307 @@ describe("finite verbatim retention", () => {
     assert.deepEqual(getCurrentTools(candidate.summaryContext.messages), getCurrentTools(normal));
   });
 
-  it("accepts a prefix with one token available for the summary, but not zero", () => {
+  it("computes required remaining tokens across normal, small, and invalid model limits", () => {
+    assert.equal(
+      requiredRemainingTokens(fakeModel({ contextWindow: 272_000, maxTokens: 128_000 })),
+      12_288,
+    );
+    assert.equal(
+      requiredRemainingTokens(fakeModel({ contextWindow: 16_384, maxTokens: 8_000 })),
+      4_096 + 3_072,
+    );
+    assert.equal(
+      requiredRemainingTokens(fakeModel({ contextWindow: 39_000, maxTokens: 1_000 })),
+      5_096,
+    );
+    assert.equal(requiredRemainingTokens(fakeModel({ contextWindow: 4_096, maxTokens: 1_000 })), 1);
+    assert.equal(
+      requiredRemainingTokens(fakeModel({ contextWindow: 272_000, maxTokens: 0 })),
+      12_288,
+    );
+    assert.equal(
+      requiredRemainingTokens(fakeModel({ contextWindow: 272_000, maxTokens: Number.NaN })),
+      12_288,
+    );
+    for (const contextWindow of [NaN, Infinity, 0, -1]) {
+      assert.throws(() => requiredRemainingTokens(fakeModel({ contextWindow })), /context window/);
+    }
+  });
+
+  it("accepts a prefix with the required reply room available for the summary, but not one token less", () => {
     const manager = SessionManager.inMemory();
     seedConversation(manager, 7_000);
+    const projection = manager.buildSessionProjection();
+    const context = normalizeContext({ messages: convertToLlm(projection.messages) });
     const [first] = candidates(manager);
     const prefixTokens = estimateInput(first!.summaryContext.messages);
-    assert.equal(candidates(manager, prefixTokens + 1).length, 1);
-    assert.deepEqual(candidates(manager, prefixTokens), []);
+    const exactWindow = prefixTokens + 4_096 + 1_000;
+    const fittingModel = fakeModel({ contextWindow: exactWindow, maxTokens: 1_000 });
+    assert.equal(requiredRemainingTokens(fittingModel), 5_096);
+    assert.equal(
+      compactionCandidates(manager, projection.entries, fittingModel, context).length,
+      1,
+    );
+    const tightModel = fakeModel({ contextWindow: exactWindow - 1, maxTokens: 1_000 });
+    assert.deepEqual(compactionCandidates(manager, projection.entries, tightModel, context), []);
+  });
+
+  it("uses same-model observed usage plus trailing tokens when estimating remaining capacity", () => {
+    const manager = SessionManager.inMemory();
+    const model = fakeModel({
+      provider: "openai-codex",
+      id: "gpt-6.3-astra",
+      contextWindow: 272_000,
+      maxTokens: 128_000,
+    });
+    manager.appendMessage({ role: "user", content: "old", timestamp: 1 });
+    manager.appendMessage(withTotalTokens(assistant(model, "reply", "stop", 2), 250_000));
+    manager.appendMessage({ role: "user", content: "x".repeat(350), timestamp: 3 });
+    assert.equal(scopedRemaining(manager, model), 272_000 - (250_000 + 100));
+  });
+
+  it("ignores observed usage recorded by a different provider or model", () => {
+    const manager = SessionManager.inMemory();
+    const previous = fakeModel({ provider: "zai", id: "glm-5.4", contextWindow: 1_000_000 });
+    const current = fakeModel({
+      provider: "openai-codex",
+      id: "gpt-6.3-astra",
+      contextWindow: 272_000,
+      maxTokens: 128_000,
+    });
+    manager.appendMessage({ role: "user", content: "old", timestamp: 1 });
+    manager.appendMessage(withTotalTokens(assistant(previous, "reply", "stop", 2), 269_007));
+    manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
+    const messages = convertToLlm(manager.buildSessionProjection().messages);
+    assert.equal(scopedRemaining(manager, current, messages), 272_000 - estimateInput(messages));
+  });
+
+  it("reuses an earlier same-model usage and adds structural estimates for later different-model turns", () => {
+    const manager = SessionManager.inMemory();
+    const current = fakeModel({
+      provider: "openai-codex",
+      id: "gpt-6.3-astra",
+      contextWindow: 272_000,
+      maxTokens: 128_000,
+    });
+    const other = fakeModel({ provider: "zai", id: "glm-5.4", contextWindow: 1_000_000 });
+    manager.appendMessage({ role: "user", content: "turn one", timestamp: 1 });
+    manager.appendMessage(withTotalTokens(assistant(current, "reply one", "stop", 2), 50_000));
+    const userTwo = { role: "user" as const, content: "u".repeat(3_500), timestamp: 3 };
+    const replyTwo = withTotalTokens(assistant(other, "a".repeat(3_500), "stop", 4), 260_000);
+    const userThree = { role: "user" as const, content: "x".repeat(350), timestamp: 5 };
+    manager.appendMessage(userTwo);
+    manager.appendMessage(replyTwo);
+    manager.appendMessage(userThree);
+    const trailingTokens = estimateInput([userTwo, replyTwo, userThree]);
+    assert.equal(scopedRemaining(manager, current), 272_000 - (50_000 + trailingTokens));
+  });
+
+  it("ignores missing or non-finite assistant usage safely", () => {
+    const manager = SessionManager.inMemory();
+    const model = fakeModel({ contextWindow: 272_000, maxTokens: 128_000 });
+    manager.appendMessage({ role: "user", content: "old", timestamp: 1 });
+    const corrupted = assistant(model, "reply", "stop", 2);
+    corrupted.usage = { ...corrupted.usage, totalTokens: Number.POSITIVE_INFINITY };
+    manager.appendMessage(corrupted);
+    manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
+    const messages = convertToLlm(manager.buildSessionProjection().messages);
+    assert.equal(scopedRemaining(manager, model, messages), 272_000 - estimateInput(messages));
+  });
+
+  it("invalidates observed usage after a prefix context_edit", () => {
+    const model = fakeModel({ contextWindow: 272_000, maxTokens: 128_000 });
+    const manager = SessionManager.inMemory();
+    const userId = manager.appendMessage({ role: "user", content: "old", timestamp: 1 });
+    manager.appendMessage(withTotalTokens(assistant(model, "reply", "stop", 2), 250_000));
+    manager.appendContextEdit(userId, { content: "replaced" });
+    manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
+    const messages = convertToLlm(manager.buildSessionProjection().messages);
+    assert.equal(scopedRemaining(manager, model, messages), 272_000 - estimateInput(messages));
+  });
+
+  it("invalidates observed usage after a standard compaction", () => {
+    const model = fakeModel({ contextWindow: 272_000, maxTokens: 128_000 });
+    const manager = SessionManager.inMemory();
+    manager.appendMessage({ role: "user", content: "old", timestamp: 1 });
+    const keptId = manager.appendMessage(
+      withTotalTokens(assistant(model, "reply", "stop", 2), 250_000),
+    );
+    manager.appendCompaction("summary", keptId, 250_000);
+    manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
+    const messages = convertToLlm(manager.buildSessionProjection().messages);
+    assert.equal(scopedRemaining(manager, model, messages), 272_000 - estimateInput(messages));
+  });
+
+  it("invalidates observed usage after a later pending replacement targeting the prefix", () => {
+    const model = fakeModel({ contextWindow: 272_000, maxTokens: 128_000 });
+    const manager = SessionManager.inMemory();
+    const userId = manager.appendMessage({ role: "user", content: "old", timestamp: 1 });
+    manager.appendMessage(withTotalTokens(assistant(model, "reply", "stop", 2), 250_000));
+    const state = createReplacement(
+      manager,
+      manager.buildSessionProjection().entries,
+      new Set([userId]),
+      "summary",
+    );
+    manager.appendCustomEntry(REPLACEMENT_STATE, state);
+    manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
+    const messages = convertToLlm(
+      pendingProjection(manager).entries.flatMap((entry) => entry.messages),
+    );
+    assert.equal(scopedRemaining(manager, model, messages), 272_000 - estimateInput(messages));
+  });
+
+  it("preserves post-compaction usage after turn_end commits the preceding replacement", () => {
+    const model = fakeModel({ contextWindow: 272_000, maxTokens: 128_000 });
+    const manager = SessionManager.inMemory();
+    const oldUserId = manager.appendMessage({ role: "user", content: "old task", timestamp: 1 });
+    const oldReplyId = manager.appendMessage(
+      withTotalTokens(assistant(model, "old reply", "stop", 2), 250_000),
+    );
+    manager.appendMessage({ role: "user", content: "recent task", timestamp: 3 });
+    const replacement = createReplacement(
+      manager,
+      manager.buildSessionProjection().entries,
+      new Set([oldUserId, oldReplyId]),
+      "compact handoff",
+    );
+    manager.appendCustomEntry(REPLACEMENT_STATE, replacement);
+    manager.appendMessage(
+      withTotalTokens(assistant(model, "post-compact reply", "stop", 4), 40_000),
+    );
+    commitDrafts(manager, pendingProjection(manager).drafts);
+    manager.appendMessage({ role: "user", content: "x".repeat(350), timestamp: 5 });
+    assert.equal(scopedRemaining(manager, model), 272_000 - (40_000 + 100));
+
+    manager.appendContextEdit(oldUserId, { content: "manually rewritten" });
+    const rewrittenMessages = convertToLlm(manager.buildSessionProjection().messages);
+    assert.equal(
+      scopedRemaining(manager, model, rewrittenMessages),
+      272_000 - estimateInput(rewrittenMessages),
+    );
+  });
+
+  it("keeps observed usage when a later context_edit removes a failed turn after the valid reply", () => {
+    const manager = SessionManager.inMemory();
+    const model = fakeModel({ contextWindow: 272_000, maxTokens: 128_000 });
+    manager.appendMessage({ role: "user", content: "old", timestamp: 1 });
+    manager.appendMessage(withTotalTokens(assistant(model, "reply", "stop", 2), 250_000));
+    manager.appendMessage({ role: "user", content: "x".repeat(350), timestamp: 3 });
+    const failedId = manager.appendMessage(assistant(model, "", "error", 4));
+    manager.appendContextEdit(failedId, null);
+    assert.equal(scopedRemaining(manager, model), 272_000 - (250_000 + 100));
+  });
+
+  it("falls back to structural estimate when a context hook mutates prefix content including equal-length rewrites", () => {
+    const manager = SessionManager.inMemory();
+    const model = fakeModel({ contextWindow: 272_000, maxTokens: 128_000 });
+    manager.appendMessage({ role: "user", content: "short", timestamp: 1 });
+    manager.appendMessage(withTotalTokens(assistant(model, "reply", "stop", 2), 100_000));
+    manager.appendMessage({ role: "user", content: "next", timestamp: 3 });
+    const expanded = convertToLlm(manager.buildSessionProjection().messages).map((message, index) =>
+      index === 0 && message.role === "user"
+        ? { ...message, content: "x".repeat(35_000) }
+        : message,
+    );
+    assert.equal(scopedRemaining(manager, model, expanded), 272_000 - estimateInput(expanded));
+
+    const equalLengthRewrite = convertToLlm(manager.buildSessionProjection().messages).map(
+      (message, index) =>
+        index === 0 && message.role === "user" ? { ...message, content: "OTHER" } : message,
+    );
+    assert.equal(
+      scopedRemaining(manager, model, equalLengthRewrite),
+      272_000 - estimateInput(equalLengthRewrite),
+    );
+  });
+
+  it("adds folded and force-replaced system prompt growth when estimating from observed usage", () => {
+    const manager = SessionManager.inMemory();
+    const model = fakeModel({ contextWindow: 272_000, maxTokens: 128_000 });
+    manager.appendMessage({ role: "system", content: "initial", timestamp: 1 });
+    manager.appendMessage({ role: "user", content: "old", timestamp: 2 });
+    manager.appendMessage(withTotalTokens(assistant(model, "reply", "stop", 3), 250_000));
+    manager.appendMessage({ role: "system", content: "s".repeat(3_500), timestamp: 4 });
+    manager.appendMessage({ role: "user", content: "x".repeat(350), timestamp: 5 });
+    const raw = convertToLlm(manager.buildSessionProjection().messages);
+    const foldedSystem: Message = {
+      role: "system",
+      content: "initial\n" + "s".repeat(3_500),
+      timestamp: 4,
+    };
+    const folded: Message[] = [foldedSystem, ...raw.filter((message) => message.role !== "system")];
+    const initialTokens = estimateInput([{ role: "system", content: "initial", timestamp: 1 }]);
+    const foldedDelta = estimateInput([foldedSystem]) - initialTokens;
+    assert.equal(scopedRemaining(manager, model, folded), 272_000 - (250_000 + 100 + foldedDelta));
+
+    const partialFold: Message[] = [
+      { role: "system", content: "initial\n" + "a".repeat(1_400), timestamp: 4 },
+      ...raw.filter((message) => message.role !== "system"),
+      { role: "system", content: "b".repeat(2_100), timestamp: 6 },
+    ];
+    const partialDelta = estimateInput([partialFold[0]!]) - initialTokens + 600;
+    assert.equal(
+      scopedRemaining(manager, model, partialFold),
+      272_000 - (250_000 + 100 + partialDelta),
+    );
+
+    const forcedManager = SessionManager.inMemory();
+    forcedManager.appendMessage({ role: "system", content: "initial", timestamp: 1 });
+    forcedManager.appendMessage({ role: "user", content: "old", timestamp: 2 });
+    forcedManager.appendMessage(withTotalTokens(assistant(model, "reply", "stop", 3), 250_000));
+    forcedManager.appendMessage({ role: "user", content: "x".repeat(350), timestamp: 4 });
+    const forcedRaw = convertToLlm(forcedManager.buildSessionProjection().messages);
+    const forcedSystem: Message = { role: "system", content: "f".repeat(70_000), timestamp: 1 };
+    const forced = [forcedSystem, ...forcedRaw.slice(1)];
+    const forcedDelta = estimateInput([forcedSystem]) - initialTokens;
+    assert.equal(
+      scopedRemaining(forcedManager, model, forced),
+      272_000 - (250_000 + 100 + forcedDelta),
+    );
+  });
+
+  it("does not reuse pre-replacement usage from kept exchanges when sizing the compressed request", () => {
+    const manager = SessionManager.inMemory();
+    const model = fakeModel({ contextWindow: 272_000, maxTokens: 128_000 });
+    manager.appendMessage({ role: "user", content: "old", timestamp: 1 });
+    manager.appendMessage(withTotalTokens(assistant(model, "old reply", "stop", 2), 150_000));
+    manager.appendMessage({ role: "user", content: "recent", timestamp: 3 });
+    manager.appendMessage(withTotalTokens(assistant(model, "recent reply", "stop", 4), 265_000));
+    manager.appendMessage({ role: "user", content: "pending", timestamp: 5 });
+    const projection = manager.buildSessionProjection();
+    const available = compactionCandidates(
+      manager,
+      projection.entries,
+      model,
+      normalizeContext({ messages: convertToLlm(projection.messages) }),
+    );
+    assert.equal(available.length, 1);
+    assert.equal(available[0]?.keptExchanges, 1);
+  });
+
+  it("expands retention past tight summary prefixes that leave less than the required output room", () => {
+    const manager = SessionManager.inMemory();
+    const model = fakeModel({ contextWindow: 272_000, maxTokens: 128_000 });
+    manager.appendMessage({ role: "user", content: "OLD " + "x".repeat(700_000), timestamp: 1 });
+    manager.appendMessage(assistant(model, "old reply", "stop", 2));
+    manager.appendMessage({ role: "user", content: "MID " + "m".repeat(245_000), timestamp: 3 });
+    manager.appendMessage(assistant(model, "mid reply", "stop", 4));
+    manager.appendMessage({ role: "user", content: "RECENT", timestamp: 5 });
+    manager.appendMessage(assistant(model, "recent reply", "stop", 6));
+    manager.appendMessage({ role: "user", content: "pending", timestamp: 7 });
+    const projection = manager.buildSessionProjection();
+    const available = compactionCandidates(
+      manager,
+      projection.entries,
+      model,
+      normalizeContext({ messages: convertToLlm(projection.messages) }),
+    );
+    assert.equal(available[0]?.keptExchanges, 2);
+    assert.ok(
+      remainingTokens(model, available[0]!.summaryContext.messages) >=
+        requiredRemainingTokens(model),
+    );
   });
 
   it("leaves an initial oversized user message unchanged when no complete exchange exists", () => {
