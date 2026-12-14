@@ -11,6 +11,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { isAlias, isMap, isScalar, parseDocument } from "yaml";
 import { lstatOrNull } from "./compare.ts";
@@ -47,7 +48,7 @@ const WINDOWS_POWERSHELL = "System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const WINDOWS_FSUTIL = "System32\\fsutil.exe";
 const APP_EXEC_LINK_TAG_HEADER = /^[^:\r\n]+:[ \t]*0x8000001b[ \t]*\r?\n/i;
 const REPARSE_DATA_START = /^0000:[ \t]+[0-9a-f]{2}\b/im;
-const TARGET_ENV_VARIABLE = /%([^%]+)%/;
+const LNK_REFERENCE = /%([^%]+)%|\$\{hybrid:([^}]*)(?:\}|$)/;
 const WINDOWS_DRIVE_ROOT = /^[a-z]:[\\/]$/i;
 const WINDOWS_UNC_ROOT = /^[\\/]{2}(?!\.[\\/])[^\\/?]+[\\/][^\\/]+[\\/]?$/;
 const CREATE_SHORTCUT_SCRIPT = Buffer.from(
@@ -55,23 +56,44 @@ const CREATE_SHORTCUT_SCRIPT = Buffer.from(
 $ErrorActionPreference = 'Stop'
 $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
 $shortcut = ConvertFrom-Json -InputObject ($reader.ReadToEnd())
+$buildEnvironment = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($variable in $shortcut.environment) {
+  $buildEnvironment[$variable[0]] = $variable[1]
+}
+function Expand-ShortcutVariables([string] $text, [string] $field) {
+  return [regex]::Replace($text, '${LNK_REFERENCE.source}', [Text.RegularExpressions.MatchEvaluator]{
+    param($match)
+    if ($match.Groups[2].Success) {
+      $path = $match.Groups[2].Value
+      $parts = $path.Split('/')
+      if (-not $match.Value.EndsWith('}') -or -not $path.StartsWith('~/') -or
+          $path -match '[\\:]' -or $parts -contains '' -or $parts -contains '.' -or $parts -contains '..') {
+        [Console]::Error.WriteLine("{0}: invalid hybrid path: {1}", $field, $match.Value)
+        exit 1
+      }
+      $relative = $path.Substring(2).Replace('/', '\')
+      if ($shortcut.wslHome) {
+        $candidate = [IO.Path]::Combine($shortcut.wslHome, $relative)
+        if ([IO.File]::Exists($candidate) -or [IO.Directory]::Exists($candidate)) { return $candidate }
+      }
+      return [IO.Path]::Combine($shortcut.homeRoot, $relative)
+    }
+    $name = $match.Groups[1].Value
+    $value = ''
+    if (-not $buildEnvironment.TryGetValue($name, [ref]$value)) {
+      [Console]::Error.WriteLine("{0}: undefined environment variable: {1}", $field, $name)
+      exit 1
+    }
+    return $value
+  })
+}
 $target = $shortcut.target
 if ($target -ceq 'powershell') {
   $pwsh = Get-Command pwsh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($pwsh) { $target = $pwsh.Source }
   else { $target = Join-Path $env:SystemRoot '${WINDOWS_POWERSHELL}' }
-} elseif ($target -cmatch '${TARGET_ENV_VARIABLE.source}') {
-  $buildEnvironment = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
-  foreach ($variable in $shortcut.targetEnvironment) {
-    $buildEnvironment[$variable[0]] = $variable[1]
-  }
-  $target = [regex]::Replace($target, '${TARGET_ENV_VARIABLE.source}', [Text.RegularExpressions.MatchEvaluator]{
-    param($match)
-    $name = $match.Groups[1].Value
-    $value = ''
-    if (-not $buildEnvironment.TryGetValue($name, [ref]$value)) { throw "target references an undefined environment variable: $name" }
-    return $value
-  })
+} elseif ($target -cmatch '${LNK_REFERENCE.source}') {
+  $target = Expand-ShortcutVariables $target 'target'
   $root = [IO.Path]::GetPathRoot($target)
   if ($root -notmatch '${WINDOWS_DRIVE_ROOT.source}' -and $root -cnotmatch '${WINDOWS_UNC_ROOT.source}') {
     throw 'target must resolve to a Windows absolute path'
@@ -80,7 +102,8 @@ if ($target -ceq 'powershell') {
 $shell = New-Object -ComObject WScript.Shell
 $link = $shell.CreateShortcut($shortcut.path)
 $link.TargetPath = $target
-$link.Arguments = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($shortcut.argumentsBase64))
+$arguments = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($shortcut.argumentsBase64))
+$link.Arguments = Expand-ShortcutVariables $arguments 'arguments'
 $link.WindowStyle = $shortcut.windowStyle
 $link.Save()
 `,
@@ -117,6 +140,8 @@ type LinkSettings = {
 export async function convertLnkDeclarations(
   distDir: string,
   platform: Platform,
+  homeRoot = homedir(),
+  wslHome?: string,
 ): Promise<Set<string>> {
   const distRoot = await resolveDistRoot(distDir);
   const entries = await collectManagedEntries(distRoot);
@@ -149,7 +174,7 @@ export async function convertLnkDeclarations(
       if (process.platform !== "win32")
         throw new Error("a Windows host is required to generate a shortcut");
       await replaceDistLink(distRoot, distRelPath, (temporaryPath) =>
-        createShortcut(temporaryPath, declaration),
+        createShortcut(temporaryPath, declaration, homeRoot, wslHome),
       );
       generatedLinks.add(distRelPath);
     } catch (error) {
@@ -608,12 +633,17 @@ function parseDeclaration(bytes: Buffer): LnkDeclaration {
 
 function isShortcutTarget(target: string): boolean {
   if (target.includes("\0")) return false;
-  if (target === "powershell" || TARGET_ENV_VARIABLE.test(target)) return true;
+  if (target === "powershell" || LNK_REFERENCE.test(target)) return true;
   const { root } = win32.parse(target);
   return WINDOWS_DRIVE_ROOT.test(root) || WINDOWS_UNC_ROOT.test(root);
 }
 
-async function createShortcut(path: string, declaration: LnkDeclaration): Promise<void> {
+async function createShortcut(
+  path: string,
+  declaration: LnkDeclaration,
+  homeRoot: string,
+  wslHome?: string,
+): Promise<void> {
   const systemRoot = process.env.SystemRoot;
   if (!systemRoot || !win32.isAbsolute(systemRoot))
     throw new Error("SystemRoot is not an absolute path");
@@ -623,10 +653,13 @@ async function createShortcut(path: string, declaration: LnkDeclaration): Promis
     {
       input: JSON.stringify({
         path,
+        homeRoot,
+        wslHome,
         target: declaration.target,
-        targetEnvironment: TARGET_ENV_VARIABLE.test(declaration.target)
-          ? Object.entries(process.env)
-          : undefined,
+        environment:
+          declaration.target.includes("%") || declaration.arguments.includes("%")
+            ? Object.entries(process.env)
+            : undefined,
         argumentsBase64: Buffer.from(declaration.arguments, "utf8").toString("base64"),
         windowStyle: WINDOW_STYLE[declaration.windowStyle],
       }),

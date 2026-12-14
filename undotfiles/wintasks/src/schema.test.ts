@@ -1,5 +1,7 @@
 import { describe, it } from "bun:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join, win32 } from "node:path";
 import { effectiveSetting, logonXmlName, parseDefs, resolveWorkingDirectory } from "./def.ts";
 
 // tests/common/mod.rs: strips the shared two-space indent from each line.
@@ -141,4 +143,47 @@ describe("def schema", () => {
     const defs = parseDefs(yaml, "wintasks.yaml", "WinTasks");
     assert.throws(() => effectiveSetting(defs.tasks[0]!));
   });
+
+  it("resolves action paths relative to the YAML file", () => {
+    const yaml = definitions(
+      "  - name: task\n" +
+        "    trigger: { type: now, value: x }\n" +
+        "    action:\n" +
+        "      - command: '${here:bin/tool.exe}'\n" +
+        "        args: '\"${here:input file}\" ${here:output} %TEMP%'\n" +
+        "      - command: cmd.exe\n" +
+        "        working_directory: '${here:work}'\n",
+    );
+    const [first, second] = parseDefs(yaml, "config/tasks.yaml", "WinTasks").tasks[0]!.action;
+    const root = win32.join(process.cwd(), "config");
+    assert.equal(first!.command, win32.join(root, "bin", "tool.exe"));
+    assert.equal(
+      first!.args,
+      `"${win32.join(root, "input file")}" ${win32.join(root, "output")} %TEMP%`,
+    );
+    assert.equal(resolveWorkingDirectory(first!), win32.join(root, "bin"));
+    assert.equal(second!.workingDirectory, win32.join(root, "work"));
+  });
+
+  it.each([
+    "C:\\Users\\Alice Smith\\projects\\dotfiles",
+    "\\\\wsl.localhost\\Ubuntu\\home\\username\\projects\\dotfiles",
+  ])("resolves startup relative to the task file under %s", (root) => {
+    const yaml = readFileSync(join(import.meta.dir, "..", "wintasks.yaml"), "utf8");
+    const file = win32.join(root, "undotfiles", "wintasks", "wintasks.yaml");
+    const defs = parseDefs(yaml, file, "wintasks");
+    const startup = defs.tasks.find((task) => task.name === "startup")!.action[0]!;
+    assert.equal(startup.args, `-File "${root}\\undotfiles\\startup.ps1"`);
+    assert.equal(resolveWorkingDirectory(startup), "%LOCALAPPDATA%\\Microsoft\\WindowsApps");
+  });
+
+  it.each(["${here:}", "${here:/root}", "${here:C:tool}", "${here:tool"])(
+    "rejects an invalid here reference: %s",
+    (reference) => {
+      const yaml = `- name: task\n  trigger: { type: now, value: x }\n  action: { command: '${reference}' }\n`;
+      assert.throws(() => parseDefs(yaml, "tasks.yaml", "WinTasks"), {
+        message: `action command: invalid here path: ${reference}`,
+      });
+    },
+  );
 });

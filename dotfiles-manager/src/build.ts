@@ -60,7 +60,8 @@ export async function main(
   await timed("merge", onPhase, () => composeMergeTargets(distDir, homeRoot, sidecarPlatform));
   await timed("replace", onPhase, () => applyReplaceSidecars(distDir, homeRoot));
   await runHooks(hooks, distDir, homeRoot, onHookEvent, options.hookLog);
-  const generatedLinks = await convertLnkDeclarations(distDir, platform);
+  const wslHome = wsl && win32.join(`\\\\wsl.localhost\\${wsl.distro}`, wsl.home);
+  const generatedLinks = await convertLnkDeclarations(distDir, platform, homeRoot, wslHome);
   if (platform === "windows") await adoptHomeLnkBytes(distDir, homeRoot, generatedLinks);
   return generatedLinks;
 }

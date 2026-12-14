@@ -196,6 +196,25 @@ describe("render xml", () => {
     assert.ok(normalized.includes("<Arguments>00123</Arguments>"), normalized);
   });
 
+  it("escapes XML characters in action paths and arguments", () => {
+    const yaml = definitions(
+      "  - name: startup\n" +
+        "    trigger: { type: now, value: x }\n" +
+        "    action:\n" +
+        "      command: 'C:\\R&D\\a&b.exe'\n" +
+        "      args: '-File \"C:\\R&D\\startup.ps1\" <tag>'\n",
+    );
+    const defs = parseDefs(yaml, "wintasks.yaml", "wintasks");
+    const xml = renderTaskXml(defs.tasks[0]!, now());
+    assert.ok(xml.includes("<Command>C:\\R&amp;D\\a&amp;b.exe</Command>"), xml);
+    assert.ok(
+      xml.includes('<Arguments>-File "C:\\R&amp;D\\startup.ps1" &lt;tag&gt;</Arguments>'),
+      xml,
+    );
+    assert.ok(xml.includes("<WorkingDirectory>C:\\R&amp;D</WorkingDirectory>"), xml);
+    assert.doesNotThrow(() => normalizedTaskXml(xml));
+  });
+
   it("root child order and settings are exact", () => {
     const yaml = definitions(
       "  - name: admin\n    trigger: { type: now, value: x }\n    action: { command: cmd.exe }\n    setting: { run_as: true, logon_type: s4u }\n",

@@ -5,7 +5,7 @@
   action:
     {
       command: "%LOCALAPPDATA%\\Microsoft\\WindowsApps\\pwsh.exe",
-      args: '\\wsl.localhost\Ubuntu\home\username\projects\dotfiles\undotfiles\startup.ps1',
+      args: '-File "${here:../startup.ps1}"',
     }
   setting: { run_as: true }
 

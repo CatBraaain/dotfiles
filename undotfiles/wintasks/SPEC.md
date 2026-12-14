@@ -61,6 +61,10 @@ Options:
 | `args` | 任意 | コマンド引数の文字列 |
 | `working_directory` | 任意 | 作業ディレクトリ。未指定のときは `command` の親ディレクトリを使う。親が取り出せないときは設定しない |
 
+`wintasks` は定義の読み込み時に、`command`・`args`・`working_directory` 内の `${here:相対パス}` を、読み込んだ YAML ファイルの親ディレクトリを基準とする Windows の絶対パスに置き換える。展開した値は再展開せず、`%NAME%` はそのまま残す。`working_directory` の既定値には展開後の `command` の親ディレクトリを使う。
+
+たとえば `undotfiles/wintasks/wintasks.yaml` の `startup` に `args: '-File "${here:../startup.ps1}"'` と書くと、どのディレクトリから CLI を実行しても、同じリポジトリ内の `undotfiles/startup.ps1` を参照する。WSL 上の定義ファイルを UNC パスで読み込んだ場合は、スクリプトのパスも UNC パスになる。
+
 setting 定義:
 
 | キー | 必須 | 値 |
@@ -84,7 +88,7 @@ Task Scheduler 上のタスクの完全パスは `\<mount>\<先頭トリガー�
 - `RegistrationInfo` に管理対象を示す Description やハッシュを出力しない。タスクの管理対象判定と変更判定は mount folder と XML の内容で行う
 - `Principals/Principal` は `RunLevel` と `LogonType` を持つ。`RunLevel` は `run_as: true` で `HighestAvailable`、それ以外で `LeastPrivilege`。`LogonType` は setting の `logon_type` を反映する（`s4u` → `S4U`、`interactive_token` → `InteractiveToken`）
 - `Settings` は次の値を持つ。`StartWhenAvailable=true`、`DisallowStartIfOnBatteries=false`、`StopIfGoingOnBatteries=false`。これらにより、発火時刻を逃したタスクはできるだけ早く開始され、バッテリ駆動でも実行・継続される。他の Settings 要素は Task Scheduler XML の既定値とする
-- `Actions` はアクション定義ごとに 1 個の `<Exec>` を YAML の順序どおり並べる。`Command` は `command`、`Arguments` は `args`（未指定なら要素を書かない）、`WorkingDirectory` は `working_directory` の決定結果（決まらないなら要素を書かない）
+- `Actions` はアクション定義ごとに 1 個の `<Exec>` を YAML の順序どおり並べる。`Command` は `command`、`Arguments` は `args`（未指定なら要素を書かない）、`WorkingDirectory` は `working_directory` の決定結果（決まらないなら要素を書かない）を XML テキストとしてエスケープして出力する
 - `Triggers` はトリガー定義ごとの変換結果を YAML の順序どおり並べる
 - `StartBoundary` はローカル時刻であり、タイムゾーンオフセットを付けない
 
@@ -303,7 +307,7 @@ update \WinTasks\cron\backup
 |---|---|
 | 成功（変更の有無を問わない） | 0 |
 | usage エラー（不明な引数・オプションの不正） | 2 |
-| ファイル読み取り失敗、YAML パースエラー、mount 形式エラー、XML 生成エラー、`/Query` 失敗、query 出力のパース失敗、gsudo 不在、schtasks の失敗 | 1 |
+| ファイル読み取り失敗、YAML パースエラー、`${here:...}` のパス不正、mount 形式エラー、XML 生成エラー、`/Query` 失敗、query 出力のパース失敗、gsudo 不在、schtasks の失敗 | 1 |
 
 ### エラー表示
 
@@ -315,6 +319,7 @@ update \WinTasks\cron\backup
 - YAML パースエラー: 発生位置が分かるときは `wintasks: <file>:<line>:<col>: <原因>`、分からないときは `wintasks: <file>: <原因>`。name 重複は `wintasks: <file>: duplicate task name `<name>``、空または null ドキュメントは `wintasks: <file>: no task definitions found (file is empty or null)`。mount 形式エラーは `wintasks: <file>: mount must be a non-root folder path`
 - XML 生成エラー: `wintasks: <path>: XML generation failed for task `<name>`: <原因>`
 - name 制約エラー: `wintasks: <file>: invalid task name `<name>``
+- `${here:...}` のパスが空、絶対パス、ドライブ指定付き、または閉じる `}` がない場合: `wintasks: <field>: invalid here path: <reference>`（`<field>` は `action command` / `action args` / `action working_directory`）
 - desired task path の衝突: `wintasks: <file>: duplicate task path `<path>``
 - `/Query` の失敗: `wintasks: schtasks /Query /XML failed: <schtasks の標準エラー出力>`
 - query 出力のパース失敗: `wintasks: failed to parse schtasks query output: <パーサーのエラー>`

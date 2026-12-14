@@ -897,7 +897,7 @@ Definitions:
           entries:
             - name: (default)
               type: ExpandString
-              new_value: 'wsl bash -lc "code $(wslpath ''%V'')"'
+              new_value: 'wsl --exec bash -lc "code \"$(wslpath \"$1\")\"" -- "%1"'
               old_value: <NotExist>
 
         - path: HKCU\Software\Classes\directory\shell\VSCode
@@ -962,6 +962,50 @@ Definitions:
               type: ExpandString
               new_value: wsl --cd "%V" bash -lc "code ."
               old_value: <NotExist>
+
+        - path: HKCU\Software\Classes\*\shell\VSCodeWindows
+          old_existence: <NotExist>
+          entries: &codeMenu
+            - name: (default)
+              type: String
+              new_value: "Open with Code"
+              old_value: <NotExist>
+            - name: Icon
+              type: ExpandString
+              new_value: "%LocalAppData%\\Programs\\Microsoft VS Code\\Code.exe"
+              old_value: <NotExist>
+        - path: HKCU\Software\Classes\*\shell\VSCodeWindows\command
+          old_existence: <NotExist>
+          entries:
+            - name: (default)
+              type: ExpandString
+              new_value: '"%LocalAppData%\Programs\Microsoft VS Code\Code.exe" "%1"'
+              old_value: <NotExist>
+
+        - path: HKCU\Software\Classes\directory\shell\VSCodeWindows
+          old_existence: <NotExist>
+          entries: *codeMenu
+        - path: HKCU\Software\Classes\directory\shell\VSCodeWindows\command
+          old_existence: <NotExist>
+          entries: &codeFolder
+            - name: (default)
+              type: ExpandString
+              new_value: '"%LocalAppData%\Programs\Microsoft VS Code\Code.exe" "%V"'
+              old_value: <NotExist>
+
+        - path: HKCU\Software\Classes\directory\background\shell\VSCodeWindows
+          old_existence: <NotExist>
+          entries: *codeMenu
+        - path: HKCU\Software\Classes\directory\background\shell\VSCodeWindows\command
+          old_existence: <NotExist>
+          entries: *codeFolder
+
+        - path: HKCU\Software\Classes\drive\shell\VSCodeWindows
+          old_existence: <NotExist>
+          entries: *codeMenu
+        - path: HKCU\Software\Classes\drive\shell\VSCodeWindows\command
+          old_existence: <NotExist>
+          entries: *codeFolder
     EditSharexContextMenu:
       description: Edit ShareX context menu.
       registries:

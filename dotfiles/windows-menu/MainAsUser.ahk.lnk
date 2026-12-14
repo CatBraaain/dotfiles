@@ -1,2 +1,2 @@
 target: '%USERPROFILE%\scoop\shims\autohotkey.exe'
-arguments: '"\\wsl.localhost\Ubuntu\home\username\projects\ahkfiles\Main\Main.ahk"'
+arguments: '"${hybrid:~/projects/ahkfiles/Main/Main.ahk}"'

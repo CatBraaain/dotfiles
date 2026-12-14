@@ -55,7 +55,7 @@ const vitePlusInstall = [...npmInstall, "vite-plus"];
 const prettierInstall = [...npmInstall, "prettier"];
 const markdownTableInstall = [...npmInstall, "prettier-markdown-table"];
 
-const devWinget = `Git.Git OpenJS.NodeJS.LTS Canonical.Ubuntu Microsoft.VisualStudioCode`;
+const devWinget = `Git.Git OpenJS.NodeJS.LTS Microsoft.VisualStudioCode`;
 const workWinget = `w4po.ExplorerTabUtility AdrienAllard.FileConverter LocalSend.LocalSend
   M2Team.NanaZip OpenWhispr.OpenWhispr ShareX.ShareX Rime.Weasel Microsoft.WindowsTerminal`;
 const personalWinget = `Guru3D.Afterburner CPUID.CPU-Z Rem0o.FanControl HaraldBoegeholz.h2testw

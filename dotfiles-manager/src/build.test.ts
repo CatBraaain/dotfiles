@@ -3109,9 +3109,40 @@ process.stdout.write("child finished\\r\\n");`,
   });
 });
 
+function readShortcut(linkPath: string, env: Record<string, string> = {}) {
+  const systemRoot = process.env.SystemRoot;
+  assert.ok(systemRoot);
+  const result = spawnSync(
+    join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      [
+        "$ErrorActionPreference = 'Stop'",
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+        "$shell = New-Object -ComObject WScript.Shell",
+        "$link = $shell.CreateShortcut($env:DOTFILES_TEST_LINK)",
+        "@{ target = $link.TargetPath; arguments = $link.Arguments } | ConvertTo-Json -Compress",
+      ].join("; "),
+    ],
+    {
+      env: {
+        ...process.env,
+        ...env,
+        DOTFILES_TEST_LINK: join(distRoot, linkPath),
+      },
+      windowsHide: true,
+      encoding: "utf8",
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
 describe("lnk declarations", () => {
   it.skipIf(process.platform !== "win32")(
-    "expands Windows environment variables only in the target",
+    "expands Windows environment variables in the target and quoted arguments",
     async () => {
       const rootKey = "DOTFILES_LNK_TEST_ROOT";
       const nameKey = "DOTFILES_LNK_TEST_EXE";
@@ -3120,49 +3151,24 @@ describe("lnk declarations", () => {
       const targetRoot = join(root, "Test Programs");
       const exeName = "Not Installed.exe";
       const linkPath = "Tool.lnk";
-      const literalArguments = "%DOTFILES_LNK_TEST_EXE%";
       process.env[rootKey] = targetRoot;
       process.env[nameKey] = exeName;
       try {
         const target = join(targetRoot, exeName);
         const declaration = JSON.stringify({
           target: String.raw`%dotfiles_lnk_test_root%\%DOTFILES_LNK_TEST_EXE%`,
-          arguments: literalArguments,
+          arguments: String.raw`-d "%DOTFILES_LNK_TEST_ROOT%\%dotfiles_lnk_test_exe%"  --quiet`,
         });
         await put(distRoot, linkPath, declaration);
         const generated = await convertLnkDeclarations(distRoot, "windows");
         assert.deepEqual([...generated], [linkPath]);
         assert.equal(existsSync(target), false);
 
-        const systemRoot = process.env.SystemRoot;
-        assert.ok(systemRoot);
-        const result = spawnSync(
-          join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-          [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            [
-              "$ErrorActionPreference = 'Stop'",
-              "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
-              "$shell = New-Object -ComObject WScript.Shell",
-              "$link = $shell.CreateShortcut($env:DOTFILES_TEST_LINK)",
-              "@{ target = $link.TargetPath; arguments = $link.Arguments } | ConvertTo-Json -Compress",
-            ].join("; "),
-          ],
-          {
-            env: {
-              ...process.env,
-              [rootKey]: join(root, "Other Programs"),
-              [nameKey]: "Other.exe",
-              DOTFILES_TEST_LINK: join(distRoot, linkPath),
-            },
-            windowsHide: true,
-            encoding: "utf8",
-          },
-        );
-        assert.equal(result.status, 0, result.stderr);
-        assert.deepEqual(JSON.parse(result.stdout), { target, arguments: literalArguments });
+        const actual = readShortcut(linkPath, {
+          [rootKey]: join(root, "Other Programs"),
+          [nameKey]: "Other.exe",
+        });
+        assert.deepEqual(actual, { target, arguments: `-d "${target}"  --quiet` });
       } finally {
         if (oldRoot === undefined) delete process.env[rootKey];
         else process.env[rootKey] = oldRoot;
@@ -3171,6 +3177,78 @@ describe("lnk declarations", () => {
       }
     },
   );
+
+  it.skipIf(process.platform !== "win32")("does not expand replacement values again", async () => {
+    const key = "DOTFILES_LNK_TEST_LITERAL";
+    const previous = process.env[key];
+    const literal = "%USERPROFILE% ${hybrid:~/projects}";
+    process.env[key] = literal;
+    try {
+      await put(distRoot, "Tool.lnk", `target: powershell\narguments: '%${key}%'\n`);
+      await convertLnkDeclarations(distRoot, "windows");
+      assert.equal(readShortcut("Tool.lnk").arguments, literal);
+    } finally {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
+  });
+
+  it.skipIf(process.platform !== "win32")(
+    "rejects an undefined argument variable with a PowerShell target",
+    async () => {
+      await put(
+        distRoot,
+        "Tool.lnk",
+        "target: powershell\narguments: '-File \"%DOTFILES_LNK_MISSING%\"'\n",
+      );
+      await assert.rejects(convertLnkDeclarations(distRoot, "windows"), (error) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /^lnk Tool\.lnk:/);
+        assert.match(error.message, /arguments: undefined environment variable/);
+        assert.match(error.message, /DOTFILES_LNK_MISSING/);
+        return true;
+      });
+    },
+  );
+
+  for (const state of ["file", "parent only", "missing", "no WSL"] as const) {
+    it.skipIf(process.platform !== "win32")(
+      `resolves hybrid directory and file references independently: ${state}`,
+      async () => {
+        const guestHome = join(root, "WSL Home");
+        const relative = "projects/My Tools";
+        const script = join(relative, "Main", "Main.ahk");
+        if (state === "file") await put(guestHome, script, "script");
+        if (state === "parent only")
+          await mkdir(join(guestHome, relative, "Main"), { recursive: true });
+        const declaration = {
+          target: "${hybrid:~/projects/My Tools}\\tool.exe",
+          arguments: '-d "${hybrid:~/projects/My Tools/Main/Main.ahk}"  "%USERPROFILE%"',
+        };
+        await put(distRoot, "Tool.lnk", JSON.stringify(declaration));
+        await convertLnkDeclarations(
+          distRoot,
+          "windows",
+          homeRoot,
+          state === "no WSL" ? undefined : guestHome,
+        );
+        const hasDirectory = state === "file" || state === "parent only";
+        const scriptPath = join(state === "file" ? guestHome : homeRoot, script);
+        assert.deepEqual(readShortcut("Tool.lnk"), {
+          target: join(hasDirectory ? guestHome : homeRoot, relative, "tool.exe"),
+          arguments: `-d "${scriptPath}"  "${process.env.USERPROFILE}"`,
+        });
+      },
+    );
+  }
+
+  it.skipIf(process.platform !== "win32")("rejects a hybrid path outside the home", async () => {
+    await put(distRoot, "Tool.lnk", "target: powershell\narguments: '${hybrid:~/../other}'\n");
+    await assert.rejects(
+      convertLnkDeclarations(distRoot, "windows"),
+      /arguments: invalid hybrid path/,
+    );
+  });
 
   const invalidTargets = [
     ["an undefined variable", undefined, /undefined environment variable/],

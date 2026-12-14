@@ -1,2 +1,2 @@
 target: '%USERPROFILE%\scoop\apps\gsudo\current\gsudo.exe'
-arguments: '-d "%USERPROFILE%\scoop\shims\autohotkey.exe" "\\wsl.localhost\Ubuntu\home\username\projects\ahkfiles\Main\Main.ahk"'
+arguments: '-d "%USERPROFILE%\scoop\shims\autohotkey.exe" "${hybrid:~/projects/ahkfiles/Main/Main.ahk}"'

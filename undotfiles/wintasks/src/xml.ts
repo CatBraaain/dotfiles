@@ -175,10 +175,10 @@ function writeActions(writer: IndentWriter, definition: TaskDef): void {
   writer.open("Actions");
   for (const action of definition.action) {
     writer.open("Exec");
-    writer.textElement("Command", action.command);
-    if (action.args !== undefined) writer.textElement("Arguments", action.args);
+    writer.textElement("Command", escapeXmlText(action.command));
+    if (action.args !== undefined) writer.textElement("Arguments", escapeXmlText(action.args));
     const directory = resolveWorkingDirectory(action);
-    if (directory !== null) writer.textElement("WorkingDirectory", directory);
+    if (directory !== null) writer.textElement("WorkingDirectory", escapeXmlText(directory));
     writer.close("Exec");
   }
   writer.close("Actions");

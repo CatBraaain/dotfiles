@@ -12,7 +12,6 @@ dev:
       args: [--no-upgrade]
   - winget: Git.Git
   - winget: OpenJS.NodeJS.LTS
-  - winget: Canonical.Ubuntu
   - winget: Microsoft.VisualStudioCode
 
   - scoop: microsoft-coreutils

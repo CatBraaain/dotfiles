@@ -1,5 +1,6 @@
 // YAML schema and validation for the declarative desired state.
 
+import { win32 } from "node:path";
 import { parse as parseYaml, type YAMLParseError } from "yaml";
 
 export type TriggerKind = "cron" | "startup" | "boot" | "once" | "now";
@@ -97,7 +98,11 @@ export function parseDefs(text: string, file: string, mount: string): Definition
   if (!Array.isArray(doc)) {
     throw new Error(`${file}: invalid type: expected a sequence of task definitions`);
   }
-  const definitions: Definitions = { mount, tasks: doc.map(parseTaskDef) };
+  const configDir = win32.dirname(win32.resolve(file));
+  const definitions: Definitions = {
+    mount,
+    tasks: doc.map((task) => parseTaskDef(task, configDir)),
+  };
   validate(definitions, file);
   return definitions;
 }
@@ -135,7 +140,7 @@ function expectString(value: unknown, what: string): string {
   return value;
 }
 
-function parseTaskDef(value: unknown): TaskDef {
+function parseTaskDef(value: unknown, configDir: string): TaskDef {
   if (!isRecord(value)) failInvalidType("task definition: expected a mapping", value);
   expectKeys(value, ["name", "trigger", "action", "setting"], "task definition");
   const name = expectString(value.name, "task name");
@@ -144,7 +149,7 @@ function parseTaskDef(value: unknown): TaskDef {
   return {
     name,
     trigger: singleOrVec(value.trigger, parseTriggerDef),
-    action: singleOrVec(value.action, parseActionDef),
+    action: singleOrVec(value.action, (action) => parseActionDef(action, configDir)),
     setting:
       value.setting === undefined || value.setting === null ? null : parseSettingDef(value.setting),
   };
@@ -169,16 +174,35 @@ function parseTriggerDef(value: unknown): TriggerDef {
   return { kind: kind as TriggerKind, value: triggerValue };
 }
 
-function parseActionDef(value: unknown): ActionDef {
+function parseActionDef(value: unknown, configDir: string): ActionDef {
   if (!isRecord(value)) failInvalidType("action: expected a mapping", value);
   expectKeys(value, ["command", "args", "working_directory"], "action");
   if (value.command === undefined) throw new Error("action: missing field `command`");
-  const action: ActionDef = { command: expectString(value.command, "action command") };
-  if (value.args !== undefined) action.args = expectString(value.args, "action args");
+  const action: ActionDef = {
+    command: parseActionString(value.command, "action command", configDir),
+  };
+  if (value.args !== undefined)
+    action.args = parseActionString(value.args, "action args", configDir);
   if (value.working_directory !== undefined) {
-    action.workingDirectory = expectString(value.working_directory, "action working_directory");
+    action.workingDirectory = parseActionString(
+      value.working_directory,
+      "action working_directory",
+      configDir,
+    );
   }
   return action;
+}
+
+function parseActionString(value: unknown, field: string, configDir: string): string {
+  return expectString(value, field).replace(
+    /\$\{here:([^}]*)(?:\}|$)/g,
+    (reference, path: string) => {
+      if (!reference.endsWith("}") || !path || win32.parse(path).root) {
+        throw new Error(`${field}: invalid here path: ${reference}`);
+      }
+      return win32.resolve(configDir, path);
+    },
+  );
 }
 
 function parseSettingDef(value: unknown): SettingDef {

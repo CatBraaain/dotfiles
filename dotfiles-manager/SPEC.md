@@ -177,15 +177,21 @@ dist を削除し、`dotfiles/` をコピーして作り直す。名前が `.ign
 | キー | 値 |
 | --- | --- |
 | `target` | 必須。文字列で、下記の規則に従うパス指定、またはプリセット `powershell` を指定する。プリセットは `PATH` 上の `pwsh.exe` を優先し、見つからない場合は `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` を使う。 |
-| `arguments` | 任意。起動引数を表す文字列。空白と引用符を含め、YAML から読み取った値をそのままショートカットに保存する。既定値は空文字列。 |
+| `arguments` | 任意。起動引数を表す文字列。既定値は空文字列。 |
 | `windowStyle` | 任意。`normal`（既定）または `minimized`。それぞれショートカットの `SW_SHOWNORMAL` または `SW_SHOWMINNOACTIVE` に対応する。 |
 
-Windows 向けの build は、パス指定の `target` に含まれる `%NAME%` を build プロセスの環境変数で展開する。`%NAME%` は先頭にも途中にも書ける。変数名の大文字小文字は区別しない。未定義の変数を含む場合、または展開後のパスがドライブ文字から始まる絶対パスと UNC パスのいずれでもない場合は宣言エラーとする。ショートカットには展開後の絶対パスを保存する。リンク先の実行ファイルの存在は要求しない。
+Windows 向けの build は、パス指定の `target` とすべての `arguments` に含まれる次の参照を展開する。参照は文字列の先頭にも途中にも書ける。展開した値は再展開しない。
+
+- `%NAME%` は build プロセスの環境変数の値に置き換える。変数名の大文字小文字は区別しない。未定義の変数は宣言エラーとする。
+- `${hybrid:~/path}` はホーム配下のファイルまたはディレクトリを表す。§Windows の WSL接続で選んだユーザーのホームに指定のパスが存在すれば UNC パスを使う。WSL 接続がない場合や WSL 側で存在を確認できない場合は、Windows のホームを起点とする絶対パスを使う。Windows 側での存在は要求しない。`~/` に続くパスは `/` 区切りで、空の要素、`.`、`..` を含めない。形式に合わない `hybrid` 参照は宣言エラーとする。
+
+ショートカットには展開後の `target` と `arguments` を保存する。`target` がドライブ文字から始まる絶対パスと UNC パスのいずれでもない場合は宣言エラーとする。リンク先の実行ファイルの存在は要求しない。`arguments` は空白と引用符をそのまま保つ。
+
+次の例では、Windows 版の AutoHotkey で `Main.ahk` を実行する。build 時に WSL 側に `Main.ahk` があればその UNC パスを、なければ Windows 側の絶対パスを引数に設定する。
 
 ```yaml
-target: powershell
-arguments: '-NoProfile -Command "Get-Date"'
-windowStyle: minimized
+target: '%USERPROFILE%\scoop\shims\autohotkey.exe'
+arguments: '"${hybrid:~/projects/ahkfiles/Main/Main.ahk}"'
 ```
 
 全フックの実行後、dist 内の管理対象の通常ファイルで、拡張子が `.lnk`（大文字小文字を区別しない）のものを処理する。走査は §差分検知 の対象外規則に従う。処理対象と内容はこの時点の dist で決まる。フックが宣言と同じパスにバイナリ `.lnk` を書いた場合は、その出力を使う。[Windows Shell Link ヘッダー](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-shllink/c3376b21-0931-45e4-b2fc-a48ac0e60d15) の `HeaderSize` と `LinkCLSID` が規定値に一致するファイルはバイナリ `.lnk` として変換せず、その他は宣言として扱う。
@@ -221,7 +227,7 @@ lnk 宣言から生成したショートカットはこの処理の対象外と�
 
 ## Windows の WSL接続
 
-Windows で実行するbuild と内部CLI は、外部取得と GitAlias のために WSL接続を解決する。ソースworkspace が `\\wsl.localhost\<distro>\...` または `\\wsl$\<distro>\...` 上ならその distro、それ以外なら WSL の既定distro を使う。選択したdistro の既定ユーザー名・HOME と既存Bun の実行パスを取得し、以降の Git、`run_after`、mirror読み取りへ同じdistro/user/HOME を固定して渡す。接続の解決と Bun bridge の確認は dist再構築より前に行う。
+Windows で実行するbuild と内部CLI は、外部取得、GitAlias、lnk 宣言の `hybrid` 参照に使う WSL接続を解決する。ソースworkspace が `\\wsl.localhost\<distro>\...` または `\\wsl$\<distro>\...` 上ならその distro、それ以外なら WSL の既定distro を使う。選択したdistro の既定ユーザー名・HOME と既存Bun の実行パスを取得し、以降の Git、`run_after`、mirror読み取りへ同じdistro/user/HOME を固定して渡す。接続の解決と Bun bridge の確認は dist再構築より前に行う。
 
 `wsl.exe` が実行環境に存在せず起動できないとき、および `wsl.exe` が存在してもディストリビューションが1つもインストールされていないとき（Docker Desktop が内部で登録する `docker-desktop` などは、ユーザー用のディストリビューションではないため数えない）、Windows は WSL接続を使わず、§build: 外部取得 の Windowsローカルmirror で外部取得と GitAlias を行う。ディストリビューションがインストールされているにもかかわらず distro・ユーザー・HOME・Bun・bridge のいずれかの解決や確認に失敗した場合は、Windowsローカルmirror へ切り替えず異常終了する。
 
