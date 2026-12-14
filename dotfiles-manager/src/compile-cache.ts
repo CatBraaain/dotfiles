@@ -14,6 +14,7 @@ type CompileRequest = {
   entryPath: string;
   buildPath: string;
   bytecode?: boolean;
+  installDependencies?: () => Promise<void>;
 };
 
 // Compiles entryPath into buildPath, reusing a cached binary when the source
@@ -36,6 +37,7 @@ export async function compileWithCache(request: CompileRequest): Promise<void> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  await request.installDependencies?.();
   await compile(request, compileFlags);
   try {
     await mkdir(cacheDir, { recursive: true });

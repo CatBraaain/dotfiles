@@ -16,6 +16,7 @@ type HookContext = {
     cliDir: string;
     buildPath: string;
     bytecode?: boolean;
+    installDependencies?: () => Promise<void>;
   }): Promise<void>;
 };
 
@@ -92,13 +93,14 @@ async function createHookContext(): Promise<HookContext> {
       const { distPath } = resolvePaths(hookDir, distDir, homeRoot, path);
       return mergeHookFile(path, patch, hookDir, distPath);
     },
-    compileWithCache: ({ cliDir, buildPath, bytecode }) =>
+    compileWithCache: ({ cliDir, buildPath, bytecode, installDependencies }) =>
       compileWithCache({
         name: basename(cliDir),
         cliDir,
         entryPath: join(cliDir, "src", "main.ts"),
         buildPath,
         bytecode,
+        installDependencies,
       }),
   };
 }
