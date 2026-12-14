@@ -485,9 +485,23 @@ Pi が現在の実行を中断しても、まだ Pi に引き渡していない�
 | 有効な形式のIDで稼働対象がない | serverを起動せず、停止も記録更新も行わず、終了コード0で終了する |
 | 同じIDの稼働実体・管理sessionが複数、または起動途中の対象を安全に特定できない | `close` と同じく停止や記録更新を行わずエラーにする |
 
-成功時はstdout・stderrへ出力せず終了コード0、失敗時はstderrへ理由を表示して終了コード1で終了する。保存完了済みの会話ファイル・workspace登録・他のpiとpaneを保持する。シェル配下のpiを停止するときはシェルを保持する。対象のpiだけを占有するpaneは終了し、空になったtmux sessionは消滅する。
+成功時はstdout・stderrへ出力せず終了コード0、失敗時はstderrへ理由を表示して終了コード1で終了する。保存完了済みの会話ファイル・workspace登録・他のpiとpaneを保持する。
 
 停止成功後のsnapshot・restoreでは、停止したIDを復元対象へ戻さない。同じIDを通常openで再び起動した場合は通常の復元対象になる。停止処理はsnapshot・restore・new・open・state・workspace解除と排他し、他会話の復元候補とserver世代の保護を維持する。
+
+#### piの終了手順
+
+`close`（`--force`・`--if-temporary` を含む）と `workspace unregister` で対象piを終了するときの手順を定める。シェル配下のpiを停止するときはシェルを保持する。対象のpiだけを占有するpaneは終了し、空になったtmux sessionは消滅する。停止開始から全体の終了確認タイムアウトまでに終了を確認し、期限までに終了しない場合は終了確認の失敗とする。
+
+POSIX では、対象piを次の規則で終了する。
+
+| 条件 | 挙動 |
+| --- | --- |
+| 対象がシェル配下のpi | 対象piへ `SIGTERM` を送る |
+| 対象がpaneを直接占有するpiで、停止開始時にtmux側の対象paneの `#{pane_pid}` が対象piのPIDと一致する | 対象piへ `SIGTERM` を送り、一定の猶予時間を上限に通常終了を待つ |
+| 対象がpaneを直接占有するpiで、`SIGTERM` 送信後の猶予時間内に終了しない | tmux の `if-shell` で対象paneの `#{pane_pid}` が再び対象piのPIDと一致することを確認し、一致する場合に限り同じ `if-shell` から `kill-pane` で対象paneを強制終了する |
+| 対象がpaneを直接占有するpiで、各確認時点で対象paneが不在（対象piが既に終了している場合）、またはtmux側の対象paneの `#{pane_pid}` が対象piのPIDと一致しない | その時点の停止操作（`SIGTERM` 送信または `kill-pane`）を行わない |
+| 対象がpaneを直接占有するpiで、対象piが生存したままtmuxの照会または停止コマンドが失敗した | 停止の失敗としてエラーにする |
 
 ### workspace登録
 
@@ -501,7 +515,7 @@ Pi が現在の実行を中断しても、まだ Pi に引き渡していない�
 | 登録済みworkspaceをregister | 既存の登録と復元候補を保持する |
 | `new`・`open` の起動・再接続成功 | そのcwdを登録する。復元記録の読取・検証に失敗した場合は下記の保存保留に従う |
 | 専用tmux内で外部から起動したpi | paneを直接占有するpiと、paneのシェル配下のpiを、拡張が公開したmetadataから `list` の既定モードと `--active` が検出し、そのcwdを登録する。専用tmux外のpiは取り込まない |
-| workspaceをunregister | 全windowを対象に、そのcwdの稼働piと起動途中の管理piを終了する。終了を確認してからworkspace登録と同じcwdの復元候補を除く。他workspaceと保存会話ファイルを保持する |
+| workspaceをunregister | 全windowを対象に、そのcwdの稼働piと起動途中の管理piを[piの終了手順](#piの終了手順)に従って終了する。終了を確認してからworkspace登録と同じcwdの復元候補を除く。他workspaceと保存会話ファイルを保持する |
 | 未登録workspaceをunregister | 稼働pi・復元候補があれば同じ終了・除去を行い、なければ成功する |
 | 起動途中の管理piのpaneを安全に特定できない | 他paneを終了せず、workspace登録と復元候補を保持して非0で終了する |
 | 不正な復元記録、または終了の失敗 | 理由を報告して非0で終了し、workspace登録を保持する。既に終了したpiは再起動しない |

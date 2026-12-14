@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createServer } from "node:net";
@@ -218,6 +218,24 @@ describe("detectManagedPane", () => {
     }
   });
 
+  it.skipIf(process.platform === "win32")(
+    "does not run or retry when the socket check throws",
+    async () => {
+      const runtimeDir = mkdtempSync("/tmp/work/dotfiles/session-state-tmux-unit-");
+      try {
+        const socketPath = join(runtimeDir, "server.sock");
+        symlinkSync(socketPath, socketPath);
+        const server = new FakeTmuxServer();
+        const env = dedicatedEnv({ TMUX: `${socketPath},${process.pid}` });
+        const detection = await detectManagedPane(server.run, socketPath, env);
+        assert.equal(detection.status, "failed");
+        assert.deepEqual(server.commands, []);
+      } finally {
+        rmSync(runtimeDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("returns a binding as managed when all initial verification fields match", async () => {
     const candidate = await createDedicatedCandidate();
     try {
@@ -262,7 +280,6 @@ describe("detectManagedPane", () => {
           "socket",
           ["/other/socket", String(process.pid), "%0", launch, String(selfPid)].join("\t"),
         ],
-        ["shortLine", [socketPath, String(process.pid)].join("\t")],
       ] as const;
       for (const [field, reply] of mismatchedReplies) {
         const server = new FakeTmuxServer(
@@ -362,7 +379,7 @@ describe("detectManagedPane", () => {
     }
   });
 
-  it("returns distinct failures for verification command execution errors and a missing entry point", async () => {
+  it("retries a rejected verification command", async () => {
     const candidate = await createDedicatedCandidate();
     try {
       const failed = new FakeTmuxServer(
@@ -370,7 +387,7 @@ describe("detectManagedPane", () => {
         candidate.socketPath,
       );
       assert.deepEqual(await detectManagedPane(failed.run, candidate.socketPath, candidate.env), {
-        status: "failed",
+        status: "retry",
         message: "worker rejected",
       });
     } finally {
@@ -378,31 +395,96 @@ describe("detectManagedPane", () => {
     }
   });
 
-  it("treats a non-zero exit from the verification command as a failure", async () => {
+  it("retries empty, short and overlong replies", async () => {
     const candidate = await createDedicatedCandidate();
     try {
-      const server = new FakeTmuxServer(
-        { "display-message": () => completedResult("", 1, "no such server") },
-        candidate.socketPath,
-      );
-      assert.deepEqual(await detectManagedPane(server.run, candidate.socketPath, candidate.env), {
-        status: "failed",
-        message: "no such server",
-      });
+      const { socketPath, env } = candidate;
+      const prefix = [socketPath, process.pid, "%0", ""].join("\t");
+      for (const reply of ["", prefix, `${prefix}\t42\textra`, `${prefix}\t42\t\r\n`]) {
+        const detection = await detectManagedPane(
+          async () => completedResult(reply),
+          socketPath,
+          env,
+        );
+        assert.equal(detection.status, "retry", JSON.stringify(reply));
+      }
     } finally {
       await candidate.cleanup();
     }
   });
 
-  it("treats a killed verification command as a failure", async () => {
+  it("accepts an empty fifth field when the first four fields match", async () => {
+    const candidate = await createDedicatedCandidate();
+    try {
+      const { socketPath, env } = candidate;
+      const reply = [socketPath, process.pid, "%0", "", ""].join("\t");
+      const emptyPanePid = await detectManagedPane(
+        async () => completedResult(`${reply}\r\n`),
+        socketPath,
+        env,
+      );
+      assert.equal(emptyPanePid.status, "managed");
+    } finally {
+      await candidate.cleanup();
+    }
+  });
+
+  it("stops only on clear server or pane errors from stderr on a normal nonzero exit", async () => {
+    const candidate = await createDedicatedCandidate();
+    try {
+      const { socketPath, env } = candidate;
+      for (const stderr of [
+        "no such server",
+        "no server running",
+        `no server running on ${socketPath}\n`,
+        "psmux: no server running on default\r\n",
+        "can't find pane: %0",
+        "tmux: no such pane: %0",
+        `error connecting to ${socketPath} (No such file or directory)\n`,
+      ]) {
+        const detection = await detectManagedPane(
+          async () => completedResult("", 1, stderr),
+          socketPath,
+          env,
+        );
+        assert.deepEqual(detection, { status: "failed", message: stderr }, stderr);
+      }
+    } finally {
+      await candidate.cleanup();
+    }
+  });
+
+  it("retries unknown exits and does not infer a missing server from stdout or a spawn error", async () => {
+    const candidate = await createDedicatedCandidate();
+    try {
+      const { socketPath, env } = candidate;
+      for (const result of [
+        completedResult("", 1, "spawn tmux ENOENT"),
+        completedResult("", 1, "spawn tmux: No such file or directory"),
+        completedResult("", 75, "temporarily unavailable"),
+        completedResult("no server running", 1),
+        completedResult("", 1, `error connecting to ${socketPath} (Permission denied)`),
+        completedResult("", 1, "error connecting to /no server running (Permission denied)"),
+      ]) {
+        const detection = await detectManagedPane(async () => result, socketPath, env);
+        assert.equal(detection.status, "retry", JSON.stringify(result));
+      }
+    } finally {
+      await candidate.cleanup();
+    }
+  });
+
+  it("retries an interrupted verification even with a missing-server diagnostic", async () => {
     const candidate = await createDedicatedCandidate();
     try {
       const server = new FakeTmuxServer(
-        { "display-message": () => ({ ...completedResult("", 1, "interrupted"), killed: true }) },
+        {
+          "display-message": () => ({ ...completedResult("", 1, "no such server"), killed: true }),
+        },
         candidate.socketPath,
       );
       assert.deepEqual(await detectManagedPane(server.run, candidate.socketPath, candidate.env), {
-        status: "failed",
+        status: "retry",
         message: "Process was interrupted or timed out",
       });
     } finally {
@@ -506,7 +588,7 @@ describe("pane publication failure boundaries", () => {
       {
         "display-message": () => ({
           stdout: "partial output",
-          stderr: "",
+          stderr: "can't find pane: %0",
           code: 1,
           killed: false,
           truncated: true,
@@ -516,7 +598,7 @@ describe("pane publication failure boundaries", () => {
     );
     try {
       assert.deepEqual(await detectManagedPane(server.run, candidate.socketPath, candidate.env), {
-        status: "failed",
+        status: "retry",
         message: "Process output was truncated",
       });
     } finally {

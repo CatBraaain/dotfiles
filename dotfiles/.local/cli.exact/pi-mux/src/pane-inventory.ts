@@ -89,9 +89,11 @@ export function launchRecordToken(launch: string | undefined): string | undefine
   return isRecord(record) && typeof record.token === "string" ? record.token : undefined;
 }
 
+type InventoryMode = "normal" | "audit" | "restore" | "unregister-exit";
+
 export async function managedSessions(
   config: TmuxConfig,
-  mode: "normal" | "audit" | "restore" = "normal",
+  mode: InventoryMode = "normal",
 ): Promise<ManagedSession[]> {
   const strict = mode === "audit";
   if (platform.windows) {
@@ -157,7 +159,7 @@ export async function managedSessions(
     const environment = attributes[index * 3]!;
     if (environment.exitCode !== 0) {
       if (environment.stderr.includes("unknown variable: PI_TMUX_SESSION_ID")) continue;
-      if (await sessionDisappeared(session, environment)) continue;
+      if (await sessionDisappeared(config, mode, session, environment)) continue;
       throw new Error(`Cannot inspect tmux session ${session}: ${environment.stderr.trim()}`);
     }
     const id = environment.stdout.replace(/\n$/, "").slice("PI_TMUX_SESSION_ID=".length);
@@ -165,7 +167,7 @@ export async function managedSessions(
       throw new Error(`Invalid conversation ID in tmux session ${session}`);
     const path = attributes[index * 3 + 1]!;
     if (path.exitCode !== 0) {
-      if (await sessionDisappeared(session, path)) continue;
+      if (await sessionDisappeared(config, mode, session, path)) continue;
       throw new Error(`tmux display-message failed: ${path.stdout.trim()}`);
     }
     const cwd = path.stdout.replace(/\n$/, "");
@@ -175,7 +177,7 @@ export async function managedSessions(
       temporary.exitCode !== 0 &&
       !temporary.stderr.includes("unknown variable: PI_TMUX_TEMPORARY")
     ) {
-      if (await sessionDisappeared(session, temporary)) continue;
+      if (await sessionDisappeared(config, mode, session, temporary)) continue;
       throw new Error(`Cannot inspect temporary session ${session}: ${temporary.stderr.trim()}`);
     }
     sessions.push({
@@ -186,17 +188,36 @@ export async function managedSessions(
     });
   }
   return sessions;
+}
 
-  async function sessionDisappeared(session: string, result: Awaited<ReturnType<typeof tmux>>) {
-    if (mode !== "restore" || !/^\$\d+$/.test(session)) return false;
-    const isMissing = (reply: typeof result) =>
+async function sessionDisappeared(
+  config: TmuxConfig,
+  mode: InventoryMode,
+  session: string,
+  result: Awaited<ReturnType<typeof tmux>>,
+): Promise<boolean> {
+  if ((mode !== "restore" && mode !== "unregister-exit") || !/^\$\d+$/.test(session)) return false;
+  function isMissing(reply: typeof result) {
+    return (
       reply.exitCode === 1 &&
       [`no such session: ${session}`, `can't find session: ${session}`].includes(
         reply.stderr.trim(),
-      );
-    if (!isMissing(result)) return false;
-    return isMissing(await tmux(config, ["has-session", "-t", session], true));
+      )
+    );
   }
+  function hasNoTarget(reply: typeof result) {
+    return (
+      mode === "unregister-exit" &&
+      reply.exitCode === 1 &&
+      ["no current target", "no sessions"].includes(reply.stderr.trim())
+    );
+  }
+  if (!isMissing(result) && !hasNoTarget(result)) return false;
+  const confirmation = await tmux(config, ["has-session", "-t", session], true);
+  if (isMissing(confirmation)) return true;
+  if (!hasNoTarget(confirmation)) return false;
+  const remaining = await tmux(config, ["list-sessions", "-F", "#{session_id}"]);
+  return remaining.stdout === "" && remaining.stderr === "";
 }
 
 export function firstInputDirectory(
@@ -328,17 +349,20 @@ export async function initializingPanes(
   config: TmuxConfig,
   managed: ManagedSession[],
   published: Pane[],
+  mode: "normal" | "unregister-exit" = "normal",
 ): Promise<StopTarget[]> {
   const targets: StopTarget[] = [];
+  const recheck = mode === "unregister-exit" && !platform.windows;
   for (const session of managed) {
-    const result = await tmux(config, [
-      "list-panes",
-      "-s",
-      "-t",
-      session.session,
-      "-F",
-      "#{pane_id}\t#{pane_pid}\t#{pane_dead}",
-    ]);
+    const result = await tmux(
+      config,
+      ["list-panes", "-s", "-t", session.session, "-F", "#{pane_id}\t#{pane_pid}\t#{pane_dead}"],
+      recheck,
+    );
+    if (result.exitCode !== 0) {
+      if (await sessionDisappeared(config, mode, session.session, result)) continue;
+      throw new Error(`tmux list-panes failed: ${result.stderr.trim()}`);
+    }
     const unpublished = result.stdout
       .trimEnd()
       .split("\n")

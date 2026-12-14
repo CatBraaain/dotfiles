@@ -1,7 +1,6 @@
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type {
-  ExecResult,
   ExtensionAPI,
   ExtensionContext,
   SessionBeforeCompactEvent,
@@ -85,7 +84,6 @@ interface PublicationGeneration {
   title: string | null;
   sessionId: string;
   run: CommandRunner;
-  lastFailure: () => unknown;
   environment: Pick<NodeJS.ProcessEnv, "TMUX" | "TMUX_PANE">;
 }
 
@@ -204,7 +202,6 @@ export function registerSessionState(pi: ExtensionAPI): (ctx: ExtensionContext) 
     const controller = new AbortController();
     publicationProcess.controller = controller;
     const environment = { TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
-    const runner = makeProcessRunner(pi);
     generation = {
       controller,
       initializationStarted: false,
@@ -217,8 +214,7 @@ export function registerSessionState(pi: ExtensionAPI): (ctx: ExtensionContext) 
       title: ctx.sessionManager.getSessionName() ?? null,
       runRevision: 0,
       settlementsBeforeBinding: [],
-      run: runner.run,
-      lastFailure: runner.lastFailure,
+      run: makeProcessRunner(pi),
       environment,
     };
     if (process.env.TMUX) await resolveTmuxPaths(pi);
@@ -241,7 +237,7 @@ export function registerSessionState(pi: ExtensionAPI): (ctx: ExtensionContext) 
           PI_TMUX_LAUNCH_TOKEN: launchToken(),
         });
         if (gen.controller.signal.aborted) return;
-        const recovery = await recoveryRetry(gen, gen.lastFailure() !== undefined);
+        const recovery = await recoveryRetry(gen, detection.status === "retry");
         if (recovery === "aborted") return;
         if (recovery === "retry") continue;
         if (detection.status === "managed") {
@@ -461,36 +457,19 @@ function executionSettledOrAborted(
   });
 }
 
-function makeProcessRunner(pi: Pick<ExtensionAPI, "exec">): {
-  run: CommandRunner;
-  lastFailure: () => unknown;
-} {
-  let failure: unknown;
-  async function run(file: string, args: string[]): Promise<ExecResult> {
+function makeProcessRunner(pi: Pick<ExtensionAPI, "exec">): CommandRunner {
+  return async function run(file, args) {
     const completion = Promise.withResolvers<void>();
     const execution: ExecutionBoundary = { settled: false, promise: completion.promise };
     publicationProcess.execution = execution;
-    failure = undefined;
     try {
       const executable = file === "pi-mux" ? resolvePiMuxExecutable() : file;
-      const result = await pi.exec(executable, args, { timeout: TMUX_COMMAND_TIMEOUT_MS });
-      if (result.killed || ("truncated" in result && result.truncated === true))
-        failure = new Error(
-          result.killed ? "Process interrupted or timed out" : "Process output truncated",
-        );
-      return result;
-    } catch (error) {
-      failure = error;
-      throw error;
+      return await pi.exec(executable, args, { timeout: TMUX_COMMAND_TIMEOUT_MS });
     } finally {
       execution.settled = true;
       completion.resolve();
     }
-  }
-  function lastFailure(): unknown {
-    return failure;
-  }
-  return { run, lastFailure };
+  };
 }
 
 function isSubagentSession(ctx: ExtensionContext): boolean {

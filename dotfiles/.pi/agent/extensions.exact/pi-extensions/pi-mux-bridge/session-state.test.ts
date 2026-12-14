@@ -1689,6 +1689,67 @@ describe("session-state recovery timing", () => {
     });
   }
 
+  it("recovers mixed inspection failures without input and publishes the latest title and settlement", async () => {
+    await withRecoveryHarness("win32", async (h, waits) => {
+      const failures = [
+        completedResult("", 1, "spawn tmux ENOENT"),
+        completedResult(""),
+        completedResult("", 2, "temporary failure"),
+        completedResult("short\treply"),
+        completedResult("a\tb\tc\td\te\tf"),
+        { ...completedResult("partial"), truncated: true },
+        new Error("spawn failed"),
+      ];
+      h.server.responses["display-message"] = () => {
+        const failure = failures.shift();
+        if (failure instanceof Error) throw failure;
+        return failure;
+      };
+      await h.emit("session_start");
+      await finishEventLoopTurn();
+      const atMs = Date.now();
+      await h.emit("agent_start");
+      await h.emit("session_info_changed", { name: "Latest title" });
+      await emitSettledAt(h, atMs, true);
+      for (const [index, delayMs] of windowsIntervalsMs.entries()) {
+        assert.deepEqual(h.entries, []);
+        assert.deepEqual(stateArguments(h.server.commands), []);
+        await elapseRecovery(waits[index], delayMs);
+      }
+      assert.deepEqual(h.entries, [lastRunEntry(h.sessionId, { atMs, aborted: true })]);
+      assert.deepEqual(h.entryCountsAtStateCalls, [1]);
+      assert.equal(
+        h.server.paneOptionOf("%0"),
+        stateOptionValue("s1", "waiting-user", "Latest title"),
+      );
+      assert.equal(waits.length, windowsIntervalsMs.length);
+    });
+  });
+
+  for (const reason of ["missing", "unmanaged"]) {
+    it(`stops inspection retries when the pane is ${reason}`, async () => {
+      await withRecoveryHarness("linux", async (h, waits) => {
+        h.server.responses["display-message"] = () => completedResult("", 1, "temporary failure");
+        await h.emit("session_start");
+        await finishEventLoopTurn();
+        h.server.responses["display-message"] = () =>
+          reason === "missing"
+            ? completedResult("", 1, "can't find pane: %0")
+            : completedResult([h.server.socketPath, process.pid, "%1", "", process.pid].join("\t"));
+        await elapseRecovery(waits[0], 1_000);
+        await h.emit("agent_start");
+        await h.emit("agent_settled");
+        await finishEventLoopTurn();
+        assert.equal(waits.length, 1);
+        assert.deepEqual(
+          h.server.commands.map(({ args }) => args[2]),
+          ["display-message", "display-message"],
+        );
+        assert.deepEqual(h.entries, []);
+      });
+    });
+  }
+
   it("backs off Windows pane detection and starts publication recovery at one second once verified", async () => {
     await withRecoveryHarness("win32", async (h, waits) => {
       const token = process.env.PI_TMUX_LAUNCH_TOKEN;

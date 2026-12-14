@@ -29,6 +29,7 @@ export type CommandRunner = (file: string, args: string[]) => Promise<ExecResult
 export type ManagedPaneDetection =
   | { status: "managed"; binding: ManagedPaneBinding }
   | { status: "unmanaged" }
+  | { status: "retry"; message: string }
   | { status: "failed"; message: string };
 
 export type PublicationOutcome =
@@ -81,27 +82,40 @@ export async function detectManagedPane(
   selfPid: number = process.pid,
   platform: NodeJS.Platform | string = process.platform,
 ): Promise<ManagedPaneDetection> {
+  if (!env.TMUX) return { status: "unmanaged" };
+  const [tmuxSocket] = env.TMUX.split(",");
+  const paneId = env.TMUX_PANE;
+  if (tmuxSocket !== socketPath) return { status: "unmanaged" };
+  if (!paneId || !/^%\d+$/.test(paneId)) return { status: "unmanaged" };
   try {
-    if (!env.TMUX) return { status: "unmanaged" };
-    const windows = platform === "win32";
-    const [tmuxSocket] = env.TMUX.split(",");
-    const paneId = env.TMUX_PANE;
-    if (tmuxSocket !== socketPath) return { status: "unmanaged" };
-    if (!paneId || !/^%\d+$/.test(paneId)) return { status: "unmanaged" };
-    if (!windows && !statSync(socketPath, { throwIfNoEntry: false })?.isSocket())
+    if (platform !== "win32" && !statSync(socketPath, { throwIfNoEntry: false })?.isSocket())
       return { status: "unmanaged" };
+  } catch (error) {
+    return { status: "failed", message: errorMessage(error) };
+  }
+
+  try {
     const inspectFormat = "#{socket_path}\t#{pid}\t#{pane_id}\t#{@pi-mux-launch}\t#{pane_pid}";
     const outcome = await run(
       "tmux",
       tmuxCommandArgs(socketPath, ["display-message", "-p", "-t", paneId, inspectFormat]),
     );
     const failure = processFailure(outcome);
-    if (failure !== undefined) return { status: "failed", message: failure };
-    const fields = outcome.stdout.trimEnd().split("\t");
-    const [actualSocket, actualServerPid, actualPaneId, launch, actualPanePid] = fields;
+    if (failure !== undefined) {
+      const permanent =
+        !outcome.killed && !outcome.truncated && isMissingTmuxTarget(outcome.stderr, socketPath);
+      return { status: permanent ? "failed" : "retry", message: failure };
+    }
+    const fields = outcome.stdout.split("\t");
+    const expectedFields = 5;
+    if (fields.length !== expectedFields)
+      return {
+        status: "retry",
+        message: `Expected ${expectedFields} tmux fields, got ${fields.length}`,
+      };
+    const [actualSocket, actualServerPid, actualPaneId, launch] = fields;
     const recorded = launchRecordToken(launch);
     const isVerified =
-      fields.length === 5 &&
       actualSocket === socketPath &&
       /^[1-9]\d*$/.test(actualServerPid ?? "") &&
       actualPaneId === paneId &&
@@ -118,8 +132,19 @@ export async function detectManagedPane(
       },
     };
   } catch (error) {
-    return { status: "failed", message: errorMessage(error) };
+    return { status: "retry", message: errorMessage(error) };
   }
+}
+
+function isMissingTmuxTarget(stderr: string, socketPath: string): boolean {
+  const reason = stderr.trim().replace(/^(?:tmux|psmux|ERROR):[ \t]*/, "");
+  return (
+    /^no server running(?: on [^\r\n]+)?$/.test(reason) ||
+    reason === `error connecting to ${socketPath} (No such file or directory)` ||
+    /^(?:no such server|can't find pane|no such pane)(?::[^\r\n]*)?$/.test(reason) ||
+    reason === "no sessions" ||
+    reason === "no current target"
+  );
 }
 
 export async function publishState(

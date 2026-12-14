@@ -1,4 +1,4 @@
-import { describe, it } from "bun:test";
+import { describe, it, spyOn } from "bun:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -27,7 +27,11 @@ import { parseOperation, type StateSource } from "./main";
 import { PANE_FORMAT, RELOAD_COMPLETION_OPTION, sessionName } from "./pane-inventory";
 import { ACCEPTED_MESSAGE_OPTION, SEND_DELAY_OPTION } from "./pane-state";
 import { REPLACING_PANES_FORMAT, type ListedWorkspace } from "./session-list";
-import type { Pane } from "./session-model";
+import { setTimeout as delay } from "node:timers/promises";
+import type { TmuxConfig } from "./configuration";
+import * as mux from "./mux";
+import { POLL_INTERVAL_MS, STARTUP_TIMEOUT_MS, type Pane } from "./session-model";
+import { closeSession, unregisterWorkspace } from "./session-removal";
 
 const source = join(import.meta.dir, "main.ts");
 const realTmux = Bun.which("tmux");
@@ -1429,7 +1433,7 @@ exec ${JSON.stringify(realTmux)} "$@"
     this.panePids.push(Number(pid));
   }
 
-  private publishPiMetadata(
+  publishPiMetadata(
     pane: string,
     pid: string,
     entry: FixturePi,
@@ -3335,6 +3339,362 @@ function restoreFile(fixture: { agentDir: string }): string {
 
 function restoreDocument(fixture: { agentDir: string }): RestoreDocument {
   return JSON.parse(readFileSync(restoreFile(fixture), "utf8"));
+}
+
+describe("pi termination", () => {
+  it("lets the direct pi handle SIGTERM and exit without kill-pane", async () => {
+    const fixture = new SessionFixture();
+    try {
+      const target = await startSignalTarget(fixture, "graceful", "exit");
+      fixture.beforeCliTmux(
+        'if [ "$5" = if-shell ]; then echo "unexpected fallback" >&2; exit 1; fi',
+      );
+      const result = fixture.run(["close", target.id]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(readFileSync(target.received, "utf8"), "SIGTERM");
+      assert.equal(fixture.tmux(["list-sessions"]), "");
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("sends SIGTERM to the child and keeps its shell running", async () => {
+    const fixture = new SessionFixture();
+    try {
+      const id = randomUUID();
+      const shell = fixture.shellSession("shell");
+      const pidFile = join(fixture.directory, "child");
+      const received = join(fixture.directory, "received");
+      fixture.tmux([
+        "send-keys",
+        "-t",
+        shell.pane,
+        `sh -c 'trap "printf SIGTERM > ${received}; exit" TERM; echo $$ > ${pidFile}; while :; do sleep 0.05; done'`,
+        "Enter",
+      ]);
+      await waitUntil(() => existsSync(pidFile) && statSync(pidFile).size > 0);
+      const processPid = Number(readFileSync(pidFile, "utf8"));
+      fixture.publishPiMetadata(
+        shell.pane,
+        shell.pid,
+        { id, file: join(fixture.cwd, "child.jsonl") },
+        fixture.launchTokenOf("shell"),
+        fixture.cwd,
+        processPid,
+      );
+      const result = fixture.run(["close", id]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(readFileSync(received, "utf8"), "SIGTERM");
+      assert.equal(
+        fixture.tmux(["display-message", "-p", "-t", shell.pane, "#{pane_pid}"]),
+        shell.pid,
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("does not delay another pane's fallback while a PID query is pending", async () => {
+    await withStopClock(async (fixture, config, clock) => {
+      const fast = await startSignalTarget(fixture, "fast");
+      const slow = await startSignalTarget(fixture, "slow");
+      clock.elapsed = 0;
+      const fallbacks = new Set<string>();
+      const original = mux.tmux;
+      let queryResumedAt = 0;
+      const commands = spyOn(mux, "tmux").mockImplementation(async (config, args, ...rest) => {
+        if (args[0] === "display-message" && args.includes(slow.pane)) {
+          await waitUntil(() => fallbacks.has(fast.pane), STARTUP_TIMEOUT_MS);
+          queryResumedAt = clock.elapsed;
+        }
+        if (args[0] === "if-shell") {
+          const target = args.includes(fast.pane) ? fast : slow;
+          assert.equal(readFileSync(target.received, "utf8"), "SIGTERM");
+          assert.ok(clock.elapsed > queryResumedAt);
+          fallbacks.add(target.pane);
+        }
+        return original(config, args, ...rest);
+      });
+      try {
+        await unregisterWorkspace(config, fixture.cwd);
+        assert.ok(queryResumedAt > 0);
+        assert.deepEqual(fallbacks, new Set([fast.pane, slow.pane]));
+        assert.equal(fixture.tmux(["list-sessions"]), "");
+        assert.deepEqual(restoreDocument(fixture).workspaces, []);
+      } finally {
+        commands.mockRestore();
+      }
+    });
+  });
+
+  it("settles other shutdowns before reporting a failed PID query", async () => {
+    await withStopClock(async (fixture, config) => {
+      const failed = await startSignalTarget(fixture, "failed");
+      const other = await startSignalTarget(fixture, "other");
+      fixture.beforeCliTmux(`if [ "$5" = display-message ] && [ "$8" = "${failed.pane}" ]; then
+  echo "denied" >&2
+  exit 1
+fi`);
+      await assert.rejects(unregisterWorkspace(config, fixture.cwd), /denied/);
+      assert.equal(readFileSync(other.received, "utf8"), "SIGTERM");
+      assert.equal(fixture.tmux(["list-panes", "-a", "-F", "#{pane_id}"]), failed.pane);
+      assert.deepEqual(restoreDocument(fixture).workspaces, [{ cwd: fixture.cwd, sessions: [] }]);
+    });
+  });
+
+  for (const scenario of ["survivor", "last", "list failed", "not empty"] as const) {
+    it(`rechecks session disappearance during workspace exit (${scenario})`, async () => {
+      const fixture = new SessionFixture();
+      try {
+        if (scenario === "survivor") fixture.plainSession("survivor");
+        fixture.plainSession("vanishing");
+        const listed = join(fixture.directory, "listed");
+        const confirmed = join(fixture.directory, "confirmed");
+        const relisted = join(fixture.directory, "relisted");
+        fixture.beforeCliTmux(`if [ "$5" = -C ]; then
+  if [ -e "${listed}" ]; then
+    "${realTmux}" -S "$2" kill-session -t vanishing
+  else
+    touch "${listed}"
+  fi
+fi
+if [ "$5" = has-session ]; then touch "${confirmed}"; fi
+if [ "$5" = list-sessions ] && [ -e "${confirmed}" ]; then
+  touch "${relisted}"
+  case "${scenario}" in
+    "list failed") echo "denied" >&2; exit 1 ;;
+    "not empty") echo '$99'; exit 0 ;;
+  esac
+fi`);
+        const result = fixture.run(["workspace", "unregister", fixture.cwd]);
+        assert.ok(existsSync(confirmed));
+        if (scenario !== "survivor") assert.ok(existsSync(relisted));
+        if (scenario === "list failed" || scenario === "not empty") {
+          assert.equal(result.status, 1, result.stderr);
+          assert.match(
+            result.stderr,
+            scenario === "list failed" ? /denied/ : /Cannot inspect tmux session/,
+          );
+          assert.deepEqual(restoreDocument(fixture).workspaces, [
+            { cwd: fixture.cwd, sessions: [] },
+          ]);
+          return;
+        }
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(
+          fixture.tmux(["list-sessions", "-F", "#{session_name}"]),
+          scenario === "survivor" ? "survivor" : "",
+        );
+        assert.deepEqual(restoreDocument(fixture).workspaces, []);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  }
+
+  for (const scenario of ["last", "survivor", "denied"] as const) {
+    it(`rechecks a session lost before the initializing pane query (${scenario})`, async () => {
+      const fixture = new SessionFixture();
+      try {
+        if (scenario === "survivor") fixture.plainSession("survivor");
+        fixture.plainSession("vanishing");
+        const queried = join(fixture.directory, "queried");
+        fixture.beforeCliTmux(`if [ "$5" = -C ]; then
+  if [ -e "${queried}" ]; then
+    "${realTmux}" -S "$2" set-environment -t vanishing PI_TMUX_SESSION_ID starting
+  else
+    touch "${queried}"
+  fi
+fi
+if [ "$5" = list-panes ] && [ "$6" = -s ]; then
+  if [ "${scenario}" = denied ]; then echo "denied" >&2; exit 1; fi
+  "${realTmux}" -S "$2" kill-session -t vanishing
+fi`);
+        const result = fixture.run(["workspace", "unregister", fixture.cwd]);
+        if (scenario === "denied") {
+          assert.equal(result.status, 1, result.stderr);
+          assert.match(result.stderr, /tmux list-panes failed: denied/);
+          assert.deepEqual(restoreDocument(fixture).workspaces, [
+            { cwd: fixture.cwd, sessions: [] },
+          ]);
+          return;
+        }
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(
+          fixture.tmux(["list-sessions", "-F", "#{session_name}"]),
+          scenario === "survivor" ? "survivor" : "",
+        );
+        assert.deepEqual(restoreDocument(fixture).workspaces, []);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  }
+
+  it("skips both signals on a different pane PID and still requires exit confirmation", async () => {
+    await withStopClock(async (fixture, config, clock) => {
+      const target = await startSignalTarget(fixture, "changed");
+      clock.elapsed = 0;
+      fixture.beforeCliTmux('if [ "$5" = display-message ]; then echo 99999999; exit 0; fi');
+      const signals = spyOn(process, "kill");
+      const original = mux.tmux;
+      const commands = spyOn(mux, "tmux").mockImplementation(async (config, args, ...rest) => {
+        const result = await original(config, args, ...rest);
+        if (args[0] === "display-message") clock.elapsed = STARTUP_TIMEOUT_MS - POLL_INTERVAL_MS;
+        return result;
+      });
+      try {
+        await assert.rejects(closeSession(config, target.id), /Timed out waiting for pi to exit/);
+        assert.equal(
+          signals.mock.calls.some(
+            ([pid, signal]) => pid === Number(target.pid) && signal === "SIGTERM",
+          ),
+          false,
+        );
+        assert.equal(
+          commands.mock.calls.some(([, args]) => args[0] === "if-shell"),
+          false,
+        );
+        assert.ok(fixtureProcessIsAlive(Number(target.pid)));
+      } finally {
+        commands.mockRestore();
+        signals.mockRestore();
+      }
+    });
+  });
+
+  it("keeps a replacement pane when its PID changes immediately before fallback", async () => {
+    await withStopClock(async (fixture, config) => {
+      const target = await startSignalTarget(fixture, "replaced");
+      fixture.beforeCliTmux(`if [ "$5" = if-shell ]; then
+  "${realTmux}" -S "$2" set-option -pu -t "${target.pane}" @pi-tmux-session
+  "${realTmux}" -S "$2" respawn-pane -k -t "${target.pane}" /bin/sleep 300
+fi`);
+      await closeSession(config, target.id);
+      assert.equal(readFileSync(target.received, "utf8"), "SIGTERM");
+      const replacement = fixture.tmux(["display-message", "-p", "-t", target.pane, "#{pane_pid}"]);
+      assert.notEqual(replacement, target.pid);
+      assert.match(replacement, /^[1-9]\d*$/);
+      assert.ok(fixtureProcessIsAlive(Number(replacement)));
+    });
+  });
+
+  it("succeeds if the pane and its process disappear during the PID query", async () => {
+    const fixture = new SessionFixture();
+    try {
+      const target = await startSignalTarget(fixture, "gone");
+      fixture.beforeCliTmux(`if [ "$5" = display-message ]; then
+  ${realTmux} -S "$2" kill-pane -t "${target.pane}"
+  while kill -0 ${target.pid} 2>/dev/null; do sleep 0.01; done
+  echo "can't find pane: ${target.pane}" >&2
+  exit 1
+fi`);
+      const result = fixture.run(["close", target.id]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(existsSync(target.received), false);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  for (const command of ["display-message", "if-shell"]) {
+    it(`reports a failed ${command} while pi is running and preserves the workspace`, async () => {
+      await withStopClock(async (fixture, config) => {
+        const target = await startSignalTarget(fixture, "failed");
+        fixture.beforeCliTmux(`if [ "$5" = ${command} ]; then echo "denied" >&2; exit 1; fi`);
+        await assert.rejects(
+          unregisterWorkspace(config, fixture.cwd),
+          /Cannot stop pi in pane %\d+: denied/,
+        );
+        assert.equal(existsSync(target.received), command === "if-shell");
+        assert.ok(fixtureProcessIsAlive(Number(target.pid)));
+        assert.deepEqual(restoreDocument(fixture).workspaces, [{ cwd: fixture.cwd, sessions: [] }]);
+      });
+    });
+  }
+
+  it("includes the grace period in the workspace exit timeout", async () => {
+    await withStopClock(async (fixture, config, clock) => {
+      await startSignalTarget(fixture, "stuck");
+      clock.elapsed = 0;
+      const original = mux.tmux;
+      const commands = spyOn(mux, "tmux").mockImplementation(async (config, args, ...rest) => {
+        if (args[0] === "if-shell") {
+          clock.elapsed = STARTUP_TIMEOUT_MS - POLL_INTERVAL_MS;
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        return original(config, args, ...rest);
+      });
+      try {
+        await assert.rejects(
+          unregisterWorkspace(config, fixture.cwd),
+          /Timed out stopping workspace/,
+        );
+        assert.equal(clock.elapsed, STARTUP_TIMEOUT_MS);
+        assert.deepEqual(restoreDocument(fixture).workspaces, [{ cwd: fixture.cwd, sessions: [] }]);
+      } finally {
+        commands.mockRestore();
+      }
+    });
+  });
+});
+
+async function startSignalTarget(
+  fixture: SessionFixture,
+  name: string,
+  onSignal: "exit" | "stay" = "stay",
+) {
+  const id = randomUUID();
+  const ready = join(fixture.directory, name + ".ready");
+  const received = join(fixture.directory, name + ".received");
+  const target = fixture.unmanagedPiSession(name, {
+    id,
+    file: join(fixture.cwd, name + ".jsonl"),
+    command: [
+      process.execPath,
+      "-e",
+      `
+      import { writeFileSync } from "node:fs";
+      process.on("SIGTERM", () => {
+        writeFileSync(${JSON.stringify(received)}, "SIGTERM");
+        if (${onSignal === "exit"}) process.exit(0);
+      });
+      setInterval(() => {}, 1000);
+      writeFileSync(${JSON.stringify(ready)}, "");
+    `,
+    ],
+  });
+  await waitUntil(() => existsSync(ready));
+  return { ...target, id, received };
+}
+
+async function withStopClock(
+  run: (fixture: SessionFixture, config: TmuxConfig, clock: { elapsed: number }) => Promise<void>,
+) {
+  const fixture = new SessionFixture();
+  const config = {
+    agentDir: fixture.agentDir,
+    stateDirectory: dirname(restoreFile(fixture)),
+    directory: dirname(fixture.socket),
+    extension: join(fixture.agentDir, "extensions/pi-extensions/index.ts"),
+    tmuxConfig: join(fixture.directory, "home/.config/tmux/pi.conf"),
+    env: fixture.env,
+    socket: fixture.socket,
+    tmux: join(fixture.directory, "bin/tmux"),
+  };
+  const clock = { elapsed: 0 };
+  const now = spyOn(Date, "now").mockImplementation(() => clock.elapsed);
+  const sleep = spyOn(Bun, "sleep").mockImplementation(async (ms) => {
+    clock.elapsed += Number(ms);
+    await delay(1);
+  });
+  try {
+    await run(fixture, config, clock);
+  } finally {
+    now.mockRestore();
+    sleep.mockRestore();
+    await fixture.cleanup();
+  }
 }
 
 describe("unified workspace persistence", () => {

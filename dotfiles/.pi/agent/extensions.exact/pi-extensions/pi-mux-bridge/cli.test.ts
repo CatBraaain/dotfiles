@@ -2142,6 +2142,18 @@ export default function (pi) {
     "preserves registration when tmux refuses termination",
     async () => {
       await fixture(async (f) => {
+        const signalReceived = join(f.root, "sigterm-received");
+        writeFileSync(
+          join(f.agent, "extensions/ignore-sigterm.ts"),
+          `import { writeFileSync } from "node:fs";
+export default function (pi) {
+  pi.on("session_start", () => {
+    process.removeAllListeners("SIGTERM");
+    process.on("SIGTERM", () => writeFileSync(${JSON.stringify(signalReceived)}, String(process.pid)));
+  });
+}
+`,
+        );
         assert.equal((await f.run(["new", "--detached"], f.cwdA)).code, 0);
         const pane = await firstPane(f);
         assert.equal((await f.run(["snapshot"])).code, 0);
@@ -2158,6 +2170,7 @@ export default function (pi) {
         const result = await f.run(["workspace", "unregister", f.cwdA]);
         assert.equal(result.code, 1);
         assert.match(result.err, /stop refused/);
+        assert.equal(readFileSync(signalReceived, "utf8"), String(pane.pid));
         assert.equal(readFileSync(storePath, "utf8"), original);
         assert.equal((await firstPane(f)).pid, pane.pid);
       });
