@@ -89,14 +89,6 @@ type RunOptions = {
   ignoreFailure?: (stderr: string) => boolean;
 };
 type Run = (argv: string[], options?: RunOptions) => Promise<string>;
-type WslListCommand = {
-  executable: string;
-  arguments: string[];
-};
-type WslDetectionOptions = {
-  command?: WslListCommand;
-  timeoutMs?: number;
-};
 
 async function main() {
   const platform = process.platform;
@@ -127,7 +119,7 @@ export async function applyExtensions(
     installUnbundled = installUnbundledExtension,
     run = runCommand,
     findPowerShell = findWindowsPowerShell,
-    hasWsl = hasWslDistro,
+    hasWsl = async () => (await loadHookContext()).hasWslDistro(),
   } = {},
 ) {
   async function syncPrimaryTarget() {
@@ -188,72 +180,6 @@ async function resolveMarketplaceProfile(
       return _exhaustive;
     }
   }
-}
-
-const defaultWslTimeoutMs = 5000;
-// wsl.exe lists Docker Desktop internal distros even without user distros (https://github.com/microsoft/vscode/issues/276253).
-const dockerDesktopDistroPattern = /^docker-desktop(?:-|$)/i;
-
-export async function hasWslDistro({
-  command = { executable: "wsl.exe", arguments: ["--list", "--quiet"] },
-  timeoutMs = defaultWslTimeoutMs,
-}: WslDetectionOptions = {}): Promise<boolean> {
-  const child = spawnWslListCommand(command);
-  if (!child) return false;
-
-  const completed = Promise.allSettled([
-    child.exited,
-    new Response(child.stdout).arrayBuffer(),
-    new Response(child.stderr).arrayBuffer(),
-  ]);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutError = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      if (!child.killed) child.kill("SIGKILL");
-      child.unref();
-      reject(
-        new Error(
-          `Timed out after ${timeoutMs}ms while running "${command.executable} ${command.arguments.join(" ")}"`,
-        ),
-      );
-    }, timeoutMs);
-  });
-
-  try {
-    const [exitResult, stdoutResult, stderrResult] = await Promise.race([completed, timeoutError]);
-    if (exitResult.status === "rejected") throw exitResult.reason;
-    if (stdoutResult.status === "rejected") throw stdoutResult.reason;
-    if (stderrResult.status === "rejected") throw stderrResult.reason;
-    if (exitResult.value !== 0) return false;
-    return parseWslDistros(new Uint8Array(stdoutResult.value)).length > 0;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function spawnWslListCommand({ executable, arguments: args }: WslListCommand) {
-  try {
-    return Bun.spawn([executable, ...args], {
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-      env: { ...process.env, WSL_UTF8: "1" },
-    });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-}
-
-function parseWslDistros(stdoutBytes: Uint8Array): string[] {
-  const encoding = stdoutBytes.includes(0) ? "utf16le" : "utf8";
-  const decoded = Buffer.from(stdoutBytes)
-    .toString(encoding)
-    .replace(/[\uFEFF\0]/g, "");
-  return decoded
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !dockerDesktopDistroPattern.test(line));
 }
 
 function findWindowsPowerShell() {

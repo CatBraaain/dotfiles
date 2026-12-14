@@ -5,6 +5,7 @@ import { readFile, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { compileWithCache } from "./compile-cache.ts";
 import { resolvePaths } from "./home-path.ts";
+import { hasWslDistro } from "./wsl.ts";
 
 type HookContext = {
   distDir: string;
@@ -18,6 +19,7 @@ type HookContext = {
     bytecode?: boolean;
     installDependencies?: () => Promise<void>;
   }): Promise<void>;
+  hasWslDistro(): Promise<boolean>;
 };
 
 // Reads the dist-side file resolved from path, passes its content to edit,
@@ -102,6 +104,7 @@ async function createHookContext(): Promise<HookContext> {
         bytecode,
         installDependencies,
       }),
+    hasWslDistro: () => hasWslDistro(),
   };
 }
 

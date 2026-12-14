@@ -11,12 +11,16 @@ export type WslConnection = {
 };
 export type ProcessResult = { ok: boolean; stdout: string; stderr: string };
 export type GitTraceNotice = { tracePath?: string; traceWarning?: string };
+type WslListCommand = { executable: string; arguments: string[] };
+type WslDetectionOptions = { command?: WslListCommand; timeoutMs?: number };
 type WslProcessResult = ProcessResult & GitTraceNotice;
 
 const wslLoginShell = "bash";
 export const externalCopyAction = "copy-external";
 // wsl.exe lists Docker Desktop's internal docker-desktop* distros, which are not for user consumption (https://github.com/microsoft/terminal/pull/4156).
 const dockerDesktopDistroPattern = /^docker-desktop(?:-|$)/i;
+const wslListCommand: WslListCommand = { executable: "wsl.exe", arguments: ["--list", "--quiet"] };
+const defaultWslTimeoutMs = 5_000;
 
 export async function resolveWsl(sourceRoot: string): Promise<WslConnection | undefined> {
   if (process.platform !== "win32") return undefined;
@@ -39,7 +43,7 @@ export async function resolveWsl(sourceRoot: string): Promise<WslConnection | un
     throw error;
   }
   if (!probe.ok) {
-    if (await hasInstalledDistro()) throw new Error(`WSL resolution failed: ${probe.stderr}`);
+    if (await hasWslDistro()) throw new Error(`WSL resolution failed: ${probe.stderr}`);
     return undefined;
   }
   const [distro, user, home, bun] = probe.stdout.split(/\r?\n/);
@@ -55,15 +59,66 @@ export async function resolveWsl(sourceRoot: string): Promise<WslConnection | un
   return connection;
 }
 
-async function hasInstalledDistro(): Promise<boolean> {
-  const list = await runProcess(["wsl.exe", "--list", "--quiet"]);
-  if (!list.ok) return false;
-  const utf16DistroNames = list.stdout
-    .replaceAll("\0", "")
+export async function hasWslDistro({
+  command = wslListCommand,
+  timeoutMs = defaultWslTimeoutMs,
+}: WslDetectionOptions = {}): Promise<boolean> {
+  const child = spawnWslListCommand(command);
+  if (!child) return false;
+
+  const completed = Promise.allSettled([
+    child.exited,
+    new Response(child.stdout).arrayBuffer(),
+    new Response(child.stderr).arrayBuffer(),
+  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutError = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      if (!child.killed) child.kill("SIGKILL");
+      child.unref();
+      reject(
+        new Error(
+          `Timed out after ${timeoutMs}ms while running "${command.executable} ${command.arguments.join(" ")}"`,
+        ),
+      );
+    }, timeoutMs);
+  });
+
+  try {
+    const [exitResult, stdoutResult, stderrResult] = await Promise.race([completed, timeoutError]);
+    if (exitResult.status === "rejected") throw exitResult.reason;
+    if (stdoutResult.status === "rejected") throw stdoutResult.reason;
+    if (stderrResult.status === "rejected") throw stderrResult.reason;
+    if (exitResult.value !== 0) return false;
+    return parseWslDistros(new Uint8Array(stdoutResult.value)).length > 0;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function spawnWslListCommand({ executable, arguments: args }: WslListCommand) {
+  try {
+    return Bun.spawn([executable, ...args], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, WSL_UTF8: "1" },
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function parseWslDistros(stdoutBytes: Uint8Array): string[] {
+  const encoding = stdoutBytes.includes(0) ? "utf16le" : "utf8";
+  const decoded = Buffer.from(stdoutBytes)
+    .toString(encoding)
+    .replace(/[\uFEFF\0]/g, "");
+  return decoded
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => line !== "" && !dockerDesktopDistroPattern.test(line));
-  return utf16DistroNames.length > 0;
+    .filter((line) => line.length > 0 && !dockerDesktopDistroPattern.test(line));
 }
 
 export function mirrorRoot(connection: WslConnection): string {

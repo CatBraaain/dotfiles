@@ -152,6 +152,7 @@ dist を削除し、`dotfiles/` をコピーして作り直す。名前が `.ign
   - コピーが `ENOENT` で失敗した場合だけ、フックが指定した `installDependencies`（`() => Promise<void>`）をコンパイル前に1回呼ぶ。依存のインストールに失敗した場合は、コンパイルせずに `compileWithCache` がそのエラーで拒否される。
   - 依存のインストールが成功した場合、または `installDependencies` を省略した場合は、キャッシュミス時に指定のオプションでコンパイルする。キャッシュを更新できた場合は、同じディレクトリ名・OS の古いエントリを削除する。キャッシュの更新や古いエントリの削除に失敗しても、生成済みの実行ファイルは使える。
   - 戻り値は `Promise<void>`。書き出しが完了したら成功し、`ENOENT` 以外のコピーエラーやコンパイルの失敗では拒否する。コンパイラが非ゼロで終了した場合は、拒否する前に `buildPath` の削除を試みる。
+- `context.hasWslDistro()`: Windows の `wsl.exe --list --quiet` の出力から、ユーザー用のディストリビューションが1つ以上インストールされているかを `Promise<boolean>` で返す。Docker Desktop が内部で登録する `docker-desktop` および `docker-desktop-` で始まるものは数えない。`wsl.exe` が実行環境に存在しないとき、または非0 で終わったときは `false` を返す。その他の起動や出力の読み取りに失敗したとき、および5秒以内に終了しないときは拒否する
 
 対応するdistフォルダ以下という生成・変更・移動・削除の範囲はフック作者が守る契約であり、システムはフックの操作先を検証したりサンドボックスで制限したりしない。フック自身は dist へそのまま残り、差分検知と適用の対象外である。
 
@@ -223,7 +224,7 @@ Windows 向けで宣言があり、実行ホストが Windows ではない、宣
 
 Windows で実行するbuild と内部CLI は、外部取得、GitAlias、lnk 宣言の `hybrid` 参照に使う WSL接続を解決する。ソースworkspace が `\\wsl.localhost\<distro>\...` または `\\wsl$\<distro>\...` 上ならその distro、それ以外なら WSL の既定distro を使う。選択したdistro の既定ユーザー名・HOME と既存Bun の実行パスを取得し、以降の Git、`run_after`、mirror読み取りへ同じdistro/user/HOME を固定して渡す。接続の解決と Bun bridge の確認は dist再構築より前に行う。
 
-`wsl.exe` が実行環境に存在せず起動できないとき、および `wsl.exe` が存在してもディストリビューションが1つもインストールされていないとき（Docker Desktop が内部で登録する `docker-desktop` などは、ユーザー用のディストリビューションではないため数えない）、Windows は WSL接続を使わず、§build: 外部取得 の Windowsローカルmirror で外部取得と GitAlias を行う。ディストリビューションがインストールされているにもかかわらず distro・ユーザー・HOME・Bun・bridge のいずれかの解決や確認に失敗した場合は、Windowsローカルmirror へ切り替えず異常終了する。
+`wsl.exe` が実行環境に存在せず起動できないとき、および `wsl.exe` が存在してもディストリビューションが1つもインストールされていないとき（Docker Desktop が内部で登録する `docker-desktop` などは、ユーザー用のディストリビューションではないため数えない）、Windows は WSL接続を使わず、§build: 外部取得 の Windowsローカルmirror で外部取得と GitAlias を行う。ディストリビューションの有無の判定は §build: ローカルフック の `context.hasWslDistro()` と同じ方法で行う。この判定が拒否されたとき、およびディストリビューションがインストールされているにもかかわらず distro・ユーザー・HOME・Bun・bridge のいずれかの解決や確認に失敗したときは、Windowsローカルmirror へ切り替えず異常終了する。
 
 ## build: buildデータのマシン固有マージ
 

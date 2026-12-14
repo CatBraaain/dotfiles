@@ -15,6 +15,7 @@ import { collectHooks, runHooks } from "./build-hooks.ts";
 import { main } from "./build.ts";
 import { collectDifferences } from "./diff.ts";
 import { convertLnkDeclarations } from "./lnk.ts";
+import { hasWslDistro } from "./wsl.ts";
 
 let root: string;
 let distRoot: string;
@@ -2214,6 +2215,152 @@ describe("applyReplacements", () => {
     );
   });
 });
+
+describe("hasWslDistro", () => {
+  const scenarios = [
+    {
+      name: "a UTF-8 distro list",
+      stdout: Buffer.from("Ubuntu\nDebian\n", "utf8"),
+      expected: true,
+    },
+    { name: "an empty list", stdout: Buffer.from(""), expected: false },
+    { name: "blank lines only", stdout: Buffer.from("\r\n  \r\n"), expected: false },
+    {
+      name: "docker-desktop distros only",
+      stdout: Buffer.from("docker-desktop\ndocker-desktop-data\nDOCKER-DESKTOP\n"),
+      expected: false,
+    },
+    {
+      name: "docker-desktop distros mixed with user distros in UTF-8",
+      stdout: Buffer.from("Ubuntu\ndocker-desktop\nDebian\n"),
+      expected: true,
+    },
+    {
+      name: "a UTF-16LE list with BOM and CRLF",
+      stdout: Buffer.concat([
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from("Ubuntu\r\ndocker-desktop\r\n", "utf16le"),
+      ]),
+      expected: true,
+    },
+    {
+      name: "a UTF-16LE list without BOM",
+      stdout: Buffer.from("Ubuntu\n", "utf16le"),
+      expected: true,
+    },
+    {
+      name: "a UTF-16LE list with BOM holding docker-desktop distros only",
+      stdout: Buffer.from("\uFEFFdocker-desktop\r\ndocker-desktop-data\r\n", "utf16le"),
+      expected: false,
+    },
+    {
+      name: "user distros mixed with docker-desktop distros in UTF-16LE",
+      stdout: Buffer.from("\uFEFFdocker-desktop\r\nUbuntu-24.04\r\n", "utf16le"),
+      expected: true,
+    },
+  ];
+
+  it.each(scenarios)("returns $expected for $name", async ({ stdout, expected }) => {
+    assert.strictEqual(await hasWslDistro(fakeWsl(stdout)), expected);
+  });
+
+  it("returns false when wsl.exe is missing", async () => {
+    const detected = await hasWslDistro({
+      command: { executable: "missing-wsl-fake-executable", arguments: [] },
+    });
+    assert.strictEqual(detected, false);
+  });
+
+  it("returns false when wsl.exe exits with a non-zero status", async () => {
+    assert.strictEqual(await hasWslDistro(fakeWsl(Buffer.from("Ubuntu\n"), 1)), false);
+  });
+
+  it("passes WSL_UTF8=1 to wsl.exe", async () => {
+    const detected = await hasWslDistro({
+      command: {
+        executable: process.execPath,
+        arguments: [
+          "-e",
+          'if (process.env.WSL_UTF8 !== "1") process.exit(2); await Bun.stdout.write("Ubuntu\\n")',
+        ],
+      },
+    });
+    assert.strictEqual(detected, true);
+  });
+
+  it("throws when wsl.exe does not exit within the timeout", async () => {
+    const command = {
+      executable: process.execPath,
+      arguments: ["-e", "setTimeout(() => {}, 10000)"],
+    };
+    await assert.rejects(
+      hasWslDistro({ command, timeoutMs: 50 }),
+      new Error(
+        `Timed out after 50ms while running "${command.executable} ${command.arguments.join(" ")}"`,
+      ),
+    );
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "is exposed to hooks through loadHookContext()",
+    async () => {
+      const fakeWslPath = join(root, "bin", "wsl.exe");
+      await put(
+        root,
+        "bin/wsl.exe",
+        `#!${process.execPath}\nawait Bun.stdout.write("Ubuntu\\ndocker-desktop\\n");\n`,
+      );
+      await chmod(fakeWslPath, 0o755);
+      await put(
+        root,
+        "dotfiles/wsl.build.ts",
+        [
+          `if (import.meta.main) {`,
+          `  const { hasWslDistro } = await loadHookContext();`,
+          `  await Bun.write("wsl.json", JSON.stringify(await hasWslDistro()));`,
+          `}`,
+        ].join("\n"),
+      );
+
+      const hook = Bun.spawn(
+        [
+          process.execPath,
+          "--preload",
+          join(import.meta.dir, "hook-context.ts"),
+          join(root, "dotfiles/wsl.build.ts"),
+        ],
+        {
+          cwd: join(root, "dotfiles"),
+          env: {
+            ...process.env,
+            HOME: homeRoot,
+            PATH: join(root, "bin"),
+            DOTFILES_DIST_DIR: join(root, "dist"),
+            DOTFILES_HOME_ROOT: homeRoot,
+            DOTFILES_MANAGER_SRC: import.meta.dir,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const [exitCode, stderr] = await Promise.all([hook.exited, new Response(hook.stderr).text()]);
+      assert.equal(exitCode, 0, stderr);
+      assert.equal(JSON.parse(await readFile(join(root, "dotfiles/wsl.json"), "utf8")), true);
+    },
+  );
+});
+
+function fakeWsl(stdout: Uint8Array, exitCode = 0) {
+  return {
+    command: {
+      executable: process.execPath,
+      arguments: [
+        "-e",
+        `await Bun.stdout.write(Buffer.from(${JSON.stringify([...stdout])})); process.exit(${exitCode})`,
+      ],
+    },
+  };
+}
 
 describe("local build hooks", () => {
   function mergeCall(path: string, patch: Record<string, unknown>, expectedError?: RegExp): string {

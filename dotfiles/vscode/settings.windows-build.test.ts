@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { describe, it } from "bun:test";
 import {
   applyStandaloneWindowsSettings,
-  hasWslDistro,
   transformStandaloneWindowsSettings,
 } from "./settings.windows-build.ts";
 
@@ -32,10 +31,6 @@ type Settings = Record<string, unknown>;
 type Formatter = { command: string; languages: string[] };
 type Edit = (content: string) => string;
 type Transform = (path: string, edit: Edit) => Promise<void>;
-type WslListOptions = {
-  timeoutMs?: number;
-  command: { executable: string; arguments: string[] };
-};
 
 const sampleProperties = {
   [defaultProfileKey]: `  "${defaultProfileKey}": "Ubuntu (WSL)"`,
@@ -280,100 +275,6 @@ describe("applyStandaloneWindowsSettings", () => {
     assert.deepEqual(transformCalls, [{ path: "settings.json", content: transformed }]);
   });
 });
-
-describe("hasWslDistro", () => {
-  const scenarios = [
-    {
-      name: "a UTF-8 distro list",
-      stdout: () => Buffer.from("Ubuntu\nDebian\n", "utf8"),
-      expected: true,
-    },
-    { name: "an empty list", stdout: () => Buffer.from(""), expected: false },
-    { name: "blank lines only", stdout: () => Buffer.from("\r\n  \r\n"), expected: false },
-    // wsl.exe lists Docker Desktop internal distros even without user distros (https://github.com/microsoft/vscode/issues/276253).
-    {
-      name: "docker-desktop distros only",
-      stdout: () => Buffer.from("docker-desktop\ndocker-desktop-data\n"),
-      expected: false,
-    },
-    {
-      name: "docker-desktop distros mixed with real ones",
-      stdout: () => Buffer.from("Ubuntu\ndocker-desktop\nDebian\n"),
-      expected: true,
-    },
-    {
-      name: "a UTF-16LE list with BOM and CRLF",
-      stdout: () =>
-        Buffer.concat([
-          Buffer.from([0xff, 0xfe]),
-          Buffer.from("Ubuntu\r\ndocker-desktop\r\n", "utf16le"),
-        ]),
-      expected: true,
-    },
-    {
-      name: "a UTF-16LE list without BOM",
-      stdout: () => Buffer.from("Ubuntu\n", "utf16le"),
-      expected: true,
-    },
-    {
-      name: "a UTF-16LE list of docker-desktop distros only",
-      stdout: () =>
-        Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("docker-desktop\r\n", "utf16le")]),
-      expected: false,
-    },
-  ];
-
-  it.each(scenarios)("returns $expected for $name", async ({ stdout, expected }) => {
-    assert.strictEqual(await hasWslDistro(fakeWsl([...stdout()])), expected);
-  });
-
-  it("returns false when wsl.exe is missing", async () => {
-    assert.strictEqual(
-      await hasWslDistro({ command: { executable: "missing-wsl-fake-executable", arguments: [] } }),
-      false,
-    );
-  });
-
-  it("returns false when wsl.exe exits with a non-zero code", async () => {
-    assert.strictEqual(await hasWslDistro(fakeWsl([85], 1)), false);
-  });
-
-  it("passes WSL_UTF8=1 to wsl.exe", async () => {
-    const result = await hasWslDistro({
-      command: {
-        executable: "bun",
-        arguments: [
-          "-e",
-          'if (process.env.WSL_UTF8 !== "1") process.exit(1); await Bun.stdout.write("Ubuntu\\n")',
-        ],
-      },
-    });
-
-    assert.strictEqual(result, true);
-  });
-
-  it("throws when wsl.exe does not exit within the timeout", async () => {
-    await assert.rejects(
-      hasWslDistro({
-        timeoutMs: 100,
-        command: { executable: "bun", arguments: ["-e", "await Bun.sleep(10_000)"] },
-      }),
-      /^Error: Timed out after 100ms while running "bun -e await Bun\.sleep\(10_000\)"$/,
-    );
-  });
-});
-
-function fakeWsl(stdout: number[], exitCode = 0): WslListOptions {
-  return {
-    command: {
-      executable: "bun",
-      arguments: [
-        "-e",
-        `await Bun.stdout.write(Buffer.from(${JSON.stringify(stdout)})); process.exit(${exitCode})`,
-      ],
-    },
-  };
-}
 
 function sampleSettings(...keys: SampleKey[]): string {
   return `{\n${keys.map((key) => sampleProperties[key]).join(",\n")}\n}\n`;

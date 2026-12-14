@@ -1,23 +1,13 @@
-import { spawn } from "node:child_process";
-
-const defaultWslTimeoutMs = 5_000;
-const wslListCommand: Command = { executable: "wsl.exe", arguments: ["--list", "--quiet"] };
-// wsl.exe lists Docker Desktop internal distros even without user distros (https://github.com/microsoft/vscode/issues/276253).
-const dockerDesktopDistroPattern = /^docker-desktop(?:-|$)/i;
-
-type Command = { executable: string; arguments: string[] };
-type WslListOptions = { timeoutMs?: number; command?: Command };
-type WslListResult = { available: true; stdout: Uint8Array } | { available: false };
 type Transform = (
   path: string,
   edit: (content: string) => string | Promise<string>,
 ) => Promise<void>;
 
 async function main(): Promise<void> {
-  const hasWsl = await hasWslDistro();
+  const { hasWslDistro, transform } = await loadHookContext();
   await applyStandaloneWindowsSettings({
-    hasWsl,
-    loadTransform: async () => (await loadHookContext()).transform,
+    hasWsl: await hasWslDistro(),
+    loadTransform: async () => transform,
   });
 }
 
@@ -28,58 +18,6 @@ export async function applyStandaloneWindowsSettings(options: {
   if (options.hasWsl) return;
   const transform = await options.loadTransform();
   await transform("settings.json", transformStandaloneWindowsSettings);
-}
-
-export async function hasWslDistro({
-  timeoutMs = defaultWslTimeoutMs,
-  command = wslListCommand,
-}: WslListOptions = {}): Promise<boolean> {
-  const result = await runWslList(command, timeoutMs);
-  if (!result.available) return false;
-  return listDistroNames(result.stdout).length > 0;
-}
-
-function runWslList(command: Command, timeoutMs: number): Promise<WslListResult> {
-  const { executable, arguments: args } = command;
-  return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, WSL_UTF8: "1" },
-    });
-    const stdoutChunks: Uint8Array[] = [];
-    child.stdout.on("data", (chunk: Uint8Array) => {
-      stdoutChunks.push(chunk);
-    });
-    child.stderr.resume();
-
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(
-        new Error(`Timed out after ${timeoutMs}ms while running "${executable} ${args.join(" ")}"`),
-      );
-    }, timeoutMs);
-
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") resolve({ available: false });
-      else reject(error);
-    });
-    child.on("close", (exitCode) => {
-      clearTimeout(timer);
-      if (exitCode === 0) resolve({ available: true, stdout: Buffer.concat(stdoutChunks) });
-      else resolve({ available: false });
-    });
-  });
-}
-
-function listDistroNames(stdout: Uint8Array): string[] {
-  const isUtf16 = stdout.includes(0);
-  const text = Buffer.from(stdout).toString(isUtf16 ? "utf16le" : "utf8");
-  return text
-    .replace(/[\uFEFF\0]/g, "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line !== "" && !dockerDesktopDistroPattern.test(line));
 }
 
 // --- JSONC rewriting ---
