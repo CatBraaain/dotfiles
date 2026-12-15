@@ -8,6 +8,9 @@ import { join } from "node:path";
 export const SERVER_WAIT_TIMEOUT_MS = 15_000;
 export const RENDER_TIMEOUT_MS = 30_000;
 export const PARSE_TIMEOUT_MS = 15_000;
+// Spec: google の /goto の link の解決の各要求は 15秒、再要求までの待ちは 6秒。
+export const GOTO_REQUEST_TIMEOUT_MS = 15_000;
+export const GOTO_RETRY_WAIT_MS = 6_000;
 export const CONVERT_TIMEOUT_MS = 15_000;
 export const REDDIT_TIMEOUT_MS = 15_000;
 export const STACKOVERFLOW_TIMEOUT_MS = 15_000;

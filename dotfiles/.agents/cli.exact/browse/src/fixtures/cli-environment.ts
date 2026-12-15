@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import net from "node:net";
 import { basename } from "node:path";
 import * as camoufox from "../camoufox";
+import type { RenderFollowUp } from "../camoufox";
 import { withLockCli } from "../config";
 import * as linuxProcess from "../linux-process";
 import * as server from "../server";
@@ -146,7 +147,7 @@ mock.module("../server", () => ({
 }));
 mock.module("../camoufox", () => ({
   ...camoufox,
-  camoufoxRender: async (url: string, session: string) => {
+  camoufoxRender: async <T>(url: string, session: string, followUp?: RenderFollowUp<T>) => {
     trace({ event: "begin", url, session, slot: process.env.BROWSE_SLOT });
     if (process.env.BROWSE_FIXTURE_GATE) {
       const deadline = Date.now() + 4000;
@@ -162,7 +163,8 @@ mock.module("../camoufox", () => ({
       );
     }
     if (scenario === "abort") throw new Error("render: aborted\ncall log");
-    return "<html>Fixture</html>";
+    const html = "<html>Fixture</html>";
+    return followUp ? followUp(html, { redirectLocation: async () => undefined }) : html;
   },
   recoverCamoufoxBeforeRetry: async () => ({ shouldRetry: true, consumesRecoveryBudget: true }),
 }));

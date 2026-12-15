@@ -9,6 +9,7 @@ import {
   camoufoxBaseUrl,
   camoufoxSessionKey,
   FUNCTIONAL_HEALTH_TIMEOUT_MS,
+  GOTO_REQUEST_TIMEOUT_MS,
   RENDER_TIMEOUT_MS,
   SERVER_WAIT_TIMEOUT_MS,
   stateDir,
@@ -28,22 +29,62 @@ import { ensureCamoufoxServer, camoufoxServerHealthy, recoverCamoufoxServer } fr
 
 declare const document: { documentElement: { outerHTML: string } };
 
-export async function camoufoxRender(url: string, sessionKey: string): Promise<string> {
+export interface RenderSession {
+  redirectLocation(url: string): Promise<string | undefined>;
+}
+
+export type RenderFollowUp<T> = (html: string, session: RenderSession) => Promise<T>;
+
+export async function camoufoxRender<T = string>(
+  url: string,
+  sessionKey: string,
+  followUp?: RenderFollowUp<T>,
+): Promise<T> {
   await ensureCamoufoxServer(AbortSignal.timeout(SERVER_WAIT_TIMEOUT_MS));
   syncPlaywrightCliConfig();
 
   const firefox = useDirectPlaywright() ? loadDirectFirefox() : undefined;
-  if (!firefox) return renderWithPlaywrightCli(url, sessionKey);
+  if (!firefox) return renderWithPlaywrightCli(url, sessionKey, followUp);
 
   const clock = new RenderClock(RENDER_TIMEOUT_MS);
   try {
-    return await withRemoteRenderPage(firefox, camoufoxBaseUrl(), url, clock, async (page) =>
-      renderedHtml(await readRenderedPage(page, CHALLENGE_SIGNALS)),
-    );
-  } catch (error) {
-    throw renderError(error);
+    return await renderDirectly(firefox, url, clock, followUp);
   } finally {
     clock.dispose();
+  }
+}
+
+class FollowUpFailure extends Error {
+  constructor(readonly failure: unknown) {
+    super("render follow-up failed", { cause: failure });
+  }
+}
+
+async function renderDirectly<T>(
+  firefox: RemoteFirefox,
+  url: string,
+  clock: RenderClock,
+  followUp?: RenderFollowUp<T>,
+): Promise<T> {
+  async function read(page: RenderPage): Promise<string> {
+    return renderedHtml(await readRenderedPage(page, CHALLENGE_SIGNALS));
+  }
+  const endpoint = camoufoxBaseUrl();
+  try {
+    if (!followUp) {
+      const html = await withRemoteRenderPage(firefox, endpoint, url, clock, read);
+      return html as T;
+    }
+    return await withRemoteRenderPage(firefox, endpoint, url, clock, read, async (page, html) => {
+      try {
+        return await followUp(html, directRenderSession(page));
+      } catch (error) {
+        throw new FollowUpFailure(error);
+      }
+    });
+  } catch (error) {
+    if (error instanceof FollowUpFailure) throw error.failure;
+    throw renderError(error);
   }
 }
 
@@ -65,7 +106,11 @@ function renderError(error: unknown): Error {
   });
 }
 
-async function renderWithPlaywrightCli(url: string, sessionKey: string): Promise<string> {
+async function renderWithPlaywrightCli<T>(
+  url: string,
+  sessionKey: string,
+  followUp?: RenderFollowUp<T>,
+): Promise<T> {
   // Spec: 実行中の render は server 再起動を待たない（再起動側が全 render
   // スロットの解放を待つため、実行中 render が再起動の完了を待つ循環待ちは
   // 起きない）。再起動が始まっても予算を使い切るまで継続する。
@@ -94,15 +139,49 @@ async function renderWithPlaywrightCli(url: string, sessionKey: string): Promise
     ).catch((error: unknown) => {
       throw renderError(error);
     });
+    let html: string;
     try {
-      return renderedHtml(parseRunCodeResult<RenderedPage>(codeOutput));
+      html = renderedHtml(parseRunCodeResult<RenderedPage>(codeOutput));
     } catch (error) {
       throw renderError(error);
     }
+    if (!followUp) return html as T;
+    return await followUp(html, cliRenderSession(sessionKey));
   } finally {
     clock.dispose();
     await closePage();
   }
+}
+
+function directRenderSession(page: RenderPage): RenderSession {
+  return renderSession(async (url) =>
+    redirectLocationOf(await readRedirectLocation(page, url, GOTO_REQUEST_TIMEOUT_MS)),
+  );
+}
+
+function cliRenderSession(sessionKey: string): RenderSession {
+  return renderSession(async (url) => {
+    const output = await runPlaywrightCli(
+      sessionKey,
+      ["run-code", redirectLocationSnippet(url, GOTO_REQUEST_TIMEOUT_MS)],
+      AbortSignal.timeout(GOTO_REQUEST_TIMEOUT_MS),
+    );
+    return redirectLocationOf(parseRunCodeResult<RedirectAnswer>(output));
+  });
+}
+
+function renderSession(
+  requestRedirectLocation: (url: string) => Promise<string | undefined>,
+): RenderSession {
+  return {
+    async redirectLocation(url) {
+      try {
+        return await requestRedirectLocation(url);
+      } catch {
+        return undefined;
+      }
+    },
+  };
 }
 
 export function runPlaywrightCli(
@@ -215,8 +294,36 @@ interface RenderedPage {
   html: string;
 }
 
+export interface RedirectAnswer {
+  status: number;
+  location?: string;
+}
+
 function challengeWaitSnippet(): string {
   return `async page => (${readRenderedPage.toString()})(page, [${CHALLENGE_SIGNALS.join(",")}])`;
+}
+
+export function redirectLocationSnippet(url: string, timeoutMs: number): string {
+  return `async page => (${readRedirectLocation.toString()})(page, ${JSON.stringify(url)}, ${timeoutMs})`;
+}
+
+async function readRedirectLocation(
+  page: Pick<RenderPage, "request">,
+  url: string,
+  timeoutMs: number,
+): Promise<RedirectAnswer> {
+  const response = await page.request.get(url, { maxRedirects: 0, timeout: timeoutMs });
+  return { status: response.status(), location: response.headers()["location"] };
+}
+
+export function redirectLocationOf({ status, location }: RedirectAnswer): string | undefined {
+  const target = location?.trim();
+  const targetUrl = target ? URL.parse(target) : undefined;
+  const isHttpRedirect =
+    status >= 300 &&
+    status < 400 &&
+    (targetUrl?.protocol === "http:" || targetUrl?.protocol === "https:");
+  return isHttpRedirect ? target : undefined;
 }
 
 async function readRenderedPage(

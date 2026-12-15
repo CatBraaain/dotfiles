@@ -71,7 +71,7 @@ usage: browse search "<query>" [--lang <code>] [--json]
 | ページopen・ナビゲーション・DOM取得 | 30秒 |
 | 直接接続による描画で、ナビゲーションが `DOMContentLoaded` に到達した後 | `load` を最大5秒待ち、完了または待ち時間の満了後に challenge 検出待ちへ進む。描画全体の上限の内側で待つ |
 | Linux で `~/.agents/cli/with-lock` を使っており、render中に他の実行の server再起動が始まったとき | 実行中の render は再起動を待たず実行を継続する（再起動側が renderスロットの解放を待つため、実行中render が再起動の完了を待つ循環待ちは起きない） |
-| openserpパース・trafilatura変換・Reddit の各要求・StackOverflow の各要求・GitHub API の各要求・Hacker News / Wikipedia / arXiv / RSS / fxtwitter の各要求 | 15秒 |
+| openserpパース・trafilatura変換・Reddit の各要求・StackOverflow の各要求・GitHub API の各要求・Hacker News / Wikipedia / arXiv / RSS / fxtwitter の各要求・google の `/goto` の link の解決の各要求 | 15秒 |
 | yt-dlp によるYouTubeメタデータ・字幕の取得 | 60秒 |
 | `twikit_client.py` の実行（login・ツイート・タイムライン・検索） | 120秒 |
 | challenge検出待ち | networkidle待ち5秒・上限5秒（250ms間隔で DOMポーリング） |
@@ -236,7 +236,8 @@ server は SIGINT / SIGTERM を受け取ったとき、browser server を close�
 | 条件・状態 | 操作 | 結果 |
 | --- | --- | --- |
 | 引数あり | 検索実行 | engine を google → duckduckgo → bing の順で試行し、最初に成功したengine の結果上位10件を出力する |
-| google の結果の `url` が相対参照（ルート相対・パス相対・query・fragment・protocol-relative） | 検索結果を出力 | 検索ページの URL を基準に絶対URL へ補完する。例: `/goto?url=…` は `https://www.google.com/goto?url=…`。転送先確認を含め、補完のための追加リクエストは行わない |
+| google の結果の `url` が相対参照（ルート相対・パス相対・query・fragment・protocol-relative） | 検索結果を出力 | 検索ページの URL を基準に絶対URL へ補完する。例: `/goto?url=…` は `https://www.google.com/goto?url=…` |
+| google の結果の `url` が `https://www.google.com/goto?…` | 検索結果を出力 | 出力順に 1件ずつ、検索ページを描画した browser context でリダイレクトを追わずに要求し、3xx の `Location` に `http:`・`https:` の URL があればその URL に置き換える。`Location` にその URL が無い、または要求が失敗したときは 6秒後に 1回だけ同じ link を再要求し、再失敗なら残りの `/goto` の link は要求しない。解決できなかった結果は出力から除く。残った結果が 0件ならその engine は空結果として扱う |
 | 結果の `url` が絶対URL・空文字列・欠損、または engine が google以外 | 検索結果を出力 | URL の補完を行わず、前後の空白を除いたURL を出力する。空文字列・欠損の URL は出力を省略する |
 | `--lang <code>` がある | 検索実行 | `<code>` を小文字へ正規化する。google は `hl` へ常に設定し、`gl` は対応表にあるlang のみ設定する。bing の `mkt`・duckduckgo の `kl` も対応表にあるlang のみ設定する。対応表にないlang では `gl`・`mkt`・`kl` を付与せず、google の `hl` のみ設定される |
 | engine が空結果・captcha・challenge で失敗した | 検索実行 | 次の engine へ進む |
@@ -250,7 +251,7 @@ OpenSERP の各結果フィールドは省略できる。フィールドが存�
 
 `--json` のフィールド: `query`、`engine`、`tookMs`、`results`（各要素は上記の結果フィールド。欠損フィールドは省略し、markdown出力の `type` 既定値 `organic` は補わない）。
 
-`**Took:** <秒>s`（小数第1位まで）と `tookMs`（ミリ秒）は、成功したbackend の最終試行1回の所要時間とする。失敗した先行backend と同一backend への再試行に要した時間は含まない。
+`**Took:** <秒>s`（小数第1位まで）と `tookMs`（ミリ秒）は、成功したbackend の最終試行1回の所要時間とする。google は `/goto` の link の解決と再要求までの待ちを含む。失敗した先行backend と同一backend への再試行に要した時間は含まない。
 
 ## `browse fetch <url>`
 

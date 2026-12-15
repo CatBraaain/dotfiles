@@ -3,6 +3,7 @@ import * as childProcess from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { tryRecoveryBackends } from "../backends";
+import type { RenderSession } from "../camoufox";
 import { RENDER_TIMEOUT_MS, stateDir } from "../config";
 import { writeNpmPlaywrightFixture } from "./npm-playwright";
 
@@ -12,6 +13,7 @@ const isWindowsNpmScenario = scenario === "windows-npm";
 const isLinuxWrapperScenario = scenario === "linux-wrapper";
 const isLinuxScenario = scenario === "linux-direct" || isLinuxWrapperScenario;
 const isDirectScenario = isLinuxScenario || scenario === "windows-direct";
+const isFollowUpScenario = scenario === "follow-up";
 const isNativeWindows = process.platform === "win32";
 const fixtureUrl =
   isWindowsNpmScenario || isDirectScenario
@@ -256,6 +258,13 @@ mock.module("node:child_process", () => ({
       );
       return;
     }
+    if (command === "run-code" && args[2]!.includes("page.request.get(")) {
+      const answer = args[2]!.includes("TOKENA")
+        ? { status: 302, location: "https://example.test/target" }
+        : { status: 200 };
+      queueMicrotask(() => callback(null, `### Result\n${JSON.stringify(answer)}\n`));
+      return;
+    }
     if (command === "open" && scenario.startsWith("health-")) {
       if (
         virtualHealth &&
@@ -326,11 +335,23 @@ const {
 const render = async () => {
   renders += 1;
   try {
-    return await camoufoxRender(fixtureUrl, "fixture-session");
+    return await camoufoxRender(
+      fixtureUrl,
+      "fixture-session",
+      isFollowUpScenario ? collectRedirectLocations : undefined,
+    );
   } finally {
     pendingAfterRender.push(timers.size);
   }
 };
+const gotoUrlA = "https://www.google.com/goto?url=TOKENA&gsessionid=s";
+const gotoUrlB = "https://www.google.com/goto?url=TOKENB&gsessionid=s";
+const locations: (string | undefined)[] = [];
+async function collectRedirectLocations(html: string, session: RenderSession): Promise<string> {
+  locations.push(await session.redirectLocation(gotoUrlA));
+  locations.push(await session.redirectLocation(gotoUrlB));
+  return html;
+}
 let html: string | undefined;
 let error: string | undefined;
 try {
@@ -370,6 +391,7 @@ console.log(
     renders,
     commands,
     pendingAfterRender,
+    locations,
     healthDeadlines,
     renderBudgets,
     polling,

@@ -1,27 +1,40 @@
 import { afterEach, beforeEach, describe, it, mock, spyOn } from "bun:test";
 import assert from "node:assert/strict";
 import * as camoufox from "./camoufox";
-import { CAMOUFOX_SEARCH_SESSION_KEY, camoufoxSessionKey, openserpBaseUrl } from "./config";
+import type { RenderFollowUp, RenderSession } from "./camoufox";
+import {
+  CAMOUFOX_SEARCH_SESSION_KEY,
+  camoufoxSessionKey,
+  GOTO_RETRY_WAIT_MS,
+  openserpBaseUrl,
+} from "./config";
 import { searchOne } from "./search";
 import * as server from "./server";
+import * as util from "./util";
 
 const html = "<html><body>Search results</body></html>";
 const googleSearchUrl = "https://www.google.com/search?q=test+query&hl=ja&gl=jp";
+const unresolvedSession: RenderSession = { redirectLocation: async () => undefined };
+
+function gotoUrl(token: string): string {
+  return `https://www.google.com/goto?url=${token}&gsessionid=session`;
+}
+
+function rendersHtml(html: string, session: RenderSession = unresolvedSession) {
+  return async <T>(_url: string, _sessionKey: string, followUp?: RenderFollowUp<T>): Promise<T> =>
+    followUp ? followUp(html, session) : (html as T);
+}
 
 beforeEach(() => {
-  spyOn(camoufox, "camoufoxRender").mockResolvedValue(html);
+  spyOn(camoufox, "camoufoxRender").mockImplementation(rendersHtml(html));
   spyOn(server, "ensureOpenserpServer").mockResolvedValue(undefined);
 });
 
 afterEach(() => mock.restore());
 
 describe("searchOne result URLs", () => {
-  it("resolves Google's relative URLs against the rendered search URL without extra requests", async () => {
+  it("absolutizes Google's relative result URLs other than /goto without extra requests", async () => {
     const relativeUrls = [
-      [
-        "/goto?url=https%3A%2F%2Fexample.com%2Farticle",
-        "https://www.google.com/goto?url=https%3A%2F%2Fexample.com%2Farticle",
-      ],
       ["article/page", "https://www.google.com/article/page"],
       ["../article", "https://www.google.com/article"],
       ["?page=2", "https://www.google.com/search?page=2"],
@@ -37,6 +50,7 @@ describe("searchOne result URLs", () => {
       snippet: "Example result",
     }));
     const parseRequest = spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results }));
+    const redirectLocation = spyOn(unresolvedSession, "redirectLocation");
     const renderRequest = spyOn(camoufox, "camoufoxRender");
 
     const outcome = await searchOne("test query", "JA");
@@ -49,14 +63,130 @@ describe("searchOne result URLs", () => {
         url: relativeUrls[index]?.[1],
       })),
     );
-    assert.deepEqual(renderRequest.mock.calls, [
-      [googleSearchUrl, camoufoxSessionKey(CAMOUFOX_SEARCH_SESSION_KEY)],
-    ]);
+    assert.deepEqual(
+      renderRequest.mock.calls.map(([url, sessionKey]) => [url, sessionKey]),
+      [[googleSearchUrl, camoufoxSessionKey(CAMOUFOX_SEARCH_SESSION_KEY)]],
+    );
+    assert.equal(redirectLocation.mock.calls.length, 0);
     assert.equal(parseRequest.mock.calls.length, 1);
     const [endpoint, request] = parseRequest.mock.calls[0]!;
     assert.equal(endpoint, `${openserpBaseUrl()}/google/parse?format=json`);
     assert.equal(request?.method, "POST");
     assert.equal(request?.body, html);
+  });
+
+  it("replaces Google's /goto result URLs with the Location resolved in the rendered page's session", async () => {
+    const results = [
+      { rank: 1, title: "Relative goto", url: "/goto?url=TOKEN1" },
+      { rank: 2, title: "Absolute goto", url: gotoUrl("TOKEN2") },
+      { rank: 3, title: "Plain", url: "https://example.com/article" },
+    ];
+    const session: RenderSession = {
+      redirectLocation: async (url) =>
+        `https://example.test/target?url=${new URL(url).searchParams.get("url")}`,
+    };
+    const redirectLocation = spyOn(session, "redirectLocation");
+    const delay = spyOn(util, "delay").mockResolvedValue(undefined);
+    spyOn(camoufox, "camoufoxRender").mockImplementation(rendersHtml(html, session));
+    spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results }));
+
+    const outcome = await searchOne("test query");
+
+    assert.equal(outcome.engine, "google");
+    assert.deepEqual(outcome.results, [
+      { rank: 1, title: "Relative goto", url: "https://example.test/target?url=TOKEN1" },
+      { rank: 2, title: "Absolute goto", url: "https://example.test/target?url=TOKEN2" },
+      results[2],
+    ]);
+    assert.deepEqual(
+      redirectLocation.mock.calls.map(([url]) => url),
+      ["https://www.google.com/goto?url=TOKEN1", gotoUrl("TOKEN2")],
+    );
+    assert.equal(delay.mock.calls.length, 0);
+  });
+
+  it("re-requests an unresolved /goto link once after 6 seconds and drops it with the remaining /goto links when it fails again", async () => {
+    const results = [
+      { rank: 1, title: "Resolved", url: gotoUrl("TOKEN1") },
+      { rank: 2, title: "Unresolved", url: gotoUrl("TOKEN2") },
+      { rank: 3, title: "Plain", url: "https://example.com/article" },
+      { rank: 4, title: "Skipped", url: gotoUrl("TOKEN3") },
+    ];
+    const session: RenderSession = {
+      redirectLocation: async (url) =>
+        url === gotoUrl("TOKEN1") ? "https://example.test/target1" : undefined,
+    };
+    const redirectLocation = spyOn(session, "redirectLocation");
+    const delay = spyOn(util, "delay").mockResolvedValue(undefined);
+    spyOn(camoufox, "camoufoxRender").mockImplementation(rendersHtml(html, session));
+    spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results }));
+
+    const outcome = await searchOne("test query");
+
+    assert.equal(outcome.engine, "google");
+    assert.deepEqual(outcome.results, [
+      { rank: 1, title: "Resolved", url: "https://example.test/target1" },
+      results[2],
+    ]);
+    assert.deepEqual(
+      redirectLocation.mock.calls.map(([url]) => url),
+      [gotoUrl("TOKEN1"), gotoUrl("TOKEN2"), gotoUrl("TOKEN2")],
+    );
+    assert.deepEqual(delay.mock.calls, [[GOTO_RETRY_WAIT_MS]]);
+  });
+
+  it("keeps a /goto link that resolves on its second request", async () => {
+    const results = [
+      { rank: 1, title: "Second request", url: gotoUrl("TOKEN1") },
+      { rank: 2, title: "First request", url: gotoUrl("TOKEN2") },
+    ];
+    const session: RenderSession = { redirectLocation: async () => undefined };
+    const redirectLocation = spyOn(session, "redirectLocation")
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce("https://example.test/target1")
+      .mockResolvedValueOnce("https://example.test/target2");
+    const delay = spyOn(util, "delay").mockResolvedValue(undefined);
+    spyOn(camoufox, "camoufoxRender").mockImplementation(rendersHtml(html, session));
+    spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ results }));
+
+    const outcome = await searchOne("test query");
+
+    assert.deepEqual(outcome.results, [
+      { rank: 1, title: "Second request", url: "https://example.test/target1" },
+      { rank: 2, title: "First request", url: "https://example.test/target2" },
+    ]);
+    assert.deepEqual(
+      redirectLocation.mock.calls.map(([url]) => url),
+      [gotoUrl("TOKEN1"), gotoUrl("TOKEN1"), gotoUrl("TOKEN2")],
+    );
+    assert.deepEqual(delay.mock.calls, [[GOTO_RETRY_WAIT_MS]]);
+  });
+
+  it("falls back to the next engine when every Google /goto link stays unresolved", async () => {
+    const googleResults = [
+      { rank: 1, title: "Unresolved", url: gotoUrl("TOKEN1") },
+      { rank: 2, title: "Skipped", url: gotoUrl("TOKEN2") },
+    ];
+    const duckResults = [{ rank: 1, title: "Duck result", url: "https://example.com/duck" }];
+    const redirectLocation = spyOn(unresolvedSession, "redirectLocation");
+    const delay = spyOn(util, "delay").mockResolvedValue(undefined);
+    const parseRequest = spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ results: googleResults }))
+      .mockResolvedValueOnce(Response.json({ results: duckResults }));
+
+    const outcome = await searchOne("test query");
+
+    assert.equal(outcome.engine, "duckduckgo");
+    assert.deepEqual(outcome.results, duckResults);
+    assert.deepEqual(
+      parseRequest.mock.calls.map(([url]) => url),
+      ["google", "duckduckgo"].map((engine) => `${openserpBaseUrl()}/${engine}/parse?format=json`),
+    );
+    assert.deepEqual(
+      redirectLocation.mock.calls.map(([url]) => url),
+      [gotoUrl("TOKEN1"), gotoUrl("TOKEN1")],
+    );
+    assert.deepEqual(delay.mock.calls, [[GOTO_RETRY_WAIT_MS]]);
   });
 
   it("preserves Google's absolute URLs byte-for-byte and keeps empty and missing URLs", async () => {
@@ -151,7 +281,7 @@ describe("search pipeline contract", () => {
     const rendered = spyOn(camoufox, "camoufoxRender")
       .mockRejectedValueOnce(new Error("render: challenge detected"))
       .mockRejectedValueOnce(new Error("render: challenge detected"))
-      .mockResolvedValue(html);
+      .mockImplementation(rendersHtml(html));
     const prepare = spyOn(camoufox, "recoverCamoufoxBeforeRetry").mockResolvedValue({
       shouldRetry: true,
       consumesRecoveryBudget: false,
@@ -171,10 +301,12 @@ describe("search pipeline contract", () => {
   it("uses only the successful final attempt for tookMs and applies 15-second parse deadlines", async () => {
     let now = 0;
     spyOn(Date, "now").mockImplementation(() => now);
-    spyOn(camoufox, "camoufoxRender").mockImplementation(async () => {
-      now += 70;
-      return html;
-    });
+    spyOn(camoufox, "camoufoxRender").mockImplementation(
+      async <T>(_url: string, _key: string, followUp?: RenderFollowUp<T>) => {
+        now += 70;
+        return followUp ? followUp(html, unresolvedSession) : (html as T);
+      },
+    );
     let parses = 0;
     const parseRequest = spyOn(globalThis, "fetch").mockImplementation(
       Object.assign(

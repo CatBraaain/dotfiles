@@ -1,11 +1,28 @@
-import { describe, it } from "bun:test";
+import { describe, it, mock, spyOn } from "bun:test";
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RenderClock, startLocalHttpProbe } from "./camoufox";
-import { CAMOUFOX_DEFAULT_BASE_URL, SLOT_COUNT, slotLockFile } from "./config";
+import {
+  camoufoxRender,
+  redirectLocationOf,
+  redirectLocationSnippet,
+  RenderClock,
+  startLocalHttpProbe,
+  type RedirectAnswer,
+  type RenderFollowUp,
+} from "./camoufox";
+import {
+  CAMOUFOX_DEFAULT_BASE_URL,
+  GOTO_REQUEST_TIMEOUT_MS,
+  SLOT_COUNT,
+  slotLockFile,
+} from "./config";
+import * as playwrightCli from "./playwright-cli";
+import * as playwrightRender from "./playwright-render";
+import type { RenderPage, RemoteFirefox } from "./playwright-render";
+import * as server from "./server";
 import { withLockMainPath } from "./fixtures/with-lock";
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -56,6 +73,7 @@ interface Completion {
   renders: number;
   commands: string[];
   pendingAfterRender: number[];
+  locations?: (string | null)[];
   deadlinesFired: number;
   aborted: boolean[];
 }
@@ -214,6 +232,32 @@ describe("camoufoxRender deadline lifecycle", () => {
       }
     });
   }
+
+  it("resolves follow-up redirect locations through run-code on the open session before closing it", async () => {
+    const root = mkdtempSync(join(tmpdir(), "browse-render-"));
+    try {
+      const { code, messages } = await launchRender(root, "follow-up").exited;
+      const [completed, exited] = messages;
+      assert.ok(completed);
+      assert.ok(exited);
+      assert.equal(code, 0);
+      assert.equal(completed.html, "<html>ready</html>");
+      assert.deepEqual(completed.commands, [
+        "close",
+        "open",
+        "run-code",
+        "run-code",
+        "run-code",
+        "close",
+      ]);
+      assert.deepEqual(completed.locations, ["https://example.test/target", null]);
+      assert.deepEqual(completed.pendingAfterRender, [0]);
+      assert.equal(exited.deadlinesFired, 0);
+      assert.deepEqual(exited.aborted, [false]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it("still aborts active work and closes its page at the deadline", async () => {
     const root = mkdtempSync(join(tmpdir(), "browse-render-"));
@@ -386,5 +430,177 @@ describe("shared health and challenge timeout boundaries", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("render session redirect resolution", () => {
+  const gotoUrl = "https://www.google.com/goto?url=TOKEN&gsessionid=session";
+
+  it("keeps the Location of a 3xx answer only when it is an http(s) URL", () => {
+    const answers = [
+      [{ status: 302, location: "https://example.test/target" }, "https://example.test/target"],
+      [{ status: 301, location: "http://example.test/target" }, "http://example.test/target"],
+      [{ status: 302, location: " https://example.test/target " }, "https://example.test/target"],
+      [{ status: 200, location: "https://example.test/target" }, undefined],
+      [{ status: 302 }, undefined],
+      [{ status: 302, location: "/relative" }, undefined],
+      [{ status: 302, location: "ftp://example.test/file" }, undefined],
+    ] as const;
+    for (const [answer, expected] of answers) {
+      assert.equal(redirectLocationOf(answer), expected, `answer: ${JSON.stringify(answer)}`);
+    }
+  });
+
+  it("serializes a self-contained redirect request program for playwright-cli", async () => {
+    const requests: unknown[] = [];
+    const page: Pick<RenderPage, "request"> = {
+      request: {
+        async get(url, options) {
+          requests.push([url, options]);
+          return {
+            status: () => 302,
+            headers: () => ({ location: "https://example.test/target" }),
+          };
+        },
+      },
+    };
+    const program = new Function(
+      `return (${redirectLocationSnippet(gotoUrl, GOTO_REQUEST_TIMEOUT_MS)});`,
+    )() as (page: Pick<RenderPage, "request">) => Promise<RedirectAnswer>;
+
+    const answer = await program(page);
+
+    assert.deepEqual(answer, { status: 302, location: "https://example.test/target" });
+    assert.deepEqual(requests, [[gotoUrl, { maxRedirects: 0, timeout: 15000 }]]);
+  });
+});
+
+describe("camoufoxRender follow-up session on the direct connection", () => {
+  const gotoUrl = "https://www.google.com/goto?url=TOKEN&gsessionid=session";
+
+  function fixturePage(answer: RedirectAnswer | Error): { page: RenderPage; events: string[] } {
+    const events: string[] = [];
+    const page: RenderPage = {
+      once() {},
+      async goto() {
+        events.push("goto");
+      },
+      async waitForLoadState() {},
+      async evaluate() {
+        return "<html>ready</html>";
+      },
+      async waitForTimeout() {},
+      request: {
+        async get(url, options) {
+          events.push(
+            `request ${url} maxRedirects=${options.maxRedirects} timeout=${options.timeout}`,
+          );
+          if (answer instanceof Error) throw answer;
+          const headers: Record<string, string> = {};
+          if (answer.location !== undefined) headers["location"] = answer.location;
+          return { status: () => answer.status, headers: () => headers };
+        },
+      },
+    };
+    return { page, events };
+  }
+
+  function fixtureFirefox(page: RenderPage, events: string[]): RemoteFirefox {
+    return {
+      async connect() {
+        return {
+          async newPage() {
+            events.push("page");
+            return page;
+          },
+          async close() {
+            events.push("disconnect");
+          },
+        };
+      },
+    };
+  }
+
+  // Resolves to the follow-up's result, or to the error the render rejected with.
+  async function renderWithFollowUp<T>(
+    answer: RedirectAnswer | Error,
+    followUp: RenderFollowUp<T>,
+  ): Promise<{ outcome: T | unknown; events: string[] }> {
+    const root = mkdtempSync(join(tmpdir(), "browse-session-"));
+    const previousCacheHome = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = root;
+    try {
+      const { page, events } = fixturePage(answer);
+      spyOn(server, "ensureCamoufoxServer").mockResolvedValue(undefined);
+      spyOn(playwrightCli, "loadCliPlaywrightCore").mockReturnValue({
+        firefox: fixtureFirefox(page, events),
+      });
+      spyOn(playwrightRender, "useDirectPlaywright").mockReturnValue(true);
+
+      const outcome = await camoufoxRender(
+        "https://example.test/search",
+        "session",
+        followUp,
+      ).catch((error: unknown) => error);
+
+      return { outcome, events };
+    } finally {
+      mock.restore();
+      if (previousCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = previousCacheHome;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  function recordRedirectLocation(locations: (string | undefined)[]): RenderFollowUp<string> {
+    return async (html, session) => {
+      locations.push(await session.redirectLocation(gotoUrl));
+      return html;
+    };
+  }
+
+  it("requests the /goto link on the rendered page without following redirects and before disconnecting", async () => {
+    const locations: (string | undefined)[] = [];
+
+    const { outcome, events } = await renderWithFollowUp(
+      { status: 302, location: "https://example.test/target" },
+      recordRedirectLocation(locations),
+    );
+
+    assert.equal(outcome, "<html>ready</html>");
+    assert.deepEqual(locations, ["https://example.test/target"]);
+    assert.deepEqual(events, [
+      "page",
+      "goto",
+      `request ${gotoUrl} maxRedirects=0 timeout=15000`,
+      "disconnect",
+    ]);
+  });
+
+  it("treats a failed redirect request as unresolved", async () => {
+    const locations: (string | undefined)[] = [];
+
+    const { outcome, events } = await renderWithFollowUp(
+      new Error("request timed out"),
+      recordRedirectLocation(locations),
+    );
+
+    assert.equal(outcome, "<html>ready</html>");
+    assert.deepEqual(locations, [undefined]);
+    assert.equal(events.at(-1), "disconnect");
+  });
+
+  it("rejects with the follow-up's own error instead of a render failure", async () => {
+    const parseError = new Error("parse: captcha detected");
+
+    const { outcome, events } = await renderWithFollowUp(
+      { status: 302, location: "https://example.test/target" },
+      async () => {
+        throw parseError;
+      },
+    );
+
+    assert.strictEqual(outcome, parseError);
+    assert.equal(events.at(-1), "disconnect");
   });
 });

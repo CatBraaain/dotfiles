@@ -60,6 +60,15 @@ function fixture(onClose?: (openDialog: () => void) => Promise<void>) {
               return read();
             },
             async waitForTimeout() {},
+            request: {
+              async get(target, options) {
+                events.push(`request ${target} ${JSON.stringify(options)}`);
+                return {
+                  status: () => 302,
+                  headers: () => ({ location: "https://example.test/target" }),
+                };
+              },
+            },
           };
         },
         async close() {
@@ -102,6 +111,79 @@ it("rejects file URLs before connecting", async () => {
     /file:.*blocked/,
   );
   assert.deepEqual(events, []);
+});
+
+it("runs the follow-up on the rendered page before disconnecting and returns its result", async () => {
+  const { firefox, events } = fixture();
+  const location = await withRemoteRenderPage(
+    firefox,
+    endpoint,
+    url,
+    budget(),
+    (page) => page.evaluate(() => "<html>ready</html>"),
+    async (page, html) => {
+      events.push(`follow-up ${html}`);
+      const response = await page.request.get("https://example.test/goto", {
+        maxRedirects: 0,
+        timeout: 15_000,
+      });
+      return response.headers()["location"];
+    },
+  );
+  assert.equal(location, "https://example.test/target");
+  assert.deepEqual(events, [
+    `connect ${endpoint} 12345`,
+    "private page",
+    `domcontentloaded ${url}`,
+    "load 5000",
+    "follow-up <html>ready</html>",
+    'request https://example.test/goto {"maxRedirects":0,"timeout":15000}',
+    "disconnect",
+  ]);
+});
+
+it("rejects with the follow-up error after disconnecting", async () => {
+  const { firefox, events } = fixture();
+  const followUpError = new Error("follow-up failed");
+  await assert.rejects(
+    withRemoteRenderPage(
+      firefox,
+      endpoint,
+      url,
+      budget(),
+      async () => "rendered",
+      async () => {
+        throw followUpError;
+      },
+    ),
+    (error) => error === followUpError,
+  );
+  assert.equal(events.at(-1), "disconnect");
+});
+
+it("skips the follow-up when the render budget expires", async () => {
+  const { firefox, events } = fixture();
+  const controller = new AbortController();
+  let followUps = 0;
+  await assert.rejects(
+    withRemoteRenderPage(
+      firefox,
+      endpoint,
+      url,
+      budget(controller),
+      () => {
+        controller.abort();
+        return never;
+      },
+      async () => {
+        followUps += 1;
+        return "unused";
+      },
+    ),
+    /aborted/i,
+  );
+  assert.equal(followUps, 0);
+  assert.equal(events.at(-1), "disconnect");
 });
 
 it("disconnects without returning DOM after a dialog", async () => {

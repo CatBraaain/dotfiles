@@ -11,6 +11,16 @@ export interface RenderPage {
   waitForLoadState(state: "load" | "networkidle", options: { timeout: number }): Promise<void>;
   evaluate(read: () => string): Promise<string>;
   waitForTimeout(ms: number): Promise<void>;
+  request: RenderRequest;
+}
+
+export interface RenderRequest {
+  get(url: string, options: { maxRedirects: 0; timeout: number }): Promise<RenderResponse>;
+}
+
+export interface RenderResponse {
+  status(): number;
+  headers(): Record<string, string>;
 }
 
 interface RemoteBrowser {
@@ -60,13 +70,31 @@ export function useDirectPlaywright(
   }
 }
 
-export async function withRemoteRenderPage<T>(
+type RenderPageFollowUp<T, R> = (page: RenderPage, value: T) => Promise<R>;
+
+export function withRemoteRenderPage<T>(
   firefox: RemoteFirefox,
   endpoint: string,
   url: string,
   budget: { signal: AbortSignal; remainingMs: number },
   read: (page: RenderPage) => Promise<T>,
-): Promise<T> {
+): Promise<T>;
+export function withRemoteRenderPage<T, R>(
+  firefox: RemoteFirefox,
+  endpoint: string,
+  url: string,
+  budget: { signal: AbortSignal; remainingMs: number },
+  read: (page: RenderPage) => Promise<T>,
+  followUp: RenderPageFollowUp<T, R>,
+): Promise<R>;
+export async function withRemoteRenderPage<T, R>(
+  firefox: RemoteFirefox,
+  endpoint: string,
+  url: string,
+  budget: { signal: AbortSignal; remainingMs: number },
+  read: (page: RenderPage) => Promise<T>,
+  followUp?: RenderPageFollowUp<T, R>,
+): Promise<T | R> {
   if (new URL(url).protocol === "file:") throw new Error('Access to "file:" protocol is blocked');
   const { signal } = budget;
   signal.throwIfAborted();
@@ -78,7 +106,7 @@ export async function withRemoteRenderPage<T>(
   signal.addEventListener("abort", abortRender, { once: true });
 
   let dialogError: Error | undefined;
-  async function render() {
+  async function render(): Promise<{ page: RenderPage; value: T }> {
     signal.throwIfAborted();
     const page = await browser.newPage();
     signal.throwIfAborted();
@@ -92,13 +120,15 @@ export async function withRemoteRenderPage<T>(
     } catch (error) {
       if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
     }
-    return read(page);
+    return { page, value: await read(page) };
   }
 
-  let result: T;
+  let page: RenderPage;
+  let value: T;
   let renderFailed = false;
   try {
-    result = await Promise.race([stopped.promise, render()]);
+    ({ page, value } = await Promise.race([stopped.promise, render()]));
+    if (followUp) return await followUp(page, value);
   } catch (error) {
     renderFailed = true;
     throw error;
@@ -109,7 +139,7 @@ export async function withRemoteRenderPage<T>(
     });
   }
   if (dialogError) throw dialogError;
-  return result;
+  return value;
 }
 
 async function disconnect(browser: RemoteBrowser): Promise<void> {
