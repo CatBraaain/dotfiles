@@ -847,7 +847,7 @@ dist の `<name>.executable` ファイルの展開名は、Windows を含むす�
 
 フックは独立した bun プロセスとして、実行用コピーから直接実行される。コピーの配置と `cwd` は §build: ローカルフック と §applyスクリプト に従う。実行プロセスには、通常の親プロセス環境に加えて環境変数で `DOTFILES_DIST_DIR`（distルートの絶対パス）、`DOTFILES_HOME_ROOT`（homeルートの絶対パス）、`DOTFILES_MANAGER_SRC`（dotfiles-managerの `src` ディレクトリの絶対パス）を渡す。build / apply のフックが必要とする外部パッケージは、実行時に Bun の auto-install で解決する。auto-install は依存のバージョン固定ができない。
 
-build / apply の通常・postフックでは、import せずに `await loadHookContext()` で共有コンテキストを取得できる。たとえば build フックでは `const { merge } = await loadHookContext()` で取り出した `merge` は、`merge(path, patch)` として直接呼び出せる。`context.distDir` は distルートの絶対パスである。コンテキストの各操作は §build: ローカルフック を参照する。
+build / apply の通常・postフックでは、import せずに `await loadHookContext()` で共有コンテキストを取得できる。たとえば build フックでは `const { merge } = await loadHookContext()` で取り出した `merge` は、`merge(path, patch)` として直接呼び出せる。`context.distDir` は distルートの絶対パス、`context.homeRoot` は homeルートの絶対パスである。コンテキストの各操作は §build: ローカルフック を参照する。
 
 ### フックの出力
 

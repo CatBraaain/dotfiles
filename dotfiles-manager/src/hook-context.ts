@@ -9,6 +9,7 @@ import { hasWslDistro } from "./wsl.ts";
 
 type HookContext = {
   distDir: string;
+  homeRoot: string;
   resolvePaths(path: string): { distPath: string; homePath: string };
   syncGithubMirror(repo: string): Promise<string>;
   transform(path: string, edit: (content: string) => string | Promise<string>): Promise<void>;
@@ -83,6 +84,7 @@ async function createHookContext(): Promise<HookContext> {
   const homeRoot = resolve(hookEnv("DOTFILES_HOME_ROOT"));
   return {
     distDir,
+    homeRoot,
     resolvePaths: (path: string) => resolvePaths(process.cwd(), distDir, homeRoot, path),
     syncGithubMirror: (repo: string) =>
       import(resolve(hookEnv("DOTFILES_MANAGER_SRC"), "build-external.ts")).then((external) =>

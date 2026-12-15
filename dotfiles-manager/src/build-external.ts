@@ -27,13 +27,13 @@ import {
   runWslExternalCopy,
   uncDistro,
   type GitTraceNotice,
+  type ProcessResult,
   type WslConnection,
 } from "./wsl.ts";
 import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from "yaml";
 
 const externalFileName = "external.data.yaml";
 
-type ProcessResult = { ok: boolean; stdout: string; stderr: string };
 type TextEdit = { path: string; text: string };
 type ExternalRepo = {
   repo: string;

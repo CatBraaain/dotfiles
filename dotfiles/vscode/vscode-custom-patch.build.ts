@@ -149,7 +149,6 @@ async function pruneCache(parent: string, current: string): Promise<void> {
 }
 
 if (import.meta.main) {
-  const distDir = process.env.DOTFILES_DIST_DIR;
-  if (!distDir) throw new Error("DOTFILES_DIST_DIR is not set");
+  const { distDir } = await loadHookContext();
   await buildCustomPatch(process.cwd(), distDir);
 }

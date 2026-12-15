@@ -2644,7 +2644,7 @@ describe("local build hooks", () => {
   const context = await loadHookContext();
   const paths = context.resolvePaths("settings.json");
   const homeContent = await Bun.file(paths.homePath).text();
-  await Bun.write("hook-ran.txt", JSON.stringify({ cwd: process.cwd(), paths, homeContent }));
+  await Bun.write("hook-ran.txt", JSON.stringify({ cwd: process.cwd(), homeRoot: context.homeRoot, paths, homeContent }));
 }`,
     );
     const hookEvents: string[] = [];
@@ -2667,6 +2667,7 @@ describe("local build hooks", () => {
           distPath: join(distRoot, "mapped-vscode.exact/settings.json"),
           homePath: join(homeRoot, "mapped-vscode/settings.json"),
         },
+        homeRoot,
         homeContent: '{"location":"final"}',
       },
     );

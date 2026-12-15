@@ -4,8 +4,7 @@ import { isAbsolute, join, relative, sep } from "node:path";
 type DirectoryRename = { source: string; destination: string };
 
 async function main(): Promise<void> {
-  const configuredDistDir = process.env.DOTFILES_DIST_DIR;
-  if (!configuredDistDir) throw new Error("DOTFILES_DIST_DIR must be set");
+  const { distDir: configuredDistDir } = await loadHookContext();
   const distDir = await realpath(configuredDistDir);
   const skillsDir = await realpath(process.cwd());
   const relativeSkillsDir = relative(distDir, skillsDir);

@@ -27,9 +27,9 @@ type Run = (argv: string[]) => Promise<string>;
 
 async function main(): Promise<void> {
   if (process.platform !== "linux" && process.platform !== "win32") return;
-  const { DOTFILES_HOME_ROOT: homeRoot, DOTFILES_DIST_DIR: distRoot } = process.env;
+  const { homeRoot, distDir } = await loadHookContext();
   const scriptPath = process.argv[1];
-  if (!homeRoot || !distRoot || !scriptPath) throw new Error("apply hook paths are not set");
+  if (!scriptPath) throw new Error("apply hook paths are not set");
   const homeRelativeDir = relative(homeRoot, dirname(scriptPath));
   if (
     isAbsolute(homeRelativeDir) ||
@@ -47,7 +47,7 @@ async function main(): Promise<void> {
   if (isWsl && !targets.some(({ platform }) => platform === "windows")) {
     console.warn("[windows] Windows PowerShell not found; skipping");
   }
-  const vscodeDir = join(distRoot, homeRelativeDir);
+  const vscodeDir = join(distDir, homeRelativeDir);
   const results = await Promise.allSettled(
     targets.map((target) => applyCustomPatch(vscodeDir, homeRoot, target)),
   );
