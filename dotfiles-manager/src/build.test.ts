@@ -14,6 +14,7 @@ import { applyReplacements, applyReplaceSidecars, parseReplaceSidecar } from "./
 import { collectHooks, runHooks } from "./build-hooks.ts";
 import { main } from "./build.ts";
 import { collectDifferences } from "./diff.ts";
+import { hookCommand } from "./hook-runner.ts";
 import { convertLnkDeclarations } from "./lnk.ts";
 import { hasWslDistro } from "./wsl.ts";
 
@@ -2068,14 +2069,26 @@ co = checkout
       await put(
         root,
         "bin/git",
-        `#!${process.execPath}\nimport { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(gitCalls)}, process.argv.slice(2).join(" ") + "\\n");\nif (process.env.TEST_GIT_FAIL === "1") { console.error("offline"); process.exit(1); }\n`,
+        `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(gitCalls)}, args.join(" ") + "\\n");
+if (args.includes("rev-parse")) console.log("abc123");
+if (args.includes("pull") && process.env.TEST_GIT_FAIL === "1") {
+  console.error("offline");
+  process.exit(1);
+}
+`,
       );
       await chmod(fakeGit, 0o755);
 
-      const child = Bun.spawn([process.execPath, join(root, "dotfiles/.gitconfig.build.ts")], {
+      const child = Bun.spawn(hookCommand(join(root, "dotfiles/.gitconfig.build.ts")), {
         env: {
           ...process.env,
           HOME: homeRoot,
+          DOTFILES_DIST_DIR: distRoot,
+          DOTFILES_HOME_ROOT: homeRoot,
+          DOTFILES_MANAGER_SRC: import.meta.dir,
           PATH: join(root, "bin"),
           BUILD_FORCE_PULL: force ? "1" : "0",
           TEST_GIT_FAIL: fail ? "1" : "0",
@@ -2090,12 +2103,12 @@ co = checkout
         "[core]\neditor = code\n[alias]\nco = checkout\n",
       );
       const calls = existsSync(gitCalls) ? (await readFile(gitCalls, "utf8")).trimEnd() : "";
-      assert.equal(
-        calls,
-        pulls
-          ? `-C ${join(homeRoot, "mirrors/github.com/GitAlias/gitalias")} pull --ff-only --quiet`
-          : "",
-      );
+      const mirrorDir = join(homeRoot, "mirrors/github.com/GitAlias/gitalias");
+      const gitArgs = `-c core.longpaths=true -C ${mirrorDir}`;
+      const revision = `${gitArgs} rev-parse HEAD`;
+      const expectedCalls = pulls ? [revision, `${gitArgs} pull --ff-only --quiet`] : [];
+      if (pulls && !fail) expectedCalls.push(revision);
+      assert.equal(calls, expectedCalls.join("\n"));
       if (fail) assert.match(stderr, /warning: git pull failed.*offline/);
       else assert.equal(stderr, "");
       const recordedPull = Number((await readFile(join(homeRoot, pullTimePath), "utf8")).trim());

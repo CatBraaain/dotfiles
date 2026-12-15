@@ -142,7 +142,7 @@ dist を削除し、`dotfiles/` をコピーして作り直す。名前が `.ign
 
 ローカルフックが `loadHookContext()` で取得する共有コンテキストの操作を以下に示す。
 
-- `context.syncGithubMirror(repo)`: GitHub の `<owner>/<repo>` mirror を §build: 外部取得 の既定6時間・強制更新・pull失敗規則で同期し、読み取り用の絶対パスを返す。mirror同期方法は §build: 外部取得 と同じくWSL接続の自己解決を含む。GitAliasフックは Windows でこの method を使う
+- `context.syncGithubMirror(repo)`: GitHub の `<owner>/<repo>` mirror を §build: 外部取得 の既定6時間・強制更新・pull失敗規則で同期し、読み取り用の絶対パスを返す。mirror同期方法は §build: 外部取得 と同じくWSL接続の自己解決を含む。GitAliasフックは mirror を同期するすべての OS でこのメソッドを使う
 - `context.resolvePaths(path)`: `path` に `cwd` 相対のファイルパスを渡すと、対応するdist と home の絶対パスを `{ distPath, homePath }` で返す。home側は §差分検知 の対応関係を使い、親ディレクトリの `.exact`、末尾ファイルの `.executable` / `.symlink` を変換する。現在のファイルの有無にかかわらず解決し、ファイル内容の読み書きや symlink の実体追跡は行わない。`..` を含むパスは dist内に解決される場合に使える。絶対パス、dist外に解決されるパス、ファイルを指定しない空パスや末尾が `/`・`.`・`..` のパスはエラーになる。パスの解決はフックの生成・変更・移動・削除の対象範囲を広げない
 - `context.transform(path, edit)`: `context.resolvePaths(path)` の `distPath` で解決される dist側ファイルの内容を読み、`edit` の返り値を書き戻す。`edit` は読み込んだ内容の文字列を受け取り、変換後の文字列を返す。読み込みと書き込みの両方で、内容が空文字列でないとき末尾の改行は1つに正規化される。dist側ファイルが存在しないときは何もせず、`edit` は呼ばれない。書き込みはフックの生成・変更の対象範囲に含まれる
 - `context.merge(path, patch)`: `path` はフックの `cwd` からの相対ファイルパス。対応する dist フォルダ以下の既存の通常ファイルを [merge変換](#build-merge変換) の基底と同じ規則で読み、`patch` オブジェクトを対象形式の1レイヤーとして [パッチ適用](#パッチ適用) し、同じ canonical 形式で書き戻す。対象の拡張子（`.json`・`.yaml`・`.toml`・`.ini`）が形式を決める。パッチの値は対象形式で表せる値を使う。対象が存在しない場合や未対応の拡張子の場合はエラーになる
@@ -253,7 +253,7 @@ Git Trace2 の保存先と警告は、内部CLI の `apply`（`--dry-run` を含
 
 同じ設定の repo は並列に処理し、失敗時は build を中断する。Windows で WSL を使う場合は、外部取得の成功・失敗にかかわらず、後続のログを出力する前にコンソールの改行動作を外部取得前の状態に戻す。外部取得はローカルフックの実行ログに現れない。
 
-ルートの `.gitconfig.build.ts` は Linux と Windows で `GitAlias/gitalias` の同じGitHub mirror・既定6時間の更新規則を使い、`gitalias.txt` を dist の `.gitconfig` に追記する。Windows では `context.syncGithubMirror` を使い、WSL が使えるなら §Windows の WSL接続 の mirror を、WSL接続を解決できなければ Windowsローカルmirror を使う。Linux ではフック内のローカル同期が home直下の mirror を同じ規則で同期する。同名の alias が `.gitconfig` に手書きされている場合は手書きの値を有効にする。macOS では追記しない。`.gitconfig` は別ファイルの `.gitconfig.alias` を includeしない。
+ルートの `.gitconfig.build.ts` は Linux と Windows で `GitAlias/gitalias` の mirror を上記の規則（既定6時間）で同期し、`gitalias.txt` を dist の `.gitconfig` に追記する。同名の alias が `.gitconfig` に手書きされている場合は手書きの値を有効にする。macOS では同期も追記もしない。`.gitconfig` は別ファイルの `.gitconfig.alias` を includeしない。
 
 ### 取得ファイルの除外
 
