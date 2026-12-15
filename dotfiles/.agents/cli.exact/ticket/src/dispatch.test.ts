@@ -165,13 +165,45 @@ describe("dispatch inventory", () => {
         assert.match(log, /cannot verify dispatch inventory: Malformed or duplicate/);
         assert.deepEqual(readFileSync(join(home, "attempts"), "utf8").trimEnd().split("\n"), [
           `1 ${firstId}`,
-          `${isPresent ? 6 : 5} ${nextId}`,
+          ...(isPresent ? [] : [`5 ${firstId}`]),
+          `6 ${nextId}`,
         ]);
         const exits = log
           .split("\n")
           .filter((line) => line.includes(`incomplete ${project}/${firstId} `));
         assert.equal(exits.length, isPresent ? 1 : 0);
         assert.ok(log.includes(`launched ${project}/${nextId} `));
+        const logPath = join(
+          home,
+          ".agents",
+          "tickets",
+          dispatchDiagnosticLogName({
+            socket,
+            lockRoot: null,
+            lockKey: createHash("sha256").update(socket).digest("hex"),
+          }),
+        );
+        const entries = readFileSync(logPath, "utf8")
+          .trimEnd()
+          .split("\n")
+          .map((line) => JSON.parse(line) as DispatchDiagnostic);
+        assert.deepEqual(
+          entries.map(({ ticketId, reason, detail }) => [ticketId, reason, detail ?? null]),
+          isPresent
+            ? [
+                [firstId, "launch-unconfirmed", "probe: launch reply unavailable"],
+                [firstId, "existing-session", null],
+                [firstId, "session-ended-open", null],
+                [nextId, "launched", null],
+                [nextId, "session-ended-open", null],
+              ]
+            : [
+                [firstId, "launch-unconfirmed", "probe: launch reply unavailable"],
+                [firstId, "launch-abandoned", "probe: launch reply unavailable"],
+                [nextId, "launched", null],
+                [nextId, "session-ended-open", null],
+              ],
+        );
       },
     );
   }
@@ -1451,6 +1483,86 @@ describe("dispatch execution", () => {
     assert.deepEqual(logs, ["dispatcher start max=2", "dispatcher finished"]);
   });
 
+  it("retries an unconfirmed open launch on a later tick and records the detail", async () => {
+    const { options } = fixture();
+    const events: string[] = [];
+    const records: DispatchDiagnostic[] = [];
+    let attempts = 0;
+    await run({
+      options,
+      loadSnapshot: async () => [{ id: "a", status: "open", actionable: true }],
+      log: (line) => events.push(line),
+      readPiSessions: () => new Map(),
+      launch: (_id, name) => {
+        events.push(`launch attempt ${++attempts}`);
+        return attempts === 1
+          ? { unconfirmed: true, detail: "pi-mux: launch reply unavailable" }
+          : name;
+      },
+      recordDiagnostic(entry) {
+        records.push(entry);
+      },
+      sleepMs: async () => {},
+    });
+    assert.deepEqual(events, [
+      "dispatcher start max=2",
+      "launch attempt 1",
+      "launch attempt 2",
+      "launched a as handle_a",
+      "incomplete a status=open session exited without close",
+      "dispatcher finished",
+    ]);
+    assert.deepEqual(
+      records.map(({ ticketId, reason, detail }) => [ticketId, reason, detail ?? null]),
+      [
+        ["a", "launch-unconfirmed", "pi-mux: launch reply unavailable"],
+        ["a", "launched", null],
+        ["a", "session-ended-open", null],
+      ],
+    );
+  });
+
+  it("abandons an open ticket after two unconfirmed launches without relaunching it", async () => {
+    const { options } = fixture();
+    const events: string[] = [];
+    const records: DispatchDiagnostic[] = [];
+    let attempts = 0;
+    await run({
+      options,
+      loadSnapshot: async () => [
+        { id: "a", status: "open", actionable: true },
+        { id: "b", status: "open", actionable: true },
+      ],
+      log: (line) => events.push(line),
+      readPiSessions: () => new Map(),
+      launch: (id, name) => {
+        if (id === "b") return name;
+        attempts++;
+        return { unconfirmed: true, detail: `failure ${attempts}` };
+      },
+      recordDiagnostic(entry) {
+        records.push(entry);
+      },
+      sleepMs: async () => {},
+    });
+    assert.deepEqual(events, [
+      "dispatcher start max=2",
+      "launched b as handle_b",
+      "incomplete b status=open session exited without close",
+      "dispatcher finished",
+    ]);
+    assert.equal(attempts, 2);
+    assert.deepEqual(
+      records.map(({ ticketId, reason, detail }) => [ticketId, reason, detail ?? null]),
+      [
+        ["a", "launch-unconfirmed", "failure 1"],
+        ["b", "launched", null],
+        ["b", "session-ended-open", null],
+        ["a", "launch-abandoned", "failure 2"],
+      ],
+    );
+  });
+
   it("tracks inherited tickets as started and releases them when done", async () => {
     const { options } = fixture();
     const events: string[] = [];
@@ -1984,7 +2096,7 @@ describe("dispatch diagnostic log", () => {
           case "collision":
             return { collision: true };
           default:
-            return { unconfirmed: true };
+            return { unconfirmed: true, detail: "probe: launch reply unavailable" };
         }
       },
       recordDiagnostic(entry) {
@@ -2001,11 +2113,16 @@ describe("dispatch diagnostic log", () => {
         ["p", "present", "existing-session"],
         ["p", "collision", "name-collision"],
         ["p", "unconfirmed", "launch-unconfirmed"],
+        ["p", "unconfirmed", "launch-abandoned"],
         ["p", "launched", "session-ended-open"],
         ["p", "present", "session-ended-open"],
       ],
     );
     assert.equal(new Set(records.map(({ run }) => run)).size, 1);
+    assert.deepEqual(
+      records.filter(({ reason }) => reason === "launched").map((entry) => Object.keys(entry)),
+      [["time", "run", "project", "ticketId", "reason"]],
+    );
     for (const { time } of records) assert.match(time, ISO_TIME);
     const presentSessions = records.filter(
       ({ ticketId, reason }) => ticketId === "present" && reason === "existing-session",
@@ -2114,6 +2231,47 @@ describe("dispatch diagnostic log", () => {
       assert.equal(entries[0]!.run, entries[1]!.run);
       assert.equal(entries[2]!.run, entries[3]!.run);
       assert.notEqual(entries[0]!.run, entries[2]!.run);
+    },
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "reports the pi-mux exit status when an unconfirmed launch prints no stderr",
+    () => {
+      const { home, store, socket } = fixture();
+      const project = basename(home);
+      mkdirSync(join(home, "projects", project), { recursive: true });
+      const id = "20260101-000001";
+      writeFileSync(join(store, `${id}.md`), "---\nstatus: open\n---\n\n# Ticket\n");
+      const result = runInventoryWorker(
+        home,
+        socket,
+        `*) echo '{"generation":"g","sessions":[]}' ;;`,
+        `${id}) exit 3 ;;`,
+      );
+      const stderr = result.stderr.toString();
+      assert.equal(result.exitCode, 0, stderr);
+      const STAMP = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] /;
+      const name = sessionName("handle_", `${project}/${id}`, true);
+      const failure = `tmux new-session failed for ${name}: pi-mux exited with status 3`;
+      const stdoutMessages = result
+        .stdout.toString()
+        .split("\n")
+        .map((line) => line.replace(STAMP, ""));
+      assert.deepEqual(
+        stdoutMessages.filter((line) => line.includes("tmux new-session failed")),
+        [failure, failure],
+      );
+      assert.deepEqual(stderr.trimEnd().split("\n"), [failure, failure]);
+      const entries = readDiagnostics(
+        join(home, ".agents", "tickets", dispatchDiagnosticLogName(stubTarget(socket))),
+      );
+      assert.deepEqual(
+        entries.map(({ ticketId, reason, detail }) => [ticketId, reason, detail]),
+        [
+          [id, "launch-unconfirmed", "pi-mux exited with status 3"],
+          [id, "launch-abandoned", "pi-mux exited with status 3"],
+        ],
+      );
     },
   );
 

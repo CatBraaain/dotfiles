@@ -22,6 +22,7 @@ const START_OPTIONS = ["--max", "--status", "--include", "--exclude"];
 const DEFAULT_MAX = 5;
 const INSPECT_TIMEOUT_MS = 8_000;
 const MAX_LOCKED_LAUNCH_ATTEMPTS = 2;
+const MAX_UNCONFIRMED_LAUNCH_ATTEMPTS = 2;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 type DispatchStatus = "open" | "locked";
 type OwnerInspection = "present" | "unknown" | "busy" | "absent";
@@ -429,6 +430,7 @@ export type DispatchDiagnosticReason =
   | "existing-session"
   | "name-collision"
   | "launch-unconfirmed"
+  | "launch-abandoned"
   | "session-ended-open";
 
 export interface DispatchDiagnostic {
@@ -437,6 +439,7 @@ export interface DispatchDiagnostic {
   project: string;
   ticketId: string;
   reason: DispatchDiagnosticReason;
+  detail?: string;
 }
 
 export function dispatchDiagnosticLogName({ lockRoot, lockKey }: DispatchTarget): string {
@@ -830,7 +833,7 @@ type LaunchResult =
   | { present: true }
   | { collision: true }
   | { retry: string }
-  | { unconfirmed: true };
+  | { unconfirmed: true; detail: string };
 
 export interface RunDeps {
   options: DispatchOptions;
@@ -864,7 +867,7 @@ export async function run(deps: RunDeps): Promise<void> {
       ? { ...deps.locked, template: await Bun.file(lockedPromptPath).text() }
       : undefined;
   const running = new Map<string, string>();
-  const unconfirmedOpen = new Set<string>();
+  const unconfirmedLaunchAttempts = new Map<string, number>();
   const started = new Set<string>();
   const seenSessions = new Set<string>();
   const presentLaunches = new Set<string>();
@@ -884,7 +887,6 @@ export async function run(deps: RunDeps): Promise<void> {
       locked !== undefined &&
       ticket.status === "locked" &&
       !started.has(ticket.id) &&
-      !unconfirmedOpen.has(ticket.id) &&
       (lockedLaunchAttempts.get(ticket.id) ?? 0) < MAX_LOCKED_LAUNCH_ATTEMPTS
     );
   }
@@ -895,7 +897,7 @@ export async function run(deps: RunDeps): Promise<void> {
   }
 
   const runId = randomUUID();
-  function recordDiagnostic(id: string, reason: DispatchDiagnosticReason): void {
+  function recordDiagnostic(id: string, reason: DispatchDiagnosticReason, detail?: string): void {
     if (!deps.recordDiagnostic) return;
     const scoped: [string, string] = deps.all ? splitTicketKey(id) : [deps.project ?? "", id];
     const entry: DispatchDiagnostic = {
@@ -904,6 +906,7 @@ export async function run(deps: RunDeps): Promise<void> {
       project: scoped[0],
       ticketId: scoped[1],
       reason,
+      ...(detail !== undefined && { detail }),
     };
     try {
       deps.recordDiagnostic(entry);
@@ -1013,8 +1016,6 @@ export async function run(deps: RunDeps): Promise<void> {
   async function tick(probes: ReadonlyMap<string, OwnerProbe>): Promise<boolean> {
     const snapshot = await deps.loadSnapshot();
     const liveSessions = await deps.readPiSessions(snapshot);
-    for (const id of unconfirmedOpen) started.add(id);
-    unconfirmedOpen.clear();
     const openIds = new Set(
       snapshot.filter((ticket) => ticket.status === "open").map((ticket) => ticket.id),
     );
@@ -1145,8 +1146,16 @@ export async function run(deps: RunDeps): Promise<void> {
       if ("retry" in result) {
         retryLockedLaunch(id, result.retry);
       } else if ("unconfirmed" in result) {
-        unconfirmedOpen.add(id);
-        if (isOpenTicket) recordDiagnostic(id, "launch-unconfirmed");
+        const attempts = (unconfirmedLaunchAttempts.get(id) ?? 0) + 1;
+        unconfirmedLaunchAttempts.set(id, attempts);
+        const isRetryable = attempts < MAX_UNCONFIRMED_LAUNCH_ATTEMPTS;
+        if (!isRetryable) started.add(id);
+        if (isOpenTicket)
+          recordDiagnostic(
+            id,
+            isRetryable ? "launch-unconfirmed" : "launch-abandoned",
+            result.detail,
+          );
       } else {
         started.add(id);
         if (!isOpenTicket) continue;
@@ -1213,8 +1222,13 @@ async function startPiMuxSession(input: {
   const args = [...mode, socket, project, id, name, cwd, prompt];
   try {
     const { exitCode, stdout, stderr } = await runPiMuxInspection(args);
-    if (exitCode !== 0)
-      return { state: "unknown", detail: stderr.trim().replace(/\s*\r?\n\s*/g, " ") };
+    if (exitCode !== 0) {
+      const stderrMessage = stderr.trim().replace(/\s*\r?\n\s*/g, " ");
+      return {
+        state: "unknown",
+        detail: stderrMessage || `pi-mux exited with status ${exitCode}`,
+      };
+    }
     const value = parseInspectionObject(stdout);
     if (!value) return { state: "unknown", detail: "invalid pi-mux response" };
     const fields = Object.keys(value).length;
@@ -1307,10 +1321,9 @@ export async function dispatchWorker(
     }
     if (!assignment) {
       reportSessionFailure(name, result.detail);
-      return { unconfirmed: true };
+      return { unconfirmed: true, detail: result.detail };
     }
-    const detail = result.detail ? `: ${result.detail}` : "";
-    return { retry: `locked launch unavailable${detail}` };
+    return { retry: `locked launch unavailable: ${result.detail}` };
   }
   try {
     const history = includesStatus(options, "locked") ? new LockHistory() : undefined;
