@@ -119,7 +119,7 @@ function registerGuardedTool(
       const input = params as Record<string, unknown>;
       const guardedParams =
         definition.name === "bash" && typeof input.command === "string"
-          ? { ...input, command: await rewriteBashCommand(input.command, context, signal) }
+          ? { ...input, command: await rewriteBashCommand(input.command, signal) }
           : input;
       return guardrails.execute({
         id,

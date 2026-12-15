@@ -2,7 +2,7 @@
 
 pi の標準7ツールを登録する Tools拡張の振る舞いを定める。読者はツールの利用者と保守担当である。本書は `read` の画像・テキスト返却、7ツールの実行を担う worker、外部コマンド実行の境界を定める。認可と隔離実行は [Guardrails 仕様](../guardrails/SPEC.md) に従う。
 
-この仕様書は、ツール結果・エラー・worker の入出力など観測可能な振る舞いを確定し、実現方法は実装に委ねる。実現方法まで固定するのは、「画像の読み取り」の WASMagic による判定、「テキストread」の pi 公開 `stripFrontmatter` の利用、「実行境界」と「worker」の executor descriptor による entrypoint の受け渡し・`run-tools.ts --worker` 内での `read.ts` と pi 標準定義への振り分け・依存の向き、「ツール登録」の標準tool factory からの定義の取り込み、「BashのRTK書換え」の書換えCLI の呼び出し方、「拡張からの外部コマンド実行」の `ctx.executeTool` と Git Bash 経由の実行経路である。
+この仕様書は、ツール結果・エラー・worker の入出力など観測可能な振る舞いを確定し、実現方法は実装に委ねる。実現方法まで固定するのは、「画像の読み取り」の WASMagic による判定、「テキストread」の pi 公開 `stripFrontmatter` の利用、「実行境界」と「worker」の executor descriptor による entrypoint の受け渡し・`run-tools.ts --worker` 内での `read.ts` と pi 標準定義への振り分け・依存の向き、「ツール登録」の標準tool factory からの定義の取り込み、「Windows ネイティブのシェル」の Git Bash 本体の直接起動と解決結果の worker 内再利用、「BashのRTK書換え」の書換えCLI の呼び出し方、「拡張からの外部コマンド実行」の `ctx.executeTool` と Git Bash 経由の実行経路である。
 
 ## 画像の読み取り
 
@@ -59,7 +59,7 @@ Guardrails の保護対象ツール（上記の置き換え対象と `ask_permis
 
 Windows ネイティブでは、Pi の `powershell` をモデルと他のツールから利用できない状態にする。Windows 本体の PowerShell は変更しない。
 
-登録 `bash` のシェル選択は Pi SDK の標準動作に従う。Windows では Git Bash が優先され、見つからない場合は SDK が `PATH` 上の Bash を選ぶことがある。
+登録 `bash` のシェル選択は Pi SDK の標準動作に従う。Windows では Git Bash が優先され、見つからない場合は SDK が `PATH` 上の Bash を選ぶことがある。選択結果が Git Bash の launcher (`<インストール先>\bin\bash.exe`) で、同じインストール先に本体 (`usr\bin\bash.exe`) があるときは、本体を直接起動する。本体には launcher が設定する環境を補う。`MSYSTEM` は未設定のときだけ設定する。`HOME` がない場合は、`HOMEDRIVE` と `HOMEPATH` の両方が示す既存パスを使い、それがなければ `USERPROFILE` を使う。`PATH` には、選択した Git アーキテクチャの `bin`、Git の `usr\bin`、Windows 絶対パスとして解決できる場合の `HOME\bin` の順に追加し、既存の `PATH` より前に置く。これにより Git と POSIX ツールが既存の `PATH` より先に解決される。それ以外の補完する環境変数の値は実装に委ねる。本体がないときは launcher のまま起動する。worker は解決したシェルと補う環境を、セッションの worker プロセス内で使い回し、要求ごとの環境変数に合成する。
 
 `bash` から `powershell.exe` や `pwsh.exe` を呼ぶ場合も、外側の呼び出しを `guardrails.yaml` の `commands` に従って判定する。承認の選択肢と有効期間は他のコマンドと同じとする。PowerShell に渡す本文は Bash のコマンドルールでは個別に判定しない。
 
@@ -69,11 +69,11 @@ Windows ネイティブでは、Pi の `powershell` をモデルと他のツー�
 
 | 条件・書換え結果 | 本処理へ渡すコマンド |
 | --- | --- |
-| 空入力、`rtk ` 始まり、`RTK_DISABLED=1` | 元のコマンド |
+| 空入力、NUL を含む入力、`rtk ` 始まり、`RTK_DISABLED=1`、中断済み | 元のコマンド |
 | 終了コード `0` または `3`、非空の標準出力 | 標準出力の前後空白を除いたコマンド |
-| 書換えの認可拒否、失敗、2秒の実行timeout、不正・打ち切り済みの結果、空出力 | 元のコマンド |
+| CLI 不在、起動失敗、`0`・`3` 以外の終了コード、signal 終了、2秒の実行timeout、標準出力が上限を超えた、空出力 | 元のコマンド |
 
-書換えCLIは、元コマンド全体を単一の引数として登録Bash経由で実行し、同じsandboxとコマンド承認を適用する。標準エラーは書換え結果に含めない。内部の `rtk ` コマンドには再度書換えを適用しない。呼び出し元の中断信号を引き継ぎ、中断済みの結果を採用しない。本処理には元または書換え後のコマンドを渡し、どちらも通常のGuardrails認可・実行を通す。
+書換えCLIは、固定の実行ファイル `rtk`（Windows は `rtk.exe`）と固定のサブコマンド `rewrite` を、元コマンド全体を単一の引数としてシェルなしで直接起動する。Linux では `rtk`、Windows では `rtk.exe` を名前で起動し、OS の実行ファイル検索に任せる。Windows ではプロセスの作業ディレクトリにある `rtk.exe` が PATH 内の実行ファイルより優先される場合がある。登録Bashは経由せず、書換えに sandbox やコマンド承認は適用しない。標準出力の上限の値は実装に委ねる。標準エラーは書換え結果に含めない。実行ファイルが不在 (`ENOENT`) のときは警告を出さず、PATH が同じ間は後続の呼び出しで起動を試みない。呼び出し元の中断信号を引き継ぐ。timeout・出力上限超過・中断のいずれでも書換えプロセスの停止を試み、その結果を採用しない。停止後にプロセス終了通知を受け取れない場合も、有限時間で元のコマンドに戻る。本処理には元または書換え後のコマンドを渡し、どちらも通常のGuardrails認可・実行を通す。
 
 ## 拡張からの外部コマンド実行
 
@@ -82,6 +82,7 @@ Windows ネイティブでは、Pi の `powershell` をモデルと他のツー�
 | 入力元・用途 | 実行経路 |
 | --- | --- |
 | AIが呼ぶツールの外部CLI・コマンド | 実行時contextの `ctx.executeTool("bash", params, { signal })` で、その時点の登録Bashを呼ぶ |
+| 登録 `bash` のRTK書換え (「BashのRTK書換え」) | 固定の実行ファイル `rtk` とサブコマンド `rewrite` をシェルなしで直接起動する |
 | 拡張が決めた固定の補助処理 | SDKの `pi.exec` など通常のプロセス起動を使う |
 | ユーザーが明示的に実行した閲覧コマンドによるエディタ起動 | ユーザー設定のエディタを通常のプロセスとして起動する |
 

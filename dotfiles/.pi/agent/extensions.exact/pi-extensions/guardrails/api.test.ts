@@ -1,6 +1,6 @@
 import { COMMAND_PREVIEW_LIMIT, truncateText } from "../shared/tool-text.ts";
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, describe, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, it, spyOn } from "bun:test";
 import {
   createEventBus,
   type ExtensionAPI,
@@ -54,7 +54,6 @@ import {
   splitCommandSegments,
 } from "./config.ts";
 import * as guardrailConfig from "./config.ts";
-import { startStderrTeeReceiver } from "../tools/run-tools.ts";
 import { realBwrapTest, WORKER_ENTRYPOINT } from "./bwrap-test-support.ts";
 import { warmGlobCache, writePaths } from "./sandbox.ts";
 
@@ -1132,22 +1131,55 @@ describe("§3.a パス文字列の解決", () => {
         configPath,
         'read:\n  - {allow: "${GIT_MAIN_WORKTREE_PATH}"}\nwrite:\n  - {allow: "${GIT_MAIN_WORKTREE_PATH}"}\n',
       );
-      const guardrail = new Guardrail(directory, configPath);
       const path = join(directory, "note.md");
-      const gitCalls = spyOn(childProcess, "execFileSync");
+      const gitDiscoveryVariables = [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+      ] as const;
+      const gitConfigurationVariables = Object.keys(process.env).filter(
+        (name) => name.startsWith("GIT_CONFIG_") || name.startsWith("GIT_TEST_"),
+      );
+      const isolatedGitVariables = [
+        ...new Set([...gitDiscoveryVariables, ...gitConfigurationVariables]),
+      ];
+      const previousGitDiscoveryEnvironment = new Map(
+        isolatedGitVariables.map((name) => [name, process.env[name]]),
+      );
+      for (const name of isolatedGitVariables) delete process.env[name];
       try {
-        for (const operation of ["read", "write"] as const) {
-          gitCalls.mockClear();
-          await guardrail.authorizePath(operation, path, { cwd: directory });
-          assert.equal(gitCalls.mock.calls.length, 1, operation);
-        }
-        for (const mode of ["fs", "bash"] as const) {
-          gitCalls.mockClear();
-          guardrail.buildArgs(mode, directory, mode === "fs");
-          assert.equal(gitCalls.mock.calls.length, 1, mode);
+        const guardrail = new Guardrail(directory, configPath);
+        const worktreeResolutions = spyOn(guardrailConfig, "resolveGitMainWorktreePath");
+        const execCalls = spyOn(childProcess, "execFileSync");
+        try {
+          const expectedGitCliCalls = process.platform === "win32" ? 1 : 0;
+          for (const operation of ["read", "write"] as const) {
+            worktreeResolutions.mockClear();
+            execCalls.mockClear();
+            await guardrail.authorizePath(operation, path, { cwd: directory });
+            assert.equal(worktreeResolutions.mock.calls.length, 1, operation);
+            assert.equal(execCalls.mock.calls.length, expectedGitCliCalls, operation);
+          }
+          for (const mode of ["fs", "bash"] as const) {
+            worktreeResolutions.mockClear();
+            execCalls.mockClear();
+            guardrail.buildArgs(mode, directory, mode === "fs");
+            assert.equal(worktreeResolutions.mock.calls.length, 1, mode);
+            assert.equal(execCalls.mock.calls.length, expectedGitCliCalls, mode);
+          }
+        } finally {
+          worktreeResolutions.mockRestore();
+          execCalls.mockRestore();
         }
       } finally {
-        gitCalls.mockRestore();
+        for (const [name, value] of previousGitDiscoveryEnvironment) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
       }
     }),
   );
@@ -2997,6 +3029,16 @@ read:
 });
 
 describe("§2.3 承認ノート", () => {
+  let previousRtkDisabled: string | undefined;
+  beforeAll(() => {
+    previousRtkDisabled = process.env.RTK_DISABLED;
+    process.env.RTK_DISABLED = "1";
+  });
+  afterAll(() => {
+    if (previousRtkDisabled === undefined) delete process.env.RTK_DISABLED;
+    else process.env.RTK_DISABLED = previousRtkDisabled;
+  });
+
   const withApprovalGuardrail =
     (
       configYaml: string | ((dir: string) => string),
@@ -6529,9 +6571,9 @@ describe("§7 bash の stderr 逐次表示", () => {
   it("実コマンドの stderr が行単位で onUpdate へ流れ、最終結果は envelope から一度に返る", async () => {
     // Full chain without bwrap (unavailable in every test environment): launch
     // the real worker directly, keeping runTool, execute, and the protocol real.
-    // Inside the worker the real pi bash definition runs the command with the
-    // stderr tee prefix, so the command's stderr reaches onUpdate only through
-    // the progress messages.
+    // Inside the worker the bash operations pass the command's stderr to the
+    // progress messages line by line, so stderr reaches onUpdate only through
+    // them.
     const restore = stubWorkerLaunch(() => ({
       command: "bun",
       args: [WORKER_ENTRYPOINT, "--worker"],
@@ -6572,48 +6614,6 @@ describe("§7 bash の stderr 逐次表示", () => {
     } finally {
       restore();
     }
-  });
-
-  it("falls back after a refused receiver connection and preserves the command result", async () => {
-    // Close the receiver before the command's /dev/tcp connection attempt.
-    const tee = await startStderrTeeReceiver(() => {});
-    await tee.close();
-    const pi = await import("@earendil-works/pi-coding-agent");
-    const runBash = (options: { commandPrefix: string } | undefined) =>
-      pi
-        .createBashToolDefinition(process.cwd(), options)
-        .execute(
-          "t",
-          { command: "echo out; echo err >&2; exit 7" },
-          undefined,
-          undefined,
-          undefined as unknown as ExtensionToolContext,
-        );
-    const fallbackResult = await runBash({ commandPrefix: tee.commandPrefix });
-    const plainResult = await runBash(undefined);
-    assert.equal(fallbackResult.isError, true);
-    assert.equal((fallbackResult.structuredContent as { exit_code: number }).exit_code, 7);
-    assert.equal(plainResult.isError, true);
-    assert.equal((plainResult.structuredContent as { exit_code: number }).exit_code, 7);
-    const fallbackTextContent = fallbackResult.content.find((content) => content.type === "text");
-    const plainTextContent = plainResult.content.find((content) => content.type === "text");
-    assert.ok(fallbackTextContent);
-    assert.ok(plainTextContent);
-    const fallbackText = fallbackTextContent.text;
-    const plainText = plainTextContent.text;
-    for (const resultText of [fallbackText, plainText]) {
-      assert.ok(resultText.includes("out"), `stdout missing from result: ${resultText}`);
-      assert.ok(resultText.includes("err"), `stderr missing from result: ${resultText}`);
-      assert.ok(resultText.includes("Command exited with code 7"), resultText);
-    }
-    // pi's accumulator interleaves stdout and stderr in arrival order, so
-    // compare the output as an unordered set of lines.
-    const messageLines = (message: string) =>
-      message
-        .split("\n")
-        .filter((line) => line !== "")
-        .sort();
-    assert.deepEqual(messageLines(fallbackText), messageLines(plainText));
   });
 });
 

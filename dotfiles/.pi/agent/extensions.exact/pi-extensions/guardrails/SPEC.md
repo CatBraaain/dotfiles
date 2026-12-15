@@ -6,7 +6,7 @@ pi の全built-in fsツール（read / write / edit / grep / find / ls / bash）
 
 利用者自身のマシンとリポジトリでの利用を前提とする。信頼できないコードの安全な実行を保証するものではない。
 
-この仕様書は、条件ごとの外部から観測できる結果（ツール結果・エラー・確認ダイアログ・進捗・応答時の残留プロセスの有無・要求の実行中の孤児プロセスの回収）を確定し、実現方法は実装に委ねる。実現方法まで固定するのは、§2.2 と §6.1 の bwrap による bind とマスク、§3 の起動時の glob 展開、§6 の `guardrails.yaml` の記法、§7 の公開APIの形（`createGuardrailsAPI`・`execute(request)`・executor descriptor）、「worker」の構成・再利用条件・プロトコル・ファイル配置、Linux の bash 要求ごとの nested user namespace と PID namespace の作成、「bwrap起動」の bwrap 引数である。stderr 進捗の受信方法、キャンセル後の待機時間、bwrap 引数の並び順（本文で順序を指定した箇所を除く）などの手段と値は、振る舞いだけを固定し、実装に委ねる。
+この仕様書は、条件ごとの外部から観測できる結果（ツール結果・エラー・確認ダイアログ・進捗・応答時の残留プロセスの有無・要求の実行中の孤児プロセスの回収）を確定し、実現方法は実装に委ねる。実現方法まで固定するのは、§2.2 と §6.1 の bwrap による bind とマスク、§3 の起動時の glob 展開と Windows の main worktree 解決に Git CLI を使うこと、§6 の `guardrails.yaml` の記法、§7 の公開APIの形（`createGuardrailsAPI`・`execute(request)`・executor descriptor）、worker が pi 標準 tool definition の execute を呼び出すことと bash の shell 起動・出力購読・プロセスツリー停止をその operations に渡すこと、「worker」の構成・再利用条件・プロトコル・ファイル配置、Linux の bash 要求ごとの nested user namespace と PID namespace の作成、Windows の `taskkill /F /T /PID` と直接 shell 停止の fallback、macOS のプロセスグループ signal による停止、「bwrap起動」の bwrap 引数である。キャンセル後の待機時間、bwrap 引数の並び順（本文で順序を指定した箇所を除く）などの手段と値は、振る舞いだけを固定し、実装に委ねる。
 
 ---
 
@@ -140,7 +140,7 @@ fs系ツール（`read` `write` `edit` `grep` `find` `ls`）と `ask_permission`
 | `~` | ホームディレクトリ |
 | それ以外 | 絶対パス（そのまま） |
 
-`${GIT_MAIN_WORKTREE_PATH}` はパスエントリ内の任意の位置に記述できる。セッションcwd が linked worktree でも main worktree（`git worktree list` の最初のエントリ）基準で解決し、アクション判定と bind のそれぞれの機会に解決し直す。Git repository外ではセッション開始cwd へ解決する。
+`${GIT_MAIN_WORKTREE_PATH}` はパスエントリ内の任意の位置に記述できる。セッションcwd が linked worktree でも main worktree（`git worktree list` の最初のエントリ）基準で解決し、アクション判定と bind のそれぞれの機会に解決し直す。Windows ネイティブでは Git CLI の `git worktree list --porcelain` で解決する。Git repository外ではセッション開始cwd へ解決する。
 
 `${REPOSITORY_NAME}` はパスエントリ内の任意の位置に記述できる。`~/.agents/research/${REPOSITORY_NAME}` と `~/.agents/worktrees/${REPOSITORY_NAME}` は、Git repository内の main・linked worktree からmain worktree名のフォルダへ解決し、Git repository外では開始ディレクトリ名のフォルダへ解決する。名前はリテラルのパス成分として扱い、名前内の `*`・`[...]`・`{a,b}` や変数表記を再展開しない。設定へ直接記述したglob・ブレースは展開する。例えば、開始cwd が `/tmp/{alpha,beta}` の場合、調査資料のフォルダは `~/.agents/research/{alpha,beta}` の1件となる。正規化後のbasename が空のルートディレクトリでは、この変数を含むエントリは許可・bind・作成しない。展開後のパス配下だけが許可・bind対象となる。起動時の作成は §6.1 に従う。
 
@@ -417,9 +417,9 @@ bash のツール結果（stdout/stderr）に `Read-only file system` が含ま�
 
 - **入力**: 要求の `request` に、`toolCallId`・正規化後の `params`・必要な `session` 情報・descriptor の `data` を JSON で渡す（形式は下記「worker」）。セッションの cwd と異なる作業ディレクトリで実行する要求は `cwd` も渡す。entrypointは descriptor から選び、paramsから採用しない。
 - **出力**: 応答は、要求ごとに JSON envelope（`{ id, ok: true, result }` または `{ id, ok: false, error }`）を1行で返す。Guardrails は envelope を検査して結果またはエラーを伝達し、worker の成功結果を組み立てない。
-- worker は pi 標準tool definition の execute を呼び出す。標準tool definition が担当する処理（offset/limit、`oldText` / `newText` 置換、diff、結果の truncation、glob結果整形、rg実行、shell実行と timeout）は本拡張で再実装しない。
+- worker は pi 標準tool definition の execute を呼び出す。標準tool definition が担当する処理（offset/limit、`oldText` / `newText` 置換、diff、結果の truncation、glob結果整形、rg実行、結果の整形・エラー文・`structuredContent` の組み立て）は本拡張で再実装しない。bash の shell 起動と stdout/stderr の購読（stderr 進捗の取得を含む）、タイムアウト・中断時のプロセスツリー停止は、pi 標準定義の operations に渡す worker の実装が担う。
 - `edit` は pi標準の `oldText` / `newText` 形式を使い、行ハッシュアンカー形式は使わない。
-- ツールの最終結果は要求の完了時に一度に返る。bash では、コマンド実行中に子プロセスの stderr への書き出しを行単位で進捗メッセージとして送出し、拡張が `onUpdate` で送る（描画は chat-renderer SPEC §bash）。stdout は最終結果にのみ含め、送出の対象外である。送出はツールの最終結果を変えず、最終結果は完了時に一度に返る。
+- ツールの最終結果は要求の完了時に一度に返る。bash では、コマンド実行中に子プロセスの stderr への書き出しを行単位で進捗メッセージとして送出し、拡張が `onUpdate` で送る（描画は chat-renderer SPEC §bash）。1 行が実装の定める上限を超える場合は、その行を進捗メッセージから省く。stdout は最終結果にのみ含め、送出の対象外である。送出はツールの最終結果を変えず、最終結果は完了時に一度に返る。
 
 通常のSDK経路で拒否された呼び出しはエラー結果となり、pi の `tool_result` イベントでも観測できる。承認・拒否の理由と結果は呼び出し元へ返り、別要求の結果と混ざらない。進捗は `onUpdate`、最終結果はツールの戻り値で返す。開始前・確認待ち後にキャンセル済みなら、worker へ要求を送らない。実行中のキャンセルは下記「実行中のキャンセルと timeout」に従う。
 
@@ -475,21 +475,21 @@ sandbox対象プラットフォームでは、worker の起動時に次の構成
 
 ### sandbox対象外プラットフォームの直実行
 
-bwrap は Linux 固有の機能に依存するため、`process.platform` が `linux` 以外の環境（windows・macOS）では bwrap を起動せず、worker（`bun <entrypoint> --worker`）を host の直接 child process として起動する。`buildSandboxArgs` は構築せず、mount 構成（書き込み制限・denyパス・credentials の隠蔽・bash 用デバイス公開）は適用されない。worker の再利用条件は entrypoint と cwd の一致になる。この環境の実行は認可（§2・§4）とコマンド照合のみで守る。キャンセルと timeout の契約は bwrap 起動時と同一である。この環境には PID namespace や subreaper に相当する仕組みがないため、SDK の停止対象（プロセスグループ）から `setsid` 等で離脱した子孫はコマンド終了後も残り得る。これは既知の上限であり、OS が subreaper や PID namespace 相当の仕組みを提供したときに解除する。
+bwrap は Linux 固有の機能に依存するため、`process.platform` が `linux` 以外の環境（Windows・macOS）では bwrap を起動せず、worker（`bun <entrypoint> --worker`）を host の直接 child process として起動する。`buildSandboxArgs` は構築せず、mount 構成（書き込み制限・denyパス・credentials の隠蔽・bash 用デバイス公開）は適用されない。worker の再利用条件は entrypoint と cwd の一致になる。この環境の実行は認可（§2・§4）とコマンド照合のみで守る。キャンセルと timeout ではプロセス停止を試み、shell の終了を待つ。Windows では `taskkill /F /T /PID` を起動し、起動失敗または非0終了時は shell の直接停止も試みる。`taskkill` 自体の終了や全子孫の終了は待たず、子孫の終了も保証しない。macOS ではプロセスグループへの signal で停止を試みる。正常終了・非ゼロ終了時は出力が一定時間途切れるまで待ち、その後 pipe を閉じる。timeout・キャンセル時は、shell 終了後に出力 pipe が開いたままでも一定時間内に閉じる。PID namespace や subreaper を使わないため、停止対象から離脱した子孫や終了を確認できない子孫は、応答後も残り得る。
 
 ### 実行中のキャンセルと timeout
 
-worker で実行する要求のキャンセル契約は、呼び出し経路とツールによらず同じである。中断はプロトコルのキャンセルメッセージで worker へ伝える。bash worker は実行中のSDK標準Bashへ中断を伝達し、fs worker は受け付けた要求の実行を中断する。拡張は下位の終了（Bashでは SDK が管理するshellの終了と標準tool definitionの終了）を待ち、その要求の応答を受けて実行Promiseを中断エラーで終端する。呼び出し元が要求結果を先に確定した場合も、この実行終端の条件は変わらない。
+worker で実行する要求のキャンセル契約は、呼び出し経路とツールによらず同じである。中断はプロトコルのキャンセルメッセージで worker へ伝える。bash worker は実行中の Bash へ中断を伝達し、fs worker は受け付けた要求の実行を中断する。拡張は下位処理の終了と標準tool definitionの終了を待ち、その要求の応答を受けて実行Promiseを中断エラーで終端する。Bash の子孫プロセス停止の保証はプラットフォームごとに異なる。shell 終了後も出力 pipe が開いたままの場合、正常終了・非ゼロ終了では出力が一定時間途切れるまで待ち、その後 pipe を閉じる。timeout・キャンセルでは一定時間内に pipe を閉じる。呼び出し元が要求結果を先に確定した場合も、この実行終端の条件は変わらない。
 
 | 条件 | 結果 |
 | --- | --- |
-| Bashの `params.timeout` に達する | worker内のSDK標準Bashが停止と終了待機を行い、標準tool definitionのtimeout結果を返す |
+| Bashの `params.timeout` に達する | worker内の Bash がプロセスツリーの停止を試み、shell の終了と出力 pipe の有限な後処理を待って標準tool definitionのtimeout結果を返す |
 | Bashの要求自体にtimeoutを適用する | キャンセルと同じ中断伝達・終了待機を行い、実行Promiseをtimeoutエラーで終端する |
 | fs系ツールのキャンセル | キャンセルメッセージを fs worker へ送り、その要求の応答を受けて実行Promiseを中断エラーで終端する。キャンセルは要求単位で機能し、同じ worker で実行中の他の要求と worker は継続する |
 | 中断の通知失敗・workerの異常終了 | 実行エラーとして返す。下位の終了未確認を停止完了として扱わない |
 | キャンセルを伝えても要求が終了しない（拡張が定める待機時間内にその要求の応答がない） | その worker を終了させ、実行エラーとして返す。終了した worker で実行中だった他の要求は「worker」の項のとおり失敗として返し、次の呼び出しで worker を起動し直す |
 
-Linux の bash worker では、コマンドの正常終了・非ゼロ終了・timeout・キャンセルのいずれの場合も、応答を返す時点でそのコマンドから派生したプロセス（`setsid` 等で SDK の停止対象から離脱した子孫、正常終了後に残る常駐プロセスを含む）は残らない。コマンドのプロセスは次の要求に引き継がれない。worker 自体が異常終了した場合は、この保証の対象外である。
+Linux の bash worker では、コマンドの正常終了・非ゼロ終了・timeout・キャンセルのいずれの場合も、応答を返す時点でそのコマンドから派生したプロセス（`setsid` 等でプロセスツリー停止の対象から離脱した子孫、正常終了後に残る常駐プロセスを含む）は残らない。コマンドのプロセスは次の要求に引き継がれない。worker 自体が異常終了した場合、この保証の対象外である。
 
 キャンセルによる変更は、通常完了・非ゼロ終了のツール結果、stderr進捗、認可・承認状態、隔離構成、executor の既存の入出力契約を維持する。
 

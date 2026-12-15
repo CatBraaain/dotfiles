@@ -5,11 +5,15 @@ import { access } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import { parse as parseYaml } from "yaml";
 import { parseCommandSegments, type CommandSegment, type TokenRange } from "./command-parser.ts";
 import { findUntrackableWorktreeMutation, type WorktreeAction } from "./git-worktree-command.ts";
+import {
+  hasGitExecutableInPath,
+  hasGitOverrideEnvironment,
+  resolveGitMainWorktreeFromFsWithDetails,
+} from "./git-main-worktree.ts";
 import { type Static, Type } from "typebox";
 import { Compile } from "typebox/compile";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
@@ -286,15 +290,19 @@ function parseUnexpandedConfig(source: string, platform: PathPlatform) {
 export const GIT_MAIN_WORKTREE_PATH = "${GIT_MAIN_WORKTREE_PATH}";
 export const REPOSITORY_NAME = "${REPOSITORY_NAME}";
 
-/**
- * Absolute path of the main worktree of the repository containing cwd.
- * `undefined` outside a Git repository. The main worktree is always the
- * first entry in `git worktree list --porcelain` output.
- */
 const GIT_WORKTREE_ARGS = ["worktree", "list", "--porcelain"];
-const execFileAsync = promisify(execFile);
 
 export function resolveGitMainWorktreePath(cwd: string): string | undefined {
+  if (process.platform === "win32") return resolveGitMainWorktreePathWithGit(cwd);
+  const canResolveFromFs = !hasGitOverrideEnvironment() && hasGitExecutableInPath(cwd);
+  const resolution = canResolveFromFs ? resolveGitMainWorktreeFromFsWithDetails(cwd) : undefined;
+  if (resolution?.status === "resolved" && !resolution.bareCandidate && !resolution.ownerMismatch)
+    return resolution.mainWorktreePath;
+  if (resolution === undefined && canResolveFromFs) return undefined;
+  return resolveGitMainWorktreePathWithGit(cwd);
+}
+
+function resolveGitMainWorktreePathWithGit(cwd: string): string | undefined {
   try {
     const worktrees = execFileSync("git", GIT_WORKTREE_ARGS, {
       cwd,
@@ -312,10 +320,15 @@ export async function resolveGitMainWorktreePathAsync(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   signal?.throwIfAborted();
+  return resolveGitMainWorktreePathWithGitAsync(cwd, signal);
+}
+
+async function resolveGitMainWorktreePathWithGitAsync(
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
   try {
-    const child = execFileAsync("git", GIT_WORKTREE_ARGS, { cwd, encoding: "utf8", signal });
-    child.child.stdin?.end();
-    const { stdout } = await child;
+    const stdout = await runGitWorktreeListAsync(cwd, signal);
     signal?.throwIfAborted();
     return mainWorktreeFromList(stdout);
   } catch {
@@ -324,8 +337,23 @@ export async function resolveGitMainWorktreePathAsync(
   }
 }
 
+function runGitWorktreeListAsync(cwd: string, signal?: AbortSignal): Promise<string> {
+  return new Promise((resolveStdout, reject) => {
+    const child = execFile(
+      "git",
+      GIT_WORKTREE_ARGS,
+      { cwd, encoding: "utf8", signal },
+      (error, stdout) => {
+        if (error) reject(error);
+        else resolveStdout(stdout);
+      },
+    );
+    child.stdin?.end();
+  });
+}
+
 function mainWorktreeFromList(worktrees: string): string | undefined {
-  const mainLine = worktrees.split("\n").find((line) => line.startsWith("worktree "));
+  const mainLine = worktrees.split(/\r?\n/).find((line) => line.startsWith("worktree "));
   return mainLine === undefined ? undefined : resolve(mainLine.slice("worktree ".length));
 }
 

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import * as childProcess from "node:child_process";
+import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   existsSync,
@@ -12,7 +15,8 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { afterAll, beforeAll, describe, it } from "bun:test";
+import { PassThrough } from "node:stream";
+import { afterAll, beforeAll, describe, it, spyOn } from "bun:test";
 import type {
   AgentToolResult,
   ExtensionAPI,
@@ -22,6 +26,7 @@ import type {
 import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { quote } from "shell-quote";
 import toolsExtension from "./extension.ts";
+import { resetRtkAvailabilityCache } from "./rtk.ts";
 import { Guardrail } from "../guardrails/guardrail.ts";
 import { WorkerPool } from "../guardrails/worker-pool.ts";
 
@@ -930,156 +935,231 @@ describe("tools with the guardrails public API", () => {
 
 describe("registered Bash RTK authorization", () => {
   it(
-    "uses the sandboxed Bash for rewrite and main execution without recursive rewrites",
-    withFixture(async ({ tools, context, directory, mocks }) => {
+    "rewrites directly without shell evaluation and authorizes only the rewritten command",
+    withFixture(async ({ tools, context, directory }) => {
       const marker = join(directory, "must-not-exist");
       const command = `git log --format='日本語'; $(touch ${quote([marker])})\nprintf '$HOME'`;
       const rewritten = "printf rewritten";
       const input = { command, timeout: 10 };
+      const stubScript = join(directory, "rtk-rewrite.mjs");
+      writeFileSync(
+        stubScript,
+        [
+          `const expected = ${JSON.stringify(command)};`,
+          `const rewritten = ${JSON.stringify(rewritten)};`,
+          "const args = process.argv.slice(2);",
+          'if (args.length !== 2 || args[0] !== "rewrite" || args[1] !== expected) process.exit(2);',
+          'process.stdout.write(rewritten + "\\n");',
+          'process.stderr.write("diagnostic");',
+          "process.exit(3);",
+        ].join("\n"),
+      );
+      const rtkStub = stubRtkSpawn((args, options, spawnOriginal) =>
+        spawnOriginal(process.execPath, [stubScript, ...args], options),
+      );
+      const originalRun = WorkerPool.prototype.runTool;
+      const originalAuthorize = Guardrail.prototype.authorizeCommand;
       const authorized: string[] = [];
       const executed: string[] = [];
-      mocks.authorizeCommand = async function (this: Guardrail, command, context) {
+      Guardrail.prototype.authorizeCommand = async function (command, context) {
         authorized.push(command);
         return originalAuthorize.call(this, command, context);
       };
-      mocks.runTool = async function (this: WorkerPool, name, params, options) {
-        const command = (params as { command: string }).command;
-        executed.push(command);
-        if (!command.startsWith("rtk rewrite "))
-          return originalRun.call(this, name, params, options);
-        const stub =
-          `rtk() { [ "$#" = 2 ] && [ "$1" = rewrite ] && [ "$2" = ${quote([input.command])} ] || return 2; ` +
-          `printf '%s\\n' ${quote([rewritten])}; printf diagnostic >&2; return 3; }; `;
-        return originalRun.call(
-          this,
-          name,
-          { ...(params as Record<string, unknown>), command: stub + command },
-          options,
-        );
+      WorkerPool.prototype.runTool = async function (name, params, options) {
+        executed.push((params as { command: string }).command);
+        return originalRun.call(this, name, params, options);
       };
-      const result = await tools.get("bash")!.execute("rtk", input, undefined, undefined, context);
-      const rewriteCommand = `${quote(["rtk", "rewrite", command])} 2>/dev/null`;
-      assert.deepEqual(authorized, [rewriteCommand, rewritten]);
-      assert.deepEqual(executed, [rewriteCommand, rewritten]);
-      assert.deepEqual(result.content, [{ type: "text", text: "rewritten" }]);
-      assert.deepEqual(input, { command, timeout: 10 });
-      assert.equal(existsSync(marker), false);
-    }, "registered"),
+      try {
+        const result = await tools
+          .get("bash")!
+          .execute("rtk", input, undefined, undefined, context);
+        assert.equal(rtkStub.calls.length, 1);
+        assert.deepEqual(rtkStub.calls[0]!.args, ["rewrite", command]);
+        assert.equal(rtkStub.calls[0]!.options.shell, false);
+        assert.equal(rtkStub.calls[0]!.options.windowsHide, true);
+        assert.deepEqual(rtkStub.calls[0]!.options.stdio, ["ignore", "pipe", "ignore"]);
+        assert.deepEqual(authorized, [rewritten]);
+        assert.deepEqual(executed, [rewritten]);
+        assert.deepEqual(result.content, [{ type: "text", text: "rewritten" }]);
+        assert.deepEqual(input, { command, timeout: 10 });
+        assert.equal(existsSync(marker), false);
+      } finally {
+        rtkStub.restore();
+        WorkerPool.prototype.runTool = originalRun;
+        Guardrail.prototype.authorizeCommand = originalAuthorize;
+      }
+    }, "direct"),
   );
 
   it(
-    "authorizes the original command normally when rewriting is denied",
-    withFixture(async ({ tools, context, mocks }) => {
+    "bypasses command authorization for rewriting and authorizes the original command when rewriting declines",
+    withFixture(async ({ tools, context }) => {
+      const rtkStub = stubRtkSpawn(() => {
+        const child = createFakeRtkChild();
+        queueMicrotask(() => child.emit("close", 1, null));
+        return child;
+      });
+      const originalRun = WorkerPool.prototype.runTool;
+      const originalAuthorize = Guardrail.prototype.authorizeCommand;
       const authorized: string[] = [];
       const executed: string[] = [];
-      mocks.authorizeCommand = async function (this: Guardrail, command, context) {
+      Guardrail.prototype.authorizeCommand = async function (command, context) {
         authorized.push(command);
-        if (command.startsWith("rtk rewrite ")) throw new Error("Access denied: rewrite");
+        if (command.startsWith("rtk ")) throw new Error("Access denied: rewrite");
         return originalAuthorize.call(this, command, context);
       };
-      mocks.runTool = async (_name, params) => {
+      WorkerPool.prototype.runTool = async (_name, params) => {
         executed.push((params as { command: string }).command);
         return { content: [{ type: "text", text: "original" }], details: {} };
       };
-      await tools
-        .get("bash")!
-        .execute("rewrite-denied", { command: "printf original" }, undefined, undefined, context);
-      assert.equal(authorized.length, 2);
-      assert.match(authorized[0]!, /^rtk rewrite /);
-      assert.equal(authorized[1], "printf original");
-      assert.deepEqual(executed, ["printf original"]);
-    }, "registered"),
+      try {
+        const result = await tools
+          .get("bash")!
+          .execute(
+            "rewrite-declined",
+            { command: "printf original" },
+            undefined,
+            undefined,
+            context,
+          );
+        assert.equal(rtkStub.calls.length, 1);
+        assert.deepEqual(rtkStub.calls[0]!.args, ["rewrite", "printf original"]);
+        assert.deepEqual(authorized, ["printf original"]);
+        assert.deepEqual(executed, ["printf original"]);
+        assert.deepEqual(result.content, [{ type: "text", text: "original" }]);
+      } finally {
+        rtkStub.restore();
+        WorkerPool.prototype.runTool = originalRun;
+        Guardrail.prototype.authorizeCommand = originalAuthorize;
+      }
+    }, "direct"),
   );
 
   it(
     "does not fall back to the original command when main authorization rejects the rewrite",
-    withFixture(async ({ tools, context, mocks }) => {
+    withFixture(async ({ tools, context }) => {
+      const rtkStub = stubRtkSpawn(() => {
+        const child = createFakeRtkChild();
+        queueMicrotask(() => {
+          child.stdout.end("printf rewritten\n");
+          child.emit("close", 0, null);
+        });
+        return child;
+      });
+      const originalRun = WorkerPool.prototype.runTool;
+      const originalAuthorize = Guardrail.prototype.authorizeCommand;
+      const authorized: string[] = [];
       const executed: string[] = [];
-      mocks.authorizeCommand = async function (this: Guardrail, command, context) {
+      Guardrail.prototype.authorizeCommand = async function (command, context) {
+        authorized.push(command);
         if (command === "printf rewritten") throw new Error("Access denied: rewritten main");
         return originalAuthorize.call(this, command, context);
       };
-      mocks.runTool = async (_name, params) => {
+      WorkerPool.prototype.runTool = async (_name, params) => {
         executed.push((params as { command: string }).command);
-        return {
-          content: [],
-          details: {},
-          structuredContent: { output: "printf rewritten", exit_code: 0, truncated: false },
-        };
+        return { content: [{ type: "text", text: "unexpected" }], details: {} };
       };
-      await assert.rejects(
-        tools
-          .get("bash")!
-          .execute("main-denied", { command: "printf original" }, undefined, undefined, context),
-        /Access denied: rewritten main/,
-      );
-      assert.equal(executed.length, 1);
-      assert.match(executed[0]!, /^rtk rewrite /);
-    }, "registered"),
+      try {
+        await assert.rejects(
+          tools
+            .get("bash")!
+            .execute("main-denied", { command: "printf original" }, undefined, undefined, context),
+          /Access denied: rewritten main/,
+        );
+        assert.equal(rtkStub.calls.length, 1);
+        assert.deepEqual(authorized, ["printf rewritten"]);
+        assert.deepEqual(executed, []);
+      } finally {
+        rtkStub.restore();
+        WorkerPool.prototype.runTool = originalRun;
+        Guardrail.prototype.authorizeCommand = originalAuthorize;
+      }
+    }, "direct"),
   );
 
   it(
-    "discards partial rewrite stdout on the real two-second Bash timeout",
-    withFixture(async ({ tools, context, mocks }) => {
+    "discards partial rewrite stdout on the real two-second timeout",
+    withFixture(async ({ tools, context, directory }) => {
+      const slowStub = join(directory, "rtk-slow.mjs");
+      writeFileSync(
+        slowStub,
+        'process.stdout.write("printf partial"); setTimeout(() => {}, 10000);\n',
+      );
+      const rtkStub = stubRtkSpawn((args, options, spawnOriginal) =>
+        spawnOriginal(process.execPath, [slowStub, ...args], options),
+      );
+      const originalRun = WorkerPool.prototype.runTool;
       const executed: Record<string, unknown>[] = [];
-      mocks.runTool = async function (this: WorkerPool, name, params, options) {
+      WorkerPool.prototype.runTool = async function (name, params, options) {
         executed.push(params as Record<string, unknown>);
-        const command = (params as { command: string }).command;
-        const stub = "rtk() { printf 'printf partial'; sleep 3; }; ";
-        return originalRun.call(
-          this,
-          name,
-          command.startsWith("rtk rewrite ")
-            ? { ...(params as Record<string, unknown>), command: stub + command }
-            : params,
-          options,
-        );
+        return originalRun.call(this, name, params, options);
       };
-      const result = await tools
-        .get("bash")!
-        .execute("timeout", { command: "printf original" }, undefined, undefined, context);
-      assert.deepEqual(result.content, [{ type: "text", text: "original" }]);
-      assert.equal(executed.length, 2);
-      assert.equal(executed[0]!.timeout, 2);
-      assert.equal(executed[1]!.command, "printf original");
-    }, "registered"),
-    20_000,
+      try {
+        const result = await tools
+          .get("bash")!
+          .execute("timeout", { command: "printf original" }, undefined, undefined, context);
+        assert.deepEqual(result.content, [{ type: "text", text: "original" }]);
+        assert.equal(rtkStub.calls.length, 1);
+        assert.equal(executed.length, 1);
+        assert.equal(executed[0]!.command, "printf original");
+      } finally {
+        rtkStub.restore();
+        WorkerPool.prototype.runTool = originalRun;
+      }
+    }, "direct"),
   );
 
   it(
     "does not execute either main command after cancellation during rewriting",
-    withFixture(async ({ tools, context, mocks }) => {
+    withFixture(async ({ tools, context }) => {
+      const originalRun = WorkerPool.prototype.runTool;
+      const originalAuthorize = Guardrail.prototype.authorizeCommand;
+      const authorized: string[] = [];
       const executed: string[] = [];
       const controller = new AbortController();
       const cancellationReason = new Error("cancelled rewrite");
-      let rewriteSignal: AbortSignal | undefined;
-      mocks.runTool = async (_name, params, options) => {
-        executed.push((params as { command: string }).command);
-        rewriteSignal = options.signal;
-        controller.abort(cancellationReason);
-        return {
-          content: [],
-          details: {},
-          structuredContent: { output: "printf rewritten", exit_code: 0, truncated: false },
-        };
+      let rtkChild: FakeRtkChild | undefined;
+      const rtkStub = stubRtkSpawn(() => {
+        const child = createFakeRtkChild();
+        rtkChild = child;
+        queueMicrotask(() => {
+          child.stdout.write("printf rewritten\n");
+          controller.abort(cancellationReason);
+          child.emit("close", 0, null);
+        });
+        return child;
+      });
+      Guardrail.prototype.authorizeCommand = async function (command, context) {
+        authorized.push(command);
+        return originalAuthorize.call(this, command, context);
       };
-      await assert.rejects(
-        tools
-          .get("bash")!
-          .execute(
-            "cancel-rewrite",
-            { command: "printf original" },
-            controller.signal,
-            undefined,
-            context,
-          ),
-        (error) => error === cancellationReason,
-      );
-      assert.equal(executed.length, 1);
-      assert.match(executed[0]!, /^rtk rewrite /);
-      assert.equal(rewriteSignal?.aborted, true);
-      assert.strictEqual(rewriteSignal?.reason, cancellationReason);
-    }, "registered"),
+      WorkerPool.prototype.runTool = async (_name, params) => {
+        executed.push((params as { command: string }).command);
+        return { content: [{ type: "text", text: "unexpected" }], details: {} };
+      };
+      try {
+        await assert.rejects(
+          tools
+            .get("bash")!
+            .execute(
+              "cancel-rewrite",
+              { command: "printf original" },
+              controller.signal,
+              undefined,
+              context,
+            ),
+          (error) => error === cancellationReason,
+        );
+        assert.equal(rtkStub.calls.length, 1);
+        assert.equal(rtkChild?.killed, true);
+        assert.deepEqual(authorized, []);
+        assert.deepEqual(executed, []);
+      } finally {
+        rtkStub.restore();
+        WorkerPool.prototype.runTool = originalRun;
+        Guardrail.prototype.authorizeCommand = originalAuthorize;
+      }
+    }, "direct"),
   );
 });
 
@@ -1116,7 +1196,7 @@ function createToolRegistry() {
 
 function withFixture(
   test: (fixture: Fixture) => Promise<void>,
-  rtkMode: "stub" | "registered" = "stub",
+  rtkMode: "stub" | "registered" | "direct" = "stub",
 ): () => Promise<void> {
   return async () => {
     const directory = mkdtempSync(join(tmpdir(), "guardrails-direct-"));
@@ -1189,6 +1269,78 @@ function withFixture(
       rmSync(directory, { recursive: true, force: true });
     }
   };
+}
+
+type RtkSpawnCall = {
+  args: readonly string[];
+  options: SpawnOptions;
+};
+
+type FakeRtkChild = ChildProcess & {
+  stdout: PassThrough;
+};
+
+function stubRtkSpawn(
+  handleRtk: (
+    args: readonly string[],
+    options: SpawnOptions,
+    spawnOriginal: typeof childProcess.spawn,
+  ) => ChildProcess,
+): { calls: RtkSpawnCall[]; restore(): void } {
+  const calls: RtkSpawnCall[] = [];
+  const originalSpawn = childProcess.spawn;
+  let windowsPathKey: string | undefined;
+  let previousWindowsPath: string | undefined;
+  let temporaryRtkDirectory: string | undefined;
+  if (process.platform === "win32") {
+    windowsPathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
+    previousWindowsPath = process.env[windowsPathKey];
+    temporaryRtkDirectory = mkdtempSync(join(tmpdir(), "rtk-extension-test-"));
+    writeFileSync(join(temporaryRtkDirectory, "rtk.exe"), "");
+    process.env[windowsPathKey] = `${temporaryRtkDirectory};${previousWindowsPath ?? ""}`;
+  }
+  const spawnSpy = spyOn(childProcess, "spawn").mockImplementation(((
+    file: string,
+    ...rest: unknown[]
+  ) => {
+    if (file === "rtk" || file.toLowerCase() === "rtk.exe" || /[\\/]rtk\.exe$/i.test(file)) {
+      const args = (rest[0] as readonly string[]) ?? [];
+      const options = (rest[1] as SpawnOptions) ?? {};
+      calls.push({ args, options });
+      return handleRtk(args, options, originalSpawn);
+    }
+    return (originalSpawn as (...callArgs: unknown[]) => ChildProcess)(file, ...rest);
+  }) as typeof childProcess.spawn);
+  return {
+    calls,
+    restore() {
+      spawnSpy.mockRestore();
+      if (windowsPathKey !== undefined) {
+        if (previousWindowsPath === undefined) delete process.env[windowsPathKey];
+        else process.env[windowsPathKey] = previousWindowsPath;
+      }
+      if (temporaryRtkDirectory !== undefined)
+        rmSync(temporaryRtkDirectory, { recursive: true, force: true });
+    },
+  };
+}
+
+function createFakeRtkChild(): FakeRtkChild {
+  const emitter = new EventEmitter();
+  const stdout = new PassThrough();
+  const child = Object.assign(emitter, {
+    stdout,
+    stderr: null,
+    stdin: null,
+    killed: false,
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    kill() {
+      child.killed = true;
+      return true;
+    },
+  });
+  return child as unknown as FakeRtkChild;
 }
 
 type Fixture = {

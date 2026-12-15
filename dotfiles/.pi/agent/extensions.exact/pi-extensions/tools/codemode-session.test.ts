@@ -543,18 +543,11 @@ describe("codemode nested AgentSession pipeline without a model request", () => 
           `try { await tools.${scenario.name}(${JSON.stringify(args)}); } catch (error) { text(error.message); }`,
         );
         assert.equal(result.isError, undefined);
-        const expectedCallCount = scenario.name === "bash" ? 2 : 1;
-        assert.equal(calls.length, expectedCallCount);
+        assert.equal(calls.length, 1);
         assert.equal(calls[0]!.toolName, scenario.name);
         assert.deepEqual(calls[0]!.input, args);
         assert.equal(calls[0]!.parentToolCallId, "script");
-        if (scenario.name === "bash") {
-          assert.equal(calls[1]!.toolName, "bash");
-          assert.equal(calls[1]!.parentToolCallId, calls[0]!.toolCallId);
-          assert.match(calls[1]!.input.command as string, /^rtk rewrite /);
-          assert.equal(calls[1]!.input.timeout, 2);
-        }
-        assert.equal(results.length, expectedCallCount);
+        assert.equal(results.length, 1);
         const mainResult = results.find((result) => result.toolCallId === calls[0]!.toolCallId);
         assert.ok(mainResult);
         assert.equal(mainResult.parentToolCallId, "script");
