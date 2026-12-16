@@ -13,6 +13,7 @@ import { configuredSessionRoot, rememberSessionRoot } from "./saved-sessions";
 import { errorMessage, type Pane } from "./session-model";
 import { windowsManagement } from "./mux";
 import { switchSession, switchWindowsNewClient } from "./tmux-clients";
+import { watchWindowsClientResize } from "./windows/windows-client-resize";
 import { attachWindowsEarlyClient } from "./windows/windows-early-attach";
 
 type SessionStartOperation = Extract<Operation, { kind: "new" | "open" | "restore" }>;
@@ -45,11 +46,11 @@ export async function startSession(
   function attachOnLaunch(target: SessionTarget) {
     if (platform.windows) {
       earlyAttachment = attachWindowsEarlyClient(config, target.name, () =>
-        attachClient(config, attachTarget(target)),
+        attachClient(config, target),
       );
       return;
     }
-    const client = attachClient(config, attachTarget(target));
+    const client = attachClient(config, target);
     earlyAttachment = {
       wait: () => client.exited,
       disconnect: () => disconnectEarlyClient(client),
@@ -73,7 +74,7 @@ export async function startSession(
     return 0;
   }
   if (earlyAttachment) return await earlyAttachment.wait();
-  return await attachClient(config, attachTarget(result)).exited;
+  return await attachClient(config, result).exited;
 }
 
 export async function startDetachedSession(
@@ -176,13 +177,15 @@ export function printDetachedSession(config: TmuxConfig, target: Pane): void {
   console.log(`Pi session ${target.id}\nAttach with: ${attach}`);
 }
 
-function attachClient(config: TmuxConfig, target: string) {
-  return Bun.spawn(attachCommand(config, target), {
+function attachClient(config: TmuxConfig, target: SessionTarget) {
+  const client = Bun.spawn(attachCommand(config, attachTarget(target)), {
     env: config.env,
     stdin: "inherit",
     stdout: "inherit",
     stderr: "inherit",
   });
+  if (platform.windows) void watchWindowsClientResize(config, target.name, client);
+  return client;
 }
 
 async function disconnectEarlyClient(client: ReturnType<typeof attachClient>): Promise<void> {
