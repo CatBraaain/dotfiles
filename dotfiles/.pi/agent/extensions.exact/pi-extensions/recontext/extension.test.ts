@@ -28,7 +28,9 @@ import type {
   BoundaryResult,
   ExtensionContext,
   ExtensionAPI,
+  ExtensionUIContext,
   InputEvent,
+  Theme,
   ToolDefinition,
   TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -40,10 +42,18 @@ import {
 import agentsExtension from "../agents/extension.ts";
 import runExtension from "../run/extension.ts";
 import { onBlockedRunInput, RUN_RESTART_EVENT, type RunRestartRequest } from "../run/restart.ts";
-import { KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
+import {
+  KeybindingsManager,
+  setKeybindings,
+  stripTerminalSequences,
+  TUI_KEYBINDINGS,
+  TuiMainScreen,
+  type Component,
+} from "@earendil-works/pi-tui";
 import recontextExtension from "./extension";
 import { projectPendingMessages } from "./projection.ts";
 import { renderersOf } from "../chat-renderer/extension.ts";
+import { MemoryTerminal } from "../chat-renderer/test-terminal.ts";
 
 function isHandoffEntry(entry: SessionEntry): entry is CustomEntry<{
   count: number;
@@ -75,8 +85,10 @@ function harness(manager = SessionManager.inMemory()) {
     model: { provider: "anthropic", id: "test" },
     abort: () => controller.abort(),
     signal: controller.signal,
+    mode: "rpc" as ExtensionContext["mode"],
     hasUI: true,
     ui: {
+      custom: async () => undefined,
       select: async (title: string): Promise<string | undefined> => {
         selections.push(title);
         return "Yes, recontext";
@@ -977,6 +989,45 @@ describe("handoff approval cycle", () => {
     Object.assign(h.ctx.ui, { select: undefined, confirm: async () => false });
     assert.equal(await h.boundary(), undefined);
     assert.deepEqual(h.sent, ["no()"]);
+  });
+  it("opens a scrollable overlay in the TUI so a long handoff keeps both options visible", async () => {
+    const h = harness();
+    h.commit(await h.boundary());
+    h.commit(await h.boundary());
+    const handoff = Array.from({ length: 80 }, (_, index) => `handoff line ${index}`).join("\n");
+    const tui = new TuiMainScreen(new MemoryTerminal());
+    const theme = { fg: (_key: string, text: string) => text } as Theme;
+    let dialog: Component | undefined;
+    h.ctx.mode = "tui";
+    Object.assign(h.ctx.ui, {
+      custom: async (factory: Parameters<ExtensionUIContext["custom"]>[0]) => {
+        dialog = factory(tui, theme, {} as Parameters<typeof factory>[2], () => {}) as Component;
+        return "Yes, recontext";
+      },
+    });
+    const result = await h.boundary({}, { reason: "phase done", handoff });
+    assert.equal(h.selections.length, 0);
+    assert.ok(dialog, "the TUI approval did not open the overlay");
+    const rendered = () => dialog!.render(100).map(stripTerminalSequences).join("\n");
+    const initial = rendered();
+    const renderedRows = initial.split("\n").length;
+    assert.ok(renderedRows <= tui.terminal.rows, `rendered ${renderedRows} rows`);
+    assert.match(initial, /Reason/);
+    assert.match(initial, /handoff line 0/);
+    assert.match(initial, /Yes, recontext/);
+    assert.match(initial, /No, stay \(reason next\)/);
+    dialog!.handleInput!("\x1b[6~");
+    const scrolled = rendered();
+    assert.doesNotMatch(scrolled, /handoff line 0/);
+    assert.match(scrolled, /handoff line \d+/);
+    assert.match(scrolled, /Yes, recontext/);
+    for (let page = 0; page < 10 && !rendered().includes("handoff line 79"); page++) {
+      dialog!.handleInput!("\x1b[6~");
+    }
+    const lastPage = rendered();
+    assert.match(lastPage, /handoff line 79/);
+    assert.match(lastPage, /No, stay \(reason next\)/);
+    assert.ok(result?.continue);
   });
   it("keeps the existing no-UI failure contract even for automatic handoffs", async () => {
     const h = harness();

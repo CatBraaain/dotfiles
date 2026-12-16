@@ -7,6 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
 import { Type } from "typebox";
+import { showAgentApproval, type ApprovalField } from "../agents/agent-approval.ts";
 import { requestClassChange } from "../agents/class-change.ts";
 import { requestMaxHandoff } from "../agents/max-handoff.ts";
 import { isRunInputBlocked, requestRunRestart } from "../run/restart.ts";
@@ -29,6 +30,8 @@ const STATE_VERSION = 1;
 const AUTO_HANDOFF_LIMIT = 2;
 const HANDOFF_OPTION = "Yes, recontext";
 const STAY_OPTION = "No, stay (reason next)";
+const REASON_LABEL = "Reason";
+const PROMPT_LABEL = "Prompt for the next agent";
 const PREPARATION_WIDGET = "recontext-preparation";
 const RECONTEXT_LOADED_KEY = Symbol.for("dotfiles.recontext.loaded.v1");
 const SESSION_CHANGED_NOTICE =
@@ -311,12 +314,29 @@ export default function recontextExtension(pi: ExtensionAPI): void {
         : "Replace the model context in this session?";
       const cycleNotice =
         changesMode && needsCycleApproval ? "\n\nThe handoff limit also requires approval." : "";
-      const message = `${question}${cycleNotice}\n\nReason:\n${reason}\n\nPrompt for the next agent:\n${handoff}`;
+      const fields: ApprovalField[] = [
+        { label: REASON_LABEL, text: reason },
+        { label: PROMPT_LABEL, text: handoff },
+      ];
+      const details = fields.map((field) => `${field.label}:\n${field.text}`).join("\n\n");
+      const message = `${question}${cycleNotice}\n\n${details}`;
+      const options = [HANDOFF_OPTION, STAY_OPTION];
       try {
-        const approved = ctx.ui.select
-          ? (await ctx.ui.select(`${title}\n\n${message}`, [HANDOFF_OPTION, STAY_OPTION])) ===
-            HANDOFF_OPTION
-          : await ctx.ui.confirm(title, message);
+        let approved: boolean;
+        if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
+          approved =
+            (await showAgentApproval(
+              ctx.ui,
+              `${title}\n${question}${cycleNotice}`,
+              fields,
+              options,
+              ctx.signal,
+            )) === HANDOFF_OPTION;
+        } else if (ctx.ui.select) {
+          approved = (await ctx.ui.select(`${title}\n\n${message}`, options)) === HANDOFF_OPTION;
+        } else {
+          approved = await ctx.ui.confirm(title, message);
+        }
         if (!isCurrentRequest()) return false;
         if (!approved) {
           const denialReason = (
