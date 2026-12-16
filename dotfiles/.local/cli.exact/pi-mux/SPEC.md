@@ -1046,7 +1046,7 @@ Windows 以外の対象環境は、PATH上の pi と tmux 3.8である。Windows
 | status・prefix | `status off`・`prefix None` とし、status barを非表示、prefixキーを無効にする |
 | タイトル | `set-titles on`・`set-titles-string "#{pane_title}"` とし、paneタイトルを接続先端末へ転送する |
 | リンク | POSIX の専用tmux は、端末名 `xterm-256color` で接続する端末へ、`-T hyperlinks` の指定なしで OSC 8 のリンクを転送する |
-| 修飾キー | POSIX の tmux では `extended-keys on`・`extended-keys-format csi-u` とし、拡張キーの報告形式をCSI-uにする。`extended-keys-format` が未対応の場合は、その設定だけを飛ばす |
+| 修飾キー | `extended-keys on` とし、POSIX の tmux ではさらに `extended-keys-format csi-u` とする。`extended-keys-format` が未対応の場合は、その設定だけを飛ばす |
 | Shift+Enter | rootテーブルの `S-Enter` を、paneへCSI-uシーケンス `ESC [ 13 ; 2 u`（hex: `1b 5b 31 33 3b 32 75`）を送るbindにする。`S-Enter` キー名または `send-keys -H` が未対応の場合は、そのbindだけを飛ばす |
 
 上記の未対応による例外以外で設定の適用に失敗した場合は、起動準備のエラーとして扱う。
@@ -1063,6 +1063,7 @@ Windows では、tmuxの代わりに PATH上の `tmux` コマンドとして psm
 | --- | --- |
 | shell実行 | tmux設定のhookとpaneコマンドなど、shell として解釈するコマンド文字列は Windows PowerShell の構文で実行する。pwsh または powershell が PATH上に必要である |
 | マウス | psmux 専用設定で `mouse-selection off` とし、psmux 側のドラッグ選択ではなく pi のスクロールバーを操作できるようにする。専用設定を読むセッションの作成時に、初期ペインへ `@mouse-force on` を適用する。psmux がマウス登録を検出しなくても、そのペインへホイール入力を転送する |
+| 修飾キー | psmux は `extended-keys` を未実装でも値として保持する。専用設定の `extended-keys on` に config警告 (`unknown option`) が出ても、終了コード0なら起動準備のエラーに含めない |
 | IME | Windows で `pi-mux` が起動する pi プロセスにのみ `PI_HARDWARE_CURSOR=1` を渡し、IME が参照する端末カーソルを表示する |
 | 排他 | 操作の排他に使う接続先を名前付きパイプに切り替える。排他の待機・競合時の扱いは共通とする |
 | サーバーとpaneの同一性 | サーバーの識別は `#{pid}` のPIDとserver世代で、piの識別は起動トークンで行い、POSIXと同じ手順で通知元を検証する |
