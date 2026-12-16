@@ -4,6 +4,7 @@ import type { Api, AssistantMessage, Context, Model } from "@earendil-works/pi-a
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
+import { showApproval } from "../shared/approval-dialog.ts";
 
 const MAX_TITLE_WIDTH = 35;
 const TARGET_TITLE_WIDTH = 30;
@@ -246,17 +247,18 @@ export function registerSessionTitle(
           const candidates = [...overlongCandidates.keys()];
           if (!ctx.hasUI) throw new Error([summary, ...candidates].join("\n"));
           const customOption = "Enter a custom title";
-          const dialogOptions = { signal };
-          const choice = await ctx.ui.select(
-            summary,
-            ["Keep current title", ...candidates, customOption],
-            dialogOptions,
-          );
+          const choice = await showApproval(ctx, {
+            question: summary,
+            details: "",
+            options: ["Keep current title", ...candidates, customOption],
+            placement: "inline",
+            signal,
+          });
           if (choice === undefined || !canApply()) return;
           const approvedTitle =
             choice === customOption
               ? normalizeManualTitle(
-                  (await ctx.ui.input("Session title", undefined, dialogOptions)) ?? "",
+                  (await ctx.ui.input("Session title", undefined, { signal })) ?? "",
                 )
               : overlongCandidates.get(choice);
           if (approvedTitle && canApply()) pi.setSessionName(approvedTitle);

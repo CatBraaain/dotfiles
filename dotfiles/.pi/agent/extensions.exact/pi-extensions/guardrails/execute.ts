@@ -78,6 +78,7 @@ export async function executeGuardedTool(
 }
 
 export type GuardedToolContext = Pick<ExtensionContext, "hasUI" | "model" | "thinkingLevel"> & {
+  mode?: ExtensionContext["mode"];
   ui?: ToolContext["ui"];
   executeTool?: ExtensionToolContext["executeTool"];
   sessionManager?: Pick<ExtensionContext["sessionManager"], "getSessionId" | "getSessionFile">;

@@ -12,7 +12,6 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { showCommandApproval } from "./command-approval-dialog.ts";
 import { pathCovers } from "./config.ts";
 import { Guardrail, writeApprovalNote, type GuardrailsApproval } from "./guardrail.ts";
 import { WorkerPool } from "./worker-pool.ts";
@@ -176,15 +175,10 @@ function bindGuardrailsAPI(
           );
         }
         if (typeof params.command === "string") {
-          const selectCommandApproval =
-            context.mode === "tui" && typeof context.ui?.custom === "function"
-              ? showCommandApproval.bind(undefined, context.ui)
-              : undefined;
           const outcome = await guardrail.requestCommandPermission(
             params.command,
             params.reason.trim(),
             context,
-            selectCommandApproval,
           );
           const text =
             outcome.status === "granted"

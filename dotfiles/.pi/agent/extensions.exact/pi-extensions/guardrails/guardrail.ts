@@ -10,7 +10,9 @@ import {
 } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
+import type { ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { quote } from "shell-quote";
+import { showApproval } from "../shared/approval-dialog.ts";
 import {
   AuthorizationPath,
   commandOnceApprovalKey,
@@ -90,11 +92,18 @@ export function writeApprovalNote(approval: PathApproval): string {
 }
 
 export type ToolUI = {
-  confirm(title: string, message: string): Promise<boolean>;
-  select?(title: string, options: string[]): Promise<string | undefined>;
+  confirm(title: string, message: string, options?: { signal?: AbortSignal }): Promise<boolean>;
+  select?(
+    title: string,
+    options: string[],
+    dialogOptions?: { signal?: AbortSignal },
+  ): Promise<string | undefined>;
   input?(title: string, placeholder?: string): Promise<string | undefined>;
   /** Provides the dialog accent color so the highlight can restore it afterwards. */
   theme?: { getFgAnsi(color: "accent"): string };
+  custom?: ExtensionUIContext["custom"];
+  getToolsExpanded?: ExtensionUIContext["getToolsExpanded"];
+  setToolsExpanded?: ExtensionUIContext["setToolsExpanded"];
 };
 
 export type GuardrailsApproval = "interactive" | "disabled";
@@ -103,13 +112,8 @@ export type ToolContext = {
   cwd?: string;
   hasUI?: boolean;
   ui?: ToolUI;
+  mode?: ExtensionContext["mode"];
 };
-
-type SelectCommandApproval = (
-  question: string,
-  details: string,
-  options: string[],
-) => Promise<string | undefined>;
 
 function canonicalWritePath(path: string): string {
   try {
@@ -340,6 +344,10 @@ function escapeTerminalControls(text: string): string {
     const hexCode = character.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0");
     return `⟪U+${hexCode}⟫`;
   });
+}
+
+function isInlineDialog(ui: ToolUI, mode: ToolContext["mode"]): boolean {
+  return mode === "tui" && typeof ui.custom === "function";
 }
 
 function highlightCommandMatch(
@@ -707,7 +715,7 @@ export class Guardrail {
       const current = comparison.windows ? new AuthorizationPath(absolutePath) : comparison;
       const match = comparison.windows ? this.pathAction(operation, current) : initialMatch;
       if (match.action === "allow" || this.hasDynamicGrant(operation, current)) return undefined;
-      return this.requestAccess(operation, absolutePath, ui, match.matched, signal);
+      return this.requestAccess(operation, absolutePath, ui, context.mode, match.matched, signal);
     });
   }
 
@@ -766,7 +774,14 @@ export class Guardrail {
       currentScope.assertVerified();
       if (match.action === "allow" || this.hasDynamicGrant("write", currentScope))
         return { status: "already granted", grantedPath };
-      return this.confirmWritePermission(grantedPath, reason, ui, match.matched, absolutePath);
+      return this.confirmWritePermission(
+        grantedPath,
+        reason,
+        ui,
+        context.mode,
+        match.matched,
+        absolutePath,
+      );
     });
   }
 
@@ -784,21 +799,18 @@ export class Guardrail {
     grantedPath: string,
     reason: string,
     ui: ToolUI,
+    mode: ToolContext["mode"],
     matched: string | undefined,
     candidatePath: string,
   ): Promise<WritePermissionRequest> {
     const question = "Allow write access to directory subtree?";
     const details = `${grantedPath}\nreason: ${reason}\n${matchedPatternNote(matched)}`;
-    if (ui.select) {
-      const selectedOption = await ui.select(`${question}\n${details}`, [
-        ALLOW_OPTION,
-        DENY_OPTION,
-      ]);
-      if (selectedOption === ALLOW_OPTION)
-        return this.grantWriteDirectory(grantedPath, candidatePath);
-    } else if (await ui.confirm(question, details)) {
+    const selectedOption = await showApproval(
+      { ui, mode },
+      { question, details, options: [ALLOW_OPTION, DENY_OPTION], placement: "inline" },
+    );
+    if (selectedOption === ALLOW_OPTION)
       return this.grantWriteDirectory(grantedPath, candidatePath);
-    }
     const denialReason = (await ui.input?.("Denied. Optional reason for the agent:"))?.trim();
     return { status: "denied", grantedPath, ...(denialReason ? { reason: denialReason } : {}) };
   }
@@ -816,44 +828,41 @@ export class Guardrail {
     operation: "read" | "write",
     absolutePath: string,
     ui: ToolUI,
-    matched?: string,
+    mode: ToolContext["mode"],
+    matched: string | undefined,
     signal?: AbortSignal,
   ): Promise<PathApproval> {
     const directoryScopeOption = "Directory (subtree)";
-    const title = `Allow ${operation} access?\n${absolutePath}\n${matchedPatternNote(matched)}`;
-    if (ui.select) {
-      const selectedOption = await ui.select(
-        title,
-        operation === "write"
-          ? ["File only", directoryScopeOption, DENY_OPTION]
-          : [ALLOW_OPTION, DENY_OPTION],
-      );
-      signal?.throwIfAborted();
-      if (selectedOption === undefined || selectedOption === DENY_OPTION)
-        throw await this.deniedError(`Access denied by user: ${absolutePath}`, ui);
-      if (operation === "write") {
-        if (selectedOption !== "File only" && selectedOption !== directoryScopeOption)
-          throw await this.deniedError(`Access denied by user: ${absolutePath}`, ui);
-        const scope = selectedOption === directoryScopeOption ? "directory" : "file";
-        const grantPath = scope === "directory" ? dirname(absolutePath) : absolutePath;
-        this.addDynamicGrant("write", grantPath, scope, absolutePath);
-        return {
-          operation: "write",
-          scope,
-          grantedPath: grantPath,
-        };
-      }
-      if (selectedOption !== ALLOW_OPTION)
-        throw await this.deniedError(`Access denied by user: ${absolutePath}`, ui);
-      this.addDynamicGrant(operation, absolutePath, "file");
-      return { operation, scope: "file", grantedPath: absolutePath };
-    }
-    const approved = await ui.confirm(
-      `Allow ${operation} access?`,
-      `${absolutePath}\n${matchedPatternNote(matched)}`,
+    const selectedOption = await showApproval(
+      { ui, mode },
+      {
+        question: `Allow ${operation} access?`,
+        details: `${absolutePath}\n${matchedPatternNote(matched)}`,
+        options:
+          operation === "write"
+            ? ["File only", directoryScopeOption, DENY_OPTION]
+            : [ALLOW_OPTION, DENY_OPTION],
+        placement: "inline",
+        signal,
+      },
     );
     signal?.throwIfAborted();
-    if (!approved) throw await this.deniedError(`Access denied by user: ${absolutePath}`, ui);
+    if (selectedOption === undefined || selectedOption === DENY_OPTION)
+      throw await this.deniedError(`Access denied by user: ${absolutePath}`, ui);
+    if (operation === "write") {
+      if (selectedOption !== "File only" && selectedOption !== directoryScopeOption)
+        throw await this.deniedError(`Access denied by user: ${absolutePath}`, ui);
+      const scope = selectedOption === directoryScopeOption ? "directory" : "file";
+      const grantPath = scope === "directory" ? dirname(absolutePath) : absolutePath;
+      this.addDynamicGrant("write", grantPath, scope, absolutePath);
+      return {
+        operation: "write",
+        scope,
+        grantedPath: grantPath,
+      };
+    }
+    if (selectedOption !== ALLOW_OPTION)
+      throw await this.deniedError(`Access denied by user: ${absolutePath}`, ui);
     this.addDynamicGrant(operation, absolutePath, "file");
     return { operation, scope: "file", grantedPath: absolutePath };
   }
@@ -911,7 +920,6 @@ export class Guardrail {
     command: string,
     reason: string,
     context: ToolContext,
-    selectCommandApproval?: SelectCommandApproval,
   ): Promise<CommandPermissionRequest> {
     const match = resolveCommandActionMatch(this.commandEntries, command);
     const { action } = match;
@@ -929,7 +937,7 @@ export class Guardrail {
       const approval = this.commandPatternApproval(command, approvalKey, generation);
       return (
         approval ??
-        this.confirmCommandPermission(command, reason, ui, generation, match, selectCommandApproval)
+        this.confirmCommandPermission(command, reason, ui, context.mode, generation, match)
       );
     });
   }
@@ -938,41 +946,37 @@ export class Guardrail {
     command: string,
     reason: string,
     ui: ToolUI,
+    mode: ToolContext["mode"],
     generation: number,
     match: CommandActionMatch,
-    selectCommandApproval?: SelectCommandApproval,
   ): Promise<CommandPermissionRequest> {
     const { matchSpan, ordered } = match;
     const approvalKey = commandPatternApprovalKey(match);
     const orderedPattern = ordered ? approvalKey : undefined;
     const question = "Allow command execution?";
-    const displayText = selectCommandApproval ? escapeTerminalControls : plainDisplayText;
+    const displayText = isInlineDialog(ui, mode) ? escapeTerminalControls : plainDisplayText;
     const display =
       matchSpan !== undefined && ui.theme && !process.env.NO_COLOR
         ? highlightCommandMatch(command, matchSpan, ui.theme.getFgAnsi("accent"), displayText)
         : displayText(command);
     const details = `${display}\nreason: ${displayText(reason)}\n${displayText(commandMatchNote(match))}`;
-    if (selectCommandApproval || ui.select) {
-      const options = [ALLOW_ONCE_OPTION, ALLOW_TURN_OPTION, ALLOW_SESSION_OPTION, DENY_OPTION];
-      const selectedOption = selectCommandApproval
-        ? await selectCommandApproval(question, details, options)
-        : await ui.select?.(`${question}\n${details}`, options);
-      if (selectedOption === ALLOW_TURN_OPTION && approvalKey !== undefined) {
-        if (generation !== this.turnApprovalGeneration)
-          return { status: "denied", command, reason: EXPIRED_TURN_APPROVAL };
-        this.turnApprovedPatterns.add(approvalKey);
-        return { status: "granted", command, grant: "turn", approvedPattern: approvalKey };
-      }
-      if (selectedOption === ALLOW_SESSION_OPTION && approvalKey !== undefined) {
-        this.sessionApprovedPatterns.push(approvalKey);
-        return { status: "granted", command, grant: "session", approvedPattern: approvalKey };
-      }
-      if (selectedOption === ALLOW_ONCE_OPTION || selectedOption === ALLOW_SESSION_OPTION)
-        return this.grantCommandApproval(command, orderedPattern);
-    } else if (await ui.confirm(question, details)) {
-      // No select UI: no way to choose the scope, so fall back to "once".
-      return this.grantCommandApproval(command, orderedPattern);
+    const options = [ALLOW_ONCE_OPTION, ALLOW_TURN_OPTION, ALLOW_SESSION_OPTION, DENY_OPTION];
+    const selectedOption = await showApproval(
+      { ui, mode },
+      { question, details, options, placement: "inline" },
+    );
+    if (selectedOption === ALLOW_TURN_OPTION && approvalKey !== undefined) {
+      if (generation !== this.turnApprovalGeneration)
+        return { status: "denied", command, reason: EXPIRED_TURN_APPROVAL };
+      this.turnApprovedPatterns.add(approvalKey);
+      return { status: "granted", command, grant: "turn", approvedPattern: approvalKey };
     }
+    if (selectedOption === ALLOW_SESSION_OPTION && approvalKey !== undefined) {
+      this.sessionApprovedPatterns.push(approvalKey);
+      return { status: "granted", command, grant: "session", approvedPattern: approvalKey };
+    }
+    if (selectedOption === ALLOW_ONCE_OPTION || selectedOption === ALLOW_SESSION_OPTION)
+      return this.grantCommandApproval(command, orderedPattern);
     const denialReason = (await ui.input?.("Denied. Optional reason for the agent:"))?.trim();
     return { status: "denied", command, ...(denialReason ? { reason: denialReason } : {}) };
   }
@@ -1021,32 +1025,38 @@ export class Guardrail {
     }
     if (!context.hasUI || !context.ui) throw new Error(`Command requires confirmation: ${command}`);
     const ui = context.ui;
+    const mode = context.mode;
     const note = commandMatchNote(match);
+    const displayText = isInlineDialog(ui, mode) ? escapeTerminalControls : plainDisplayText;
     const display =
       matchSpan !== undefined && ui.theme && !process.env.NO_COLOR
-        ? highlightCommandMatch(command, matchSpan, ui.theme.getFgAnsi("accent"))
-        : command;
+        ? highlightCommandMatch(command, matchSpan, ui.theme.getFgAnsi("accent"), displayText)
+        : displayText(command);
     return this.withUiLock(async () => {
       if (this.commandPatternApproval(command, approvalKey, generation)) return true;
-      if (ui.select) {
-        const options =
-          approvalKey === undefined
-            ? [ALLOW_ONCE_OPTION, DENY_OPTION]
-            : [ALLOW_ONCE_OPTION, ALLOW_TURN_OPTION, ALLOW_SESSION_OPTION, DENY_OPTION];
-        const selectedOption = await ui.select(`Allow command?\n${display}\n${note}`, options);
-        if (selectedOption === ALLOW_TURN_OPTION && approvalKey !== undefined) {
-          if (generation !== this.turnApprovalGeneration)
-            throw new Error(`Command denied: ${command}\n${EXPIRED_TURN_APPROVAL}`);
-          this.turnApprovedPatterns.add(approvalKey);
-        }
-        if (selectedOption === ALLOW_SESSION_OPTION && approvalKey !== undefined)
-          this.sessionApprovedPatterns.push(approvalKey);
-        if (selectedOption === undefined || selectedOption === DENY_OPTION)
-          throw await this.deniedError(`Command denied by user: ${command}`, ui);
-        return true;
+      const options =
+        approvalKey === undefined
+          ? [ALLOW_ONCE_OPTION, DENY_OPTION]
+          : [ALLOW_ONCE_OPTION, ALLOW_TURN_OPTION, ALLOW_SESSION_OPTION, DENY_OPTION];
+      const selectedOption = await showApproval(
+        { ui, mode },
+        {
+          question: "Allow command?",
+          details: `${display}\n${note}`,
+          options,
+          placement: "inline",
+        },
+      );
+      if (selectedOption === ALLOW_TURN_OPTION && approvalKey !== undefined) {
+        if (generation !== this.turnApprovalGeneration)
+          throw new Error(`Command denied: ${command}\n${EXPIRED_TURN_APPROVAL}`);
+        this.turnApprovedPatterns.add(approvalKey);
       }
-      if (await ui.confirm("Allow command?", `${display}\n${note}`)) return true;
-      throw await this.deniedError(`Command denied by user: ${command}`, ui);
+      if (selectedOption === ALLOW_SESSION_OPTION && approvalKey !== undefined)
+        this.sessionApprovedPatterns.push(approvalKey);
+      if (selectedOption === undefined || selectedOption === DENY_OPTION)
+        throw await this.deniedError(`Command denied by user: ${command}`, ui);
+      return true;
     });
   }
 }

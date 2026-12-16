@@ -7,7 +7,9 @@ import {
   type ExtensionContext,
   type ExtensionToolContext,
   type SessionStartEvent,
+  type KeybindingsManager,
   type ToolDefinition,
+  type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
 import * as childProcess from "node:child_process";
@@ -25,6 +27,13 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import {
+  getKeybindings,
+  stripTerminalSequences,
+  TuiMainScreen,
+  type Component,
+} from "@earendil-works/pi-tui";
+import { MemoryTerminal } from "../chat-renderer/test-terminal.ts";
 import toolsExtension from "../tools/extension";
 import { executeGuardedTool } from "./execute.ts";
 import { WorkerPool } from "./worker-pool.ts";
@@ -265,6 +274,43 @@ const plainTheme = {
   fg: (_color: string, text: string) => text,
   bold: (text: string) => text,
 };
+
+/** A TUI whose `ui.custom` renders the inline dialog into the main screen, then runs `answer`. */
+function inlineDialogUi(answer: (dialog: Component, tui: TuiMainScreen) => void) {
+  const tui = new TuiMainScreen(new MemoryTerminal());
+  const ui = {
+    confirm: async () => {
+      throw new Error("unexpected dialog");
+    },
+    select: async () => {
+      throw new Error("unexpected dialog");
+    },
+    input: async () => "",
+    async custom<T>(
+      factory: Parameters<ExtensionToolContext["ui"]["custom"]>[0],
+      options?: { overlay?: boolean; blocked?: { kind: string } },
+    ): Promise<T> {
+      assert.equal(options?.overlay, false);
+      assert.equal(options?.blocked?.kind, "permission");
+      return new Promise<T>((resolve) => {
+        const dialog = factory(
+          tui,
+          plainTheme as Theme,
+          getKeybindings() as unknown as KeybindingsManager,
+          (result) => resolve(result as T),
+        ) as Component;
+        tui.addChild(dialog);
+        tui.renderNow();
+        answer(dialog, tui);
+      });
+    },
+  };
+  return { ui, tui };
+}
+
+function renderedLines(dialog: Component): string[] {
+  return dialog.render(100).map(stripTerminalSequences);
+}
 
 /**
  * Load the extension factory with a config file and run its session_start
@@ -3396,6 +3442,103 @@ describe("§2.3 承認ノート", () => {
       restore();
     }
   });
+  it(
+    "bash の ask 確認は TUI でインラインに表示し、長いコマンドでも選択肢を固定して Enter で許可する",
+    withGuardrail(
+      `commands:
+  - .*:
+      - allow: []
+  - git:
+      - ask:
+          - push`,
+      "/cwd",
+      async (guardrail) => {
+        const command = [
+          "git push origin main",
+          ...Array.from({ length: 20 }, (_, index) => `# comment ${index} ${"y".repeat(60)}`),
+        ].join("\n");
+        const h = inlineDialogUi((dialog, tui) => {
+          const before = renderedLines(dialog);
+          assert.ok(before.length <= tui.terminal.rows, `rendered ${before.length} rows`);
+          assert.ok(before.some((line) => line.includes("git push origin main")));
+          assert.ok(!before.some((line) => line.includes("comment 19")));
+          const options = ["Allow once", "Allow in this turn", "Allow in this session", "No, deny"];
+          for (const option of options)
+            assert.ok(
+              before.some((line) => line.includes(option)),
+              option,
+            );
+          dialog.handleInput?.("\x1b[6~");
+          const after = renderedLines(dialog);
+          assert.ok(!after.some((line) => line.includes("git push origin main")));
+          assert.ok(after.some((line) => line.includes("comment 19")));
+          for (const option of options)
+            assert.ok(
+              after.some((line) => line.includes(option)),
+              option,
+            );
+          dialog.handleInput?.("\r");
+        });
+        assert.equal(
+          await guardrail.authorizeCommand(command, {
+            cwd: "/cwd",
+            mode: "tui",
+            hasUI: true,
+            ui: h.ui,
+          }),
+          true,
+        );
+      },
+    ),
+  );
+
+  it(
+    "bash の ask 確認は TUI で Esc を拒否として扱い、理由を添えて拒否する",
+    withGuardrail(
+      `commands:
+  - .*:
+      - allow: []
+  - git:
+      - ask:
+          - push`,
+      "/cwd",
+      async (guardrail) => {
+        const h = inlineDialogUi((dialog) => {
+          dialog.render(100);
+          dialog.handleInput?.("\x1b");
+        });
+        await assert.rejects(
+          guardrail.authorizeCommand("git push", {
+            cwd: "/cwd",
+            mode: "tui",
+            hasUI: true,
+            ui: { ...h.ui, input: async () => "not now" },
+          }),
+          /Command denied by user: git push\nUser reason: not now/,
+        );
+      },
+    ),
+  );
+
+  it(
+    "write のパス承認は TUI でインラインに表示し、Directory (subtree) を選べる",
+    withApprovalGuardrail("read: []\nwrite: []\n", async (dir, guardrail) => {
+      const h = inlineDialogUi((dialog) => {
+        const rendered = renderedLines(dialog).join("\n");
+        for (const option of ["File only", "Directory (subtree)", "No, deny (reason next)"])
+          assert.ok(rendered.includes(option), option);
+        dialog.handleInput?.("\x1b[B");
+        dialog.handleInput?.("\r");
+      });
+      const approval = await guardrail.authorizePath("write", join(dir, "file.txt"), {
+        cwd: dir,
+        mode: "tui",
+        hasUI: true,
+        ui: h.ui,
+      });
+      assert.deepEqual(approval, { operation: "write", scope: "directory", grantedPath: dir });
+    }),
+  );
 });
 
 describe("§3 動的拡張のライフサイクル", () => {
@@ -3809,6 +3952,33 @@ describe("§3 許可要求ツール", () => {
             "no matching pattern (default ask)",
           ].join("\n"),
         );
+      },
+    ),
+  );
+
+  it(
+    "ask_permission（path）のダイアログは TUI でインラインに表示し、Yes, allow を選べる",
+    withAskPermissionGuardrail(
+      () => "read: []\nwrite: []\n",
+      async (dir, guardrail) => {
+        const h = inlineDialogUi((dialog) => {
+          const rendered = renderedLines(dialog).join("\n");
+          for (const text of [
+            "Allow write access to directory subtree?",
+            join(dir, "work"),
+            "reason: to edit files in the new worktree",
+            "Yes, allow",
+            "No, deny (reason next)",
+          ])
+            assert.ok(rendered.includes(text), text);
+          dialog.handleInput?.("\r");
+        });
+        const outcome = await guardrail.requestWritePermission(
+          join(dir, "work"),
+          "to edit files in the new worktree",
+          { cwd: dir, mode: "tui", hasUI: true, ui: h.ui },
+        );
+        assert.deepEqual(outcome, { status: "granted", grantedPath: join(dir, "work") });
       },
     ),
   );
@@ -4508,16 +4678,20 @@ commands:
       async (_dir, guardrail) => {
         const command = "sudo 'first\x1b[2Jlast or literal ⟪U+001B⟫'";
         const reason = "Inspect\x9b2J the output\u202e";
-        const outcome = await guardrail.requestCommandPermission(
-          command,
-          reason,
-          { hasUI: true, ui: noDialogUi },
-          async (_question, details, options) => {
-            assert.ok(details.includes("sudo 'first⟪U+001B⟫[2Jlast or literal ⟪⟪U+001B⟫'"));
-            assert.ok(details.includes("reason: Inspect⟪U+009B⟫2J the output⟪U+202E⟫"));
-            return options[0];
-          },
-        );
+        const h = inlineDialogUi((dialog) => {
+          const rendered = dialog.render(200).map(stripTerminalSequences).join("\n");
+          assert.ok(
+            rendered.includes("sudo 'first⟪U+001B⟫[2Jlast or literal ⟪⟪U+001B⟫'"),
+            rendered,
+          );
+          assert.ok(rendered.includes("reason: Inspect⟪U+009B⟫2J the output⟪U+202E⟫"), rendered);
+          dialog.handleInput?.("\r");
+        });
+        const outcome = await guardrail.requestCommandPermission(command, reason, {
+          mode: "tui",
+          hasUI: true,
+          ui: h.ui,
+        });
         assert.deepEqual(outcome, { status: "granted", command, grant: "once" });
       },
     ),

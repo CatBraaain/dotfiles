@@ -10,9 +10,9 @@ import { quote } from "shell-quote";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { PARENT_PI_ENV_KEYS } from "../pi-mux-bridge/shared.ts";
+import { showApproval, type ApprovalField } from "../shared/approval-dialog.ts";
 import { resultText } from "../shared/tool-text.ts";
 import { buildWindowsCliInvocation } from "../tools/cli.ts";
-import { showAgentApproval, type ApprovalField } from "./agent-approval.ts";
 
 type BashResponse = Awaited<ReturnType<ExtensionToolContext["executeTool"]>>;
 
@@ -248,20 +248,16 @@ async function requestApproval(
   const details = fields.map((field) => `${field.label}: ${field.text}`).join("\n");
 
   const options = [ALLOW_ONCE, DENY_OPTION_LABEL];
-  let allowed: boolean;
-  if (context.mode === "tui" && typeof context.ui.custom === "function") {
-    allowed =
-      (await showAgentApproval(context.ui, question, fields, options, signal)) === ALLOW_ONCE;
-  } else if (typeof context.ui.select === "function") {
-    allowed =
-      (await context.ui.select(`${question}\n${details}`, options, { signal })) === ALLOW_ONCE;
-  } else if (typeof context.ui.confirm === "function") {
-    allowed = await context.ui.confirm(question, details, { signal });
-  } else {
-    throw new Error("agent requires interactive approval");
-  }
+  const choice = await showApproval(context, {
+    question,
+    details,
+    fields,
+    options,
+    placement: "overlay",
+    signal,
+  });
   signal?.throwIfAborted();
-  if (allowed) return;
+  if (choice === ALLOW_ONCE) return;
   const reason = (
     await context.ui.input?.("Denied. Optional reason for the agent:", undefined, { signal })
   )?.trim();

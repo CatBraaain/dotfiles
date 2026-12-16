@@ -26,7 +26,7 @@ function wheelDirection(data: string): number | undefined {
 }
 
 export async function showAgentApproval(
-  ui: ExtensionUIContext,
+  ui: Pick<ExtensionUIContext, "custom">,
   question: string,
   fields: ApprovalField[],
   options: string[],

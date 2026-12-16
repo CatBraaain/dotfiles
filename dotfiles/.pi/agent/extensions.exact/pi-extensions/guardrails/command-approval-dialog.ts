@@ -25,7 +25,8 @@ const KEY_LABELS: Readonly<Record<string, string>> = {
   pageDown: "PgDn",
 };
 
-type ApprovalUI = Pick<ExtensionUIContext, "custom" | "getToolsExpanded" | "setToolsExpanded">;
+type ApprovalUI = Pick<ExtensionUIContext, "custom"> &
+  Partial<Pick<ExtensionUIContext, "getToolsExpanded" | "setToolsExpanded">>;
 
 export function showCommandApproval(
   ui: ApprovalUI,
@@ -46,7 +47,7 @@ export function showCommandApproval(
         { question, details, options },
         {
           done,
-          toggleTools: () => ui.setToolsExpanded(!ui.getToolsExpanded()),
+          toggleTools: () => ui.setToolsExpanded?.(!ui.getToolsExpanded?.()),
         },
       ),
     dialogOptions,

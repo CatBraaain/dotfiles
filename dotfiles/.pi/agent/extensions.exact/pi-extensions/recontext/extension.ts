@@ -7,10 +7,10 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { readFileSync } from "node:fs";
 import { Type } from "typebox";
-import { showAgentApproval, type ApprovalField } from "../agents/agent-approval.ts";
 import { requestClassChange } from "../agents/class-change.ts";
 import { requestMaxHandoff } from "../agents/max-handoff.ts";
 import { isRunInputBlocked, requestRunRestart } from "../run/restart.ts";
+import { showApproval, type ApprovalField } from "../shared/approval-dialog.ts";
 import { registerManualCompaction } from "./manual-compaction.ts";
 import {
   captureContextBranch,
@@ -319,26 +319,18 @@ export default function recontextExtension(pi: ExtensionAPI): void {
         { label: PROMPT_LABEL, text: handoff },
       ];
       const details = fields.map((field) => `${field.label}:\n${field.text}`).join("\n\n");
-      const message = `${question}${cycleNotice}\n\n${details}`;
       const options = [HANDOFF_OPTION, STAY_OPTION];
       try {
-        let approved: boolean;
-        if (ctx.mode === "tui" && typeof ctx.ui.custom === "function") {
-          approved =
-            (await showAgentApproval(
-              ctx.ui,
-              `${title}\n${question}${cycleNotice}`,
-              fields,
-              options,
-              ctx.signal,
-            )) === HANDOFF_OPTION;
-        } else if (ctx.ui.select) {
-          approved = (await ctx.ui.select(`${title}\n\n${message}`, options)) === HANDOFF_OPTION;
-        } else {
-          approved = await ctx.ui.confirm(title, message);
-        }
+        const choice = await showApproval(ctx, {
+          question: `${title}\n${question}${cycleNotice}`,
+          details,
+          fields,
+          options,
+          placement: "overlay",
+          signal: ctx.signal,
+        });
         if (!isCurrentRequest()) return false;
-        if (!approved) {
+        if (choice !== HANDOFF_OPTION) {
           const denialReason = (
             await ctx.ui.input("Denied. Optional reason for the agent:")
           )?.trim();

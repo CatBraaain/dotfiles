@@ -11,8 +11,17 @@ import {
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
+  type KeybindingsManager,
+  type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { type AssistantMessage, type Context, type Model, type Api } from "@earendil-works/pi-ai";
+import {
+  getKeybindings,
+  stripTerminalSequences,
+  TuiMainScreen,
+  type Component,
+} from "@earendil-works/pi-tui";
+import { MemoryTerminal } from "../chat-renderer/test-terminal.ts";
 import { registerSessionTitle } from "./extension.ts";
 import agentsExtension, { __resetRoutingState } from "../agents/extension.ts";
 import recontextExtension from "../recontext/extension.ts";
@@ -780,6 +789,57 @@ describe("approval after two overlong titles", () => {
       assert.deepEqual(h.names, saved);
     });
   }
+
+  it("shows both candidates in the inline TUI dialog and saves the selected title", async () => {
+    const h = approvalHarness();
+    const tui = new TuiMainScreen(new MemoryTerminal());
+    const theme = {
+      fg: (_color: string, text: string) => text,
+      bold: (text: string) => text,
+    } as Theme;
+    const opened = deferred<Component>();
+    Object.assign(h.context, { mode: "tui" });
+    Object.assign(h.context.ui, {
+      async custom<T>(
+        factory: Parameters<ExtensionCommandContext["ui"]["custom"]>[0],
+        options?: { overlay?: boolean; blocked?: { kind: string } },
+      ): Promise<T> {
+        assert.equal(options?.overlay, false);
+        assert.equal(options?.blocked?.kind, "permission");
+        return new Promise<T>((resolve) => {
+          const dialog = factory(
+            tui,
+            theme,
+            getKeybindings() as unknown as KeybindingsManager,
+            (result) => resolve(result as T),
+          ) as Component;
+          tui.addChild(dialog);
+          tui.renderNow();
+          opened.resolve(dialog);
+        });
+      },
+    });
+    h.user();
+    h.manager.appendSessionInfo("Original title");
+    const pending = h.retitle();
+    const dialog = await opened.promise;
+    const rendered = dialog.render(200).map(stripTerminalSequences);
+    assert.ok(rendered.length <= tui.terminal.rows, `rendered ${rendered.length} rows`);
+    const text = rendered.join("\n");
+    for (const expected of [
+      "Both titles exceed 35 full-width units.",
+      "Keep current title",
+      `Attempt 1 (36 full-width units): ${firstTitle}`,
+      `Attempt 2 (35.5 full-width units): ${secondTitle}`,
+      "Enter a custom title",
+    ])
+      assert.ok(text.includes(expected), expected);
+    assert.deepEqual(h.selections, []);
+    dialog.handleInput?.("\x1b[B");
+    dialog.handleInput?.("\r");
+    await pending;
+    assert.deepEqual(h.names, [firstTitle]);
+  });
 
   const customTitle =
     "保存済みセッションのタイトルを文字数の制限なしで入力して表示名を自由に決める";
