@@ -81,7 +81,7 @@ credentials:
 
 commands:
   # default
-  - ".*":
+  - .*:
       - allow: []
 
   # package manager
@@ -94,21 +94,21 @@ commands:
   - mvn|lein:
       - ask: [deploy]
   - mix:
-      - ask: ["hex\\.publish"]
+      - ask: [hex\.publish]
   - brew:
-      - ask: ["bump-.*-pr|bump-unversioned-casks"]
+      - ask: [bump-.*-pr|bump-unversioned-casks]
   - komac:
       - ask: []
-      - allow: ["sync|cleanup|list-versions|list|analyse|complete|autocomplete"]
+      - allow: [sync|cleanup|list-versions|list|analyse|complete|autocomplete]
       - allow: [token]
 
   - git:
       - allow: []
       - ask: [push]
       - allow: [[stash, push]]
-      - ask_with_reason: [reset, "--hard"]
-      - ask_with_reason: [clean, "-[^-]*f[^-]*", "-[^-]*d[^-]*", "-[^-]*x[^-]*"]
-      - ask_with_reason: ["replace|update-ref|gc|prune"]
+      - ask_with_reason: [reset, --hard]
+      - ask_with_reason: [clean, "-(?:-force|[^-]*f[^-]*)", "-[^-]*d[^-]*", "-[^-]*x[^-]*"]
+      - ask_with_reason: [replace|update-ref|gc|prune]
       - ask_with_reason: [[reflog, expire]]
       - allow: [[worktree, prune]]
 
@@ -118,98 +118,88 @@ commands:
 
   - sudo:
       - ask_with_reason: []
-      - allow: [["-n", "true"]]
+      - allow: [[-n, "true"]]
   - doas:
       - deny: []
 
   - systemctl:
       - ask_with_reason: []
-      - allow: ["status|show|cat|help|get-default|show-environment"]
-      - allow: ["(list-|is-).*"]
-      - allow: ["--version"]
+      - allow: [status|show|cat|help|get-default|show-environment]
+      - allow: [(list-|is-).*]
+      - allow: [--version]
       - deny:
           [
-            "reboot|poweroff|halt|shutdown|suspend|hibernate|hybrid-sleep|suspend-then-hibernate|kexec|exit",
+            reboot|poweroff|halt|shutdown|suspend|hibernate|hybrid-sleep|suspend-then-hibernate|kexec|exit,
           ]
 
   - crontab:
       - ask_with_reason: []
-      - allow: ["-l"]
+      - allow: [-l]
 
-  - "chmod|chown":
+  - chmod|chown:
       - allow: []
       - ask_with_reason: ["-[^-]*R[^-]*", "-[^-]*f[^-]*"]
 
   # destructive system commands
-  - '(mkfs|mkfs\.ext2|mkfs\.ext3|mkfs\.ext4|mkfs\.xfs|mkfs\.btrfs|mkfs\.vfat|mkfs\.ntfs|mkfs\.exfat)\b.*':
+  - (mkfs|mkfs\.ext2|mkfs\.ext3|mkfs\.ext4|mkfs\.xfs|mkfs\.btrfs|mkfs\.vfat|mkfs\.ntfs|mkfs\.exfat)\b.*:
       - deny: []
-  - "wipefs|parted|fdisk|sfdisk|sgdisk":
+  - wipefs|parted|fdisk|sfdisk|sgdisk:
       - deny: []
-  - "shutdown|reboot|poweroff|halt":
+  - shutdown|reboot|poweroff|halt:
       - deny: []
 
-  - '(?i:(?:.*/)?reg\.exe)':
+  - (?i:(?:.*/)?reg\.exe):
       - ask: []
-      - allow: ["(?i:query|compare)"]
-  - '(?i:(?:.*/)?sc\.exe)':
+      - allow: [(?i:query|compare)]
+  - (?i:(?:.*/)?sc\.exe):
       - ask: []
-      - allow: [&sc-read-commands "(?i:getdisplayname|getkeyname|enumdepend)"]
-      - ask: [['[\s\S]*', *sc-read-commands]]
-      - allow: ["(?i:q.*|sdshow)"]
-  - '(?i:(?:.*/)?schtasks\.exe)':
+      - allow: [(?i:getdisplayname|getkeyname|enumdepend)]
+      - allow: [(?i:q.*|sdshow)]
+  - (?i:(?:.*/)?schtasks\.exe):
       - ask: []
-      - allow: ["(?i:/query)"]
-  - '(?i:(?:.*/)?netsh\.exe)':
+      - allow: [(?i:/query)]
+  - (?i:(?:.*/)?netsh\.exe):
       - ask: []
-      - allow: ['(?i:show|dump|/\?)']
+      - allow: [(?i:show|dump|/\?)]
       - ask:
           [
-            "(?i:set|add|delete|reset|export|import|install|uninstall|rename|enable|disable|restore|start|stop|attach|commit|init)",
+            (?i:set|add|delete|reset|export|import|install|uninstall|rename|enable|disable|restore|start|stop|attach|commit|init),
           ]
-  - '(?i:(?:.*/)?wevtutil\.exe)':
+  - (?i:(?:.*/)?wevtutil\.exe):
       - ask: []
-      - allow:
-          [
-            &wevtutil-read-commands "(?i:enum-logs|get-log|ep|enum-publishers|gp|get-publisher|gli|get-loginfo)",
-          ]
-      - ask: [['[\s\S]*', *wevtutil-read-commands]]
-      - allow: ["(?i:qe|el|gl)"]
-  - '(?i:(?:.*/)?net\.exe)':
+      - allow: [(?i:enum-logs|get-log|ep|enum-publishers|gp|get-publisher|gli|get-loginfo)]
+      - allow: [(?i:qe|el|gl)]
+  - (?i:(?:.*/)?net\.exe):
       - ask: []
-      - allow: ["(?i:accounts|file|group|localgroup)"]
-      - allow: [["(?i:helpmsg)", '\d+']]
-      - ask: [['[\s\S]*', "(?i:accounts|file|group|helpmsg|localgroup)"]]
+      - allow: [(?i:accounts|file|group|localgroup)]
+      - allow: [[(?i:helpmsg), \d+]]
+      - ask: [(?i:accounts|file|group|localgroup), '(?i:[/-](?!(?:domain|\?)$)[\s\S]*)']
+      - allow: [(?i:view|session|statistics|help|/\?)]
+      - ask: [(?i:session), "(?i:[/-](delete|d))"]
+  - (?i:(?:.*/)?bcdedit\.exe):
+      - ask: []
+      - allow: [(?i:/enum.*|/\?.*)]
+  - (?i:(?:.*/)?auditpol\.exe):
+      - ask: []
+      - allow: [(?i:/get.*|/list.*)]
+  - (?i:(?:.*/)?(?:diskpart|secedit|shutdown|mmc|control|at)\.exe):
+      - ask: []
+  - (?i:(?:.*/)?format\.com):
+      - ask: []
+  - (?i:(?:.*/)?wsl\.exe):
+      - ask: []
+      - allow: [--version|--status|-l|--list]
       - ask:
           [
-            "(?i:accounts|file|group|localgroup)",
-            '(?i:[/-](?!(?:domain|\?)$)[\s\S]*)',
+            --exec|-e|--shell-type|--cd|--distribution.*|-d|--distribution-id|-u|--user|--system|--debug-shell|--install|--enable-wsl1|--fixed-vhd|--from-file|--legacy|--unregister|--import|--export|--set-default.*|--set-version|--manage|--mount|--unmount|--update|--terminate|-t|--shutdown,
           ]
-      - allow: ['(?i:view|session|statistics|help|/\?)']
-      - ask: ["(?i:session)", "(?i:[/-](delete|d))"]
-  - '(?i:(?:.*/)?bcdedit\.exe)':
-      - ask: []
-      - allow: ['(?i:/enum.*|/\?.*)']
-  - '(?i:(?:.*/)?auditpol\.exe)':
-      - ask: []
-      - allow: ["(?i:/get.*|/list.*)"]
-  - '(?i:(?:.*/)?(?:diskpart|secedit|shutdown|mmc|control|at)\.exe)':
-      - ask: []
-  - '(?i:(?:.*/)?format\.com)':
-      - ask: []
-  - '(?i:(?:.*/)?wsl\.exe)':
-      - ask: []
-      - allow: ["--version|--status|-l|--list"]
-      - ask:
-          [
-            "--exec|-e|--shell-type|--cd|--distribution.*|-d|--distribution-id|-u|--user|--system|--debug-shell|--install|--enable-wsl1|--fixed-vhd|--from-file|--legacy|--unregister|--import|--export|--set-default.*|--set-version|--manage|--mount|--unmount|--update|--terminate|-t|--shutdown",
-          ]
-  - '(?i:(?:.*/)?ipconfig\.exe)':
-      - ask: ["(?i:/release6?|/renew6?|/flushdns|/registerdns|/setclassid6?)"]
+  - (?i:(?:.*/)?ipconfig\.exe):
+      - ask: [(?i:/release6?|/renew6?|/flushdns|/registerdns|/setclassid6?)]
 
   - pi:
       - ask: []
-      - allow: ["--version|-v"]
-      - allow: ["--list-models|list"]
-      - allow: [[auth, check, "--provider", "--no-refresh"]]
-      - allow: ["--help|-h"]
-      - deny: ["--credentials"]
+      - allow: [--version|-v]
+      - allow: [--list-models|list]
+      - allow: [[auth, check, --provider, --no-refresh]]
+      - allow: [--help|-h]
+      - deny: [--credentials]
