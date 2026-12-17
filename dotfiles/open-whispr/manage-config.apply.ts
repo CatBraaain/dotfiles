@@ -1485,6 +1485,8 @@ async function main(): Promise<void> {
     process.exit(exitCodeByError.INVALID_INPUT);
   }
   const outcome = await manageConfig({ platform, env: process.env });
+  const isQuietMatch = outcome.status === "unchanged" && !outcome.detail && !outcome.warning;
+  if (isQuietMatch && "loadHookContext" in globalThis) return;
   if (outcome.detail && outcome.status !== "error") {
     if (outcome.status === "skipped" && outcome.code === "LOCKED") {
       console.warn(`Warning: ${outcome.detail}`);

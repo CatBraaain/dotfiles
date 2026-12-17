@@ -244,13 +244,19 @@ function isWindowsUncPath(path: string): boolean {
   return normalized.startsWith("\\\\");
 }
 
+function writePatchOutput(output: string): void {
+  if (output.length > 0 && output.trim() !== "workbench patch already matches") {
+    process.stdout.write(output);
+  }
+}
+
 async function inject(target: Target, vscodeDir: string, run: Run): Promise<void> {
   if (target.platform === "linux") {
     const output = await run([
       process.execPath,
       join(vscodeDir, "vscode-custom-patch", "inject.data.js"),
     ]);
-    if (output.length > 0) process.stdout.write(output);
+    writePatchOutput(output);
     return;
   }
 
@@ -259,7 +265,7 @@ async function inject(target: Target, vscodeDir: string, run: Run): Promise<void
     const windowsAppOut = await locateWindowsAppOut(target, run);
     const appOut = target.fromWsl ? await toWslPath(windowsAppOut, run) : windowsAppOut;
     const output = await run([process.execPath, cliPath, "ensure", "--app-out", appOut]);
-    if (output.length > 0) process.stdout.write(output);
+    writePatchOutput(output);
   } catch (error) {
     console.warn(
       `[windows] Could not patch the workbench; VS Code will retry at startup: ${error}`,

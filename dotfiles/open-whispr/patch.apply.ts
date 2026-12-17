@@ -26,6 +26,7 @@ async function main(): Promise<void> {
     prompt: STT_PROMPT,
   });
   for (const outcome of outcomes) {
+    if (outcome.status === "unchanged" && "loadHookContext" in globalThis) continue;
     const line = formatOutcome(outcome);
     if (outcome.status === "error") console.error(line);
     else if (outcome.status === "prepared" || outcome.status === "skipped")

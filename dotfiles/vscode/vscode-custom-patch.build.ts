@@ -40,7 +40,6 @@ export async function buildCustomPatch(
   );
   if (await hasArtifacts(cachePath)) {
     await restoreArtifacts(cachePath, vscodeDir, vsixPath);
-    console.log("reused cached vscode-custom-patch build");
     return;
   }
 

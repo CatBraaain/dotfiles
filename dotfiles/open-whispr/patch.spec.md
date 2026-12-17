@@ -76,7 +76,7 @@ dotfiles の apply の後で、`patch.apply.ts` が実行 OS の OpenWhispr に�
 | `skipped` | 対象の `app.asar` が存在しない (OpenWhispr が未インストール) | 何もしない |
 | `error` | `app.asar` の読み込みに失敗する (存在しない場合を除く)、Linux の既定先がインストーラーの管理対象でない、マーカーが 1 チャンクだけにある、マーカーが一致しない、追記の対象が見つからないか複数ある、プロンプトが 890 UTF-16 コード単位を超える、復元の検証に失敗する、対象チャンクの記録されたハッシュが内容と違う、パッチ済み `app.asar` が検証に失敗する、バックアップ先の作成または保存に失敗する | 対象の `app.asar` は変更しない。バックアップ先の作成や保存の途中で失敗したときは、作成済みのディレクトリやファイルが残ることがある |
 
-対象ごとに `status=<状態> code=<OK|APPLY_FAILED> target=<linux|win32> detail=<説明>` を 1 行ずつ出力する。`detail` に改行を含むときは `; ` に置き換える。`applied` と `unchanged` は stdout、`prepared` と `skipped` は stderr、`error` は stderr に出す。`error` の `code` は `APPLY_FAILED`、それ以外は `OK` である。`error` が 1 件以上あれば終了コード 5、なければ 0 で終わる。Linux と Windows 以外では `status=error code=INVALID_INPUT` を出して終了コード 2 で終わる。
+dotfiles の apply では `unchanged` の対象を出力しない。その他の対象と、`patch.apply.ts` を単独で実行したときの全対象について、`status=<状態> code=<OK|APPLY_FAILED> target=<linux|win32> detail=<説明>` を 1 行ずつ出力する。`detail` に改行を含むときは `; ` に置き換える。出力先は `applied` と `unchanged` が stdout、`prepared`・`skipped`・`error` が stderr である。`error` の `code` は `APPLY_FAILED`、それ以外は `OK` である。`error` が 1 件以上あれば終了コード 5、なければ 0 で終わる。Linux と Windows 以外では `status=error code=INVALID_INPUT` を出して終了コード 2 で終わる。
 
 `prepared` の `detail` には、反映に失敗した理由と、失敗時の案内を含める。Windows では OpenWhispr を終了して再試行するよう案内する。Linux ではユーザーが `resources` ディレクトリに書き込めることを確認して再試行するよう案内する。
 
