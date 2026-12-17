@@ -10,7 +10,11 @@ import { readLinkLaunchSettings } from "./lnk.ts";
 import { mapSegment } from "./path-mapping.ts";
 import type { DiffEntry, DiffResult } from "./diff.ts";
 
-type Section = { label: string; paths: string[]; body: string[] };
+type Section = {
+  label: "Added" | "Deleted" | "Modified" | "Renamed";
+  paths: string[];
+  body: string[];
+};
 type DiffOptions = { distRoot: string; homeRoot: string; indent?: string };
 type Side = "dist" | "home";
 type DisplayInput = { source: string; homePath: string; side: Side };
@@ -38,7 +42,7 @@ export async function renderDiffs(result: DiffResult, options: DiffOptions): Pro
     ...(await changedSections(result.changed, options, loader)),
     ...(await typeMismatchSections(result.typeMismatches, options)),
     ...renames.map((rename) => ({
-      label: "Renamed",
+      label: "Renamed" as const,
       paths: [rename.oldPath, rename.newPath],
       body: pairBody(contentByPath.get(rename.oldPath)!, contentByPath.get(rename.newPath)!),
     })),
@@ -784,9 +788,61 @@ function findAnchor(
 
 // ---------------------------------------------------------------- rendering
 
+const FOLDER_SUMMARY_THRESHOLD = 50;
+
+function parentFolder(path: string): string {
+  const slash = path.lastIndexOf("/");
+  return slash < 0 ? "" : path.slice(0, slash);
+}
+
+function renderFolderSummary(folder: string, sections: Section[], tty: boolean): string {
+  const counts = { Added: 0, Deleted: 0, Modified: 0, Renamed: 0 };
+  for (const section of sections) counts[section.label]++;
+  const added = `${counts.Added} added`;
+  const removed = `${counts.Deleted} removed`;
+  const edited = `${counts.Modified} edited`;
+  const labels = [
+    tty ? green(added) : added,
+    tty ? red(removed) : removed,
+    tty ? yellow(edited) : edited,
+    `${counts.Renamed} renamed`,
+  ];
+  return `${folder || "."}/ — ${labels.join(", ")}`;
+}
+
+function renderGroupedSections(sections: Section[], tty: boolean): string[] {
+  if (sections.length < FOLDER_SUMMARY_THRESHOLD) {
+    return sections.map((section) => renderSection(section, tty));
+  }
+
+  const folders = Map.groupBy(sections.keys(), (i) => parentFolder(sections[i]!.paths.at(-1)!));
+  for (const folder of folders.keys()) {
+    const parent = parentFolder(folder);
+    if (!folders.has(parent)) folders.set(parent, []);
+  }
+
+  const rendered: string[] = [];
+  const childrenFirst = [...folders].sort(([a], [b]) => b.length - a.length);
+  for (const [folder, indexes] of childrenFirst) {
+    if (indexes.length >= FOLDER_SUMMARY_THRESHOLD) {
+      const first = indexes.reduce((a, b) => Math.min(a, b));
+      rendered[first] = renderFolderSummary(
+        folder,
+        indexes.map((i) => sections[i]!),
+        tty,
+      );
+    } else if (folder) {
+      folders.get(parentFolder(folder))!.push(...indexes);
+    } else {
+      for (const i of indexes) rendered[i] = renderSection(sections[i]!, tty);
+    }
+  }
+  return rendered.filter(Boolean);
+}
+
 function renderSections(sections: Section[], indent: string): string {
   const tty = process.stdout.isTTY === true;
-  const rendered = sections.map((section) => renderSection(section, tty)).join("\n\n\n") + "\n";
+  const rendered = renderGroupedSections(sections, tty).join("\n\n\n") + "\n";
   return rendered
     .split("\n")
     .map((line) => (line === "" ? "" : `${indent}${line}`))
@@ -827,6 +883,10 @@ function green(text: string): string {
 
 function red(text: string): string {
   return `\x1b[31m${text}\x1b[m`;
+}
+
+function yellow(text: string): string {
+  return `\x1b[33m${text}\x1b[m`;
 }
 
 // ----------------------------------------------------------- display width
