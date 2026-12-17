@@ -948,7 +948,7 @@ export async function provideVSCodeFixture(
         }
       });
     }
-    expect(host.tmux(["-V"]).trim()).toBe("tmux 3.8");
+    expect(host.tmux(["-V"]).trim()).toMatch(/^tmux 3\.8[a-z]?$/);
     await use(host);
   } catch (error) {
     failed = true;
