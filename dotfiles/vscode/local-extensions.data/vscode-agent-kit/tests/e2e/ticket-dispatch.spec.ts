@@ -171,7 +171,6 @@ exec "$0.real" "$@"
       );
       const original = dispatcherId();
       expect(original).toMatch(/^\$\d+$/);
-      await start.click();
       await expect(stop).toBeEnabled();
       expect(dispatcherId()).toBe(original);
       await stop.click({ button: "right" });

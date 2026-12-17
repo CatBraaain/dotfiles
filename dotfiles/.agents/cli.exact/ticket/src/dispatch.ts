@@ -148,7 +148,6 @@ export interface Plan {
   done: DoneEntry[];
   incomplete: IncompleteEntry[];
   launches: string[];
-  finished: boolean;
 }
 
 export function planTick(input: PlanInput): Plan {
@@ -181,12 +180,7 @@ export function planTick(input: PlanInput): Plan {
     .slice(0, Math.max(0, input.max - remainingRunning))
     .map((ticket) => ticket.id);
 
-  return {
-    done,
-    incomplete,
-    launches,
-    finished: remainingRunning === 0 && launches.length === 0,
-  };
+  return { done, incomplete, launches };
 }
 
 export function parseDispatchArgs(argv: string[]): {
@@ -449,7 +443,17 @@ export function dispatchDiagnosticLogName({ lockRoot, lockKey }: DispatchTarget)
   return `.ticket-dispatch-${digest.slice(0, DIAGNOSTIC_LOG_ID_HEX_LENGTH)}.jsonl`;
 }
 
-export function appendDispatchDiagnostic(target: DispatchTarget, entry: DispatchDiagnostic): void {
+interface DispatcherErrorDiagnostic {
+  time: string;
+  run: string;
+  reason: "dispatcher-error";
+  detail: string;
+}
+
+export function appendDispatchDiagnostic(
+  target: DispatchTarget,
+  entry: DispatchDiagnostic | DispatcherErrorDiagnostic,
+): void {
   using home = StoreDirectory.trustedHome(storeHome());
   using agents = home.child(".agents", false);
   using root = agents.child("tickets", false);
@@ -837,12 +841,13 @@ type LaunchResult =
 
 export interface RunDeps {
   options: DispatchOptions;
+  runId?: string;
   all?: boolean;
   project?: string;
   loadSnapshot: LoadSnapshot;
   loadExcludedRunning?: LoadExcludedRunning;
   log(line: string): void;
-  withTickLock?(tick: () => Promise<boolean>): Promise<boolean>;
+  withTickLock?(tick: () => Promise<void>): Promise<void>;
   readPiSessions(
     snapshot: TicketSnapshot[],
   ): ReadonlyMap<string, string> | Promise<ReadonlyMap<string, string>>;
@@ -858,7 +863,7 @@ export interface RunDeps {
 }
 
 export async function run(deps: RunDeps): Promise<void> {
-  const { options } = deps;
+  const { options, runId = randomUUID() } = deps;
   const openTemplate = includesStatus(options, "open")
     ? await Bun.file(dispatchPromptPath).text()
     : undefined;
@@ -896,7 +901,6 @@ export async function run(deps: RunDeps): Promise<void> {
     lockedLaunchAttempts.set(id, (lockedLaunchAttempts.get(id) ?? 0) + 1);
   }
 
-  const runId = randomUUID();
   function recordDiagnostic(id: string, reason: DispatchDiagnosticReason, detail?: string): void {
     if (!deps.recordDiagnostic) return;
     const scoped: [string, string] = deps.all ? splitTicketKey(id) : [deps.project ?? "", id];
@@ -1013,7 +1017,7 @@ export async function run(deps: RunDeps): Promise<void> {
     return probes;
   }
 
-  async function tick(probes: ReadonlyMap<string, OwnerProbe>): Promise<boolean> {
+  async function tick(probes: ReadonlyMap<string, OwnerProbe>): Promise<void> {
     const snapshot = await deps.loadSnapshot();
     const liveSessions = await deps.readPiSessions(snapshot);
     const openIds = new Set(
@@ -1041,7 +1045,6 @@ export async function run(deps: RunDeps): Promise<void> {
       : undefined;
 
     const readyLocks = new Map<string, PreparedLock>();
-    let needsAnotherTick = false;
     function isLockedReady(ticket: TicketSnapshot): boolean {
       const { id } = ticket;
       if (skipped?.has(splitTicketKey(id)[0])) return false;
@@ -1050,17 +1053,10 @@ export async function run(deps: RunDeps): Promise<void> {
         return false;
       }
       const probe = probes.get(id);
-      if (!probe) {
-        needsAnotherTick = true;
-        return false;
-      }
+      if (!probe) return false;
       if ("skip" in probe) {
-        if (probe.retry) {
-          retryLockedLaunch(id, probe.skip);
-          if (isPendingLocked(ticket)) needsAnotherTick = true;
-        } else {
-          skipLock(id, probe.skip);
-        }
+        if (probe.retry) retryLockedLaunch(id, probe.skip);
+        else skipLock(id, probe.skip);
         return false;
       }
       const { owner, revision, inspection } = probe;
@@ -1069,7 +1065,6 @@ export async function run(deps: RunDeps): Promise<void> {
         const isSameProbe = previous?.ownerId === owner.ownerId && previous.revision === revision;
         const attempts = isSameProbe ? previous.attempts + 1 : 1;
         busyProbes.set(id, { ownerId: owner.ownerId, revision, attempts });
-        if (attempts === 1) needsAnotherTick = true;
         skipLock(id, "lock owner lookup busy");
         return false;
       }
@@ -1167,7 +1162,6 @@ export async function run(deps: RunDeps): Promise<void> {
         }
       }
     }
-    return plan.finished && !needsAnotherTick;
   }
 
   let pendingScan: ReturnType<typeof scanOwners> | undefined;
@@ -1181,13 +1175,9 @@ export async function run(deps: RunDeps): Promise<void> {
           : await pendingScan;
       if (scan) pendingScan = undefined;
       const probes = scan ? await probeOwners(scan) : new Map<string, OwnerProbe>();
-      const runTick = () => tick(probes);
-      const finished = await (deps.withTickLock ? deps.withTickLock(runTick) : runTick());
+      if (deps.withTickLock) await deps.withTickLock(() => tick(probes));
+      else await tick(probes);
       lastLoggedError = undefined;
-      if (finished) {
-        await pendingScan;
-        break;
-      }
       if (!pendingScan) await deps.sleepMs(tickMs());
     } catch (error) {
       const wasBusy = error instanceof DispatchLockBusy;
@@ -1199,7 +1189,6 @@ export async function run(deps: RunDeps): Promise<void> {
       await deps.sleepMs(tickMs());
     }
   }
-  deps.log("dispatcher finished");
 }
 
 type PiMuxLaunch =
@@ -1325,10 +1314,12 @@ export async function dispatchWorker(
     }
     return { retry: `locked launch unavailable: ${result.detail}` };
   }
+  const runId = randomUUID();
   try {
     const history = includesStatus(options, "locked") ? new LockHistory() : undefined;
     await run({
       options,
+      runId,
       all: true,
       loadSnapshot,
       loadExcludedRunning,
@@ -1354,8 +1345,19 @@ export async function dispatchWorker(
       sleepMs: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     });
   } catch (error) {
-    const message = (error as Error).message;
+    const message = error instanceof Error ? error.message : String(error);
     log(message);
+    try {
+      const target = resolvedTarget ?? (await dispatchTarget());
+      appendDispatchDiagnostic(target, {
+        time: new Date().toISOString(),
+        run: runId,
+        reason: "dispatcher-error",
+        detail: message,
+      });
+    } catch (logError) {
+      log(`cannot save dispatch diagnostic log: ${(logError as Error).message}`);
+    }
     throw error;
   }
 }

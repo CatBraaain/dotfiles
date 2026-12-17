@@ -128,10 +128,27 @@ export function createTicketDispatch(
   }
 
   return function handleTicketDispatch(
-    request: TicketDispatchRequest,
+    request: TicketDispatchRequest | { type: "pollTicketDispatch"; signal: AbortSignal },
     post: (state: TicketDispatchViewState) => void,
     notify = true,
   ): Promise<void> {
+    if (request.type === "pollTicketDispatch") {
+      if (pending > 0) return queue;
+      queue = queue.then(async () => {
+        if (pending > 0 || request.signal.aborted) return;
+        let result: TicketDispatchViewState;
+        try {
+          result = await readStatus();
+        } catch (error) {
+          result = { state: "unknown" };
+          reportFailure(error, "read ticket dispatch status", false);
+        }
+        if (pending > 0 || request.signal.aborted) return;
+        state = result;
+        post(state);
+      });
+      return queue;
+    }
     if (request.type === "toggleTicketDispatch" && pending > 0) return queue;
     pending++;
     const refresh = request.type === "refreshTicketDispatch";

@@ -338,8 +338,19 @@ function commands(
     );
     assert.ok(output.split(/\r?\n/).includes(`${launch.panePid}\t0`), output);
   }
-  async function waitForDispatcherExit() {
+  async function failIdleDispatcher() {
     const name = "ticket_dispatch_all";
+    await waitForWorkerLog(name, new RegExp(`done ${project}/${firstId} status=closed`));
+    assert.equal(JSON.parse(await dispatch("status", "--json")).running, true);
+    const invalid = join(home, ".agents", "tickets", project, "broken.md");
+    writeFileSync(invalid, "---\nstatus: invalid\n---\n");
+    try {
+      await waitForDispatcherExit(name);
+    } finally {
+      rmSync(invalid);
+    }
+  }
+  async function waitForDispatcherExit(name: string) {
     const deadline = Date.now() + 20_000;
     do {
       const pane = await tmux(
@@ -414,7 +425,7 @@ function commands(
     waitForLaunch,
     assertNoNewLaunches,
     waitForWorkerLog,
-    waitForDispatcherExit,
+    failIdleDispatcher,
     hasSession,
     sessionRow,
     keep,
@@ -574,7 +585,7 @@ windowsTest(
       await fixture.dispatch("start", "--include", project, "--max", "1");
       const first = await fixture.waitForLaunch(fixture.projectDir(project), openPrompt(firstId));
       await fixture.close(project, firstId);
-      await fixture.waitForDispatcherExit();
+      await fixture.failIdleDispatcher();
       assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, false);
       await fixture.assertStillRunning(first);
       fixture.seed(project, secondId, "open");
@@ -594,7 +605,7 @@ windowsTest(
 );
 
 windowsTest(
-  "Windows handles a dispatcher that finished and left a session without panes like the production config",
+  "Windows handles a dispatcher that failed and left a session without panes like the production config",
   async () => {
     await nativeFixture(
       async (fixture) => {
@@ -603,7 +614,7 @@ windowsTest(
         await fixture.dispatch("start", "--include", project, "--max", "1");
         const first = await fixture.waitForLaunch(fixture.projectDir(project), openPrompt(firstId));
         await fixture.close(project, firstId);
-        await fixture.waitForDispatcherExit();
+        await fixture.failIdleDispatcher();
         assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, false);
         await fixture.assertStillRunning(first);
         fixture.seed(project, secondId, "open");
@@ -636,10 +647,12 @@ windowsTest(
       fixture.removePiBinary();
       await fixture.rejectsDispatch(1, /new-session failed/i, "one", "--project", project, firstId);
       await fixture.dispatch("start");
-      const log = await fixture.waitForWorkerLog("ticket_dispatch_all", /dispatcher finished/);
+      const log = await fixture.waitForWorkerLog("ticket_dispatch_all", /new-session failed/i);
       assert.match(log, /new-session failed/i);
       assert.doesNotMatch(log, /\b(?:launched|incomplete)\b/);
-      assert.deepEqual(fixture.launches(), []);
+      await fixture.assertNoNewLaunches(0);
+      assert.equal(JSON.parse(await fixture.dispatch("status", "--json")).running, true);
+      await fixture.dispatch("stop");
     });
   },
   testTimeoutMs,
@@ -682,7 +695,7 @@ windowsTest(
 );
 
 windowsTest(
-  "Windows stop removes the session a finished dispatcher left without windows, like the production config",
+  "Windows stop removes the session a failed dispatcher left without windows, like the production config",
   async () => {
     await nativeFixture(
       async (fixture) => {
@@ -691,7 +704,7 @@ windowsTest(
         await fixture.dispatch("start", "--include", project, "--max", "1");
         const first = await fixture.waitForLaunch(fixture.projectDir(project), openPrompt(firstId));
         await fixture.close(project, firstId);
-        await fixture.waitForDispatcherExit();
+        await fixture.failIdleDispatcher();
         const name = "ticket_dispatch_all";
         const leftover = await fixture.sessionRow(name);
         assert.equal(leftover.windows, 0);

@@ -164,11 +164,24 @@ async function waitFor(condition: () => boolean, description: string) {
   assert.ok(condition(), description);
 }
 
-async function waitFinished(fixture: Fixture) {
+async function stopAfterLog(fixture: Fixture, message: string) {
+  await waitDispatchLog(fixture, DISPATCHER, message);
+  const stopped = cli(fixture, ["dispatch", "stop"], fixture.root);
+  assert.equal(stopped.status, 0, stopped.stderr);
+  assert.equal(stopped.stdout, `dispatcher stopped: ${DISPATCHER}\n`);
+  assert.notEqual(isolatedTmux(fixture.socket, ["has-session", "-t", `=${DISPATCHER}`]).status, 0);
+}
+
+async function waitForWorkerExit(fixture: Fixture) {
   await waitFor(
     () => isolatedTmux(fixture.socket, ["has-session", "-t", `=${DISPATCHER}`]).status !== 0,
-    "finished dispatcher session survived",
+    "dispatcher session survived a fatal error",
   );
+}
+
+async function waitForInventoryChecks(log: string, count: number) {
+  const path = log + ".inventory";
+  await waitFor(() => existsSync(path) && statSync(path).size >= count, "inventory checks stopped");
 }
 
 function inspectionStub(
@@ -202,6 +215,7 @@ function delegate(mode, args) {
   process.exit(delegated.status ?? 1);
 }
 const lifecycle = ["--dispatch-target", "--dispatch-open-ticket", "--dispatch-inventory", "--dispatch-status", "--create-dispatch-worker", "--stop-dispatch-worker"];
+if (mode === "--dispatch-inventory") appendFileSync(log + ".inventory", "x");
 if (lifecycle.includes(mode)) delegate(mode, args);
 if (mode !== "--dispatch-ticket") {
   assert.equal(args.length, 0);
@@ -334,7 +348,7 @@ describe("ticket dispatch with real pi-mux", () => {
           () => existsSync(join(fixture.records, id + ".json")),
           "locked ticket did not launch",
         );
-        await waitFinished(fixture);
+        await stopAfterLog(fixture, `incomplete ${fixture.project}/${id} status=locked`);
         assert.equal(readFileSync(join(fixture.records, "launches"), "utf8"), id + "\n");
       } finally {
         isolatedTmux(fixture.socket, ["kill-server"]);
@@ -434,7 +448,7 @@ renameSync(capture + ".tmp", capture);
         const started = cli(fixture, ["dispatch", "start", ...statuses], fixture.cwd, env);
         assert.equal(started.status, 0, started.stderr);
         await waitFor(() => existsSync(capture), "real pi-mux did not launch pi");
-        await waitFinished(fixture);
+        await stopAfterLog(fixture, `incomplete ${fixture.project}/${id} status=locked`);
         const template = readFileSync(
           join(import.meta.dir, "../dispatch-locked-prompt.md"),
           "utf8",
@@ -513,7 +527,11 @@ describe("ticket dispatch real tmux", () => {
         assert.equal(started.status, 0, started.stderr);
         const report = join(fixture.records, `${absent}.json`);
         await waitFor(() => existsSync(report), "locked worker did not start");
-        await waitFinished(fixture);
+        await waitFor(
+          () => readFileSync(inspectLog, "utf8").split("atomic arrived\n").length >= 3,
+          "locked launch was not retried",
+        );
+        await stopAfterLog(fixture, `incomplete ${fixture.project}/${absent} status=locked`);
         const record = JSON.parse(readFileSync(report, "utf8"));
         const template = readFileSync(
           join(import.meta.dir, "../dispatch-locked-prompt.md"),
@@ -584,7 +602,7 @@ describe("ticket dispatch real tmux", () => {
           () => existsSync(join(fixture.records, fixture.project, `${lockedId}.json`)),
           "locked dispatch did not launch",
         );
-        await waitFinished(fixture);
+        await stopAfterLog(fixture, `incomplete ${fixture.project}/${lockedId} status=locked`);
       } finally {
         writeFileSync(gate, "");
         isolatedTmux(fixture.socket, ["kill-server"]);
@@ -622,7 +640,7 @@ describe("ticket dispatch real tmux", () => {
           `skipped missing: cwd not found: ${join(fixture.home, "projects", "missing")}`,
         ),
       );
-      await waitFinished(fixture);
+      await stopAfterLog(fixture, `incomplete ${fixture.project}/${id} status=locked`);
       assert.equal(
         readFileSync(probeLog, "utf8"),
         "preflight departed\natomic departed\n".repeat(2),
@@ -648,7 +666,7 @@ describe("ticket dispatch real tmux", () => {
       const probeLog = inspectionStub(fixture, { changingTicket: { id } });
       const started = cli(fixture, ["dispatch", "start", "--status", "locked"]);
       assert.equal(started.status, 0, started.stderr);
-      await waitFinished(fixture);
+      await stopAfterLog(fixture, `incomplete ${fixture.project}/${id} status=locked`);
       assert.equal(
         readFileSync(probeLog, "utf8"),
         "preflight previous\npreflight previous\natomic previous\n",
@@ -687,12 +705,22 @@ describe("ticket dispatch real tmux", () => {
 
         appendFileSync(ownerFile, jsonl(updates));
         writeFileSync(gate, "");
-        await waitFinished(fixture);
+        const outcome =
+          ownerId === "present"
+            ? `skipped ${fixture.project}/${id}: lock owner present`
+            : `incomplete ${fixture.project}/${id} status=locked`;
+        if (ownerId === "present") {
+          await waitFor(
+            () => readFileSync(probeLog, "utf8").split("preflight present\n").length >= 3,
+            "the new owner was not checked on the next tick",
+          );
+        }
+        await stopAfterLog(fixture, outcome);
 
         const logs = readFileSync(probeLog, "utf8");
         const recordPath = join(fixture.records, `${id}.json`);
         if (ownerId === "present") {
-          assert.equal(logs, "preflight previous\npreflight present\n");
+          assert.match(logs, /^preflight previous\n(?:preflight present\n){2,}$/);
           assert.equal(existsSync(recordPath), false);
         } else {
           assert.equal(logs, "preflight previous\npreflight new-owner\natomic new-owner\n");
@@ -722,7 +750,7 @@ describe("ticket dispatch real tmux", () => {
       const probeLog = inspectionStub(fixture, { changingTicket: { id, close: true } });
       const started = cli(fixture, ["dispatch", "start", "--status", "locked"]);
       assert.equal(started.status, 0, started.stderr);
-      await waitFinished(fixture);
+      await waitForInventoryChecks(probeLog, 4);
       assert.equal(readFileSync(probeLog, "utf8"), "preflight previous\n");
       assert.equal(existsSync(join(fixture.records, "launches")), false);
     } finally {
@@ -774,7 +802,7 @@ describe("ticket dispatch real tmux", () => {
         log.stdout,
       );
       writeTicket(fixture.store, openId, "closed");
-      await waitFinished(fixture);
+      await stopAfterLog(fixture, `done ${fixture.project}/${openId} status=closed`);
       assert.equal(readFileSync(join(fixture.records, "launches"), "utf8"), `${id}\n${openId}\n`);
       const lockedPane = isolatedTmux(fixture.socket, [
         "display-message",
@@ -821,7 +849,8 @@ describe("ticket dispatch real tmux", () => {
       assert.equal(collision.status, 0, collision.stderr);
       const started = cli(fixture, ["dispatch", "start", "--status", "locked"]);
       assert.equal(started.status, 0, started.stderr);
-      await waitFinished(fixture);
+      await waitForInventoryChecks(probeLog, 4);
+      await stopAfterLog(fixture, `tmux new-session failed for ${name}`);
       assert.equal(readFileSync(probeLog, "utf8"), "preflight departed\natomic departed\n");
       const live = isolatedTmux(fixture.socket, [
         "list-sessions",
@@ -848,7 +877,7 @@ describe("ticket dispatch real tmux", () => {
         startServer(fixture);
         const start = cli(fixture, ["dispatch"]);
         assert.equal(start.status, 0, start.stderr);
-        await waitFinished(fixture);
+        await stopAfterLog(fixture, "done project/20260101-000001.v1 status=closed");
         const expected = expectedPrompt("20260101-000001.v1");
         const recorded = JSON.parse(readFileSync(join(records, "20260101-000001.v1.json"), "utf8"));
         assert.ok(expected.endsWith("\n"));
@@ -1096,7 +1125,13 @@ describe("ticket dispatch real tmux", () => {
         assert.equal(result.status, 0, result.stderr);
         assert.equal(result.stderr, "");
         assert.match(result.stdout, /dispatcher started:/);
-        await waitFinished(fixture);
+        await waitDispatchLog(
+          fixture,
+          DISPATCHER,
+          "incomplete project/20260101-000002 status=open",
+        );
+        await waitDispatchLog(fixture, DISPATCHER, "done project/20260101-000003 status=cancelled");
+        await stopAfterLog(fixture, "done project/20260101-000004 status=closed");
         assert.deepEqual(readdirSync(cwd), []);
         assert.deepEqual(
           readFileSync(join(records, "launches"), "utf8").trimEnd().split("\n").sort(),
@@ -1171,7 +1206,7 @@ describe("ticket dispatch real tmux", () => {
         const closed = cli(fixture, ["set", "20260101-000001.v1", '{"status":"closed"}']);
         assert.equal(closed.status, 0, closed.stderr);
         assert.match(readFileSync(join(store, "20260101-000002.md"), "utf8"), /status: open/);
-        await waitFinished(fixture);
+        await stopAfterLog(fixture, "done project/20260101-000003 status=cancelled");
         assert.deepEqual(readdirSync(cwd), []);
         const [first, ...later] = readFileSync(join(records, "launches"), "utf8")
           .trimEnd()
@@ -1319,7 +1354,7 @@ describe("ticket dispatch real tmux", () => {
         );
         assert.equal(cli(fixture, ["set", "20260101-000001.v1", '{"status":"open"}']).status, 0);
         assert.equal(cli(fixture, ["set", "20260101-000003", '{"status":"closed"}']).status, 0);
-        await waitFinished(fixture);
+        await stopAfterLog(fixture, "done project/20260101-000003 status=closed");
         assert.deepEqual(readdirSync(otherCwd), [".git"]);
         assert.equal(
           isolatedTmux(socket, [
@@ -1407,7 +1442,10 @@ describe("ticket dispatch real tmux", () => {
         }
         const start = cli(fixture, ["dispatch"]);
         assert.equal(start.status, 0, start.stderr);
-        await waitFinished(fixture);
+        await stopAfterLog(
+          fixture,
+          `tmux new-session failed for ${piName(fixture.project, "20260101-000002")}`,
+        );
         assert.equal(existsSync(join(records, "launches")), false);
         for (const name of [
           piName(fixture.project, "20260101-000001.v1"),
@@ -1484,6 +1522,36 @@ afterEach(() => {
 });
 
 describe("global ticket dispatch", () => {
+  it(
+    "dispatches tickets added after an empty start and after the last slot is released",
+    async () => {
+      const fixture = setupGlobal();
+      const log = inspectionStub(fixture);
+      const started = cli(fixture, ["dispatch", "start"]);
+      assert.equal(started.status, 0, started.stderr);
+      const worker = tmuxSessionId(fixture, DISPATCHER);
+      await waitForInventoryChecks(log, 3);
+      assert.equal(dispatchStatus(fixture).running, true);
+
+      for (const id of ["20260101-000001", "20260101-000002"]) {
+        writeTicket(fixture.store, id, "open");
+        await waitRecorded(fixture, `alpha/${id}`);
+        writeTicket(fixture.store, id, "closed");
+        await waitDispatchLog(fixture, DISPATCHER, `done alpha/${id} status=closed`);
+        assert.equal(tmuxSessionId(fixture, DISPATCHER), worker);
+      }
+      assert.deepEqual(recordedLaunches(fixture), [
+        "alpha/20260101-000001",
+        "alpha/20260101-000002",
+      ]);
+      const stopped = cli(fixture, ["dispatch", "stop"]);
+      assert.equal(stopped.status, 0, stopped.stderr);
+      assert.equal(stopped.stdout, `dispatcher stopped: ${DISPATCHER}\n`);
+      assert.equal(dispatchStatus(fixture).running, false);
+    },
+    TIMEOUT_MS + 5000,
+  );
+
   it("replaces verified legacy workers from different projects without stopping their pi", () => {
     const fixture = setupGlobal();
     writeTicket(globalStore(fixture, "alpha"), "20260101-000001", "open");
@@ -1575,7 +1643,7 @@ describe("global ticket dispatch", () => {
         });
         assert.equal(cli(fixture, ["set", id!, '{"status":"closed"}', "-p", project!]).status, 0);
       }
-      await waitFinished(fixture);
+      await stopAfterLog(fixture, "done alpha/20260104-000000 status=closed");
       assert.deepEqual(recordedLaunches(fixture), expected);
       for (const project of ["alpha", "beta"]) {
         const name = piName(project, "20260102-000000");
@@ -1915,7 +1983,23 @@ describe("global ticket dispatch", () => {
       mkdirSync(added);
       writeTicket(added, "new", "open");
       writeFileSync(join(fixture.home, "projects", "gamma"), "not a directory");
-      await waitFinished(fixture);
+      await waitForWorkerExit(fixture);
+      const root = dirname(fixture.store);
+      const [log] = readdirSync(root).filter((name) => name.endsWith(".jsonl"));
+      assert.ok(log);
+      const entries = readFileSync(join(root, log), "utf8")
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      assert.deepEqual(
+        entries.map(({ reason }) => reason),
+        ["launched", "dispatcher-error"],
+      );
+      assert.equal(entries[0].run, entries[1].run);
+      assert.equal(
+        entries[1].detail,
+        `not a directory: ${join(fixture.home, "projects", "gamma")}`,
+      );
       assert.deepEqual(recordedLaunches(fixture), ["alpha/20260101-000003"]);
       assert.equal(
         isolatedTmux(fixture.socket, [
@@ -2370,7 +2454,7 @@ describe("global dispatch dynamic projects", () => {
         cli(fixture, ["set", "20260101-000002", '{"status":"closed"}', "-p", project]).status,
         0,
       );
-      await waitFinished(fixture);
+      await stopAfterLog(fixture, `done ${project}/20260101-000002 status=closed`);
     },
     TIMEOUT_MS + 5000,
   );

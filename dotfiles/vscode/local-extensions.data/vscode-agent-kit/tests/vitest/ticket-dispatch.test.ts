@@ -119,6 +119,54 @@ describe("ticket dispatch host", () => {
     expect(f.run.mock.calls.map(([args]) => args)).toEqual([statusArgs, statusArgs]);
   });
 
+  it("keeps the current controls during a poll and accepts a toggle before it finishes", async () => {
+    const stopped = { running: false, projects: [] };
+    const f = fixture([external, external, undefined, stopped]);
+    await f.handle({ type: "refreshTicketDispatch" }, f.post);
+    f.post.mockClear();
+    let finish!: (result: { stdout: string }) => void;
+    f.run.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const poll = { type: "pollTicketDispatch" as const, signal: new AbortController().signal };
+    const checking = f.handle(poll, f.post);
+    await Promise.resolve();
+    expect(f.post).not.toHaveBeenCalled();
+
+    const stopping = f.handle({ type: "toggleTicketDispatch", running: false }, f.post);
+    expect(f.post).toHaveBeenCalledWith(expect.objectContaining({ running: true, busy: true }));
+    const nextPoll = f.handle(poll, f.post);
+    finish({ stdout: JSON.stringify(external) });
+    await Promise.all([checking, stopping, nextPoll]);
+    expect(f.run.mock.calls.map(([args]) => args)).toEqual([
+      statusArgs,
+      statusArgs,
+      statusArgs,
+      ["dispatch", "stop"],
+      statusArgs,
+    ]);
+    expect(f.post).toHaveBeenCalledTimes(2);
+    expect(f.post).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: "ready", running: false }),
+    );
+  });
+
+  it("logs automatic status failures without notifying and recovers on the next poll", async () => {
+    const error = new Error("status unavailable");
+    const f = fixture([error, external]);
+    const poll = { type: "pollTicketDispatch" as const, signal: new AbortController().signal };
+    await f.handle(poll, f.post);
+    expect(f.report).toHaveBeenCalledWith(error, "read ticket dispatch status", false);
+    expect(f.post).toHaveBeenCalledExactlyOnceWith({ state: "unknown" });
+    await f.handle(poll, f.post);
+    expect(f.post).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: "ready", running: true }),
+    );
+  });
+
   it("hides old controls while a new settings read is pending", async () => {
     let endRead!: (result: { stdout: string }) => void;
     const pendingRead = new Promise<{ stdout: string }>((resolve) => {

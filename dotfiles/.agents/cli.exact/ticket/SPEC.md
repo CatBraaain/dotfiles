@@ -165,11 +165,11 @@ include・exclude の値は「ストアと安全境界」のproject名の制約�
 | dispatcher が起動中で stop | dispatcher用セッションだけを終了し、停止した旨を stdout へ出して終了コード0。起動済みpi は作業を続ける |
 | dispatcher が未起動で stop | 停止済みである旨を stdout へ出して終了コード0 |
 
-dispatcher の start・stop・status・one と定期処理（tick）は、pi-mux の `inspect --dispatch-target` が返す値で SQLite ロック先を選ぶ。`lockRoot` が `null` なら `/tmp/ticket-dispatch-<lockKey>.sqlite`、絶対パスなら `<lockRoot>/ticket-dispatch/<lockKey>/lifecycle.sqlite` を使う。同じ管理先を指す別表記は同じロックを使い、別の管理先とは互いに待たない。管理先の照会に失敗した操作は、ロック先を推測して続行しない。ロックは本節で定める start の直列化区間、stop の停止確認まで、status の状態・設定の読取、one のチケット再確認から起動結果まで、および下記の tick の排他区間（チケット・在庫の再確認から枠の更新・起動・終了の判定まで）を保護する。
+dispatcher の start・stop・status・one と定期処理（tick）は、pi-mux の `inspect --dispatch-target` が返す値で SQLite ロック先を選ぶ。`lockRoot` が `null` なら `/tmp/ticket-dispatch-<lockKey>.sqlite`、絶対パスなら `<lockRoot>/ticket-dispatch/<lockKey>/lifecycle.sqlite` を使う。同じ管理先を指す別表記は同じロックを使い、別の管理先とは互いに待たない。管理先の照会に失敗した操作は、ロック先を推測して続行しない。ロックは本節で定める start の直列化区間、stop の停止確認まで、status の状態・設定の読取、one のチケット再確認から起動結果まで、および下記の tick の排他区間（チケット・在庫の再確認から枠の更新・起動の判定まで）を保護する。
 
 同じ管理先の start は事前確認から起動確定までを直列化する。事前確認を通った時点で start を受理し、後から受理されて起動に成功した設定を有効にする。呼出元でコマンドを実行した時刻では順序を決めない。以前のバージョンの dispatcher が残っている場合も、start はこの CLI の dispatcher であると照合したものをすべて停止してから起動する。stop は起動先ディレクトリへの移動を行わず、ticket store と起動先ディレクトリに依存しない。
 
-Linux と Windows のどちらでも、dispatcher の操作、稼働中の ticket の在庫取得、pi の起動は pi-mux に委ねる。在庫照会が非0で終了した場合など、在庫を確認できない tick では、稼働枠の解放、新規起動、終了のいずれも判定せず、次の tick を待つ。ほかの dispatch 操作がロックを保持していて、tick が待機上限（ロックの取得を待つ上限時間）までにロックを取得できない場合も、稼働枠の解放、新規起動、終了のいずれも判定せず、その旨を dispatcher のログへ出して、dispatcher を終了せずに次の tick を待つ。dispatcher用セッションの所有をセッション名の一致だけでは認定しない。セッション環境の `TICKET_DISPATCH_ROLE`・`TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_WORKER_TOKEN` から、この CLI が起動した dispatcher であり、セッション名に対応するproject の dispatcher であることを pi-mux が確認する。確認できないセッションは所有せず、停止も置き換えもしない。稼働中は、所有を認定した `ticket_dispatch_all` に生存中の pane があることとし、pane の process だけが終了した場合と、dispatcher の終了などで pane が1つも残っていない場合を停止中として扱う。照合の途中でそのセッションが一覧から消えた場合は、そのセッションを対象から外す。
+Linux と Windows のどちらでも、dispatcher の操作、稼働中の ticket の在庫取得、pi の起動は pi-mux に委ねる。在庫照会が非0で終了した場合など、在庫を確認できない tick では、稼働枠の解放も新規起動も行わず、次の tick を待つ。ほかの dispatch 操作がロックを保持していて、tick が待機上限（ロックの取得を待つ上限時間）までにロックを取得できない場合も、稼働枠の解放も新規起動も行わず、その旨を dispatcher のログへ出して、dispatcher を終了せずに次の tick を待つ。dispatcher用セッションの所有をセッション名の一致だけでは認定しない。セッション環境の `TICKET_DISPATCH_ROLE`・`TICKET_DISPATCH_PROJECT`・`TICKET_DISPATCH_WORKER_TOKEN` から、この CLI が起動した dispatcher であり、セッション名に対応するproject の dispatcher であることを pi-mux が確認する。確認できないセッションは所有せず、停止も置き換えもしない。稼働中は、所有を認定した `ticket_dispatch_all` に生存中の pane があることとし、pane の process だけが終了した場合と、dispatcher の終了などで pane が1つも残っていない場合を停止中として扱う。照合の途中でそのセッションが一覧から消えた場合は、そのセッションを対象から外す。
 
 start は事前確認で専用サーバーを識別する値を pi-mux から受け取り、作成直前に同じサーバーであることを pi-mux が再確認する。stop と start による置き換えでは、所有を認定したセッションだけを終了し、名前やセッションIDで停止対象を引き直さない。Windows では、終了対象のセッションを受け持つ psmux の server process を管理先の監査で特定し、その process への認証済み接続でセッションIDと `TICKET_DISPATCH_WORKER_TOKEN` を再照合してから、同じ接続先にだけ停止を送る。照合後に接続先の process が変わった場合は停止しない。Linux では、終了対象の server を pid と起動時刻で照合し、変わっていれば停止しない。停止は対象の終了と、そのセッションIDが一覧から消えたことを確認してから完了し、置き換えでは確認の後に次の作成に進む。セッション一覧の取得や所有の照合に失敗した場合は、不在や停止成功として扱わずエラーとする。
 
@@ -199,7 +199,7 @@ pi-mux は `open` では同じ project と ID の pi、`locked` では担当会�
 
 `open` の自動起動で名前が衝突した場合や起動結果を確認できなかった場合、または `locked` の起動で名前が衝突した場合は、`tmux new-session failed for <セッション名>: <エラー内容>` を dispatcher の stderr と stdout へ出す。`open` で起動確定・既存・名前衝突のどれも判定できなかった場合は、その起動を `launch-unconfirmed` として診断ログに記録し、そのチケットを起動済みには含めない。次の tick 以降、空き枠があれば他の起動可能ticket と同じ規則で再び起動する。再試行でも起動結果を確認できなかった場合は、そのチケットを起動済みとして扱って以後再候補に含めず、`launch-abandoned` を記録する。再試行は1回まで（起動は合わせて上限2回。現在は `locked` の再試行上限と同じ値）。
 
-#### tick と終了
+#### tick と監視の継続
 
 起動時に `dispatcher start max=<max>` を記録する。最初の tick を直ちに行い、その後は3秒ごとに次の順で繰り返す。各 tick でproject一覧を読み直し、絞り込みの対象project の ticket store から起動可能ticket を判定する。対象外のストアでは、稼働枠の解放判定に必要な ticket の status だけを確認する。
 
@@ -212,7 +212,7 @@ pi-mux は `open` では同じ project と ID の pi、`locked` では担当会�
 | 1 | 稼働中ticket の status が `closed`、`cancelled`、`blocked`、`draft` のいずれか | `done <ID> status=<status>` を記録し、piセッションを保持したまま稼働枠を解放する |
 | 2 | 1で解放していない稼働中セッションが tmux 上に存在しない | `incomplete <ID> status=<status\|none> session exited without close` を記録し、稼働枠を解放する。その ticket は再起動しない |
 | 3 | 稼働数が `--max` 未満で、起動可能ticket がある | 起動可能ticket を ID の古い順に空き枠の数だけ選び、起動する。起動確定を受け取った場合だけ `launched <ID> as <セッション名>` を記録する |
-| 4 | 稼働数が0で、起動可能ticket がない | `dispatcher finished` を記録し、dispatcher用セッションを終了する。終了後の ticket の追加・変化は、次回の start で扱う |
+| 4 | 稼働数が0で、起動可能ticket がない | 起動直後でも全件の完了後でも監視を継続し、次の tick で再び起動可能ticket を探す |
 
 1の解放をすべて行ってから2へ進む。同じ tick で解放した稼働枠を3の補充に使う。
 
@@ -243,10 +243,11 @@ pi-mux は `open` では同じ project と ID の pi、`locked` では担当会�
 
 ログはローカル時刻の `[YYYY-MM-DD HH:MM:SS] <メッセージ>` を1行として dispatcher の stdout へ出す。ticket別ログでは `<ID>` を `<project>/<ID>` として表示する。呼出元CLI の stdout は start・stop の操作結果を示す。
 
-`open` チケットの起動結果と、今回の実行中に再度起動しない理由を、ストアルートの `.ticket-dispatch-<管理先の識別子>.jsonl` に診断ログとして記録する。同じ SQLite ロック先を選ぶ管理先は同じファイルを使い、別のロック先を選ぶ管理先は別のファイルを使う。1行は JSON 1件で、時刻、dispatcher の実行識別子、project、チケット ID、下表の理由を持つ。実行識別子は dispatcher を起動するたびに変わる。
+dispatcher の継続不能なエラー、`open` チケットの起動結果、今回の実行中に再度起動しない理由を、ストアルートの `.ticket-dispatch-<管理先の識別子>.jsonl` に診断ログとして記録する。同じ SQLite ロック先を選ぶ管理先は同じファイルを使い、別のロック先を選ぶ管理先は別のファイルを使う。1行は JSON 1件で、時刻、dispatcher の実行識別子、下表の理由を持つ。チケットごとの記録には project とチケット ID も含める。実行識別子は dispatcher を起動するたびに変わる。
 
 | 記録する場面 | 理由 |
 | --- | --- |
+| dispatcher が継続不能なエラーで終了する | `dispatcher-error`（`detail` にエラー内容を記録） |
 | 自動起動を確認した | `launched` |
 | tick の冒頭で既存のチケット用セッションを引き継いだ、または pi-mux が起動前に同じチケットのセッションを見つけた | `existing-session` |
 | セッション名が衝突した | `name-collision` |

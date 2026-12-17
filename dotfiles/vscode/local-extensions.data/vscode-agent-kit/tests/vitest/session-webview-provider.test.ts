@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { chromium } from "playwright";
 import { webviewAppMarkup } from "../../src/webview/webview-html";
 import { SessionLauncher } from "../../src/launcher";
+import { createTicketDispatch } from "../../src/ticket-dispatch";
 import { WorkspaceStore } from "../../src/workspace-store";
 import { PiMux, type PiMuxHistoryEntry, type PiMuxWorkspace } from "../../src/pi-mux";
 import { TerminalRegistry } from "../../src/terminal-registry";
@@ -1454,6 +1455,64 @@ describe("SessionWebviewProvider", () => {
       ]);
       expect(sentState().groups[0].sessions[1].updatedAtMs).toBe(400);
       expect(execute).toHaveBeenCalledWith("pi-mux", ["list", "--json"], undefined);
+    });
+
+    it("syncs ticket dispatch every three seconds while visible and immediately on return", async () => {
+      const stopped = { stdout: JSON.stringify({ running: false, projects: [] }) };
+      const run = vi.fn().mockResolvedValue(stopped);
+      const { provider } = createProvider({ dispatchTicket: createTicketDispatch(run, vi.fn()) });
+      const webview = createView();
+      provider.resolveWebviewView(webview.view as never);
+      await webview.receive({ type: "ready" });
+      await tick(provider, 0);
+      webview.postMessage.mockClear();
+      run.mockClear();
+      run.mockResolvedValueOnce({
+        stdout: JSON.stringify({
+          running: true,
+          max: 6,
+          include: [],
+          exclude: [],
+          statuses: ["open"],
+          projects: [],
+        }),
+      });
+
+      await tick(provider, 3_000);
+      expect(webview.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "ticketDispatch",
+          state: expect.objectContaining({ state: "ready", running: true }),
+        }),
+      );
+      const pending = deferred<{ stdout: string }>();
+      run.mockReturnValueOnce(pending.promise);
+      webview.postMessage.mockClear();
+      await tick(provider, 3_000);
+      expect(run).toHaveBeenCalledTimes(2);
+      webview.setVisible(false);
+      pending.resolve(stopped);
+      await tick(provider, 6_000);
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(webview.postMessage).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "ticketDispatch" }),
+      );
+      webview.setVisible(true);
+      await tick(provider, 0);
+      expect(run).toHaveBeenCalledTimes(3);
+      expect(webview.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "ticketDispatch",
+          state: expect.objectContaining({
+            state: "ready",
+            running: false,
+            settings: expect.objectContaining({ max: 6 }),
+          }),
+        }),
+      );
+      webview.dispose();
+      await tick(provider, 6_000);
+      expect(run).toHaveBeenCalledTimes(3);
     });
 
     it.each([

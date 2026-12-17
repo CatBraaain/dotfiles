@@ -34,6 +34,24 @@ import {
 } from "./dispatch";
 import { isStoreName } from "./store";
 
+async function runTicks(
+  count: number,
+  deps: Omit<RunDeps, "sleepMs"> & Partial<Pick<RunDeps, "sleepMs">>,
+) {
+  const stop = new Error("end of test");
+  let ticks = 0;
+  await assert.rejects(
+    run({
+      ...deps,
+      async sleepMs(ms) {
+        if (++ticks === count) throw stop;
+        await deps.sleepMs?.(ms);
+      },
+    }),
+    (error) => error === stop,
+  );
+}
+
 describe("dispatch inventory", () => {
   it("reads opaque generation and instance IDs and rejects malformed or duplicate rows", () => {
     const generation = "opaque:generation";
@@ -73,7 +91,7 @@ describe("dispatch inventory", () => {
 
   it.skipIf(process.platform !== "linux")(
     "counts a same-name, same-created replacement with a different instance ID",
-    () => {
+    async () => {
       const { home, store, socket } = fixture();
       const project = basename(home);
       mkdirSync(join(home, "projects", project), { recursive: true });
@@ -92,7 +110,7 @@ describe("dispatch inventory", () => {
       function inventory(sessions: (typeof first)[]): string {
         return JSON.stringify({ generation: "same-generation", sessions });
       }
-      const result = runInventoryWorker(
+      const result = await runInventoryWorker(
         home,
         socket,
         `2) echo '${inventory([first])}' ;;
@@ -103,13 +121,12 @@ describe("dispatch inventory", () => {
       ${nextId}) sed -i 's/status: closed/status: open/' '${store}/${firstId}.md'; echo '{"state":"launched","instanceId":"next"}' ;;
       ${lastId}) echo '{"state":"launched","instanceId":"last"}' ;;`,
       );
-      assert.equal(result.exitCode, 0, result.stderr.toString());
       assert.deepEqual(readFileSync(join(home, "attempts"), "utf8").trimEnd().split("\n"), [
         `1 ${firstId}`,
         `2 ${nextId}`,
         `5 ${lastId}`,
       ]);
-      const log = result.stdout.toString().split("\n");
+      const log = result.stdout.split("\n");
       assert.equal(
         log.filter((line) => line.endsWith(`done ${project}/${firstId} status=closed`)).length,
         1,
@@ -124,7 +141,7 @@ describe("dispatch inventory", () => {
   for (const isPresent of [false, true]) {
     it.skipIf(process.platform !== "linux")(
       `reconciles an unconfirmed open launch when recovery shows the ticket is ${isPresent ? "present" : "absent"}`,
-      () => {
+      async () => {
         const { home, store, socket } = fixture();
         const project = basename(home);
         mkdirSync(join(home, "projects", project), { recursive: true });
@@ -142,7 +159,7 @@ describe("dispatch inventory", () => {
         function inventory(sessions: (typeof first)[]): string {
           return JSON.stringify({ generation: "123:45", sessions });
         }
-        const result = runInventoryWorker(
+        const result = await runInventoryWorker(
           home,
           socket,
           `2) echo "probe: inventory unavailable" >&2; exit 1 ;;
@@ -153,14 +170,10 @@ describe("dispatch inventory", () => {
           `${firstId}) echo "probe: launch reply unavailable" >&2; exit 1 ;;
       ${nextId}) echo '{"state":"launched","instanceId":"confirmed-next"}' ;;`,
         );
-        const log = result.stdout.toString();
+        const log = result.stdout;
         assert.doesNotMatch(log, new RegExp(`launched ${project}/${firstId} `));
-        assert.equal(result.exitCode, 0, result.stderr.toString());
         assert.match(log, /tmux new-session failed.*probe: launch reply unavailable/);
-        assert.match(
-          result.stderr.toString(),
-          /tmux new-session failed.*probe: launch reply unavailable/,
-        );
+        assert.match(result.stderr, /tmux new-session failed.*probe: launch reply unavailable/);
         assert.match(log, /cannot verify dispatch inventory: probe: inventory unavailable/);
         assert.match(log, /cannot verify dispatch inventory: Malformed or duplicate/);
         assert.deepEqual(readFileSync(join(home, "attempts"), "utf8").trimEnd().split("\n"), [
@@ -177,11 +190,7 @@ describe("dispatch inventory", () => {
           home,
           ".agents",
           "tickets",
-          dispatchDiagnosticLogName({
-            socket,
-            lockRoot: null,
-            lockKey: createHash("sha256").update(socket).digest("hex"),
-          }),
+          dispatchDiagnosticLogName(stubTarget(socket)),
         );
         const entries = readFileSync(logPath, "utf8")
           .trimEnd()
@@ -213,7 +222,7 @@ describe("dispatch inventory", () => {
     const candidate = { id: "candidate", status: "open", actionable: true };
     const trace: string[] = [];
     let snapshot = 0;
-    await run({
+    await runTicks(4, {
       options: { max: 1 },
       async loadSnapshot() {
         if (snapshot >= 3)
@@ -300,7 +309,7 @@ describe("locked dispatch", () => {
         events.push("inspect");
         return "absent";
       });
-      await run({
+      await runTicks(2, {
         options: { max: 2, statuses: ["locked"] },
         project: "demo",
         loadSnapshot: async () => ids.map((id) => ({ id, status: "locked", actionable: false })),
@@ -331,7 +340,6 @@ describe("locked dispatch", () => {
           events.push(`atomic launch ${id}`);
           return { collision: true };
         },
-        async sleepMs() {},
       });
       assert.deepEqual(events, [
         "inventory",
@@ -351,7 +359,7 @@ describe("locked dispatch", () => {
     const logs: string[] = [];
     let live: [string, string] | undefined;
     let ticks = 0;
-    await run({
+    await runTicks(4, {
       options: { max: 1, statuses: ["locked", "open"] },
       project: "demo",
       loadSnapshot: async () => [
@@ -402,7 +410,7 @@ describe("locked dispatch", () => {
     const id = "20261123-010000";
     let sleeps = 0;
     const launchAtSleepCounts: number[] = [];
-    await run({
+    await runTicks(3, {
       options: { max: 1, statuses: ["locked"] },
       project: "demo",
       loadSnapshot: async () => [{ id, status: "locked", actionable: false }],
@@ -414,7 +422,7 @@ describe("locked dispatch", () => {
         return sleeps === 0 ? { retry: "lock owner present" } : name;
       },
       async sleepMs() {
-        assert.equal(++sleeps <= 2, true, "dispatcher did not finish");
+        sleeps++;
       },
     });
     assert.deepEqual(launchAtSleepCounts, [0, 1]);
@@ -426,7 +434,7 @@ describe("locked dispatch", () => {
       let probes = 0;
       let launches = 0;
       let ticks = 0;
-      await run({
+      await runTicks(5, {
         options: { max: 2, statuses: ["locked"] },
         project: "demo",
         loadSnapshot: async () => [{ id, status: "locked", actionable: false }],
@@ -463,7 +471,7 @@ describe("locked dispatch", () => {
       if (id === first) live.set("$1", first);
       return "absent";
     });
-    await run({
+    await runTicks(4, {
       options: { max: 1, statuses: ["locked"] },
       project: "demo",
       loadSnapshot: async () =>
@@ -497,7 +505,7 @@ describe("locked dispatch", () => {
         return "$2";
       },
       async sleepMs() {
-        assert.ok(++ticks <= 3, "dispatcher did not finish");
+        ticks++;
         if (ticks === 2) live = new Map();
       },
     });
@@ -523,11 +531,10 @@ describe("locked dispatch", () => {
     const previousTickMs = process.env.TICKET_TEST_TICK_MS;
     process.env.TICKET_TEST_TICK_MS = "5";
     let scans = 0;
-    let sleeps = 0;
     let launchedOpen = false;
     const launches: string[] = [];
     try {
-      await run({
+      await runTicks(2, {
         options: { max: 1, statuses: ["open", "locked"] },
         project: "demo",
         loadSnapshot: async () => [
@@ -552,9 +559,6 @@ describe("locked dispatch", () => {
           }
           return name;
         },
-        async sleepMs() {
-          assert.ok(++sleeps <= 2, "dispatcher did not finish");
-        },
       });
     } finally {
       resolve();
@@ -576,7 +580,7 @@ describe("locked dispatch", () => {
       let sleeps = 0;
       const logs: string[] = [];
       const launches: [string, number][] = [];
-      await run({
+      await runTicks(4, {
         options: { max: 1, statuses: ["locked"] },
         project: "demo",
         loadSnapshot: async () => [{ id, status: "locked", actionable: false }],
@@ -610,7 +614,7 @@ describe("locked dispatch", () => {
           return name;
         },
         async sleepMs() {
-          assert.ok(++sleeps <= 3, "dispatcher did not finish");
+          sleeps++;
         },
       });
       assert.deepEqual(launches, [[id, 1]]);
@@ -629,7 +633,7 @@ describe("locked dispatch", () => {
     const launches: [number, string][] = [];
     let tickNumber = 0;
     let reads = 0;
-    await run({
+    await runTicks(3, {
       options: { max: 1, statuses: ["open", "locked"] },
       project: "demo",
       async loadSnapshot() {
@@ -655,10 +659,9 @@ describe("locked dispatch", () => {
 
   it("bounds retries and groups repeated atomic launch diagnostics", async () => {
     const id = "20261123-010000";
-    let sleeps = 0;
     const launches: string[] = [];
     const logs: string[] = [];
-    await run({
+    await runTicks(5, {
       options: { max: 1, statuses: ["locked", "open"] },
       project: "demo",
       loadSnapshot: async () => [
@@ -671,9 +674,6 @@ describe("locked dispatch", () => {
       launch: (ticketId, name) => {
         launches.push(ticketId);
         return ticketId === id ? { retry: "locked launch unavailable" } : name;
-      },
-      async sleepMs() {
-        assert.equal(++sleeps <= 3, true, "dispatcher did not finish");
       },
     });
     assert.deepEqual(launches, [id, id, "next"]);
@@ -721,7 +721,7 @@ describe("fixed prompt asset", () => {
     const script = `
 import assert from "node:assert/strict";
 import { rmSync, writeFileSync } from "node:fs";
-import { run, startDispatcher } from ${JSON.stringify(join(sourceDir, "dispatch.ts"))};
+import { dispatchWorker, run, startDispatcher } from ${JSON.stringify(join(sourceDir, "dispatch.ts"))};
 const options = ${JSON.stringify(options)};
 const asset = ${JSON.stringify(join(home, "dispatch-prompt.md"))};
 let receivedPrompt;
@@ -734,27 +734,42 @@ const deps = {
     receivedPrompt = prompt;
     return name;
   },
-  async sleepMs() {},
+  async sleepMs() { throw new Error("end of test"); },
 };
 for (const text of ["first {{ TICKET_ID }}", "second {{ TICKET_ID }}"]) {
   writeFileSync(asset, text);
-  await run(deps);
+  await assert.rejects(run(deps), /end of test/);
   assert.equal(receivedPrompt, text.replace("{{ TICKET_ID }}", "a"));
 }
 rmSync(asset);
 await assert.rejects(run(deps), /ENOENT/);
+await assert.rejects(dispatchWorker(options, deps.loadSnapshot, async () => []), /ENOENT/);
 await assert.rejects(startDispatcher({
   command: [],
   loadSnapshot: async () => assert.fail("asset failure must precede ticket reads"),
 }), /ENOENT/);
 `;
     const result = Bun.spawnSync([process.execPath, "-e", script], {
-      env: { ...process.env, PI_TMUX_SOCKET: socket, PATH: `${home}:${process.env.PATH}` },
+      env: {
+        ...process.env,
+        HOME: home,
+        PI_TMUX_SOCKET: socket,
+        PATH: `${home}:${process.env.PATH}`,
+      },
       stdout: "pipe",
       stderr: "pipe",
       timeout: 5000,
     });
     assert.equal(result.exitCode, 0, new TextDecoder().decode(result.stderr));
+    const root = join(home, ".agents", "tickets");
+    const [log] = readdirSync(root).filter((name) => name.endsWith(".jsonl"));
+    assert.ok(log, result.stdout.toString());
+    const entry = JSON.parse(readFileSync(join(root, log), "utf8"));
+    assert.equal(entry.reason, "dispatcher-error");
+    assert.match(entry.detail, /ENOENT.*dispatch-prompt\.md/);
+    assert.ok(entry.run);
+    assert.ok(Date.parse(entry.time));
+    assert.equal("ticketId" in entry || "project" in entry, false);
   });
 
   it("rejects --template in internal worker arguments", () => {
@@ -940,7 +955,6 @@ describe("planTick", () => {
   it("launches the oldest actionable tickets up to max", () => {
     const plan = planTick(base);
     assert.deepEqual(plan.launches, ["a", "b"]);
-    assert.equal(plan.finished, false);
   });
 
   it.each(["closed", "cancelled", "blocked", "draft"])(
@@ -957,7 +971,6 @@ describe("planTick", () => {
       });
       assert.deepEqual(plan.done, [{ id: "a", session: "fix_a", status }]);
       assert.deepEqual(plan.launches, ["c"]);
-      assert.equal(plan.finished, false);
     },
   );
 
@@ -970,7 +983,6 @@ describe("planTick", () => {
     });
     assert.deepEqual(plan.incomplete, [{ id: "c", session: "fix_c", status: "open" }]);
     assert.deepEqual(plan.launches, []);
-    assert.equal(plan.finished, true);
   });
 
   it("uses actionable rather than status alone and keeps monitoring a running session", () => {
@@ -986,7 +998,6 @@ describe("planTick", () => {
       running: new Map([["fix_a", "a"]]),
     });
     assert.deepEqual(plan.launches, []);
-    assert.equal(plan.finished, false);
   });
 
   it("does not launch more tickets when running sessions already exceed max", () => {
@@ -999,11 +1010,14 @@ describe("planTick", () => {
       ]),
     });
     assert.deepEqual(plan.launches, []);
-    assert.equal(plan.finished, false);
   });
 
-  it("finishes when there are no actionable tickets or running sessions", () => {
-    assert.equal(planTick({ ...base, tickets: [] }).finished, true);
+  it("plans no work when there are no actionable tickets or running sessions", () => {
+    assert.deepEqual(planTick({ ...base, tickets: [] }), {
+      done: [],
+      incomplete: [],
+      launches: [],
+    });
   });
 
   it.each(["closed", "cancelled", "blocked", "draft"])(
@@ -1018,7 +1032,6 @@ describe("planTick", () => {
       });
       assert.deepEqual(plan.done, [{ id: "a", session: "fix_a", status }]);
       assert.deepEqual(plan.incomplete, []);
-      assert.equal(plan.finished, true);
     },
   );
 
@@ -1044,7 +1057,6 @@ describe("planTick", () => {
       max: 5,
     });
     assert.deepEqual(plan.launches, ["kept/b"]);
-    assert.equal(plan.finished, false);
   });
 });
 
@@ -1053,6 +1065,8 @@ describe("dispatch all mode", () => {
     const script = `
 import { run } from ${JSON.stringify(join(import.meta.dir, "dispatch.ts"))};
 const events = [];
+const stop = new Error("end of test");
+let ticks = 0;
 try {
   await run({
     options: { max: 5 },
@@ -1064,11 +1078,13 @@ try {
       events.push("launch " + id);
       return name;
     },
-    async sleepMs() {},
+    async sleepMs() {
+      if (++ticks === 2) throw stop;
+    },
   });
-  console.log(JSON.stringify({ events }));
+  throw new Error("dispatcher exited while idle");
 } catch (error) {
-  console.log(JSON.stringify({ events, error: String(error) }));
+  console.log(JSON.stringify({ events, error: error === stop ? undefined : String(error) }));
 }
 `;
     const result = Bun.spawnSync([process.execPath, "-e", script], {
@@ -1104,7 +1120,6 @@ try {
       "launched present/second as handle_70726573656e74_second",
       `skipped gone: cwd not found: ${join(home, "projects", "gone")}`,
       "incomplete present/second status=open session exited without close",
-      "dispatcher finished",
     ]);
   });
 
@@ -1127,7 +1142,11 @@ const MUX = join(import.meta.dir, "../../../../.local/cli.exact/pi-mux/src/main.
 const DEFAULT_SOCKET = "r/pi-tmux/server.sock";
 const WORKER_EXIT_GRACE_MS = 500;
 
-function runInventoryWorker(
+function stubTarget(socket: string) {
+  return { socket, lockRoot: null, lockKey: createHash("sha256").update(socket).digest("hex") };
+}
+
+async function runInventoryWorker(
   home: string,
   socket: string,
   inventoryCases: string,
@@ -1139,7 +1158,7 @@ function runInventoryWorker(
     `#!/bin/sh
 set -eu
 case "$2" in
-  --dispatch-target) echo '${JSON.stringify({ socket, lockRoot: null, lockKey: createHash("sha256").update(socket).digest("hex") })}' ;;
+  --dispatch-target) echo '${JSON.stringify(stubTarget(socket))}' ;;
   --dispatch-inventory)
     tick=$(($(cat "$HOME/tick")+1))
     echo "$tick" > "$HOME/tick"
@@ -1155,7 +1174,7 @@ case "$2" in
 esac
 `,
   );
-  return Bun.spawnSync([process.execPath, CLI, "__ticket_dispatch_worker", "", "--max", "1"], {
+  const worker = Bun.spawn([process.execPath, CLI, "__ticket_dispatch_worker", "", "--max", "1"], {
     cwd: home,
     env: {
       ...process.env,
@@ -1163,8 +1182,29 @@ esac
       PATH: `${home}:${process.env.PATH}`,
       TICKET_TEST_TICK_MS: "1",
     },
-    timeout: 5000,
+    stdout: "pipe",
+    stderr: "pipe",
   });
+  const stdout = new Response(worker.stdout).text();
+  const stderr = new Response(worker.stderr).text();
+  const deadline = Date.now() + 5000;
+  const lastTick = 8;
+  try {
+    while (Number(readFileSync(join(home, "tick"), "utf8")) < lastTick) {
+      assert.equal(worker.exitCode, null, "worker exited before the last inventory check");
+      assert.ok(Date.now() < deadline, "worker stopped checking inventory");
+      await Bun.sleep(5);
+    }
+    await withDispatcherLock(stubTarget(socket), async () => {
+      worker.kill();
+      await worker.exited;
+    });
+  } finally {
+    if (worker.exitCode === null && worker.signalCode === null) worker.kill();
+    await worker.exited;
+  }
+  assert.equal(worker.signalCode, "SIGTERM");
+  return { stdout: await stdout, stderr: await stderr };
 }
 
 function fixture() {
@@ -1217,25 +1257,13 @@ function invoke(
   };
 }
 
-async function waitStopped(
-  home: string,
-  socket: string,
-  project: string | null = basename(home),
-): Promise<void> {
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
-    const session = Bun.spawnSync([
-      "tmux",
-      "-S",
-      socket,
-      "has-session",
-      "-t",
-      `=${dispatcherName(project)}`,
-    ]);
-    if (session.exitCode !== 0) return;
-    await Bun.sleep(10);
-  }
-  assert.fail("dispatcher did not finish");
+function stopDispatcher(home: string, socket: string) {
+  const stopped = invoke(home, ["stop"], socket);
+  assert.equal(stopped.code, 0, stopped.stderr);
+  assert.equal(stopped.stdout, `dispatcher stopped: ${dispatcherName(null)}\n`);
+  const status = invoke(home, ["status", "--json"], socket);
+  assert.equal(status.code, 0, status.stderr);
+  assert.equal(JSON.parse(status.stdout).running, false);
 }
 
 afterEach(() => {
@@ -1249,6 +1277,37 @@ afterEach(() => {
 });
 
 describe("dispatch execution", () => {
+  it("keeps watching an empty store and dispatches new tickets after all work completes", async () => {
+    const first = { id: "first", status: "open", actionable: true };
+    const second = { ...first, id: "second" };
+    const snapshots = [
+      [],
+      [],
+      [first],
+      [{ ...first, status: "closed", actionable: false }],
+      [first, second],
+    ];
+    const events: string[] = [];
+    let tick = 0;
+    await runTicks(snapshots.length, {
+      options: { max: 1 },
+      loadSnapshot: async () => snapshots[tick]!,
+      readPiSessions: () => new Map(),
+      launch: (_, name) => name,
+      log: (line) => events.push(line),
+      async sleepMs(ms) {
+        assert.equal(ms, 3000);
+        tick++;
+      },
+    });
+    assert.deepEqual(events, [
+      "dispatcher start max=1",
+      "launched first as handle_first",
+      "done first status=closed",
+      "launched second as handle_second",
+    ]);
+  });
+
   it.skipIf(process.platform !== "linux")(
     "uses one Linux dispatcher lock across socket aliases and server restarts",
     async () => {
@@ -1412,7 +1471,7 @@ describe("dispatch execution", () => {
       let sleeps = 0;
       let scans = 0;
       const liveSessions = new Map<string, string>();
-      await run({
+      await runTicks(4, {
         options,
         loadSnapshot: async () => {
           scans++;
@@ -1431,7 +1490,6 @@ describe("dispatch execution", () => {
         sleepMs: async (ms) => {
           assert.equal(ms, 3000);
           sleeps++;
-          assert.ok(sleeps <= 3, "dispatcher did not finish");
           if (sleeps === 2) {
             tickets = [
               { id: "a", status: releasedStatus, actionable: false },
@@ -1459,7 +1517,6 @@ describe("dispatch execution", () => {
         "launched c as handle_c",
         "done c status=cancelled",
         "incomplete b status=open session exited without close",
-        "dispatcher finished",
       ]);
     },
   );
@@ -1468,7 +1525,7 @@ describe("dispatch execution", () => {
     const { options } = fixture();
     const logs: string[] = [];
     let launches = 0;
-    await run({
+    await runTicks(3, {
       options,
       loadSnapshot: async () => [{ id: "a", status: "open", actionable: true }],
       log: (line) => logs.push(line),
@@ -1477,10 +1534,9 @@ describe("dispatch execution", () => {
         launches++;
         return { collision: true };
       },
-      sleepMs: async () => {},
     });
     assert.equal(launches, 1);
-    assert.deepEqual(logs, ["dispatcher start max=2", "dispatcher finished"]);
+    assert.deepEqual(logs, ["dispatcher start max=2"]);
   });
 
   it("retries an unconfirmed open launch on a later tick and records the detail", async () => {
@@ -1488,7 +1544,7 @@ describe("dispatch execution", () => {
     const events: string[] = [];
     const records: DispatchDiagnostic[] = [];
     let attempts = 0;
-    await run({
+    await runTicks(4, {
       options,
       loadSnapshot: async () => [{ id: "a", status: "open", actionable: true }],
       log: (line) => events.push(line),
@@ -1502,7 +1558,6 @@ describe("dispatch execution", () => {
       recordDiagnostic(entry) {
         records.push(entry);
       },
-      sleepMs: async () => {},
     });
     assert.deepEqual(events, [
       "dispatcher start max=2",
@@ -1510,7 +1565,6 @@ describe("dispatch execution", () => {
       "launch attempt 2",
       "launched a as handle_a",
       "incomplete a status=open session exited without close",
-      "dispatcher finished",
     ]);
     assert.deepEqual(
       records.map(({ ticketId, reason, detail }) => [ticketId, reason, detail ?? null]),
@@ -1527,7 +1581,7 @@ describe("dispatch execution", () => {
     const events: string[] = [];
     const records: DispatchDiagnostic[] = [];
     let attempts = 0;
-    await run({
+    await runTicks(5, {
       options,
       loadSnapshot: async () => [
         { id: "a", status: "open", actionable: true },
@@ -1543,13 +1597,11 @@ describe("dispatch execution", () => {
       recordDiagnostic(entry) {
         records.push(entry);
       },
-      sleepMs: async () => {},
     });
     assert.deepEqual(events, [
       "dispatcher start max=2",
       "launched b as handle_b",
       "incomplete b status=open session exited without close",
-      "dispatcher finished",
     ]);
     assert.equal(attempts, 2);
     assert.deepEqual(
@@ -1566,21 +1618,14 @@ describe("dispatch execution", () => {
   it("tracks inherited tickets as started and releases them when done", async () => {
     const { options } = fixture();
     const events: string[] = [];
-    let launches = 0;
-    await run({
+    await runTicks(3, {
       options,
       loadSnapshot: async () => [{ id: "a", status: "closed", actionable: false }],
       log: (line) => events.push(line),
       readPiSessions: () => new Map([["existing_a", "a"]]),
-      launch: () => ({ present: true }),
-      sleepMs: async () => {},
+      launch: () => assert.fail("an inherited ticket must not launch again"),
     });
-    assert.equal(launches, 0);
-    assert.deepEqual(events, [
-      "dispatcher start max=2",
-      "done a status=closed",
-      "dispatcher finished",
-    ]);
+    assert.deepEqual(events, ["dispatcher start max=2", "done a status=closed"]);
   });
 
   it("waits for the next tick without judging anything while another operation holds the lock", async () => {
@@ -1589,7 +1634,7 @@ describe("dispatch execution", () => {
     const logs: string[] = [];
     let sleeps = 0;
     let snapshots = 0;
-    await run({
+    await runTicks(4, {
       options,
       async loadSnapshot() {
         snapshots++;
@@ -1604,7 +1649,7 @@ describe("dispatch execution", () => {
       readPiSessions: () => new Map(),
       launch: (_id, name) => name,
       async sleepMs() {
-        assert.ok(++sleeps <= 3, "dispatcher did not finish");
+        sleeps++;
       },
     });
     assert.equal(snapshots, 2, "a tick that cannot take the lock must not read tickets");
@@ -1613,7 +1658,6 @@ describe("dispatch execution", () => {
       "timed out waiting for dispatcher lock",
       "launched a as handle_a",
       "done a status=closed",
-      "dispatcher finished",
     ]);
   });
 });
@@ -1820,13 +1864,13 @@ esac
     assert.equal(result.stdout, "");
   });
 
-  it("returns after detached start and finishes an empty store without artifacts", async () => {
+  it("returns after detached start and watches an empty store without artifacts", () => {
     const { home, socket } = fixture();
     const result = invoke(home, ["start"]);
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.stderr, "");
     assert.equal(result.stdout, `dispatcher started: ${dispatcherName(null)}\n`);
-    await waitStopped(home, socket);
+    stopDispatcher(home, socket);
     assert.equal(existsSync(join(home, "dispatch.log")), false);
     assert.equal(existsSync(join(home, "fix")), false);
   });
@@ -1848,11 +1892,18 @@ esac
     assert.equal(existsSync(join(home, "projects")), false);
   });
 
-  it.each([false, true])(
-    "keeps worker lifecycle or error messages on stdout (invalid=%s)",
-    (invalid) => {
+  it.each(["empty", "invalid", "unsafe-log"])(
+    "keeps worker lifecycle or error messages on stdout (%s)",
+    async (scenario) => {
+      const invalid = scenario !== "empty";
       const { home, socket, store } = fixture();
       if (invalid) writeFileSync(join(store, "broken.md"), "---\nstatus: unknown\n---\n");
+      const root = dirname(store);
+      const outside = join(home, "outside.jsonl");
+      if (scenario === "unsafe-log") {
+        const name = dispatchDiagnosticLogName(stubTarget(socket));
+        symlinkSync(outside, join(root, name));
+      }
       const server = Bun.spawnSync([
         "tmux",
         "-S",
@@ -1866,7 +1917,7 @@ esac
         "sleep 60",
       ]);
       assert.equal(server.exitCode, 0, new TextDecoder().decode(server.stderr));
-      const result = Bun.spawnSync([process.execPath, CLI, "__ticket_dispatch_worker", ""], {
+      const worker = Bun.spawn([process.execPath, CLI, "__ticket_dispatch_worker", ""], {
         cwd: home,
         env: {
           ...process.env,
@@ -1878,15 +1929,32 @@ esac
         stderr: "pipe",
         timeout: 5000,
       });
-      const stdout = new TextDecoder().decode(result.stdout);
-      const stderr = new TextDecoder().decode(result.stderr);
-      assert.equal(result.exitCode, invalid ? 1 : 0, stderr);
+      const stderrText = new Response(worker.stderr).text();
+      let stdout = "";
+      const decoder = new TextDecoder();
+      for await (const chunk of worker.stdout) {
+        stdout += decoder.decode(chunk, { stream: true });
+        if (!invalid && stdout.includes("\n")) worker.kill();
+      }
+      const stderr = await stderrText;
+      const code = await worker.exited;
       assert.match(stdout, /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] dispatcher start max=5\n/);
       if (invalid) {
+        assert.equal(code, 1, stderr);
         assert.match(stdout, /\] invalid status "unknown"/);
         assert.match(stderr, /^invalid status "unknown"/);
+        if (scenario === "unsafe-log") {
+          assert.match(stdout, /cannot save dispatch diagnostic log: unsafe ticket store entry/);
+          assert.equal(existsSync(outside), false);
+        } else {
+          const [log] = readdirSync(root).filter((name) => name.endsWith(".jsonl"));
+          assert.ok(log, stdout);
+          const entry = JSON.parse(readFileSync(join(root, log), "utf8"));
+          assert.equal(entry.reason, "dispatcher-error");
+          assert.match(entry.detail, /^invalid status "unknown"/);
+        }
       } else {
-        assert.match(stdout, /\] dispatcher finished\n$/);
+        assert.equal(worker.signalCode, "SIGTERM");
         assert.equal(stderr, "");
       }
       assert.equal(existsSync(join(home, "dispatch.log")), false);
@@ -1903,7 +1971,7 @@ esac
     writeFileSync(prompt, "previous prompt\n");
     const result = invoke(home, []);
     assert.equal(result.code, 0, result.stderr);
-    await waitStopped(home, socket);
+    stopDispatcher(home, socket);
     assert.equal(await Bun.file(log).text(), "previous log\n");
     assert.equal(await Bun.file(prompt).text(), "previous prompt\n");
   });
@@ -1914,7 +1982,7 @@ esac
     writeFileSync(join(home, "fix"), "not a directory");
     const result = invoke(home, []);
     assert.equal(result.code, 0, result.stderr);
-    await waitStopped(home, socket);
+    stopDispatcher(home, socket);
     assert.equal(await Bun.file(join(home, "fix")).text(), "not a directory");
   });
 });
@@ -1931,7 +1999,7 @@ describe("dispatch snapshot validation", () => {
 });
 
 describe("global dispatch snapshot validation", () => {
-  it("rejects a file as the global cwd for a selected locked ticket before creating a dispatcher", async () => {
+  it("rejects a file as the global cwd for a selected locked ticket before creating a dispatcher", () => {
     const { home, store, socket } = fixture();
     const id = "20261123-010001";
     const cwd = join(home, "projects", basename(home));
@@ -1946,7 +2014,7 @@ describe("global dispatch snapshot validation", () => {
 
     const openOnly = invoke(home, []);
     assert.equal(openOnly.code, 0, openOnly.stderr);
-    await waitStopped(home, socket, null);
+    stopDispatcher(home, socket);
   });
 
   it.each(["missing", "invalid"])("fails before dispatching for a %s global store", (kind) => {
@@ -2009,7 +2077,7 @@ await startDispatcher({
         assert.equal(recovered.code, 0, recovered.stderr);
         assert.equal(recovered.stderr, "");
         assert.match(recovered.stdout, /dispatcher (started|already stopped):/);
-        await waitStopped(home, socket, null);
+        if (args[0] === "start") stopDispatcher(home, socket);
       } finally {
         holder.kill("SIGKILL");
         await holder.exited;
@@ -2021,10 +2089,6 @@ await startDispatcher({
 
 describe("dispatch diagnostic log", () => {
   const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-
-  function stubTarget(socket: string) {
-    return { socket, lockRoot: null, lockKey: createHash("sha256").update(socket).digest("hex") };
-  }
 
   function readDiagnostics(path: string): DispatchDiagnostic[] {
     return readFileSync(path, "utf8")
@@ -2070,7 +2134,7 @@ describe("dispatch diagnostic log", () => {
     const records: DispatchDiagnostic[] = [];
     const logs: string[] = [];
     let tick = 0;
-    await run({
+    await runTicks(5, {
       options: { max: 5 },
       project: "p",
       async loadSnapshot() {
@@ -2103,7 +2167,6 @@ describe("dispatch diagnostic log", () => {
         records.push(entry);
       },
       log: (line) => logs.push(line),
-      sleepMs: async () => {},
     });
     assert.deepEqual(
       records.map(({ project, ticketId, reason }) => [project, ticketId, reason]),
@@ -2140,27 +2203,25 @@ describe("dispatch diagnostic log", () => {
         "done existing status=closed",
       ],
     );
-    assert.equal(logs.at(-1), "dispatcher finished");
   });
 
   it.skipIf(process.platform !== "linux")(
     "keeps entries across dispatcher restarts with a new run ID",
-    () => {
+    async () => {
       const { home, store, socket } = fixture();
       const project = basename(home);
       mkdirSync(join(home, "projects", project), { recursive: true });
       const id = "20260101-000001";
       writeFileSync(join(store, `${id}.md`), "---\nstatus: open\n---\n\n# Ticket\n");
       for (let attempt = 0; attempt < 2; attempt++) {
-        const result = runInventoryWorker(
+        const result = await runInventoryWorker(
           home,
           socket,
           `*) echo '{"generation":"g","sessions":[]}' ;;`,
           `${id}) echo '{"state":"launched","instanceId":"pi"}' ;;`,
         );
-        const stdout = result.stdout.toString();
-        assert.equal(result.exitCode, 0, result.stderr.toString());
-        assert.match(stdout, /\] dispatcher finished\n$/);
+        const stdout = result.stdout;
+        assert.match(stdout, /\] incomplete .* session exited without close\n$/);
         assert.doesNotMatch(stdout, /cannot save dispatch diagnostic log/);
       }
       const log = join(home, ".agents", "tickets", dispatchDiagnosticLogName(stubTarget(socket)));
@@ -2182,7 +2243,7 @@ describe("dispatch diagnostic log", () => {
 
   it.skipIf(process.platform !== "linux")(
     "records an inherited session with the new run ID",
-    () => {
+    async () => {
       const { home, store, socket } = fixture();
       const project = basename(home);
       mkdirSync(join(home, "projects", project), { recursive: true });
@@ -2190,7 +2251,7 @@ describe("dispatch diagnostic log", () => {
       writeFileSync(join(store, `${id}.md`), "---\nstatus: open\n---\n\n# Ticket\n");
       const launchCases = `${id}) echo '{"state":"launched","instanceId":"pi"}' ;;`;
       const emptyInventory = `*) echo '{"generation":"g","sessions":[]}' ;;`;
-      const first = runInventoryWorker(home, socket, emptyInventory, launchCases);
+      const first = await runInventoryWorker(home, socket, emptyInventory, launchCases);
       const inherited = JSON.stringify({
         generation: "g",
         sessions: [
@@ -2203,7 +2264,7 @@ describe("dispatch diagnostic log", () => {
           },
         ],
       });
-      const second = runInventoryWorker(
+      const second = await runInventoryWorker(
         home,
         socket,
         `1) echo '${inherited}' ;;
@@ -2211,12 +2272,11 @@ describe("dispatch diagnostic log", () => {
         launchCases,
       );
       for (const result of [first, second]) {
-        const stdout = result.stdout.toString();
-        assert.equal(result.exitCode, 0, result.stderr.toString());
-        assert.match(stdout, /\] dispatcher finished\n$/);
+        const stdout = result.stdout;
+        assert.match(stdout, /\] incomplete .* session exited without close\n$/);
         assert.doesNotMatch(stdout, /cannot save dispatch diagnostic log/);
       }
-      assert.doesNotMatch(second.stdout.toString(), /\] launched /);
+      assert.doesNotMatch(second.stdout, /\] launched /);
       const log = join(home, ".agents", "tickets", dispatchDiagnosticLogName(stubTarget(socket)));
       const entries = readDiagnostics(log);
       assert.deepEqual(
@@ -2236,27 +2296,23 @@ describe("dispatch diagnostic log", () => {
 
   it.skipIf(process.platform !== "linux")(
     "reports the pi-mux exit status when an unconfirmed launch prints no stderr",
-    () => {
+    async () => {
       const { home, store, socket } = fixture();
       const project = basename(home);
       mkdirSync(join(home, "projects", project), { recursive: true });
       const id = "20260101-000001";
       writeFileSync(join(store, `${id}.md`), "---\nstatus: open\n---\n\n# Ticket\n");
-      const result = runInventoryWorker(
+      const result = await runInventoryWorker(
         home,
         socket,
         `*) echo '{"generation":"g","sessions":[]}' ;;`,
         `${id}) exit 3 ;;`,
       );
-      const stderr = result.stderr.toString();
-      assert.equal(result.exitCode, 0, stderr);
+      const stderr = result.stderr;
       const STAMP = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] /;
       const name = sessionName("handle_", `${project}/${id}`, true);
       const failure = `tmux new-session failed for ${name}: pi-mux exited with status 3`;
-      const stdoutMessages = result
-        .stdout.toString()
-        .split("\n")
-        .map((line) => line.replace(STAMP, ""));
+      const stdoutMessages = result.stdout.split("\n").map((line) => line.replace(STAMP, ""));
       assert.deepEqual(
         stdoutMessages.filter((line) => line.includes("tmux new-session failed")),
         [failure, failure],
@@ -2310,7 +2366,7 @@ describe("dispatch diagnostic log", () => {
   it("logs the reason and keeps dispatching when the diagnostic log cannot be saved", async () => {
     const logs: string[] = [];
     let attempts = 0;
-    await run({
+    await runTicks(3, {
       options: { max: 5 },
       project: "p",
       loadSnapshot: async () => [{ id: "a", status: "open", actionable: true }],
@@ -2321,7 +2377,6 @@ describe("dispatch diagnostic log", () => {
         throw new Error("disk full");
       },
       log: (line) => logs.push(line),
-      sleepMs: async () => {},
     });
     assert.equal(attempts, 2);
     assert.deepEqual(logs, [
@@ -2330,7 +2385,6 @@ describe("dispatch diagnostic log", () => {
       "cannot save dispatch diagnostic log: disk full",
       "incomplete a status=open session exited without close",
       "cannot save dispatch diagnostic log: disk full",
-      "dispatcher finished",
     ]);
   });
 
@@ -2374,7 +2428,7 @@ describe("dispatch diagnostic log", () => {
 
   it.skipIf(process.platform !== "linux")(
     "reports an unsavable log on stdout and keeps dispatching",
-    () => {
+    async () => {
       const { home, store, socket } = fixture();
       const project = basename(home);
       mkdirSync(join(home, "projects", project), { recursive: true });
@@ -2385,14 +2439,13 @@ describe("dispatch diagnostic log", () => {
         join(home, "outside.jsonl"),
         join(root, dispatchDiagnosticLogName(stubTarget(socket))),
       );
-      const result = runInventoryWorker(
+      const result = await runInventoryWorker(
         home,
         socket,
         `*) echo '{"generation":"g","sessions":[]}' ;;`,
         `${id}) echo '{"state":"launched","instanceId":"pi"}' ;;`,
       );
-      const stdout = result.stdout.toString();
-      assert.equal(result.exitCode, 0, result.stderr.toString());
+      const stdout = result.stdout;
       const lines = stdout.trimEnd().split("\n");
       const STAMP = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] /;
       assert.deepEqual(
@@ -2401,7 +2454,7 @@ describe("dispatch diagnostic log", () => {
         stdout,
       );
       const messages = lines.map((line) => line.replace(STAMP, ""));
-      assert.equal(messages.length, 6, stdout);
+      assert.equal(messages.length, 5, stdout);
       assert.equal(messages[0], "dispatcher start max=1");
       assert.match(
         messages[1]!,
@@ -2419,7 +2472,6 @@ describe("dispatch diagnostic log", () => {
         messages[4]!,
         /^cannot save dispatch diagnostic log: unsafe ticket store entry: .+\.jsonl$/,
       );
-      assert.equal(messages[5], "dispatcher finished");
       assert.equal(existsSync(join(home, "outside.jsonl")), false);
       const list = Bun.spawnSync([process.execPath, CLI, "list", "-a", "--json"], {
         cwd: home,

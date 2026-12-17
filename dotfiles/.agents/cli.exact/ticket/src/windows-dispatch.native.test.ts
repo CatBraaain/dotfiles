@@ -66,7 +66,6 @@ async function nativeFixture(
   mkdirSync(data);
   const socket = join(root, "isolated.sock");
   const config = join(root, "psmux.conf");
-  // Production-equivalent psmux options: a finished worker leaves its session without panes.
   writeFileSync(
     config,
     `set -g exit-empty off\nset -g destroy-unattached off\nset -g warm off\n${remainOnExit ? "set -g remain-on-exit on\n" : ""}`,
@@ -171,6 +170,10 @@ if (unconfirmedOpen) {
     const recovered = { ...unconfirmedOpen, name: "handle_recovered", created: 17, instanceId: "recovered" };
     const sessions = lookup === 3 ? [recovered] : [];
     appendFileSync(trace, sessions.length ? "inventory recovered\\n" : "inventory empty\\n");
+    if (lookup === 5) {
+      const store = join(${JSON.stringify(root)}, ".agents", "tickets", unconfirmedOpen.project);
+      appendFileSync(join(store, "broken.md"), "---\\nstatus: invalid\\n---\\n");
+    }
     console.log(JSON.stringify({ generation: "0123456789abcdef", sessions }));
     process.exit(0);
   }
@@ -239,6 +242,7 @@ if (action === "--management") {
   }
   const generation = managementGeneration();
   const pi = sessions().filter(({ name }) => environment(name, "TICKET_DISPATCH_ROLE") === "pi");
+  appendFileSync(${JSON.stringify(join(root, "inventory"))}, "x");
   console.log(JSON.stringify({ generation, sessions: pi.map(({ sessionId, name, created }) => ({
     name, created, instanceId: JSON.stringify([generation, sessionId]),
     project: environment(name, "TICKET_DISPATCH_PROJECT"), ticketId: environment(name, "TICKET_DISPATCH_ID") })) }));
@@ -303,6 +307,16 @@ function seedProject(
   writeFileSync(join(store, `${id}.md`), `---\nstatus: ${status}\n---\n\n# Test ticket\n`);
 }
 
+async function failWorker(root: string, project: string, exited: () => Promise<boolean>) {
+  const invalid = join(root, ".agents", "tickets", project, "broken.md");
+  writeFileSync(invalid, "---\nstatus: invalid\n---\n");
+  try {
+    await waitUntil(exited, "the dispatcher did not exit on a broken ticket");
+  } finally {
+    rmSync(invalid);
+  }
+}
+
 async function waitUntil(condition: () => Promise<boolean>, message: string): Promise<void> {
   const deadline = Date.now() + 15_000;
   while (!(await condition())) {
@@ -326,7 +340,9 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
 
         const command = workerCommand(main, [], { max: 1, include: [project] });
         const result = await run(command, { ...env, TICKET_HOME: root }, root, 30_000);
-        const log = successful(result);
+        assert.equal(result.code, 1, JSON.stringify(result));
+        assert.match(result.stderr, /invalid status "invalid"/);
+        const log = result.stdout;
         assert.match(result.stderr, /tmux new-session failed.*launch reply unavailable/);
         assert.match(log, /cannot verify dispatch inventory: inventory reply unavailable/);
         assert.ok(
@@ -349,7 +365,7 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
   }, 60_000);
 
   it("requires restored management even on an empty store and never stops an external worker name", async () => {
-    await nativeFixture(async ({ env, root, ticket, tmux, keep, hasSession, sessionWindows }) => {
+    await nativeFixture(async ({ env, root, ticket, tmux, keep, hasSession, paneDead }) => {
       const project = "empty";
       mkdirSync(join(root, ".agents", "tickets", project), { recursive: true });
       mkdirSync(join(root, "projects", project), { recursive: true });
@@ -382,28 +398,33 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
       assert.equal(successful(await tmux("list-sessions", "-F", "#{session_name}")), "anchor");
       delete env.TICKET_TEST_INVALID_INVENTORY;
       const name = dispatcherName(null);
+      const inventory = join(root, "inventory");
+      writeFileSync(inventory, "");
       assert.match(successful(await ticket(...start)), /dispatcher started/);
       await waitUntil(
-        async () => (await sessionWindows(name)) === 0,
-        "the dispatcher did not finish",
+        async () => readFileSync(inventory).length >= 3,
+        "the dispatcher did not keep polling the empty store",
       );
       assert.equal(await hasSession(name), true);
-      assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, false);
+      assert.equal(await paneDead(name), false);
+      assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, true);
       assert.equal(successful(await ticket("stop")), `dispatcher stopped: ${name}`);
       assert.equal(await hasSession(name), false);
       const compiled = join(root, "ticket.exe");
       successful(
         await run([process.execPath, "build", "--compile", main, "--outfile", compiled], env, root),
       );
+      writeFileSync(inventory, "");
       assert.match(
         successful(await run([compiled, "dispatch", ...start], env, root)),
         /dispatcher started/,
       );
       await waitUntil(
-        async () => (await sessionWindows(name)) === 0,
-        "the compiled dispatcher did not finish",
+        async () => readFileSync(inventory).length >= 3,
+        "the compiled dispatcher did not keep polling the empty store",
       );
-      assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, false);
+      assert.equal(await paneDead(name), false);
+      assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, true);
       assert.equal(successful(await ticket("stop")), `dispatcher stopped: ${name}`);
       assert.equal(await hasSession(name), false);
       await keep(name);
@@ -555,7 +576,7 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
     );
   }, 60_000);
 
-  it("replaces the session a finished dispatcher left without panes, then removes it by stop", async () => {
+  it("replaces the session a failed dispatcher left without panes, then removes it by stop", async () => {
     await nativeFixture(
       async ({ root, ticket, tmux, keep, hasSession, sessionWindows, paneDead }) => {
         const project = "empty";
@@ -565,18 +586,12 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
         const name = dispatcherName(null);
         const start = ["start", "--status", "locked", "--include", project];
         assert.match(successful(await ticket(...start)), /dispatcher started/);
-        await waitUntil(
-          async () => (await sessionWindows(name)) === 0,
-          "the dispatcher did not finish",
-        );
+        await failWorker(root, project, async () => (await sessionWindows(name)) === 0);
         assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, false);
         assert.match(successful(await ticket(...start)), /dispatcher restarted/);
         assert.equal(await paneDead(name), false);
         assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, true);
-        await waitUntil(
-          async () => (await sessionWindows(name)) === 0,
-          "the dispatcher did not finish",
-        );
+        await failWorker(root, project, async () => (await sessionWindows(name)) === 0);
         const legacy = dispatcherName(project);
         successful(
           await tmux(
@@ -620,7 +635,7 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
         const name = dispatcherName(null);
         const start = ["start", "--status", "locked", "--include", project];
         assert.match(successful(await ticket(...start)), /dispatcher started/);
-        await waitUntil(() => paneDead(name), `pane of ${name} is still alive`);
+        await failWorker(root, project, () => paneDead(name));
         assert.equal(await hasSession(name), true);
         assert.deepEqual(JSON.parse(successful(await ticket("status", "--json"))), {
           running: false,
@@ -629,7 +644,7 @@ describe.skipIf(!psmux)("native Windows dispatcher with an isolated psmux namesp
         assert.match(successful(await ticket(...start)), /dispatcher restarted/);
         assert.equal(await paneDead(name), false);
         assert.equal(JSON.parse(successful(await ticket("status", "--json"))).running, true);
-        await waitUntil(() => paneDead(name), `pane of ${name} is still alive`);
+        await failWorker(root, project, () => paneDead(name));
         assert.equal(successful(await ticket("stop")), `dispatcher stopped: ${name}`);
         assert.equal(await hasSession(name), false);
         assert.equal(await hasSession("anchor"), true);

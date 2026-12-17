@@ -40,6 +40,7 @@ import { webviewHtml } from "./webview-html";
 export const VIEW_ID = "agentKit.sessions";
 export const LIST_REFRESH_INTERVAL_MS = 250;
 const HIDDEN_LIST_REFRESH_INTERVAL_MS = 1_000;
+const DISPATCH_REFRESH_INTERVAL_MS = 3_000;
 /** A publication attempt older than this is no longer shown as delayed (retries refresh it about every second). */
 export const PUBLISH_DELAY_FRESH_MS = 10_000;
 const INITIAL_HISTORY_RETRY_MS = 1_000;
@@ -63,6 +64,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
   private hasDeliveredList = false;
   private unconfirmedHiddenList: { state: WebviewState } | undefined;
   private hasRequestedDispatchStatus = false;
+  private stopDispatchPolling?: () => void;
   private hasRequestedInitialRestore = false;
   private listVisibleSinceMs = Number.POSITIVE_INFINITY;
   private registeredCwds = new Set<string>();
@@ -129,6 +131,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     this.postedStateJson = undefined;
     this.hasDeliveredList = false;
     this.unconfirmedHiddenList = undefined;
+    this.stopDispatchPolling?.();
     this.hasRequestedDispatchStatus = false;
     this.view = webviewView;
     this.listVisibleSinceMs = webviewView.visible ? Date.now() : Number.POSITIVE_INFINITY;
@@ -144,13 +147,16 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     webviewView.onDidDispose(() => {
       if (this.view !== webviewView) return;
       this.view = undefined;
+      this.stopDispatchPolling?.();
       this.scheduleListRefresh();
     });
     webviewView.webview.onDidReceiveMessage((message: unknown) => this.handleMessage(message));
     webviewView.onDidChangeVisibility(() => {
       if (this.view !== webviewView) return;
       this.listVisibleSinceMs = webviewView.visible ? Date.now() : Number.POSITIVE_INFINITY;
+      this.stopDispatchPolling?.();
       if (webviewView.visible) {
+        if (this.hasRequestedDispatchStatus) this.startDispatchPolling("show");
         const unconfirmedList = this.unconfirmedHiddenList;
         if (unconfirmedList !== undefined) {
           const latest = this.latestListMessage;
@@ -174,6 +180,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
   dispose(): void {
     this.disposed = true;
     this.stopListPolling();
+    this.stopDispatchPolling?.();
     clearTimeout(this.historyRetryTimer);
     this.view = undefined;
     this.refreshVersion += 1;
@@ -819,6 +826,33 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     });
   }
 
+  private startDispatchPolling(trigger: "ready" | "show"): void {
+    if (!this.deps.dispatchTicket || !this.view?.visible) return;
+    const dispatch = this.deps.dispatchTicket;
+    const post = this.post.bind(this);
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    async function poll(): Promise<void> {
+      await dispatch({ type: "pollTicketDispatch", signal }, (state) =>
+        post({ type: "ticketDispatch", state }, "log"),
+      );
+      schedule();
+    }
+
+    function schedule(): void {
+      if (!signal.aborted) timer = setTimeout(poll, DISPATCH_REFRESH_INTERVAL_MS);
+    }
+
+    this.stopDispatchPolling = () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+    if (trigger === "show") void poll();
+    else schedule();
+  }
+
   private async handleMessage(message: unknown): Promise<void> {
     const request = parseWebviewRequest(message);
     if (request === undefined) return;
@@ -841,6 +875,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
           (state) => this.post({ type: "ticketDispatch", state }),
           false,
         );
+        this.startDispatchPolling("ready");
       }
       if (request.requestId !== undefined) {
         if (this.latestListMessage !== undefined)
@@ -1257,7 +1292,7 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
     }
   }
 
-  private post(outgoing: ExtensionMessage): void {
+  private post(outgoing: ExtensionMessage, onFailure: "notify" | "log" = "notify"): void {
     const message = this.withCurrentPartialState(outgoing);
     const isListMessage =
       message.type === "loading" || message.type === "sessions" || message.type === "sessionsError";
@@ -1278,9 +1313,12 @@ export class SessionWebviewProvider implements vscode.WebviewViewProvider, vscod
         ? { state: message.state }
         : undefined;
     if (hiddenListDelivery !== undefined) this.unconfirmedHiddenList = hiddenListDelivery;
+    const log = this.deps.log;
     function reportDeliveryFailure(): void {
-      if (!isListMessage)
-        void vscode.window.showErrorMessage("Failed to update the Sessions view.");
+      if (isListMessage) return;
+      const reason = "Failed to update the Sessions view.";
+      if (onFailure === "log") log?.error(reason);
+      else void vscode.window.showErrorMessage(reason);
     }
     const visibleMessage =
       isListMessage && message.state !== undefined
