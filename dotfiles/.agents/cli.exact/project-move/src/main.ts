@@ -11,13 +11,14 @@ const USAGE = `Usage: project-move <old-cwd> <new-cwd>
 
 Preview is the default and never writes files.
 Stop pi and all writers of affected sessions, research files, tickets and their paths until completion.
-Moves standard normal/archive sessions and ~/.agents/research/<cwd-basename> and ~/.agents/tickets/<cwd-basename>.
-Subagents and custom session directories are not scanned.`;
+Moves standard sessions (normal, archive/ and subagents/), ~/.agents/research/<cwd-basename> and ~/.agents/tickets/<cwd-basename>.
+Custom session directories are not scanned.`;
 const PRIVATE_DIRECTORY_MODE = 0o700;
 const PERMISSIONS_MASK = 0o777;
 const NO_FOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 const HEADER_READ_CHUNK_BYTES = 4096;
 const LINE_FEED = 0x0a;
+const SESSION_EXTENSION = ".jsonl";
 
 type Arguments =
   | { kind: "help" }
@@ -57,7 +58,7 @@ interface Unit {
   backup: string;
   entries: Entry[];
   header?: SessionHeader;
-  output?: Buffer;
+  output?: ReturnType<typeof rewriteSession>;
   removed: Set<string>;
   backupArtifact: Artifact;
   destinationArtifact: Artifact;
@@ -214,13 +215,21 @@ function createPlan(args: Extract<Arguments, { kind: "move" }>, runtime: Runtime
   const destinationSessions = join(sessionsRoot, encodeCwd(newCwd));
   if (pathKey(sourceSessions) === pathKey(destinationSessions))
     fail("Session directory encoding collision", sourceSessions);
-  guardDirectoryChain(join(sourceSessions, "archive"));
-  guardDirectoryChain(join(destinationSessions, "archive"));
+  for (const directory of sessionDirectories(destinationSessions)) guardDirectoryChain(directory);
+  const sourceChildren = join(sourceSessions, "subagents");
+  const destinationChildren = join(destinationSessions, "subagents");
+  const childFiles = new Map<string, string>();
   const backupRoot = join(agentDir, "project-move-backups", randomUUID());
   const units = sessionPaths(sourceSessions).map((source) => {
     const entry = loadEntry(source, "", "all");
     const header = readHeaderAt(entry.bytes!, source, "source");
-    if (resolve(header.cwd) !== oldCwd) fail("Source header cwd does not match old cwd", source);
+    if (dirname(source) === sourceChildren) {
+      if (childLookupId(source) !== header.id)
+        fail("Subagent lookup id does not match session id", source);
+      childFiles.set(header.id, source);
+    } else if (resolve(header.cwd) !== oldCwd) {
+      fail("Source header cwd does not match old cwd", source);
+    }
     const name = relative(sourceSessions, source);
     const unit = newUnit(
       "session",
@@ -237,15 +246,25 @@ function createPlan(args: Extract<Arguments, { kind: "move" }>, runtime: Runtime
   for (const unit of units) {
     if (ids.has(unit.header!.id)) fail("Duplicate source session id", unit.source);
     ids.add(unit.header!.id);
-    unit.output = rewriteSession(unit.header!, newCwd, mapping);
+    unit.output = rewriteSession(unit.header!, unit.source, {
+      oldCwd,
+      newCwd,
+      mapping,
+      sourceChildren,
+      childFiles,
+    });
     if (lstat(unit.destination)) fail("Destination already exists", unit.destination);
   }
   if (units.length > 0) {
     for (const path of sessionPaths(destinationSessions)) {
       const header = readHeaderAt(loadEntry(path, "", "header").bytes!, path, "existing");
-      if (resolve(header.cwd) !== newCwd)
-        fail("Destination header cwd does not match new cwd", path);
       if (ids.has(header.id)) fail("Session id already exists at destination", path);
+      if (dirname(path) === destinationChildren) {
+        if (childFiles.has(childLookupId(path)))
+          fail("Subagent lookup id already exists at destination", path);
+      } else if (resolve(header.cwd) !== newCwd) {
+        fail("Destination header cwd does not match new cwd", path);
+      }
     }
   }
   const researchRoot = join(runtime.home, ".agents", "research");
@@ -336,13 +355,22 @@ function newUnit(
   };
 }
 
+function childLookupId(path: string): string {
+  const stem = basename(path).slice(0, -SESSION_EXTENSION.length);
+  return stem.slice(stem.lastIndexOf("_") + 1);
+}
+
+function sessionDirectories(root: string): string[] {
+  return [root, join(root, "archive"), join(root, "subagents")];
+}
+
 function sessionPaths(root: string): string[] {
   const paths: string[] = [];
-  for (const directory of [root, join(root, "archive")]) {
+  for (const directory of sessionDirectories(root)) {
     guardDirectoryChain(directory);
     if (!lstat(directory)) continue;
     for (const name of fs.readdirSync(directory).sort()) {
-      if (!name.endsWith(".jsonl")) continue;
+      if (!name.endsWith(SESSION_EXTENSION)) continue;
       const path = join(directory, name);
       if (!lstat(path)?.isFile()) fail("Session candidate is not a regular file", path);
       paths.push(path);
@@ -472,7 +500,7 @@ function createArtifact(unit: Unit, location: "backup" | "destination"): void {
         if (!current?.isFile() || !sameIdentity(created, current))
           fail("Created file was replaced", path);
         const bytes =
-          unit.kind === "session" && location === "destination" ? unit.output! : entry.bytes!;
+          unit.kind === "session" && location === "destination" ? unit.output!.bytes : entry.bytes!;
         fs.writeFileSync(fd, bytes);
         fs.fchmodSync(fd, permissions(entry.stat));
         if (unit.kind === "session") preserveMtime(fd, entry.stat, path);
@@ -523,7 +551,7 @@ function verifyArtifact(unit: Unit, location: "backup" | "destination"): void {
     }
     if (entry.stat.isDirectory()) continue;
     const expected =
-      unit.kind === "session" && location === "destination" ? unit.output! : original.bytes!;
+      unit.kind === "session" && location === "destination" ? unit.output!.bytes : original.bytes!;
     if (
       !expected.equals(entry.bytes!) ||
       (unit.kind === "session" && entry.stat.mtimeNs !== original.stat.mtimeNs)
@@ -539,7 +567,13 @@ function artifactFor(unit: Unit, location: "backup" | "destination"): Artifact {
 
 function printPlan(plan: Plan, execute: boolean, stdout: Runtime["stdout"]): void {
   const sessions = plan.units.filter((unit) => unit.kind === "session");
-  const archived = sessions.filter((unit) => dirname(unit.source) !== plan.sourceSessions).length;
+  const counts = { normal: 0, archive: 0, subagents: 0 };
+  for (const session of sessions) {
+    const directory = dirname(session.source);
+    if (directory === plan.sourceSessions) counts.normal++;
+    else if (basename(directory) === "archive") counts.archive++;
+    else counts.subagents++;
+  }
   stdout(
     `plan: ${JSON.stringify({
       mode: execute ? "execute" : "preview",
@@ -548,20 +582,20 @@ function printPlan(plan: Plan, execute: boolean, stdout: Runtime["stdout"]): voi
       sessionsRoot: plan.sessionsRoot,
       sourceSessions: plan.sourceSessions,
       destinationSessions: plan.destinationSessions,
-      normal: sessions.length - archived,
-      archive: archived,
+      ...counts,
       precondition:
         "pi and all writers of affected sessions, research files, tickets and their paths stopped",
     })}`,
   );
   for (const unit of sessions) {
-    const after = readHeaderAt(unit.output!, unit.destination, "source");
+    const after = readHeaderAt(unit.output!.bytes, unit.destination, "source");
     stdout(
       `session: ${JSON.stringify({
         id: unit.header!.id,
         source: unit.source,
         destination: unit.destination,
         cwd: [unit.header!.cwd, after.cwd],
+        subagentReferencesChanged: unit.output!.subagentReferencesChanged,
         parentSession: [unit.header!.parentSession ?? null, after.parentSession ?? null],
       })}`,
     );

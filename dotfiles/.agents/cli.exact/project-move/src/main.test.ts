@@ -56,17 +56,17 @@ function sessionDir(f: Fixture, cwd = f.oldCwd): string {
 
 function session(
   f: Fixture,
-  id = "session-a",
-  archive = false,
+  stem = "session-a",
+  directory: "" | "archive" | "subagents" = "",
   extra: Record<string, unknown> = {},
 ): string {
-  const path = join(sessionDir(f), archive ? "archive" : "", `${id}.jsonl`);
+  const path = join(sessionDir(f), directory, `${stem}.jsonl`);
   write(
     path,
     JSON.stringify({
       type: "session",
       version: 3,
-      id,
+      id: stem,
       timestamp: "2025-01-01T00:00:00Z",
       cwd: f.oldCwd,
       ...extra,
@@ -74,6 +74,10 @@ function session(
   );
   fs.utimesSync(path, 1_700_000_000, 1_700_000_000);
   return path;
+}
+
+function reference(data: Record<string, unknown>): string {
+  return JSON.stringify({ type: "custom", customType: "agents.subagent-session", data });
 }
 
 function researchDir(f: Fixture, cwd = f.oldCwd): string {
@@ -109,10 +113,10 @@ function destination(f: Fixture, source: string): string {
   return join(sessionDir(f, f.newCwd), source.slice(sessionDir(f).length + 1));
 }
 
-function targets(f: Fixture): Record<string, any>[] {
+function targets(f: Fixture, prefix: "target" | "session" = "target"): Record<string, any>[] {
   return f.stdout
-    .filter((line) => line.startsWith("target: "))
-    .map((line) => JSON.parse(line.slice(8)));
+    .filter((line) => line.startsWith(prefix + ": "))
+    .map((line) => JSON.parse(line.slice(prefix.length + 2)));
 }
 
 describe("arguments and preview", () => {
@@ -143,6 +147,7 @@ describe("arguments and preview", () => {
     });
     assert.equal(exit, 0);
     assert.match(output.join("\n"), /Preview is the default/);
+    assert.match(output.join("\n"), /subagents/);
     assert.match(output.join("\n"), /sessions, research files, tickets and their paths/);
   });
 
@@ -170,6 +175,40 @@ describe("arguments and preview", () => {
       record(f, "plan").precondition,
       /sessions, research files, tickets and their paths/,
     );
+  });
+
+  it("previews child paths, retained cwd and changed record counts without writing", () => {
+    const f = fixture();
+    const parent = session(f, "parent");
+    session(f, "archived", "archive");
+    const child = session(f, "child", "subagents", { cwd: f.root, parentSession: parent });
+    const lines = [
+      reference({ sessionFile: child, sessionDir: dirname(child), cwd: f.oldCwd }),
+      reference({ resumedFrom: child }),
+      reference({ cwd: f.oldCwd }),
+    ];
+    fs.appendFileSync(parent, lines.join("\n"));
+    const original = fs.readFileSync(parent);
+
+    assert.equal(invoke(f, false), 0, f.stderr.join("\n"));
+    const plan = record(f, "plan");
+    assert.equal(plan.normal, 1);
+    assert.equal(plan.archive, 1);
+    assert.equal(plan.subagents, 1);
+    const sessions = targets(f, "session");
+    const parentPlan = sessions.find((item) => item.id === "parent")!;
+    assert.deepEqual(parentPlan.cwd, [f.oldCwd, f.newCwd]);
+    assert.equal(parentPlan.subagentReferencesChanged, 2);
+    const childPlan = sessions.find((item) => item.id === "child")!;
+    assert.equal(childPlan.source, child);
+    assert.equal(childPlan.destination, destination(f, child));
+    assert.deepEqual(childPlan.cwd, [f.root, f.root]);
+    assert.deepEqual(childPlan.parentSession, [parent, destination(f, parent)]);
+    assert.equal(childPlan.subagentReferencesChanged, 0);
+    assert.deepEqual(fs.readFileSync(parent), original);
+    assert.ok(fs.existsSync(child));
+    assert.equal(fs.existsSync(sessionDir(f, f.newCwd)), false);
+    assert.equal(fs.existsSync(join(f.agent, "project-move-backups")), false);
   });
 
   it("returns target zero without creating backup or destination directories", () => {
@@ -214,7 +253,7 @@ describe("migration and preservation", () => {
   it("moves normal/archive sessions and a complete research directory while preserving exact session bytes and nanosecond mtime", () => {
     const f = fixture();
     const parent = session(f, "parent");
-    const child = session(f, "child", true, { parentSession: parent });
+    const child = session(f, "child", "archive", { parentSession: parent });
     const tail = Buffer.from([13, 10, 0, 255, 10, 13, 10]);
     const header = `{"type":"session","version":3,"id":"parent","timestamp":"t","cwd":${JSON.stringify(f.oldCwd)},"large":900719925474099312345,"nested":{"x":1e999,"negative":-0}}`;
     write(parent, Buffer.concat([Buffer.from(header), tail]));
@@ -233,7 +272,7 @@ describe("migration and preservation", () => {
         { bytes: fs.readFileSync(path), mtime: fs.statSync(path, { bigint: true }).mtimeNs },
       ]),
     );
-    const ignored = join(sessionDir(f), "subagents", "ignored.jsonl");
+    const ignored = join(sessionDir(f), "unrelated", "ignored.jsonl");
     write(ignored, "not a session");
     const researchBytes = Buffer.from([0, 255, 42]);
     write(join(researchDir(f), ".hidden", "notes.bin"), researchBytes);
@@ -310,7 +349,7 @@ describe("migration and preservation", () => {
   for (const version of [undefined, 1, 2, 3]) {
     it(`preserves legacy version ${version ?? "absent"} and opaque subsequent data without migration`, () => {
       const f = fixture();
-      const source = session(f, "legacy", false, {
+      const source = session(f, "legacy", "", {
         version,
         parentSession: join(f.root, "outside.jsonl"),
       });
@@ -444,7 +483,7 @@ describe("migration and preservation", () => {
 
   it("rewrites an escaped header key without changing other header strings", () => {
     const f = fixture();
-    const source = session(f, "escaped", false, {
+    const source = session(f, "escaped", "", {
       custom: { text: 'quote\\" and {} [], :', cwd: f.oldCwd },
     });
     const text = fs.readFileSync(source, "utf8").replace('"cwd":', '"\\u0063wd":');
@@ -461,7 +500,7 @@ describe("migration and preservation", () => {
     f.oldCwd = join(f.root, 'old"project\nname');
     f.newCwd = join(f.root, 'new"project\nname');
     fs.mkdirSync(f.newCwd);
-    const source = session(f, "quoted", false, {
+    const source = session(f, "quoted", "", {
       custom: { text: 'quote\\" and {} [], :', cwd: f.oldCwd },
     });
     assert.equal(invoke(f), 0, f.stderr.join("\n"));
@@ -485,6 +524,162 @@ describe("migration and preservation", () => {
     });
     assert.equal(exit, 0);
     assert.equal(fs.readFileSync(join(custom, "opaque.jsonl"), "utf8"), "keep");
+  });
+});
+
+describe("subagent migration", () => {
+  it("moves children and grandchildren with their archived parent and backs up the originals", () => {
+    const f = fixture();
+    const parent = session(f, "parent", "archive");
+    const otherCwd = join(f.root, "worktree") + sep + ".";
+    const child = session(f, "date_time_child", "subagents", {
+      id: "child",
+      cwd: otherCwd,
+      parentSession: parent,
+    });
+    const grandchild = session(f, "grandchild", "subagents", {
+      cwd: f.oldCwd + sep + ".",
+      parentSession: child,
+    });
+    fs.appendFileSync(parent, reference({ sessionFile: child, cwd: otherCwd }));
+    fs.appendFileSync(child, reference({ sessionFile: grandchild, resumedFrom: child }));
+    const originals = [parent, child, grandchild].map((source) => ({
+      source,
+      bytes: fs.readFileSync(source),
+      mtime: fs.statSync(source, { bigint: true }).mtimeNs,
+    }));
+
+    assert.equal(invoke(f), 0, f.stderr.join("\n"));
+    const movedParent = destination(f, parent);
+    const movedChild = destination(f, child);
+    const movedGrandchild = destination(f, grandchild);
+    assert.equal(
+      fs.readFileSync(movedParent, "utf8").split("\n")[1],
+      reference({ sessionFile: movedChild, cwd: otherCwd }),
+    );
+    const [childHeader, childRecord] = fs.readFileSync(movedChild, "utf8").split("\n");
+    const header = JSON.parse(childHeader!);
+    assert.equal(header.id, "child");
+    assert.equal(header.cwd, otherCwd);
+    assert.equal(header.parentSession, movedParent);
+    assert.equal(childRecord, reference({ sessionFile: movedGrandchild, resumedFrom: movedChild }));
+    const fork = JSON.parse(fs.readFileSync(movedGrandchild, "utf8"));
+    assert.equal(fork.id, "grandchild");
+    assert.equal(fork.cwd, f.newCwd);
+    assert.equal(fork.parentSession, movedChild);
+    assert.equal(record(f, "result").sessionsCompleted, 3);
+    const completed = targets(f);
+    for (const { source, bytes, mtime } of originals) {
+      const target = completed.find((item) => item.source === source)!;
+      assert.equal(target.destination, destination(f, source));
+      assert.equal(basename(dirname(target.backup)), basename(dirname(source)));
+      assert.equal(basename(target.backup), basename(source));
+      assert.deepEqual(fs.readFileSync(target.backup), bytes);
+      assert.equal(fs.statSync(target.backup, { bigint: true }).mtimeNs, mtime);
+      assert.equal(fs.statSync(target.destination, { bigint: true }).mtimeNs, mtime);
+      assert.equal(fs.existsSync(source), false);
+    }
+    assert.ok(fs.statSync(dirname(child)).isDirectory());
+  });
+
+  it("moves an unreferenced child alone and leaves nested and destination files untouched", () => {
+    const f = fixture();
+    const child = session(f, "alone", "subagents", { cwd: f.root });
+    const nested = join(dirname(child), "nested", "ignored.jsonl");
+    write(nested, "not a session");
+    const existing = join(sessionDir(f, f.newCwd), "subagents", "existing.jsonl");
+    const reverse =
+      JSON.stringify({ type: "session", id: "existing", cwd: f.root }) +
+      "\n" +
+      reference({ sessionFile: child });
+    write(existing, reverse);
+
+    assert.equal(invoke(f), 0, f.stderr.join("\n"));
+    assert.equal(record(f, "result").sessionsCompleted, 1);
+    assert.equal(fs.existsSync(child), false);
+    assert.equal(JSON.parse(fs.readFileSync(destination(f, child), "utf8")).cwd, f.root);
+    assert.equal(fs.readFileSync(nested, "utf8"), "not a session");
+    assert.equal(fs.readFileSync(existing, "utf8"), reverse);
+  });
+
+  it("rewrites only matching direct paths and preserves all other body bytes", () => {
+    const f = fixture();
+    const parent = session(f);
+    const child = session(f, "child", "subagents");
+    const other = session(f, "other", "subagents");
+    const unchanged = [
+      reference({ sessionFile: parent, sessionDir: dirname(parent), cwd: f.oldCwd }),
+      reference({ sessionFile: basename(child), sessionId: "child", cwd: f.oldCwd }),
+      reference({ sessionFile: null, resumedFrom: parent, sessionDir: dirname(child) }),
+      JSON.stringify({
+        type: "message",
+        customType: "agents.subagent-session",
+        data: { sessionFile: child },
+      }),
+      JSON.stringify({ type: "custom", customType: "worktree", data: { sessionFile: child } }),
+      reference({ nested: { sessionFile: child }, cwd: f.oldCwd }),
+      reference({ sessionFile: child }) + "not JSON",
+    ].join("\r\n");
+    const prefix = Buffer.concat([Buffer.from(unchanged + "\n"), Buffer.from([0xff, 0, 13, 10])]);
+    function body(file: string, cwd: string, resumedFrom: string) {
+      const line = ` { "type":"custom", "customType":"agents.subagent-\\u0073ession", "data":{ "x":1e999,"x":-0,"note":"\\u0041", "session\\u0046ile" : ${JSON.stringify(file)}, "cwd":${JSON.stringify(cwd)}, "nested":[{"cwd":${JSON.stringify(f.oldCwd)}}] } } `;
+      return Buffer.concat([prefix, Buffer.from(line + "\r\n" + reference({ resumedFrom }))]);
+    }
+    const originalFile = dirname(child) + sep + "." + sep + basename(child);
+    fs.appendFileSync(parent, body(originalFile, f.oldCwd + sep + ".", other));
+
+    assert.equal(invoke(f), 0, f.stderr.join("\n"));
+    const moved = fs.readFileSync(destination(f, parent));
+    const expected = body(destination(f, child), f.newCwd, destination(f, other));
+    assert.deepEqual(moved.subarray(moved.indexOf(10) + 1), expected);
+    assert.equal(record(f, "session").subagentReferencesChanged, 2);
+  });
+
+  it("repairs stale worktree references only with a matching child ID and filename", () => {
+    const f = fixture();
+    const parent = session(f, "parent", "archive");
+    const child = session(f, "time_child", "subagents", { id: "child" });
+    const previous = session(f, "previous", "subagents");
+    const stale = join(sessionDir(f, join(f.root, "worktree")), "subagents");
+    const staleFile = join(stale, basename(child));
+    const stalePrevious = join(stale, basename(previous));
+    const original = {
+      sessionId: "child",
+      sessionFile: staleFile,
+      sessionDir: stale,
+      resumedFrom: stalePrevious,
+      cwd: f.oldCwd,
+    };
+    const mismatchedDir = { ...original, sessionDir: dirname(child) };
+    const outside = { ...original, resumedFrom: join(stale, "nested", basename(previous)) };
+    const unchanged = [
+      reference({ ...original, sessionId: "previous" }),
+      reference({ ...original, sessionFile: join(stale, "other_child.jsonl") }),
+      reference({ ...original, sessionId: undefined }),
+    ];
+    fs.appendFileSync(
+      parent,
+      [reference(original), reference(mismatchedDir), reference(outside), ...unchanged].join("\n"),
+    );
+
+    assert.equal(invoke(f), 0, f.stderr.join("\n"));
+    const file = destination(f, child);
+    const moved = {
+      sessionId: "child",
+      sessionFile: file,
+      sessionDir: dirname(file),
+      resumedFrom: destination(f, previous),
+      cwd: f.newCwd,
+    };
+    const expected = [
+      reference(moved),
+      reference({ ...mismatchedDir, sessionFile: file, cwd: f.newCwd }),
+      reference({ ...moved, resumedFrom: outside.resumedFrom }),
+      ...unchanged,
+    ];
+    const lines = fs.readFileSync(destination(f, parent), "utf8").split("\n");
+    assert.deepEqual(lines.slice(1), expected);
+    assert.equal(record(f, "session").subagentReferencesChanged, 3);
   });
 });
 
@@ -651,10 +846,94 @@ describe("preflight safety", () => {
   it("rejects duplicate IDs across normal and archive", () => {
     const f = fixture();
     session(f, "duplicate");
-    session(f, "duplicate", true);
+    session(f, "duplicate", "archive");
     assert.equal(invoke(f), 1);
     assert.match(f.stderr.join("\n"), /Duplicate source session id/);
   });
+
+  it("rejects a child ID already used by an archived source before writing", () => {
+    const f = fixture();
+    session(f, "duplicate", "archive");
+    const child = session(f, "duplicate", "subagents");
+    assert.equal(invoke(f), 1);
+    assert.match(f.stderr.join("\n"), /Duplicate source session id/);
+    assert.ok(fs.existsSync(child));
+    assert.equal(fs.existsSync(join(f.agent, "project-move-backups")), false);
+  });
+
+  it("rejects a child whose lookup ID differs from its header before writing", () => {
+    const f = fixture();
+    const child = session(f, "time_child", "subagents", { id: "other" });
+    assert.equal(invoke(f), 1);
+    assert.match(f.stderr.join("\n"), /Subagent lookup id does not match session id/);
+    assert.ok(fs.existsSync(child));
+    assert.equal(fs.existsSync(join(f.agent, "project-move-backups")), false);
+  });
+
+  for (const collision of [
+    { file: "existing.jsonl", id: "parent", error: /Session id already exists at destination/ },
+    {
+      file: "older_child.jsonl",
+      id: "other",
+      error: /Subagent lookup id already exists at destination/,
+    },
+  ]) {
+    it(`stops before writes on a destination child collision: ${collision.file}`, () => {
+      const f = fixture();
+      const parent = session(f, "parent");
+      const child = session(f, "child", "subagents");
+      const existing = join(sessionDir(f, f.newCwd), "subagents", collision.file);
+      const header = JSON.stringify({ type: "session", id: collision.id, cwd: f.root });
+      write(existing, header);
+
+      assert.equal(invoke(f), 1);
+      assert.match(f.stderr.join("\n"), collision.error);
+      assert.equal(fs.readFileSync(existing, "utf8"), header);
+      assert.ok(fs.existsSync(parent));
+      assert.ok(fs.existsSync(child));
+      assert.equal(fs.existsSync(destination(f, child)), false);
+      assert.equal(fs.existsSync(join(f.agent, "project-move-backups")), false);
+    });
+  }
+
+  for (const key of [
+    "type",
+    "customType",
+    "data",
+    "sessionFile",
+    "sessionId",
+    "sessionDir",
+    "resumedFrom",
+    "cwd",
+  ]) {
+    it(`rejects an ambiguous duplicate ${key} in preview and before any writes`, () => {
+      const f = fixture();
+      const parent = session(f);
+      const child = session(f, "child", "subagents");
+      const stale = join(f.root, "worktree", "subagents");
+      const line = reference({
+        sessionId: "child",
+        sessionFile: join(stale, basename(child)),
+        sessionDir: stale,
+        resumedFrom: child,
+        cwd: f.oldCwd,
+      });
+      const ambiguous = line.replace(`"${key}":`, `"${key}":null,"${key}":`);
+      fs.appendFileSync(parent, ambiguous);
+      const before = fs.readFileSync(parent);
+      for (const execute of [false, true]) {
+        f.stderr.length = 0;
+        assert.equal(invoke(f, execute), 1);
+        const error = f.stderr.join("\n");
+        assert.match(error, /preflight: Ambiguous duplicate subagent reference key/);
+        assert.ok(error.includes(JSON.stringify(parent)));
+        assert.deepEqual(fs.readFileSync(parent), before);
+        assert.ok(fs.existsSync(child));
+        assert.equal(fs.existsSync(sessionDir(f, f.newCwd)), false);
+        assert.equal(fs.existsSync(join(f.agent, "project-move-backups")), false);
+      }
+    });
+  }
 
   it("rejects cwd encoding collisions", () => {
     const f = fixture();
@@ -676,6 +955,7 @@ describe("preflight safety", () => {
   for (const kind of [
     "session-file",
     "session-parent",
+    "subagents",
     "research-file",
     "research-root",
     "tickets-file",
@@ -692,6 +972,9 @@ describe("preflight safety", () => {
       } else if (kind === "session-parent") {
         fs.mkdirSync(dirname(sessionDir(f)), { recursive: true });
         fs.symlinkSync(outside, sessionDir(f));
+      } else if (kind === "subagents") {
+        session(f);
+        fs.symlinkSync(outside, join(sessionDir(f), "subagents"), "dir");
       } else {
         session(f);
         const root = kind.startsWith("research-") ? researchDir(f) : ticketsDir(f);
@@ -721,7 +1004,7 @@ describe("preflight safety", () => {
 });
 
 describe("changes and partial failures", () => {
-  for (const change of ["content", "identity", "session-set", "research-set"]) {
+  for (const change of ["content", "identity", "session-set", "subagent-set", "research-set"]) {
     it(`stops safely when original ${change} changes after preflight`, () => {
       const f = fixture();
       const source = session(f);
@@ -737,6 +1020,7 @@ describe("changes and partial failures", () => {
           fs.writeFileSync(source, original);
         }
         if (change === "session-set") session(f, "added");
+        if (change === "subagent-set") session(f, "added", "subagents");
         if (change === "research-set") write(join(researchDir(f), "added"), "added");
       });
       assert.equal(exit, 1);

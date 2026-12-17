@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { dlopen, ptr } from "bun:ffi";
 
 interface StringSpan {
@@ -13,7 +13,7 @@ export interface SessionHeader {
   parentSession?: string;
   text: string;
   tail: Buffer;
-  strings: Map<string, StringSpan>;
+  fields: Fields;
 }
 
 export function readHeader(
@@ -21,7 +21,7 @@ export function readHeader(
   path: string,
   kind: "source" | "existing",
 ): SessionHeader {
-  const newline = bytes.indexOf(10);
+  const newline = bytes.indexOf(LINE_FEED);
   const lineEnd = newline < 0 ? bytes.length : newline;
   const headerEnd =
     lineEnd > 0 && bytes[lineEnd - 1] === 13 && newline >= 0 ? lineEnd - 1 : lineEnd;
@@ -35,7 +35,7 @@ export function readHeader(
     throw new Error(`Expected a session header object: ${JSON.stringify(path)}`);
   }
   const fields = parsed as Record<string, unknown>;
-  const strings = collectStrings(text, path, kind);
+  const { root } = collectFields(text, path, kind);
   if (
     fields.type !== "session" ||
     typeof fields.id !== "string" ||
@@ -65,63 +65,197 @@ export function readHeader(
     parentSession: kind === "source" ? (fields.parentSession as string | undefined) : undefined,
     text,
     tail: bytes.subarray(headerEnd),
-    strings,
+    fields: root,
   };
 }
 
-function collectStrings(text: string, path: string, kind: "source" | "existing") {
-  const stack: { object: boolean; keys: Set<string>; expectingKey: boolean; key: string }[] = [];
-  const strings = new Map<string, StringSpan>();
+interface Field {
+  key: string;
+  span?: StringSpan;
+}
+
+type Fields = Map<string, Field[]>;
+
+function collectFields(text: string, path: string, kind: "source" | "existing" | "reference") {
+  const root: Fields = new Map();
+  const records: Fields[] = [];
+  const stack: { field?: Field; fields?: Fields }[] = [];
   for (const token of text.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\]:,]/g)) {
     const literal = token[0];
     const top = stack.at(-1);
     if (literal === "{" || literal === "[") {
-      stack.push({ object: literal === "{", keys: new Set(), expectingKey: true, key: "" });
+      const fields = stack.length === 0 ? root : new Map<string, Field[]>();
+      if (
+        kind === "reference" &&
+        stack.length === 1 &&
+        top?.field?.key === "data" &&
+        literal === "{"
+      ) {
+        records.push(fields);
+      }
+      stack.push(literal === "{" ? { fields } : {});
     } else if (literal === "}" || literal === "]") {
       stack.pop();
-    } else if (literal === "," && top?.object) {
-      top.expectingKey = true;
-    } else if (literal.startsWith('"') && top?.object) {
-      if (top.expectingKey) {
-        const key: string = JSON.parse(literal);
-        const isChecked =
-          kind === "source" || (stack.length === 1 && ["type", "id", "cwd"].includes(key));
-        if (isChecked && top.keys.has(key)) {
-          throw new Error(`Duplicate header key ${JSON.stringify(key)}: ${JSON.stringify(path)}`);
-        }
-        top.keys.add(key);
-        top.key = key;
-        top.expectingKey = false;
-      } else if (stack.length === 1) {
-        strings.set(top.key, { start: token.index, end: token.index + literal.length });
+    } else if (literal === "," && top?.fields) {
+      top.field = undefined;
+    } else if (literal.startsWith('"') && top?.fields) {
+      if (top.field) {
+        top.field.span = { start: token.index, end: token.index + literal.length };
+        continue;
       }
+      const key: string = JSON.parse(literal);
+      const isChecked =
+        kind === "source" ||
+        (kind === "existing" && stack.length === 1 && ["type", "id", "cwd"].includes(key));
+      const occurrences = top.fields.get(key) ?? [];
+      if (isChecked && occurrences.length > 0) {
+        throw new Error(`Duplicate header key ${JSON.stringify(key)}: ${JSON.stringify(path)}`);
+      }
+      top.field = { key };
+      occurrences.push(top.field);
+      top.fields.set(key, occurrences);
     }
   }
-  return strings;
+  return { root, records };
 }
 
-export function rewriteSession(
-  header: SessionHeader,
-  cwd: string,
-  mapping: Map<string, string>,
-): Buffer {
-  const replacements = new Map<string, string>([["cwd", cwd]]);
+interface SessionMove {
+  oldCwd: string;
+  newCwd: string;
+  mapping: Map<string, string>;
+  sourceChildren: string;
+  childFiles: Map<string, string>;
+}
+
+export function rewriteSession(header: SessionHeader, path: string, move: SessionMove) {
+  const replacements = new Map<string, string>();
+  if (resolve(header.cwd) === move.oldCwd) replacements.set("cwd", move.newCwd);
   if (header.parentSession !== undefined) {
-    const destination = mapping.get(resolve(header.parentSession));
+    const destination = move.mapping.get(resolve(header.parentSession));
     if (destination !== undefined) replacements.set("parentSession", destination);
   }
+  const text = replaceStrings(header.text, header.fields, replacements);
+
+  const chunks: Buffer[] = [Buffer.from(text)];
+  let subagentReferencesChanged = 0;
+  const { tail } = header;
+  let unchangedStart = 0;
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const firstNewline = tail.indexOf(LINE_FEED);
+  let start = firstNewline + 1;
+  let lineNumber = 2;
+  while (move.childFiles.size > 0 && start < tail.length) {
+    const newline = tail.indexOf(LINE_FEED, start);
+    const end = newline < 0 ? tail.length : newline;
+    const line = readObjectLine(tail.subarray(start, end), decoder);
+    if (line !== undefined) {
+      const updated = rewriteReference(line, move, path, lineNumber);
+      if (updated !== line) {
+        chunks.push(tail.subarray(unchangedStart, start), Buffer.from(updated));
+        unchangedStart = end;
+        subagentReferencesChanged++;
+      }
+    }
+    start = end + 1;
+    lineNumber++;
+  }
+  chunks.push(tail.subarray(unchangedStart));
+  return { bytes: Buffer.concat(chunks), subagentReferencesChanged };
+}
+
+const LINE_FEED = 0x0a;
+const SUBAGENT_RECORD = "agents.subagent-session";
+
+function readObjectLine(bytes: Buffer, decoder: TextDecoder): string | undefined {
+  if (!bytes.includes(SUBAGENT_RECORD) && !bytes.includes("\\u")) return;
+  try {
+    const text = decoder.decode(bytes);
+    const parsed: unknown = JSON.parse(text);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) return text;
+  } catch {
+    return;
+  }
+}
+
+function rewriteReference(text: string, move: SessionMove, path: string, lineNumber: number) {
+  const { root, records } = collectFields(text, path, "reference");
+  function values(fields: Fields, key: string): (string | undefined)[] {
+    return (fields.get(key) ?? []).map(
+      ({ span }) => span && JSON.parse(text.slice(span.start, span.end)),
+    );
+  }
+  const types = values(root, "type");
+  const customTypes = values(root, "customType");
+  if (!types.includes("custom") || !customTypes.includes(SUBAGENT_RECORD)) return text;
+
+  function ambiguous(key: string): never {
+    throw new Error(
+      `Ambiguous duplicate subagent reference key ${JSON.stringify(key)}: ${JSON.stringify(path)} line ${lineNumber}`,
+    );
+  }
+
+  for (const fields of records) {
+    const replacements = new Map<string, string>();
+    function replacePath(key: string, destination: (source: string) => string | undefined) {
+      const paths = values(fields, key);
+      for (const original of paths) {
+        if (!original || !isAbsolute(original)) continue;
+        const source = resolve(original);
+        const target = destination(source);
+        if (!target) continue;
+        if (paths.length > 1) ambiguous(key);
+        if (original !== target) replacements.set(key, target);
+        return { source, target };
+      }
+    }
+
+    const file = replacePath("sessionFile", (source) => {
+      if (dirname(source) === move.sourceChildren) return move.mapping.get(source);
+      const ids = values(fields, "sessionId");
+      const child = join(move.sourceChildren, basename(source));
+      const matches = ids.filter((id) => id && move.childFiles.get(id) === child);
+      if (matches.length === 0) return;
+      if (matches.length !== ids.length) ambiguous("sessionId");
+      return move.mapping.get(child);
+    });
+    let directory: string | undefined;
+    if (file) {
+      directory = replacePath("sessionDir", (source) =>
+        source === dirname(file.source) ? dirname(file.target) : undefined,
+      )?.source;
+      replacePath("cwd", (source) => (source === move.oldCwd ? move.newCwd : undefined));
+    }
+    replacePath("resumedFrom", (source) => {
+      if (dirname(source) === move.sourceChildren) return move.mapping.get(source);
+      if (dirname(source) === directory)
+        return move.mapping.get(join(move.sourceChildren, basename(source)));
+    });
+    if (!replacements.size) continue;
+    if (types.some((type) => type !== "custom")) ambiguous("type");
+    if (customTypes.some((type) => type !== SUBAGENT_RECORD)) ambiguous("customType");
+    if (root.get("data")!.length > 1) ambiguous("data");
+    return replaceStrings(text, fields, replacements);
+  }
+  return text;
+}
+
+function replaceStrings(
+  original: string,
+  fields: Fields,
+  replacements: Map<string, string>,
+): string {
   const edits = [...replacements]
     .map(([key, replacement]) => {
-      const span = header.strings.get(key);
+      const span = fields.get(key)?.[0]?.span;
       if (!span) throw new Error(`Missing string span for ${key}`);
       return { ...span, replacement: JSON.stringify(replacement) };
     })
     .sort((left, right) => right.start - left.start);
-  let text = header.text;
+  let text = original;
   for (const edit of edits) {
     text = text.slice(0, edit.start) + edit.replacement + text.slice(edit.end);
   }
-  return Buffer.concat([Buffer.from(text), header.tail]);
+  return text;
 }
 
 const NANOSECONDS_PER_SECOND = 1_000_000_000n;
