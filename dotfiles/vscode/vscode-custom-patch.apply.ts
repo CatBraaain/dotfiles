@@ -114,20 +114,24 @@ export async function applyCustomPatch(
   const extensionVersion = `${extensionId}@${vsixPattern.exec(fileName)?.[1]}`;
   const vsixPath = join(vscodeDir, fileName);
   if (target.platform === "windows") {
-    if (!(await syncWindowsExtension(target, vsixPath, extensionVersion, run))) return;
-  } else {
-    const contentHash = (await readFile(`${vsixPath}.sha256`, "utf8")).trim();
-    if (!/^[a-f0-9]{64}$/.test(contentHash)) {
-      throw new Error(`invalid VSIX content hash: ${vsixPath}`);
-    }
-    await syncLinuxExtension(
-      target,
-      homeRoot,
-      { path: vsixPath, extensionVersion, contentHash },
-      run,
-    );
+    return applyWindowsPatch(target, vsixPath, extensionVersion, run);
   }
-  await inject(target, vscodeDir, run);
+
+  const contentHash = (await readFile(`${vsixPath}.sha256`, "utf8")).trim();
+  if (!/^[a-f0-9]{64}$/.test(contentHash)) {
+    throw new Error(`invalid VSIX content hash: ${vsixPath}`);
+  }
+  await syncLinuxExtension(
+    target,
+    homeRoot,
+    { path: vsixPath, extensionVersion, contentHash },
+    run,
+  );
+  const output = await run([
+    process.execPath,
+    join(vscodeDir, "vscode-custom-patch", "inject.data.js"),
+  ]);
+  writePatchOutput(output);
 }
 
 type Vsix = { path: string; extensionVersion: string; contentHash: string };
@@ -150,12 +154,12 @@ async function syncLinuxExtension(
   await writeReceipt(receipt, vsix.contentHash);
 }
 
-async function syncWindowsExtension(
+async function applyWindowsPatch(
   target: WindowsTarget,
   vsixPath: string,
   extensionVersion: string,
   run: Run,
-): Promise<boolean> {
+): Promise<void> {
   const { manifest, extensionSha256 } =
     JSON.parse(await readFile(`${vsixPath}.content.json`, "utf8")) ?? {};
   if (
@@ -178,16 +182,21 @@ async function syncWindowsExtension(
   }
 
   const needsLocalPackage = target.fromWsl || isWindowsUncPath(vsixPath);
-  let output = await syncWithPackage(needsLocalPackage ? null : vsixPath);
+  const [sync, lookup] = await Promise.allSettled([
+    syncWithPackage(needsLocalPackage ? null : vsixPath),
+    locateWindowsAppOut(target, run),
+  ]);
+  if (sync.status === "rejected") throw sync.reason;
+  let output = sync.value;
   if (output.trim() === windowsVsixRequired) {
     output = await syncWithStagedWindowsVsix(target, vsixPath, syncWithPackage, run);
   }
   if (output.trim() === windowsCodeNotFound) {
     console.warn(`[windows] ${windowsCodeNotFound}`);
-    return false;
+    return;
   }
   if (output.length > 0) process.stdout.write(output);
-  return true;
+  await injectWindows(target, dirname(vsixPath), lookup, run);
 }
 
 async function syncWithStagedWindowsVsix(
@@ -250,20 +259,16 @@ function writePatchOutput(output: string): void {
   }
 }
 
-async function inject(target: Target, vscodeDir: string, run: Run): Promise<void> {
-  if (target.platform === "linux") {
-    const output = await run([
-      process.execPath,
-      join(vscodeDir, "vscode-custom-patch", "inject.data.js"),
-    ]);
-    writePatchOutput(output);
-    return;
-  }
-
+async function injectWindows(
+  target: WindowsTarget,
+  vscodeDir: string,
+  lookup: PromiseSettledResult<string>,
+  run: Run,
+): Promise<void> {
   const cliPath = join(vscodeDir, "vscode-custom-patch", "cli.js");
   try {
-    const windowsAppOut = await locateWindowsAppOut(target, run);
-    const appOut = target.fromWsl ? await toWslPath(windowsAppOut, run) : windowsAppOut;
+    if (lookup.status === "rejected") throw lookup.reason;
+    const appOut = target.fromWsl ? await toWslPath(lookup.value, run) : lookup.value;
     const output = await run([process.execPath, cliPath, "ensure", "--app-out", appOut]);
     writePatchOutput(output);
   } catch (error) {
@@ -274,7 +279,11 @@ async function inject(target: Target, vscodeDir: string, run: Run): Promise<void
 }
 
 async function locateWindowsAppOut(target: WindowsTarget, run: Run): Promise<string> {
-  const output = await runWindows(target, "code --locate-shell-integration-path pwsh", run);
+  const output = await runWindows(
+    target,
+    "if (!(Get-Command code -ErrorAction SilentlyContinue)) { exit 0 }; code --locate-shell-integration-path pwsh",
+    run,
+  );
   const shellPath = output.trimEnd();
   const appOut = shellPath.slice(0, -shellIntegrationPathSuffix.length);
   if (

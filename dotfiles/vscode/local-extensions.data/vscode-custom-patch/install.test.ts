@@ -14,7 +14,8 @@ const linux = { platform: "linux" as const, codeCommand: ["code"] };
 const windows = { platform: "windows", powershell: "powershell.exe" } as const;
 const windowsFromWsl = { ...windows, fromWsl: true } as const;
 const activeAppOut = "C:\\Program Files\\VS Code\\O’Brien\\8a14f0cc1b\\resources\\app\\out";
-const locateApp = "code --locate-shell-integration-path pwsh";
+const locateApp =
+  "if (!(Get-Command code -ErrorAction SilentlyContinue)) { exit 0 }; code --locate-shell-integration-path pwsh";
 const shellIntegrationPath = `${activeAppOut}\\vs\\workbench\\contrib\\terminal\\common\\scripts\\shellIntegration.ps1`;
 let root: string;
 let vscodeDir: string;
@@ -193,8 +194,8 @@ it("stages a WSL-built VSIX locally and injects into the active Windows app", as
   });
   assert.equal(calls.length, 8);
   assert.match(windowsCommand(calls[0]!), /--locate-extension 'catbraaain\.vscode-custom-patch'/);
-  assert.ok(windowsCommand(calls[4]!).includes(`Install-Extension $code '${windowsVsix}'`));
-  assert.equal(windowsCommand(calls[5]!), locateApp);
+  assert.equal(windowsCommand(calls[1]!), locateApp);
+  assert.ok(windowsCommand(calls[5]!).includes(`Install-Extension $code '${windowsVsix}'`));
   assert.deepEqual(calls[6], ["wslpath", "-u", activeAppOut]);
   assert.ok(stagedVsix);
   await assert.rejects(readFile(stagedVsix), { code: "ENOENT" });
@@ -213,22 +214,39 @@ it("skips the Windows target from WSL when Windows Code is unavailable", async (
     const calls: string[][] = [];
     await applyCustomPatch(vscodeDir, root, windowsFromWsl, async (argv) => {
       calls.push(argv);
+      if (windowsCommand(argv) === locateApp) return "";
       return "VS Code CLI not found; skipping\r\n";
     });
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 2);
+    assert.match(windowsCommand(calls[0]!), /--locate-extension/);
+    assert.equal(windowsCommand(calls[1]!), locateApp);
     assert.deepEqual(warning.mock.calls, [["[windows] VS Code CLI not found; skipping"]]);
   } finally {
     warning.mockRestore();
   }
 });
 
-it("injects into the active app after syncing the VSIX on native Windows", async () => {
+it("locates the Windows app during VSIX sync but waits for sync before injection", async () => {
   const calls: string[][] = [];
+  const lookupStarted = Promise.withResolvers<void>();
+  const events: string[] = [];
   await applyCustomPatch(vscodeDir, root, windows, async (argv) => {
     calls.push(argv);
-    if (argv[0] !== windows.powershell) return "";
-    return windowsCommand(argv) === locateApp ? shellIntegrationPath : "";
+    if (argv[0] === process.execPath) {
+      events.push("inject");
+      return "";
+    }
+    if (windowsCommand(argv) === locateApp) {
+      events.push("lookup");
+      lookupStarted.resolve();
+      return shellIntegrationPath;
+    }
+    events.push("sync started");
+    await lookupStarted.promise;
+    events.push("sync finished");
+    return "";
   });
+  assert.deepEqual(events, ["sync started", "lookup", "sync finished", "inject"]);
   assert.equal(calls.length, 3);
   assert.ok(windowsCommand(calls[0]!).includes(`Install-Extension $code '${vsix}'`));
   assert.equal(windowsCommand(calls[1]!), locateApp);
@@ -239,6 +257,20 @@ it("injects into the active app after syncing the VSIX on native Windows", async
     "--app-out",
     activeAppOut,
   ]);
+});
+
+it("propagates a Windows sync failure without injecting even if lookup succeeds", async () => {
+  const calls: string[][] = [];
+  await assert.rejects(
+    applyCustomPatch(vscodeDir, root, windows, async (argv) => {
+      calls.push(argv);
+      if (windowsCommand(argv) === locateApp) return shellIntegrationPath;
+      throw new Error("sync failed");
+    }),
+    /sync failed/,
+  );
+  assert.equal(calls.length, 2);
+  assert.equal(windowsCommand(calls[1]!), locateApp);
 });
 
 it("warns and leaves startup to retry when Windows injection fails", async () => {
