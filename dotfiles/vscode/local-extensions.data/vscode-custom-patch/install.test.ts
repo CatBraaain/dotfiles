@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, it, spyOn } from "bun:test";
@@ -270,6 +270,43 @@ it("skips Windows injection when code does not identify an app output directory"
   } finally {
     warning.mockRestore();
   }
+});
+
+it("reuses a successful workbench patch only while the CLI and bundle match", async () => {
+  const html = join(root, "vs/code/electron-browser/workbench/workbench.html");
+  const bundle = join(root, "vs/workbench/workbench.desktop.main.js");
+  const cli = join(vscodeDir, "cli.js");
+  const receipt = join(root, ".cache/dotfiles/vscode-extensions/cli.js.workbench.sha256");
+  await mkdir(dirname(html), { recursive: true });
+  await mkdir(dirname(bundle), { recursive: true });
+  await writeFile(html, "<html></html>");
+  const original = `var Sorter = class {
+    constructor(explorer, context) { this.explorerService = explorer; this.contextService = context; }
+    compare(left, right) { if (left.isRoot) return -1; return 0; }
+  };`;
+  await writeFile(bundle, original);
+  await buildProject(import.meta.dir, vscodeDir, async () => {});
+  function ensure() {
+    const result = Bun.spawnSync([process.execPath, cli, "ensure", "--app-out", root], {
+      env: { ...process.env, DOTFILES_HOME_ROOT: root },
+    });
+    assert.equal(result.exitCode, 0, result.stderr.toString());
+    return result.stdout.toString();
+  }
+
+  assert.match(ensure(), /patched into workbench/);
+  const patched = await readFile(bundle, "utf8");
+  const firstReceipt = await readFile(receipt, "utf8");
+  await utimes(receipt, 1, 1);
+  assert.match(ensure(), /already matches/);
+  assert.equal((await stat(receipt)).mtimeMs, 1000);
+
+  await writeFile(cli, (await readFile(cli, "utf8")) + "\n");
+  assert.match(ensure(), /already matches/);
+  assert.notEqual(await readFile(receipt, "utf8"), firstReceipt);
+  await writeFile(bundle, original);
+  assert.match(ensure(), /patched into workbench/);
+  assert.equal(await readFile(bundle, "utf8"), patched);
 });
 
 it("replaces the old HTML injection only in the selected app and keeps the SCM bridge", async () => {

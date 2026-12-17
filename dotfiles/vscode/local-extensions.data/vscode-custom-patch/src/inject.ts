@@ -13,6 +13,7 @@ const failures: Record<string, string> = {
 
 const result = ensurePatched({
   searchDirs: workbenchSearchDirs({ extraRoots: installRoots() }),
+  bundleCacheRoot: process.env.DOTFILES_HOME_ROOT,
   scmSelectionSource: BUNDLED_SCM_SELECTION,
   plugins: [],
   sortExplorer: true,

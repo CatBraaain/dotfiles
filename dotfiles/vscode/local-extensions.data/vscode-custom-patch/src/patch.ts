@@ -154,6 +154,7 @@ export function ensurePatched(
   options: {
     searchDirs: string[];
     mode?: EnsureMode;
+    bundleCacheRoot?: string;
     scmSelectionSource?: string;
     sortExplorer?: boolean;
     editorPreview?: boolean;

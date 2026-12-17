@@ -1,15 +1,17 @@
+import { createHash } from "node:crypto";
 import {
   accessSync,
   chmodSync,
   constants,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { prepareEditorPreview } from "./editor-preview.ts";
 import { prepareIntegrityWarning } from "./integrity-warning.ts";
 import { prepareAgentWorktreeVisibility, prepareScmBridge } from "./scm-bridge.ts";
@@ -22,6 +24,7 @@ import {
 
 type BundleResult = "patched" | "unpatched" | "fresh" | "bundle-unwritable" | "bundle-invalid";
 type BundleOptions = {
+  bundleCacheRoot?: string;
   scmSelectionSource?: string;
   sortExplorer?: boolean;
   editorPreview?: boolean;
@@ -51,6 +54,9 @@ export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {
     const stats = lstatSync(bundlePath, { throwIfNoEntry: false });
     if (!stats?.isFile()) return "fresh";
     const bytes = readFileSync(bundlePath);
+    const cache = checkBundleCache(options.bundleCacheRoot, bytes);
+    if (cache?.matches) return "fresh";
+
     const current = bytes.toString("utf8");
     let original = current;
     for (const markers of [
@@ -82,15 +88,57 @@ export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {
       wrapSection(scmBridge, bridge);
     const updated =
       patched === original ? original : appendPatchedWorkbenchState(original, patched);
-    if (updated === current) return "fresh";
+    if (updated === current) {
+      cache?.save(bytes);
+      return "fresh";
+    }
     if (!bytes.equals(Buffer.from(current))) return "bundle-invalid";
 
     replaceWorkbenchFile(bundlePath, updated, stats.mode);
+    cache?.save(updated);
     return preview || sort || bridge || visibility ? "patched" : "unpatched";
   } catch (error) {
     if (isWorkbenchWriteUnavailable(error)) return "bundle-unwritable";
     throw error;
   }
+}
+
+function checkBundleCache(homeRoot: string | undefined, bytes: Buffer) {
+  const program = process.argv[1];
+  if (!homeRoot || !program) return;
+  const path = join(
+    homeRoot,
+    ".cache/dotfiles/vscode-extensions",
+    `${basename(program)}.workbench.sha256`,
+  );
+  const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
+  let programHash: string;
+  try {
+    programHash = sha256(readFileSync(program));
+  } catch (error) {
+    console.warn(`Could not hash the workbench patch program: ${error}`);
+    return;
+  }
+
+  let receipt: string | undefined;
+  try {
+    receipt = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+      console.warn(`Could not read the workbench patch cache: ${error}`);
+  }
+  const fingerprint = (bundle: Buffer | string) => `${programHash}:${sha256(bundle)}`;
+  return {
+    matches: receipt !== undefined && receipt === fingerprint(bytes),
+    save(bundle: Buffer | string) {
+      try {
+        mkdirSync(dirname(path), { recursive: true });
+        writeAtomically(path, fingerprint(bundle));
+      } catch (error) {
+        console.warn(`Could not save the workbench patch cache: ${error}`);
+      }
+    },
+  };
 }
 
 function appendPatchedWorkbenchState(original: string, patched: string): string {
@@ -137,13 +185,16 @@ export function isWorkbenchWriteUnavailable(error: unknown): boolean {
 }
 
 export function replaceWorkbenchFile(path: string, contents: string, mode: number): void {
-  const directory = dirname(path);
   accessSync(path, constants.W_OK);
-  const stage = mkdtempSync(join(directory, ".workbench-stage-"));
+  writeAtomically(path, contents, mode);
+}
+
+function writeAtomically(path: string, contents: string, mode?: number): void {
+  const stage = mkdtempSync(join(dirname(path), ".workbench-stage-"));
   try {
     const stagedFile = join(stage, "replacement");
     writeFileSync(stagedFile, contents);
-    chmodSync(stagedFile, mode);
+    if (mode !== undefined) chmodSync(stagedFile, mode);
     renameSync(stagedFile, path);
   } finally {
     rmSync(stage, { recursive: true, force: true });

@@ -42,6 +42,7 @@ const result = ensurePatched({
   ...(useAppOut || pathOption === undefined
     ? {
         plugins: [],
+        bundleCacheRoot: process.env.DOTFILES_HOME_ROOT,
         scmSelectionSource: BUNDLED_SCM_SELECTION,
         sortExplorer: true,
         editorPreview: true,
