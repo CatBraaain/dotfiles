@@ -595,6 +595,20 @@ describe("real AgentSession automatic compaction", () => {
     }
   });
 
+  it("leaves the provider registration unchanged when Pi quits", async () => {
+    const h = await fixture();
+    try {
+      await h.session.prompt("new user prompt", { source: "extension" });
+      const gate = h.runtime.getRegisteredNativeProvider(h.provider.id);
+      assert.ok(gate && gate !== h.provider);
+      await h.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      assert.strictEqual(h.runtime.getRegisteredNativeProvider(h.provider.id), gate);
+      assert.deepEqual(h.errors, []);
+    } finally {
+      h.dispose();
+    }
+  });
+
   it("restores the underlying provider when reload disables the extension", async () => {
     const h = await fixture();
     try {

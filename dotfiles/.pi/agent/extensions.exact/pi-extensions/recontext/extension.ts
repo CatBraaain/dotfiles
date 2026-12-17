@@ -57,12 +57,12 @@ export default function recontextExtension(pi: ExtensionAPI): void {
     gates = installProviderGates(pi, () => currentContext);
   });
   registerManualCompaction(pi, () => gates);
-  pi.on("session_shutdown", (_event, ctx) => {
+  pi.on("session_shutdown", (event, ctx) => {
     delete shared[RECONTEXT_LOADED_KEY];
     const closingGates = gates;
     gates = undefined;
     if (closingGates) clearPreparationWidget(closingGates, ctx);
-    closingGates?.close();
+    closingGates?.close(event.reason);
   });
   pi.on("resources_discover", (_event, ctx) => {
     if (ctx.mode === "print" || ctx.mode === "json") return;

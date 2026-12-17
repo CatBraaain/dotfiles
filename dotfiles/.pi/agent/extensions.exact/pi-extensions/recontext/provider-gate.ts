@@ -15,6 +15,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   ProviderConfig,
+  SessionShutdownEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
   compactionCandidates,
@@ -65,7 +66,7 @@ interface Registration {
 export interface ProviderGates {
   readonly signal: AbortSignal;
   ensure(): Promise<void>;
-  close(): void;
+  close(reason?: SessionShutdownEvent["reason"]): void;
   isBusy(): boolean;
 }
 
@@ -529,7 +530,7 @@ export function installProviderGates(
     }
   }
 
-  function close(): void {
+  function close(reason?: SessionShutdownEvent["reason"]): void {
     if (closed) return;
     interruptSummary?.();
     closed = true;
@@ -539,6 +540,7 @@ export function installProviderGates(
     preparation = undefined;
     lifetime.abort();
     unsubscribe();
+    if (reason === "quit") registrations.clear();
     const errors: Error[] = [];
     try {
       for (const providerId of registrations.keys()) {
