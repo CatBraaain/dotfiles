@@ -1,4 +1,3 @@
-import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type {
   ExtensionAPI,
@@ -7,7 +6,7 @@ import type {
   SessionCompactEvent,
   SessionCompactFailedEvent,
 } from "@earendil-works/pi-coding-agent";
-import { subagentSessionDir } from "../agents/session-path.ts";
+import { isSubagentSession } from "../agents/session-path.ts";
 import { SEND_DELAY_STATUS_EVENT } from "../send-delay/status.ts";
 import { resolvePiMuxExecutable } from "./executable.ts";
 import {
@@ -197,7 +196,7 @@ export function registerSessionState(pi: ExtensionAPI): (ctx: ExtensionContext) 
     publicationProcess.controller?.abort();
     if (generation?.sendDelayDeadline != null) publishSendDelay(generation, null);
     generation = undefined;
-    if (isSubagentSession(ctx)) return;
+    if (isSubagentSession(ctx.sessionManager.getSessionDir())) return;
     const sessionId = ctx.sessionManager.getSessionId();
     const controller = new AbortController();
     publicationProcess.controller = controller;
@@ -470,11 +469,4 @@ function makeProcessRunner(pi: Pick<ExtensionAPI, "exec">): CommandRunner {
       completion.resolve();
     }
   };
-}
-
-function isSubagentSession(ctx: ExtensionContext): boolean {
-  return (
-    resolve(ctx.sessionManager.getSessionDir()) ===
-    resolve(subagentSessionDir(ctx.sessionManager.getCwd()))
-  );
 }

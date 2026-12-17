@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import {
   createEventBus,
+  getAgentDir,
   SessionManager,
   type ExtensionAPI,
   type ExtensionContext,
@@ -32,7 +33,6 @@ import agentsExtension, {
   childInvocationArgs,
   getPiInvocation,
   resolveChildSession,
-  subagentSessionDir,
   initialAgent,
   isSameRuntimeInvocation,
   loadAgentConfig,
@@ -364,6 +364,10 @@ class FakeChild extends EventEmitter {
   }
 }
 
+function parentSessionDir(): string {
+  return join(getAgentDir(), "custom");
+}
+
 function succeedChild(child: FakeChild): void {
   child.stdout.emit(
     "data",
@@ -577,6 +581,7 @@ function captureAgentsExtension(
     cwd: "/parent",
     mode: options.mode ?? "tui",
     sessionManager: {
+      getSessionDir: parentSessionDir,
       getBranch: () => options.branch ?? titleManager.getBranch(),
       getSessionId: () => titleManager.getSessionId(),
       getEntries: () => titleManager.getEntries(),
@@ -4684,7 +4689,7 @@ describe("mode inheritance", () => {
       const extension = captureAgentsExtension({ config: modeConfig });
       extension.respondToChild(succeedChild);
       try {
-        const sessionDir = subagentSessionDir("/parent");
+        const sessionDir = join(parentSessionDir(), "subagents");
         mkdirSync(sessionDir, { recursive: true });
         const sessionFile = join(sessionDir, "2026-10-22T08-00-00-123Z_previous.jsonl");
         writeFileSync(sessionFile, "");
@@ -4699,6 +4704,7 @@ describe("mode inheritance", () => {
         const spawn = extension.spawnCalls[0]!;
         assert.equal(spawn.env?.PI_AGENT_MODE, "batch");
         assert.equal(spawn.env?.PI_AGENT_NAME, "worker");
+        assert.equal(spawn.env?.PI_SUBAGENT_SESSION_DIR, sessionDir);
         assert.equal(spawn.args[spawn.args.indexOf("--mode") + 1], "json");
         assert.equal(spawn.args.includes("--max"), false);
         assert.equal(spawn.args.includes("--agent-mode"), false);
@@ -5920,7 +5926,7 @@ describe("subagent", () => {
         "--agent",
         "worker",
         "--session-dir",
-        subagentSessionDir("/child"),
+        join(parentSessionDir(), "subagents"),
         "Task: work",
       ]);
     } finally {
@@ -5947,7 +5953,7 @@ describe("subagent", () => {
       const sessionDirIndex = extension.spawnCalls[0]!.args.indexOf("--session-dir");
       assert.equal(
         extension.spawnCalls[0]!.args[sessionDirIndex + 1],
-        subagentSessionDir("/parent"),
+        join(parentSessionDir(), "subagents"),
       );
       assert.equal(extension.spawnCalls[0]?.args.includes("--model"), false);
       assert.equal(extension.spawnCalls[0]?.args.includes("--class"), false);
@@ -7646,25 +7652,21 @@ describe("independent child session storage", () => {
   }
 
   it("passes only new-session storage and agent arguments", () => {
-    assert.deepEqual(childInvocationArgs("junior", "do the thing", "/project/nested"), [
+    assert.deepEqual(childInvocationArgs("junior", "do the thing", "/sessions/subagents"), [
       "--mode",
       "json",
       "-p",
       "--agent",
       "junior",
       "--session-dir",
-      subagentSessionDir("/project/nested"),
+      "/sessions/subagents",
       "Task: do the thing",
     ]);
-    assert.ok(
-      subagentSessionDir("/project/nested").endsWith("/sessions/--project-nested--/subagents"),
-    );
-    assert.equal(subagentSessionDir("."), subagentSessionDir(process.cwd()));
   });
 
   it("passes session continuation arguments for resume and fork", () => {
     assert.deepEqual(
-      childInvocationArgs("junior", "continue work", "/project/nested", {
+      childInvocationArgs("junior", "continue work", "/sessions/subagents", {
         path: "/sessions/subagents/a_child.jsonl",
         fork: false,
       }),
@@ -7675,14 +7677,14 @@ describe("independent child session storage", () => {
         "--agent",
         "junior",
         "--session-dir",
-        subagentSessionDir("/project/nested"),
+        "/sessions/subagents",
         "--session",
         "/sessions/subagents/a_child.jsonl",
         "Task: continue work",
       ],
     );
     assert.deepEqual(
-      childInvocationArgs("junior", "branch work", "/project/nested", {
+      childInvocationArgs("junior", "branch work", "/sessions/subagents", {
         path: "/sessions/subagents/a_child.jsonl",
         fork: true,
       }),
@@ -7693,7 +7695,7 @@ describe("independent child session storage", () => {
         "--agent",
         "junior",
         "--session-dir",
-        subagentSessionDir("/project/nested"),
+        "/sessions/subagents",
         "--fork",
         "/sessions/subagents/a_child.jsonl",
         "Task: branch work",
@@ -7709,10 +7711,8 @@ describe("independent child session storage", () => {
       const child = extension.children[0]!;
       emitHeader(child);
       const start = extension.appendedEntries[0]!;
-      const sessionFile = join(
-        subagentSessionDir("/parent"),
-        "2026-10-22T08-00-00-123Z_child-id.jsonl",
-      );
+      const sessionDir = join(parentSessionDir(), "subagents");
+      const sessionFile = join(sessionDir, "2026-10-22T08-00-00-123Z_child-id.jsonl");
       assert.deepEqual(start, {
         customType: "agents.subagent-session",
         data: {
@@ -7721,7 +7721,7 @@ describe("independent child session storage", () => {
           agent: "worker",
           task: "work",
           cwd: "/parent",
-          sessionDir: subagentSessionDir("/parent"),
+          sessionDir,
           mode: "new",
           phase: "start",
           sessionId: "child-id",
@@ -7917,6 +7917,7 @@ describe("independent child session storage", () => {
           for (const child of [...extension.children].reverse()) {
             const call = extension.spawnCalls[extension.children.indexOf(child)]!;
             const sessionDir = call.args[call.args.indexOf("--session-dir") + 1]!;
+            assert.equal(sessionDir, join(parentSessionDir(), "subagents"));
             const manager = SessionManager.create(call.cwd!, sessionDir);
             const sessionFile = manager.getSessionFile()!;
             assert.equal(existsSync(sessionFile), false);
@@ -7960,49 +7961,46 @@ describe("independent child session storage", () => {
 
   it("resolves absolute files, exact IDs and partial IDs inside the subagent directory", () => {
     const temporaryRoot = mkdtempSync(join(tmpdir(), "agents-resolve-sessions-"));
-    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-    process.env.PI_CODING_AGENT_DIR = temporaryRoot;
     try {
-      const sessionDir = subagentSessionDir("/parent");
+      const sessionDir = join(temporaryRoot, "subagents");
       mkdirSync(sessionDir, { recursive: true });
       const sessionFile = join(sessionDir, "2026-10-22T08-00-00-123Z_id-a.jsonl");
       writeFileSync(sessionFile, "");
-      assert.deepEqual(resolveChildSession(sessionFile, "/parent"), { path: sessionFile });
-      assert.deepEqual(resolveChildSession("id-a", "/parent"), { path: sessionFile });
-      assert.deepEqual(resolveChildSession("id-", "/parent"), { path: sessionFile });
+      assert.deepEqual(resolveChildSession(sessionFile, sessionDir), { path: sessionFile });
+      assert.deepEqual(resolveChildSession("id-a", sessionDir), { path: sessionFile });
+      assert.deepEqual(resolveChildSession("id-", sessionDir), { path: sessionFile });
+      writeFileSync(join(sessionDir, "timestamp_id-ab.jsonl"), "");
+      assert.deepEqual(resolveChildSession("id-a", sessionDir), { path: sessionFile });
     } finally {
-      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
       rmSync(temporaryRoot, { recursive: true, force: true });
     }
   });
 
   it("rejects sessions outside the directory, without a match, or ambiguous", () => {
     const temporaryRoot = mkdtempSync(join(tmpdir(), "agents-resolve-sessions-"));
-    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-    process.env.PI_CODING_AGENT_DIR = temporaryRoot;
     try {
-      const sessionDir = subagentSessionDir("/parent");
+      const sessionDir = join(temporaryRoot, "subagents");
       mkdirSync(sessionDir, { recursive: true });
       writeFileSync(join(sessionDir, "2026-10-22T08-00-00-123Z_id-a.jsonl"), "");
       writeFileSync(join(sessionDir, "2026-10-22T08-00-00-123Z_id-b.jsonl"), "");
 
-      assert.ok("error" in resolveChildSession("/elsewhere/session.jsonl", "/parent"));
-      assert.ok("error" in resolveChildSession(join(sessionDir, "missing.jsonl"), "/parent"));
-      assert.ok("error" in resolveChildSession("missing", "/parent"));
-      assert.ok("error" in resolveChildSession("id-", "/parent"));
-      assert.ok("error" in resolveChildSession("nested/path.jsonl", "/parent"));
-      assert.ok("error" in resolveChildSession("id-a", "/other-cwd"));
+      const outside = join(temporaryRoot, "subagents-other", "session.jsonl");
+      mkdirSync(join(temporaryRoot, "subagents-other"));
+      writeFileSync(outside, "");
+      assert.ok("error" in resolveChildSession(outside, sessionDir));
+      assert.ok("error" in resolveChildSession(join(sessionDir, "missing.jsonl"), sessionDir));
+      assert.ok("error" in resolveChildSession("missing", sessionDir));
+      assert.ok("error" in resolveChildSession("id-", sessionDir));
+      assert.ok("error" in resolveChildSession("nested/path.jsonl", sessionDir));
+      assert.ok("error" in resolveChildSession("id-a", join(temporaryRoot, "other", "subagents")));
 
       mkdirSync(join(sessionDir, "notebook-dir"));
-      assert.ok("error" in resolveChildSession(join(sessionDir, "notebook-dir"), "/parent"));
+      assert.ok("error" in resolveChildSession(join(sessionDir, "notebook-dir"), sessionDir));
       writeFileSync(join(sessionDir, "notes.txt"), "");
-      const notJsonl = resolveChildSession(join(sessionDir, "notes.txt"), "/parent");
+      const notJsonl = resolveChildSession(join(sessionDir, "notes.txt"), sessionDir);
       assert.ok("error" in notJsonl);
       assert.match(notJsonl.error, /\.jsonl extension/);
     } finally {
-      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
       rmSync(temporaryRoot, { recursive: true, force: true });
     }
   });
@@ -8037,7 +8035,7 @@ describe("independent child session storage", () => {
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = temporaryRoot;
     try {
-      const sessionDir = subagentSessionDir("/parent");
+      const sessionDir = join(parentSessionDir(), "subagents");
       mkdirSync(sessionDir, { recursive: true });
       const sessionFile = join(sessionDir, "2026-10-22T08-00-00-123Z_old-id.jsonl");
       writeFileSync(sessionFile, "");
@@ -8077,7 +8075,7 @@ describe("independent child session storage", () => {
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = temporaryRoot;
     try {
-      const sessionDir = subagentSessionDir("/parent");
+      const sessionDir = join(parentSessionDir(), "subagents");
       mkdirSync(sessionDir, { recursive: true });
       const sessionFile = join(sessionDir, "2026-10-22T08-00-00-123Z_old-id.jsonl");
       writeFileSync(sessionFile, "");
@@ -8125,37 +8123,96 @@ describe("independent child session storage", () => {
     }
   });
 
-  it("resolves the session against the effective child cwd", async () => {
-    const temporaryRoot = mkdtempSync(join(tmpdir(), "agents-resume-cwd-"));
-    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-    process.env.PI_CODING_AGENT_DIR = temporaryRoot;
+  it.each(["resume", "fork"])("uses the parent store for %s from a different cwd", async (mode) => {
+    const root = mkdtempSync(join(tmpdir(), "agents-session-cwd-"));
+    const extension = captureAgentsExtension();
     try {
-      const childSessionDir = subagentSessionDir("/child");
-      mkdirSync(childSessionDir, { recursive: true });
-      const sessionFile = join(childSessionDir, "2026-10-22T08-00-00-123Z_old-id.jsonl");
-      writeFileSync(sessionFile, "");
-      const extension = captureAgentsExtension();
+      const parentDir = join(root, "sessions");
+      extension.context.sessionManager.getSessionDir = () => parentDir;
+      const sessionDir = join(parentDir, "subagents");
+      const original = SessionManager.create(root, sessionDir);
+      original.appendMessage({ role: "user", content: "original", timestamp: Date.now() });
+      const cwd = join(root, "other");
+      mkdirSync(cwd);
+      await extension.sessionStart();
+      const execution = extension.executeSubagent({
+        agent: "worker",
+        task: "continue",
+        cwd,
+        session: original.getSessionId(),
+        fork: mode === "fork",
+      });
+      const call = extension.spawnCalls[0]!;
+      const source = call.args[call.args.indexOf(mode === "fork" ? "--fork" : "--session") + 1]!;
+      const dir = call.args[call.args.indexOf("--session-dir") + 1]!;
+      assert.equal(call.cwd, cwd);
+      assert.equal(dir, sessionDir);
+      assert.equal(source, original.getSessionFile());
+      const manager =
+        mode === "fork"
+          ? SessionManager.forkFrom(source, call.cwd, dir)
+          : SessionManager.open(source, dir);
+      assert.equal(manager.getCwd(), mode === "fork" ? cwd : root);
+      const child = extension.children[0]!;
+      child.stdout.emit("data", Buffer.from(`${JSON.stringify(manager.getHeader())}\n`));
+      succeedChild(child);
+      await execution;
+      const end = extension.appendedEntries.at(-1)!.data;
+      assert.equal(end.sessionDir, sessionDir);
+      assert.equal(end.sessionFile, manager.getSessionFile());
+      assert.equal(end.resumedFrom, source);
+      assert.equal(end.sessionFileExists, true);
+    } finally {
+      extension.restore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("shares the top-level store with a grandchild working elsewhere", async () => {
+    const previousDir = process.env.PI_SUBAGENT_SESSION_DIR;
+    const parent = captureAgentsExtension();
+    parent.respondToChild(succeedChild);
+    try {
+      await parent.sessionStart();
+      await parent.executeSubagent({ agent: "worker", task: "work", cwd: "/child" });
+      const spawn = parent.spawnCalls[0]!;
+      const dir = spawn.args[spawn.args.indexOf("--session-dir") + 1]!;
+      assert.equal(dir, join(parentSessionDir(), "subagents"));
+      assert.equal(spawn.env?.PI_SUBAGENT_SESSION_DIR, dir);
+      process.env.PI_SUBAGENT_SESSION_DIR = dir;
+      const child = captureAgentsExtension({ config }, { flags: { agent: "worker" } });
+      child.context.cwd = spawn.cwd!;
+      child.context.sessionManager.getSessionDir = () => dir;
+      child.respondToChild(succeedChild);
       try {
-        await extension.sessionStart();
-        const execution = extension.executeSubagent({
-          agent: "worker",
-          task: "continue",
-          cwd: "/child",
-          session: "old-id",
-        });
-        const spawnCall = extension.spawnCalls[0]!;
-        assert.equal(spawnCall.cwd, "/child");
-        assert.equal(spawnCall.args[spawnCall.args.indexOf("--session-dir") + 1], childSessionDir);
-        assert.equal(spawnCall.args[spawnCall.args.indexOf("--session") + 1], sessionFile);
-        succeedChild(extension.children[0]!);
-        await execution;
+        await child.sessionStart();
+        await child.executeSubagent({ agent: "chat", task: "nested", cwd: "/grandchild" });
+        const grandchild = child.spawnCalls[0]!;
+        assert.equal(grandchild.args[grandchild.args.indexOf("--session-dir") + 1], dir);
+        assert.equal(grandchild.env?.PI_SUBAGENT_SESSION_DIR, dir);
+        assert.equal(child.appendedEntries.at(-1)!.data.sessionDir, dir);
       } finally {
-        extension.restore();
+        child.restore();
       }
     } finally {
-      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
-      rmSync(temporaryRoot, { recursive: true, force: true });
+      parent.restore();
+      if (previousDir === undefined) delete process.env.PI_SUBAGENT_SESSION_DIR;
+      else process.env.PI_SUBAGENT_SESSION_DIR = previousDir;
+    }
+  });
+
+  it("uses the parent's default store when the parent is in memory", async () => {
+    const extension = captureAgentsExtension();
+    extension.context.sessionManager.getSessionDir = () => "";
+    extension.respondToChild(succeedChild);
+    try {
+      await extension.sessionStart();
+      await extension.executeSubagent({ agent: "worker", task: "work", cwd: "/child" });
+      const { args } = extension.spawnCalls[0]!;
+      const parentDir = SessionManager.create(extension.context.cwd).getSessionDir();
+      assert.equal(args[args.indexOf("--session-dir") + 1], join(parentDir, "subagents"));
+    } finally {
+      extension.restore();
     }
   });
 });

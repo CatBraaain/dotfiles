@@ -348,12 +348,13 @@ async function consumeParentResult(message: AssistantMessage): Promise<any> {
         },
       },
     );
+    const cwd = tmpdir();
     return await tool.execute(
       "fixture",
       { task: "Free consumer fixture", agent: "child" },
       undefined,
       undefined,
-      { cwd: "/tmp" },
+      { cwd, sessionManager: SessionManager.create(cwd) },
     );
   } finally {
     __spawn.current = originalSpawn;

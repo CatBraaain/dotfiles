@@ -16,7 +16,7 @@ import {
   type ExtensionContext,
   type ExtensionEvent,
 } from "@earendil-works/pi-coding-agent";
-import { childInvocationArgs, subagentSessionDir } from "../agents/extension.ts";
+import { childInvocationArgs } from "../agents/extension.ts";
 import type { ExecResult } from "@earendil-works/pi-coding-agent";
 import { SEND_DELAY_STATUS_EVENT } from "../send-delay/status.ts";
 import * as executable from "./executable.ts";
@@ -196,6 +196,7 @@ async function createExtensionHarness(
     TMUX: process.env.TMUX,
     TMUX_PANE: process.env.TMUX_PANE,
     PI_TMUX_LAUNCH_TOKEN: process.env.PI_TMUX_LAUNCH_TOKEN,
+    PI_SUBAGENT_SESSION_DIR: process.env.PI_SUBAGENT_SESSION_DIR,
   };
   const agent = options.agent ?? "main";
   process.env.PI_TMUX_LAUNCH_TOKEN = randomUUID();
@@ -211,12 +212,14 @@ async function createExtensionHarness(
 
   const workspacePath = join(agentDir, "workspace: child");
   const harnessSessionId = { value: "s1", name: undefined as string | undefined };
-  const childDir = subagentSessionDir(workspacePath);
+  const childDir = join(agentDir, "parent-store", "subagents");
   const childSession =
     options.mode === "resume" || options.mode === "fork"
       ? { path: join(childDir, "existing-session.jsonl"), fork: options.mode === "fork" }
       : undefined;
-  const args = childInvocationArgs(agent, "test task", workspacePath, childSession);
+  const args = childInvocationArgs(agent, "test task", childDir, childSession);
+  if (options.mode || options.customDir) process.env.PI_SUBAGENT_SESSION_DIR = childDir;
+  else delete process.env.PI_SUBAGENT_SESSION_DIR;
   const sessionDir =
     options.mode === undefined
       ? options.customDir
@@ -239,7 +242,8 @@ async function createExtensionHarness(
       getSessionId: () => harnessSessionId.value,
       getSessionName: () => harnessSessionId.name,
       getSessionDir: () => sessionDir,
-      getHeader: () => ({ parentSession: "/ordinary/top-level-parent.jsonl" }),
+      getHeader: () =>
+        options.mode === "new" ? {} : { parentSession: "/ordinary/top-level-parent.jsonl" },
     },
   } as unknown as ExtensionContext;
   const events: ExtensionAPI["events"] = bus;

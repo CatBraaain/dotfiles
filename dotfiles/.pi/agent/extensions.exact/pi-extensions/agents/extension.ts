@@ -64,8 +64,6 @@ import {
 
 export { __slotStore, __resetSlotState } from "./provider-slots.ts";
 
-export { subagentSessionDir } from "./session-path.ts";
-
 export type Agent = string;
 
 type AssistantErrorClassification = "quota_exhausted" | "concurrency_limit" | "unknown";
@@ -758,9 +756,8 @@ export interface ChildSessionStart {
 
 export function resolveChildSession(
   session: string,
-  cwd: string,
+  sessionDir: string,
 ): { path: string } | { error: string } {
-  const sessionDir = subagentSessionDir(cwd);
   if (isAbsolute(session)) {
     const sessionPath = resolve(session);
     if (sessionPath !== sessionDir && !sessionPath.startsWith(sessionDir + sep)) {
@@ -807,7 +804,7 @@ export function resolveChildSession(
 export function childInvocationArgs(
   agent: Agent,
   task: string,
-  cwd = process.cwd(),
+  sessionDir: string,
   session?: ChildSessionStart,
 ): string[] {
   return [
@@ -817,7 +814,7 @@ export function childInvocationArgs(
     "--agent",
     agent,
     "--session-dir",
-    subagentSessionDir(cwd),
+    sessionDir,
     ...(session === undefined
       ? []
       : session.fork
@@ -835,19 +832,17 @@ function isToolExecutionError(
 }
 
 async function runChild(
-  defaultCwd: string,
+  childCwd: string,
   task: string,
   agent: Agent,
   agentMode: string,
-  cwd: string | undefined,
+  sessionDir: string,
   session: ChildSessionStart | undefined,
   signal: AbortSignal | undefined,
   onUpdate: OnUpdateCallback | undefined,
   recorder: ChildSessionRecorder,
 ): Promise<ChildRun> {
-  const childCwd = resolve(cwd ?? defaultCwd);
-  const args = childInvocationArgs(agent, task, childCwd, session);
-  const sessionDir = subagentSessionDir(childCwd);
+  const args = childInvocationArgs(agent, task, sessionDir, session);
   const mode = session === undefined ? "new" : session.fork ? "fork" : "resume";
   let childSession: { sessionId: string; sessionFile: string } | undefined;
 
@@ -909,7 +904,12 @@ async function runChild(
       stdio: useIpc ? ["ignore", "pipe", "pipe", "ipc"] : ["ignore", "pipe", "pipe"],
       // 子セッションの拡張が active agent を知るため。
       // pi の ExtensionContext に agent フィールドはないため、環境変数で伝える。
-      env: { ...process.env, PI_AGENT_NAME: agent, PI_AGENT_MODE: agentMode },
+      env: {
+        ...process.env,
+        PI_AGENT_NAME: agent,
+        PI_AGENT_MODE: agentMode,
+        PI_SUBAGENT_SESSION_DIR: sessionDir,
+      },
     });
     if (processHandle.pid !== undefined) {
       const launch = launchedChild(recorder.invocationId, processHandle.pid);
@@ -1232,9 +1232,10 @@ export default function agentsExtension(
           isError: true,
         };
       }
+      const sessionDir = subagentSessionDir(ctx);
       let session: ChildSessionStart | undefined;
       if (params.session) {
-        const resolved = resolveChildSession(params.session, resolve(params.cwd ?? ctx.cwd));
+        const resolved = resolveChildSession(params.session, sessionDir);
         if ("error" in resolved) {
           return {
             content: [textPart(`Cannot delegate: ${resolved.error}`)],
@@ -1261,11 +1262,11 @@ export default function agentsExtension(
       let result: ChildRun;
       try {
         result = await runChild(
-          ctx.cwd,
+          resolve(params.cwd ?? ctx.cwd),
           params.task,
           params.agent,
           agentMode,
-          params.cwd,
+          sessionDir,
           session,
           signal,
           onUpdate,
