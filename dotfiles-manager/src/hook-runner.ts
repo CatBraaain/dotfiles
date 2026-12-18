@@ -1,6 +1,6 @@
 // Snapshot file management for build and apply hooks run as standalone bun
 // processes (spec: SPEC.md §フックシステム).
-import { existsSync } from "node:fs";
+import { existsSync, type Dirent } from "node:fs";
 import { mkdir, readdir, rm, rmdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -74,21 +74,27 @@ async function forwardLines(
   path: string,
 ): Promise<void> {
   const prefix = Buffer.from(`  [${path}] `);
-  let atLineStart = true;
+  const partial: Uint8Array[] = [];
   for await (const chunk of stream) {
-    const parts: Uint8Array[] = [];
     let start = 0;
     while (start < chunk.length) {
-      if (atLineStart) parts.push(prefix);
       const newlineIndex = chunk.indexOf(newline, start);
       const end = newlineIndex === -1 ? chunk.length : newlineIndex + 1;
-      parts.push(chunk.subarray(start, end));
-      atLineStart = newlineIndex !== -1;
+      partial.push(chunk.subarray(start, end));
+      if (newlineIndex === -1) break;
+      await writeLine();
       start = end;
     }
-    if (parts.length > 0) await Bun.write(destination, Buffer.concat(parts));
   }
-  if (!atLineStart) await Bun.write(destination, "\n");
+  if (partial.length > 0) {
+    partial.push(trailingNewline);
+    await writeLine();
+  }
+
+  async function writeLine(): Promise<void> {
+    await Bun.write(destination, Buffer.concat([prefix, ...partial]));
+    partial.length = 0;
+  }
 }
 
 export async function ensureHookDirectory(directory: string, rootDir: string): Promise<string[]> {
@@ -121,7 +127,15 @@ export async function removeHookSnapshot(snapshotPath: string, rootDir: string):
 
   const snapshotName = basename(snapshotPath);
   async function walk(directory: string): Promise<boolean> {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
+    let entries: Dirent[];
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return false;
+      throw error;
+    }
+    for (const entry of entries) {
       if (entry.name === "node_modules") continue;
       const entryPath = join(directory, entry.name);
       if (entry.isDirectory()) {

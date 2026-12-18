@@ -1,13 +1,14 @@
 import { describe, it, beforeEach, afterEach } from "bun:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { parse as parseIni } from "js-ini";
 import { parse as parseToml } from "smol-toml";
 import { parse as parseYaml } from "yaml";
+import { ApplyHookLog } from "./apply-log.ts";
 import { applyDifferences } from "./apply.ts";
 import { applyPathMap } from "./build-path-map.ts";
 import { applyReplacements, applyReplaceSidecars, parseReplaceSidecar } from "./build-replace.ts";
@@ -80,7 +81,30 @@ async function runBuildInSubprocess(platform: "linux" | "windows" | "darwin"): P
   return stderr;
 }
 
+class SilentHookLog extends ApplyHookLog {
+  override begin(): void {}
+  override finish(_path: string): Promise<void> {
+    return Promise.resolve();
+  }
+}
+
 describe("run", () => {
+  it("collects child folders in UTF-16 name order", async () => {
+    for (const folder of ["z", "a", "\u{10000}", "\uE000", "a/deep"]) {
+      await put(distRoot, `${folder}/hook.build.ts`, "");
+    }
+
+    const collected = await collectHooks(distRoot, "linux");
+
+    assert.deepEqual(
+      collected.children.map((child) => child.relativePath),
+      ["a", "z", "\u{10000}", "\uE000"],
+    );
+    assert.deepEqual(
+      collected.children[0]?.children.map((child) => child.relativePath),
+      ["a/deep"],
+    );
+  });
   it("rebuilds dist as a copy of dotfiles", async () => {
     await put(root, "dotfiles/plain.txt", "plain\n");
     await put(root, "dotfiles/nested/dir/file.txt", "nested\n");
@@ -468,18 +492,15 @@ describe("run", () => {
         ]),
       );
 
-      const hooks = await collectHooks(distRoot, platform);
+      const folder = await collectHooks(distRoot, platform);
 
       assert.deepEqual(
-        hooks.map((hook) => hook.name),
-        [
-          "common.build.ts",
-          `hook.${modifier}-build.ts`,
-          "machine.machine-build.ts",
-          "common.postbuild.ts",
-          `hook.${modifier}-postbuild.ts`,
-          "machine.machine-postbuild.ts",
-        ],
+        folder.hooks.map((hook) => hook.name),
+        ["common.build.ts", `hook.${modifier}-build.ts`, "machine.machine-build.ts"],
+      );
+      assert.deepEqual(
+        folder.postHooks.map((hook) => hook.name),
+        ["common.postbuild.ts", `hook.${modifier}-postbuild.ts`, "machine.machine-postbuild.ts"],
       );
     },
   );
@@ -554,7 +575,7 @@ describe("run", () => {
     assert.equal(await readFile(join(distRoot, "note.ignore.txt"), "utf8"), "kept\n");
   });
 
-  it("runs parent hooks before child folders in UTF-16 name order with their dist folder as cwd", async () => {
+  it("starts hooks parent-first in UTF-16 name order and runs each with its dist folder as cwd", async () => {
     await put(
       root,
       "dotfiles/10-late.build.ts",
@@ -585,35 +606,140 @@ if (import.meta.main) {
 }
 `,
     );
-    const orderFile = join(root, "path-order.txt");
-    for (const [path, label] of [
-      ["z.build.ts", "root-z"],
-      ["\uE000.build.ts", "root-bmp"],
-      ["\u{10000}.build.ts", "root-astral"],
-      ["\uE000/child.build.ts", "bmp-child"],
-      ["\u{10000}/child.build.ts", "astral-child"],
-      ["a-/before.build.ts", "a-before"],
-      ["a/deep/grandchild.build.ts", "a-grandchild"],
-      ["a/z-parent.build.ts", "a-parent"],
-      ["a/child.build.ts", "a-child"],
-      ["a.build.ts", "root-a"],
-    ]) {
-      await put(
-        root,
-        `dotfiles/${path}`,
-        `import { appendFile } from "node:fs/promises";\nif (import.meta.main) {\n  await appendFile(${JSON.stringify(orderFile)}, ${JSON.stringify(`${label}\n`)});\n}`,
-      );
+    const emptyHookPaths = [
+      "a.build.ts",
+      "z.build.ts",
+      "\u{10000}.build.ts",
+      "\uE000.build.ts",
+      "a/child.build.ts",
+      "a/z-parent.build.ts",
+      "a/deep/grandchild.build.ts",
+      "a-/before.build.ts",
+      "\u{10000}/child.build.ts",
+      "\uE000/child.build.ts",
+    ];
+    for (const path of emptyHookPaths) {
+      await put(root, `dotfiles/${path}`, "if (import.meta.main) {}\n");
     }
+    const allHookPaths = [
+      "02-early.build.ts",
+      "10-late.build.ts",
+      "sub/marker.build.ts",
+      ...emptyHookPaths,
+    ];
+    const startedPaths: string[] = [];
+    const succeededPaths: string[] = [];
 
-    await main(root, "linux", homeRoot);
+    await main(root, "linux", homeRoot, {
+      onHookEvent(path, status) {
+        if (status === "start") startedPaths.push(path);
+        else if (status === "success") succeededPaths.push(path);
+      },
+    });
+
+    function startedPathsAmong(paths: readonly string[]): string[] {
+      return startedPaths.filter((path) => paths.includes(path));
+    }
+    const rootHookPaths = [
+      "02-early.build.ts",
+      "10-late.build.ts",
+      "a.build.ts",
+      "z.build.ts",
+      "\u{10000}.build.ts",
+      "\uE000.build.ts",
+    ];
+    const hooksInFolderA = [
+      "a/child.build.ts",
+      "a/z-parent.build.ts",
+      "a/deep/grandchild.build.ts",
+    ];
 
     assert.equal(await readFile(join(distRoot, "log.txt"), "utf8"), "early\nlate\n");
     assert.equal(await readFile(join(distRoot, "sub/marker.txt"), "utf8"), "ran\n");
     assert.equal(existsSync(join(distRoot, "marker.txt")), false);
-    assert.equal(
-      await readFile(orderFile, "utf8"),
-      "root-a\nroot-z\nroot-astral\nroot-bmp\na-child\na-parent\na-grandchild\na-before\nastral-child\nbmp-child\n",
+    assert.deepEqual(startedPaths.toSorted(), allHookPaths.toSorted());
+    assert.deepEqual(succeededPaths.toSorted(), allHookPaths.toSorted());
+    assert.deepEqual(startedPaths.slice(0, rootHookPaths.length), rootHookPaths);
+    assert.deepEqual(startedPathsAmong(hooksInFolderA), hooksInFolderA);
+  });
+
+  it("runs hooks in sibling folders concurrently", async () => {
+    function waitingHook(siblingMarker: string): string {
+      return `#!/usr/bin/env bun
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+if (import.meta.main) {
+  await writeFile("started.txt", "started\\n");
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(${JSON.stringify(siblingMarker)})) {
+    if (Date.now() >= deadline) throw new Error("sibling hook did not start");
+    await Bun.sleep(20);
+  }
+  await writeFile("done.txt", "ran\\n");
+}
+`;
+    }
+    await put(root, "dotfiles/a/wait.build.ts", waitingHook("../b/started.txt"));
+    await put(root, "dotfiles/b/wait.build.ts", waitingHook("../a/started.txt"));
+
+    await main(root, "linux", homeRoot);
+
+    assert.equal(await readFile(join(distRoot, "a/done.txt"), "utf8"), "ran\n");
+    assert.equal(await readFile(join(distRoot, "b/done.txt"), "utf8"), "ran\n");
+  });
+
+  it("runs post hooks after the hooks of every child folder complete", async () => {
+    const childHook = `#!/usr/bin/env bun
+import { writeFile } from "node:fs/promises";
+if (import.meta.main) await writeFile("done.txt", "ran\\n");
+`;
+    await put(root, "dotfiles/a/child.build.ts", childHook);
+    await put(root, "dotfiles/b/child.build.ts", childHook);
+    await put(
+      root,
+      "dotfiles/final.postbuild.ts",
+      `#!/usr/bin/env bun
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+if (import.meta.main) {
+  for (const done of ["a/done.txt", "b/done.txt"]) {
+    if (!existsSync(done)) throw new Error("child hook has not completed: " + done);
+  }
+  await writeFile("post-done.txt", "ran\\n");
+}
+`,
     );
+
+    await main(root, "linux", homeRoot);
+
+    assert.equal(await readFile(join(distRoot, "post-done.txt"), "utf8"), "ran\n");
+  });
+
+  it("runs post hooks in the same folder in filename order", async () => {
+    await put(
+      root,
+      "dotfiles/b.postbuild.ts",
+      'if (import.meta.main) await Bun.write("second.txt", "ran");',
+    );
+    await put(
+      root,
+      "dotfiles/a.postbuild.ts",
+      'if (import.meta.main) await Bun.write("first.txt", "ran");',
+    );
+    const hookEvents: string[] = [];
+
+    await main(root, "linux", homeRoot, {
+      onHookEvent(path, status) {
+        hookEvents.push(`${status} ${path}`);
+      },
+    });
+
+    assert.deepEqual(hookEvents, [
+      "start a.postbuild.ts",
+      "success a.postbuild.ts",
+      "start b.postbuild.ts",
+      "success b.postbuild.ts",
+    ]);
   });
 
   it("does not execute hooks generated after the initial detection", async () => {
@@ -704,7 +830,186 @@ if (import.meta.main) {
 `,
     );
 
-    await assert.rejects(main(root, "linux", homeRoot), /local build hook failed: fail\.build\.ts/);
+    await assert.rejects(
+      main(root, "linux", homeRoot),
+      /local build hook failed: fail\.build\.ts \(exit code 1\)/,
+    );
+  });
+
+  it("fails when a hook is terminated by a signal", async () => {
+    await put(
+      root,
+      "dotfiles/sig.build.ts",
+      'if (import.meta.main) process.kill(process.pid, "SIGKILL");',
+    );
+
+    await assert.rejects(
+      main(root, "linux", homeRoot),
+      /local build hook failed: sig\.build\.ts \(signal SIGKILL\)/,
+    );
+  });
+
+  it("starts no hook after a failure is detected, and waits for running hooks", async () => {
+    const failureReport = Promise.withResolvers<void>();
+    class DelayedFailureLog extends SilentHookLog {
+      override finish(path: string): Promise<void> {
+        return path === "a/01-fail.build.ts" ? failureReport.promise : Promise.resolve();
+      }
+    }
+    await put(
+      root,
+      "dotfiles/a/01-fail.build.ts",
+      `#!/usr/bin/env bun
+import { existsSync } from "node:fs";
+if (import.meta.main) {
+  const deadline = Date.now() + 10_000;
+  while (!existsSync("../b/started.txt")) {
+    if (Date.now() >= deadline) throw new Error("sibling hook did not start");
+    await Bun.sleep(20);
+  }
+  throw new Error("boom");
+}
+`,
+    );
+    await put(
+      root,
+      "dotfiles/a/02-late.build.ts",
+      `#!/usr/bin/env bun
+import { writeFile } from "node:fs/promises";
+if (import.meta.main) await writeFile("late.txt", "ran\\n");
+`,
+    );
+    await put(
+      root,
+      "dotfiles/b/01-wait.build.ts",
+      `#!/usr/bin/env bun
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+if (import.meta.main) {
+  await writeFile("started.txt", "started\\n");
+  const deadline = Date.now() + 10_000;
+  while (!existsSync("release.txt")) {
+    if (Date.now() >= deadline) throw new Error("failure was not detected");
+    await Bun.sleep(20);
+  }
+  await writeFile("done.txt", "ran\\n");
+}
+`,
+    );
+    await put(
+      root,
+      "dotfiles/b/02-late.build.ts",
+      `#!/usr/bin/env bun
+import { writeFile } from "node:fs/promises";
+if (import.meta.main) await writeFile("late.txt", "ran\\n");
+`,
+    );
+    await put(
+      root,
+      "dotfiles/final.postbuild.ts",
+      `#!/usr/bin/env bun
+import { writeFile } from "node:fs/promises";
+if (import.meta.main) await writeFile("post.txt", "ran\\n");
+`,
+    );
+
+    await assert.rejects(
+      main(root, "linux", homeRoot, {
+        hookLog: new DelayedFailureLog(distRoot),
+        onHookEvent(path, status) {
+          if (path === "a/01-fail.build.ts" && status === "failure")
+            writeFileSync(join(distRoot, "b/release.txt"), "");
+          if (path === "b/01-wait.build.ts" && status === "success")
+            setTimeout(() => failureReport.resolve(), 100);
+        },
+      }),
+      /local build hook failed: a\/01-fail\.build\.ts/,
+    );
+
+    assert.equal(await readFile(join(distRoot, "b/done.txt"), "utf8"), "ran\n");
+    assert.equal(existsSync(join(distRoot, "a/late.txt")), false);
+    assert.equal(existsSync(join(distRoot, "b/late.txt")), false);
+    assert.equal(existsSync(join(distRoot, "post.txt")), false);
+  });
+
+  it("reports every failed hook together", async () => {
+    await put(root, "dotfiles/a/fail.build.ts", 'if (import.meta.main) throw new Error("a");');
+    await put(root, "dotfiles/b/fail.build.ts", 'if (import.meta.main) throw new Error("b");');
+
+    await assert.rejects(main(root, "linux", homeRoot), (error: Error) => {
+      assert.match(error.message, /local build hook failed: a\/fail\.build\.ts \(exit code 1\)/);
+      assert.match(error.message, /local build hook failed: b\/fail\.build\.ts \(exit code 1\)/);
+      return true;
+    });
+  });
+
+  it("keeps a hook failure when its outcome cannot be logged, and waits for running hooks", async () => {
+    class FailingLog extends SilentHookLog {
+      override finish(path: string): Promise<void> {
+        if (path !== "a/fail.build.ts") return Promise.resolve();
+        writeFileSync(join(distRoot, "b/release.txt"), "");
+        return Promise.reject(new Error("log broken"));
+      }
+    }
+    await put(root, "dotfiles/a/fail.build.ts", 'if (import.meta.main) throw new Error("boom");');
+    await put(
+      root,
+      "dotfiles/b/wait.build.ts",
+      `#!/usr/bin/env bun
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+if (import.meta.main) {
+  const deadline = Date.now() + 10_000;
+  while (!existsSync("release.txt")) {
+    if (Date.now() >= deadline) throw new Error("failure was not reported");
+    await Bun.sleep(20);
+  }
+  await writeFile("done.txt", "ran\\n");
+}
+`,
+    );
+
+    await assert.rejects(
+      main(root, "linux", homeRoot, { hookLog: new FailingLog(distRoot) }),
+      (error: Error) => {
+        assert.match(error.message, /local build hook failed: a\/fail\.build\.ts/);
+        assert.match(
+          error.message,
+          /local build hook report failed: a\/fail\.build\.ts \(log broken\)/,
+        );
+        return true;
+      },
+    );
+
+    assert.equal(await readFile(join(distRoot, "b/done.txt"), "utf8"), "ran\n");
+  });
+
+  it("names the hook when forwarding its output fails", async () => {
+    class FailingLineLog extends SilentHookLog {
+      override writeLine(): Promise<void> {
+        return Promise.reject(new Error("log broken"));
+      }
+    }
+    await put(root, "dotfiles/a/talk.build.ts", 'if (import.meta.main) console.log("hello");');
+
+    await assert.rejects(
+      main(root, "linux", homeRoot, { hookLog: new FailingLineLog(distRoot) }),
+      /local build hook failed: a\/talk\.build\.ts \(log broken\)/,
+    );
+  });
+
+  it("names the hook when the error message mentions another hook's path", async () => {
+    class MisleadingLineLog extends SilentHookLog {
+      override writeLine(): Promise<void> {
+        return Promise.reject(new Error("cannot forward output of beta/talk.build.ts"));
+      }
+    }
+    await put(root, "dotfiles/a/talk.build.ts", 'if (import.meta.main) console.log("hello");');
+
+    await assert.rejects(
+      main(root, "linux", homeRoot, { hookLog: new MisleadingLineLog(distRoot) }),
+      /local build hook failed: a\/talk\.build\.ts \(cannot forward output of beta\/talk\.build\.ts\)/,
+    );
   });
 
   it("preserves the hook's final formatting of completed merge layers", async () => {
@@ -2740,14 +3045,12 @@ describe("local build hooks", () => {
     await put(distRoot, "vscode/format-settings.build.sh", "echo hook output\n");
     await assert.rejects(
       runHooks(
-        [
-          {
-            absolutePath: join(distRoot, "vscode/format-settings.build.sh"),
-            relativeParent: "vscode",
-            name: "format-settings.build.sh",
-            contents: "echo hook output\n",
-          },
-        ],
+        {
+          relativePath: "vscode",
+          hooks: [{ name: "format-settings.build.sh", contents: "echo hook output\n" }],
+          postHooks: [],
+          children: [],
+        },
         distRoot,
         homeRoot,
       ),
@@ -2852,15 +3155,63 @@ describe("manager CLI", () => {
       ]);
       assert.doesNotMatch(result.stdout, new RegExp(`^stage ${command} start \\(`, "m"));
     });
+
+    it(`logs hooks of sibling folders in occurrence order without mixing their lines for ${command}`, async () => {
+      function outputHook(output: string, marker: string, siblingMarker: string): string {
+        return `#!/usr/bin/env bun
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+if (import.meta.main) {
+  process.stdout.write(${JSON.stringify(output)});
+  await writeFile(${JSON.stringify(marker)}, "");
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(${JSON.stringify(siblingMarker)})) {
+    if (Date.now() >= deadline) throw new Error("sibling hook did not output");
+    await Bun.sleep(20);
+  }
+  process.stdout.write(" end\\n");
+}
+`;
+      }
+      await put(root, "dotfiles/a/first.build.ts", outputHook("a", "a-out.txt", "../b/b-out.txt"));
+      await put(root, "dotfiles/b/second.build.ts", outputHook("b", "b-out.txt", "../a/a-out.txt"));
+
+      const result = await runManager(command);
+
+      assert.equal(result.code, 0, result.stderr);
+      const lines = result.stdout.split("\n");
+      function positionOf(pattern: RegExp): number {
+        return lines.findIndex((line) => pattern.test(line));
+      }
+      const startedAt = [
+        positionOf(/^ {2}\[a\/first\.build\.ts\] Started$/),
+        positionOf(/^ {2}\[b\/second\.build\.ts\] Started$/),
+      ];
+      const completedAt = [
+        positionOf(/^ {2}\[a\/first\.build\.ts\] ✓ Complete \(/),
+        positionOf(/^ {2}\[b\/second\.build\.ts\] ✓ Complete \(/),
+      ];
+
+      assert.match(result.stdout, /^ {2}\[a\/first\.build\.ts\] a end$/m);
+      assert.match(result.stdout, /^ {2}\[b\/second\.build\.ts\] b end$/m);
+      assert.ok(
+        startedAt.every((position) => position >= 0),
+        result.stdout,
+      );
+      assert.ok(
+        completedAt.every((position) => position >= 0),
+        result.stdout,
+      );
+      assert.ok(Math.max(...startedAt) < Math.min(...completedAt), result.stdout);
+    });
   }
 
   it("groups timed build steps separately from compact hook outcomes", async () => {
+    await put(root, "dotfiles/alpha/cache.build.ts", "");
     await put(root, "dotfiles/alpha/cli.build.ts", 'console.log("cache reused");');
-    await put(root, "dotfiles/beta/cli.build.ts", "");
     await put(root, "dotfiles/gitconfig.machine-build.ts", "");
     await put(root, "dotfiles/sync.apply.ts", 'process.stdout.write("unchanged");');
     await put(homeRoot, "alpha/ignored.txt", "keep");
-    await put(homeRoot, "beta/ignored.txt", "keep");
 
     const result = await runManager("apply");
 
@@ -2884,10 +3235,10 @@ describe("manager CLI", () => {
       "replace TIME",
       "Hooks",
       "gitconfig.machine TIME",
-      "alpha/cli",
+      "cache TIME",
+      "cli",
       "cache reused",
       "complete TIME",
-      "beta/cli TIME",
       "✓ Build complete TIME",
       "",
       "Apply",
