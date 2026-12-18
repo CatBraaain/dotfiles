@@ -22,7 +22,7 @@ it("restores all outputs for unchanged build inputs and keeps two cache generati
     const vscode = join(dist, "vscode");
     const project = join(vscode, "local-extensions.data/vscode-custom-patch");
     const sorter = "src/sort-explorer.ts";
-    const vsix = "vscode-custom-patch-1.0.0.data.vsix";
+    const vsix = "vscode-custom-patch-0.0.1.data.vsix";
     const outputNames = [
       vsix,
       vsix + ".sha256",
@@ -74,7 +74,7 @@ it("restores all outputs for unchanged build inputs and keeps two cache generati
       verification.extensionSha256,
       new Bun.CryptoHasher("sha256").update(extension).digest("hex"),
     );
-    assert.equal(verification.manifest.version, "1.0.0");
+    assert.equal(verification.manifest.version, "0.0.1");
     assert.ok(!("scripts" in verification.manifest));
 
     await rm(dist, { recursive: true });

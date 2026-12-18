@@ -1,7 +1,7 @@
 {
   "name": "vscode-custom-patch",
   "displayName": "VSCode Custom Patch",
-  "version": "1.0.0",
+  "version": "0.0.1",
   "description": "Applies Explorer sorting and Agent Kit SCM patches to the VS Code workbench.",
   "publisher": "catbraaain",
   "main": "./extension.js",

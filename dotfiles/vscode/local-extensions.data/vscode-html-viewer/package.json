@@ -1,7 +1,7 @@
 {
   "name": "vscode-html-viewer",
   "displayName": "HTML Viewer",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "private": true,
   "description": "Switch between HTML source and the built-in browser in the same editor tab.",
   "publisher": "catbraaain",
