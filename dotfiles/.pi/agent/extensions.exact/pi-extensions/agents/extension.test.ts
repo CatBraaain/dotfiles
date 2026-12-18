@@ -51,7 +51,7 @@ import { AGENT_STATUS_EVENT, type AgentStatusUpdate } from "./agent-status.ts";
 import { CHILD_LAUNCHED_EVENT, type ChildLaunch } from "./child-launch.ts";
 import { parseStatLine } from "../resource-logging/linux-process.ts";
 import { STARTUP_MODEL_EVENT, type StartupModelUpdate } from "./startup-model.ts";
-import { parseCronExpression } from "./cron.ts";
+import { compileScore } from "./score.ts";
 import { runUsage, scoreCandidates } from "./usage.ts";
 import { parseUsageJson } from "../provider-usage/extension.ts";
 import type { ModelCandidate } from "./routing.ts";
@@ -1996,7 +1996,7 @@ agents:
       },
     };
 
-    it("reads scoreRules and concurrencyLimit per provider independently, and omits undefined parts", () => {
+    it("keeps all configured provider IDs and compiles scores independently of limits", () => {
       const limitOnly = parseAgentConfig(
         stringifyYaml({
           ...document,
@@ -2005,24 +2005,24 @@ agents:
       );
       assert.equal(limitOnly.error, undefined);
       assert.deepEqual(limitOnly.config?.providerConcurrencyLimits, { zai: 2, "openai-codex": 1 });
-      assert.equal(limitOnly.config?.settings, undefined);
+      assert.deepEqual(limitOnly.config?.settings, { zai: {}, "openai-codex": {} });
 
-      const rulesOnly = parseAgentConfig(
-        stringifyYaml({ ...document, settings: { deepseek: { scoreRules: [{ multiply: 0 }] } } }),
+      const scoreOnly = parseAgentConfig(
+        stringifyYaml({ ...document, settings: { deepseek: { score: "0.0" } } }),
       );
-      assert.equal(rulesOnly.error, undefined);
-      assert.deepEqual(rulesOnly.config?.settings, { deepseek: [{ multiply: 0 }] });
-      assert.equal(rulesOnly.config?.providerConcurrencyLimits, undefined);
+      assert.equal(scoreOnly.error, undefined);
+      assert.equal(typeof scoreOnly.config?.settings?.deepseek?.score, "function");
+      assert.equal(scoreOnly.config?.providerConcurrencyLimits, undefined);
 
       const both = parseAgentConfig(
         stringifyYaml({
           ...document,
-          settings: { zai: { concurrencyLimit: 2, scoreRules: [{ multiply: "zai.urgency" }] } },
+          settings: { zai: { concurrencyLimit: 2, score: "urgency" } },
         }),
       );
       assert.equal(both.error, undefined);
       assert.deepEqual(both.config?.providerConcurrencyLimits, { zai: 2 });
-      assert.deepEqual(both.config?.settings, { zai: [{ multiply: { provider: "zai" } }] });
+      assert.equal(typeof both.config?.settings?.zai?.score, "function");
 
       const omitted = parseAgentConfig(stringifyYaml(document));
       assert.equal(omitted.error, undefined);
@@ -2089,7 +2089,10 @@ agents:
 });
 
 describe("mode configuration", () => {
-  const table = { analysis: [{ model: "test/reasoner", weight: 2, settings: [] }], reviewer: [] };
+  const table = {
+    analysis: [{ model: "test/reasoner", settings: { score: "2.0" } }],
+    reviewer: [],
+  };
   const document = {
     default: "manager",
     defaultMode: "custom",
@@ -2105,9 +2108,14 @@ describe("mode configuration", () => {
     const result = parseAgentConfig(stringifyYaml(document));
     assert.equal(result.error, undefined);
     assert.equal(result.config?.defaultMode, "custom");
-    assert.deepEqual(result.config?.modes.custom?.analysis, [
-      { provider: "test", model: "reasoner", weight: 2, settings: [] },
-    ]);
+    const [candidate] = result.config!.modes.custom!.analysis!;
+    assert.ok(candidate?.settings);
+    assert.deepEqual(candidate, {
+      provider: "test",
+      model: "reasoner",
+      settings: candidate.settings,
+    });
+    assert.equal(candidate.settings.score({ urgency: 0, providers: new Map() }, new Date()), 2);
     assert.deepEqual(result.config?.modes.max?.analysis, []);
     assert.deepEqual(result.config?.modes.max?.reviewer, [{ provider: "test", model: "image" }]);
   });
@@ -3016,7 +3024,7 @@ describe("final conversation model fallback", () => {
             ...config,
             fallbackModel,
             settings: useCron
-              ? { zai: [{ cron: parseCronExpression("0 12 * * *"), multiply: 0 }] }
+              ? { zai: { score: compileScore('cron("0 12 * * *") ? 0.0 : 1.0') } }
               : {},
             modes: {
               standard: {
@@ -3116,7 +3124,7 @@ describe("provider ごとの同時実行枠", () => {
         defaultMode: "standard",
         fallbackModel: unavailableFallbackReference,
         settings: {
-          zai: { concurrencyLimit: 1, scoreRules: [{ multiply: "zai.urgency" }] },
+          zai: { concurrencyLimit: 1, score: "urgency" },
           commandcode: { concurrencyLimit: 1 },
         },
         modes: {
@@ -3124,7 +3132,7 @@ describe("provider ごとの同時実行枠", () => {
             middle: [
               { model: "zai/glm-5.2" },
               { model: "commandcode/gpt-5.6-luna" },
-              { model: "zai/glm-5.1", settings: [{ multiply: 1 }] },
+              { model: "zai/glm-5.1", settings: { score: "1.0" } },
             ],
             low: [{ model: "commandcode/gpt-5.6-luna" }],
             reviewer: [{ model: "zai/glm-5.3-flash" }],
@@ -3135,7 +3143,7 @@ describe("provider ごとの同時実行枠", () => {
     );
     assert.equal(result.error, undefined);
     assert.deepEqual(result.config?.providerConcurrencyLimits, { zai: 1, commandcode: 1 });
-    assert.deepEqual(result.config?.modes.standard?.middle?.at(-1)?.settings, [{ multiply: 1 }]);
+    assert.equal(typeof result.config?.modes.standard?.middle?.at(-1)?.settings?.score, "function");
     return result.config!;
   })();
 
@@ -4583,14 +4591,22 @@ describe("mode routing boundaries", () => {
                   {
                     provider: "openai-codex",
                     model: "gpt-<LATEST>-astra",
-                    settings: [{ multiply: { provider: "openai-codex" } }],
+                    settings: { score: compileScore('providers["openai-codex"].urgency') },
                   },
                   {
                     provider: "fallback",
                     model: "local",
-                    settings: [{ multiply: { provider: "fallback" } }],
+                    settings: { score: compileScore('providers["fallback"].urgency') },
                   },
-                  ...(withBackup ? [{ provider: "backup", model: "local", weight: 1.5 }] : []),
+                  ...(withBackup
+                    ? [
+                        {
+                          provider: "backup",
+                          model: "local",
+                          settings: { score: compileScore("1.5") },
+                        },
+                      ]
+                    : []),
                 ],
               },
             },
@@ -8526,7 +8542,7 @@ describe("recontext によるクラス指定", () => {
   });
 });
 
-describe("settings ルールの設定", () => {
+describe("CEL score configuration", () => {
   it("loads candidate settings without routing configuration", () => {
     const result = parseAgentConfig(`default: manager
 defaultMode: standard
@@ -8551,18 +8567,17 @@ agents:
     assert.equal(result.config.settings, undefined);
   });
 
-  it("loads provider, model, and weight as the model candidate settings", () => {
+  it("loads provider and model as the model candidate settings", () => {
     const result = parseAgentConfig(`default: manager
 settings:
   zai:
-    scoreRules:
-      - multiply: zai.urgency
+    score: urgency
 defaultMode: standard
 fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
       middle:
-        - {model: zai/glm-5.2, weight: 2}
+        - {model: zai/glm-5.2}
         - {model: commandcode/flash}
       reviewer: [{model: zai/glm-5.3-flash}]
 agents:
@@ -8571,168 +8586,101 @@ agents:
     assert.equal(result.error, undefined);
     assert.ok(result.config);
     assert.deepEqual(result.config.modes.standard!.middle, [
-      { provider: "zai", model: "glm-5.2", weight: 2 },
+      { provider: "zai", model: "glm-5.2" },
       { provider: "commandcode", model: "flash" },
     ]);
   });
 
-  it("rejects a candidate weight that is not a positive finite number", () => {
-    for (const weight of [0, -1, JSON.stringify("x")]) {
-      const result = parseAgentConfig(`default: manager
-defaultMode: standard
-fallbackModel: ${unavailableFallbackReference}
-modes:
-  standard:
-      middle: [{model: zai/glm-5.2, weight: ${weight}}]
-      reviewer: [{model: zai/glm-5.3-flash}]
-agents:
-  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
-      assert.match(result.error ?? "", /invalid weight/, `weight: ${weight}`);
-    }
-  });
-
-  it("loads provider settings rules with numeric and namespace multiply", () => {
+  it("rejects weight as an unknown candidate key", () => {
     const result = parseAgentConfig(`default: manager
-settings:
-  zai:
-    scoreRules:
-      - multiply: zai.urgency
-      - cron: "* 6-9 * * 1-5"
-        multiply: 0
-  openai-codex:
-    scoreRules:
-      - multiply: openai-codex.urgency
 defaultMode: standard
 fallbackModel: ${unavailableFallbackReference}
 modes:
   standard:
-      middle: [{model: zai/glm-5.2}]
-      reviewer: [{model: zai/glm-5.3-flash}]
+      middle: [{model: zai/glm-5.2, weight: 1}]
 agents:
-  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
-    assert.equal(result.error, undefined);
-    assert.ok(result.config);
-    assert.equal(result.config.settings?.zai?.length, 2);
-    assert.deepEqual(result.config.settings?.zai?.[0], { multiply: { provider: "zai" } });
-    assert.deepEqual(result.config.settings?.zai?.[1]?.multiply, 0);
-    assert.ok(result.config.settings?.zai?.[1]?.cron);
-    assert.deepEqual(result.config.settings?.["openai-codex"], [
-      { multiply: { provider: "openai-codex" } },
-    ]);
+  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}`);
+    assert.match(result.error ?? "", /candidate has an unknown key: weight/);
   });
 
-  it("keeps provider settings that no candidate references", () => {
+  it("keeps unreferenced providers and lets a candidate replace the provider score", () => {
     const result = parseAgentConfig(`default: manager
-settings:
-  deepseek:
-    scoreRules:
-      - cron: "* 1-3 * * 1-5"
-        multiply: 0
 defaultMode: standard
 fallbackModel: ${unavailableFallbackReference}
-modes:
-  standard:
-      middle: [{model: zai/glm-5.2}]
-      reviewer: [{model: zai/glm-5.3-flash}]
-agents:
-  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
-    assert.equal(result.error, undefined);
-    assert.ok(result.config);
-    assert.equal(result.config.settings?.deepseek?.length, 1);
-  });
-
-  it("loads candidate settings that replace the provider settings", () => {
-    const result = parseAgentConfig(`default: manager
-settings:
-  zai:
-    scoreRules:
-      - multiply: 0
-defaultMode: standard
-fallbackModel: ${unavailableFallbackReference}
-modes:
-  standard:
-      middle:
-        - model: zai/glm-5.2
-          settings:
-            - multiply: zai.urgency
-      reviewer: [{model: zai/glm-5.3-flash}]
-agents:
-  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
-    assert.equal(result.error, undefined);
-    assert.ok(result.config);
-    assert.deepEqual(result.config.modes.standard!.middle?.[0]?.settings, [
-      { multiply: { provider: "zai" } },
-    ]);
-  });
-
-  it("rejects unknown keys in a settings rule", () => {
-    for (const source of [
-      `settings:\n  zai:\n    scoreRules:\n      - multiply: 1\n        condition: peak`,
-      `settings:\n  zai:\n    scoreRules:\n      - multiply: 1\n        unknownKey: 1`,
-    ]) {
-      const result = parseAgentConfig(
-        `default: manager\n${source}\ndefaultMode: standard\nfallbackModel: ${unavailableFallbackReference}\nmodes:\n  standard:\n      middle: [{model: zai/glm-5.2}]\n      reviewer: [{model: zai/glm-5.3-flash}]\nagents:\n  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}\n  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`,
-      );
-      assert.match(result.error ?? "", /rule has an unknown key/);
-    }
-  });
-
-  it("rejects an invalid multiply in a settings rule", () => {
-    for (const multiply of [-1, "NaN", "Infinity", "2", "zai.rate", "urgency", ".urgency"]) {
-      const result = parseAgentConfig(`default: manager
-settings:
-  zai:
-    scoreRules:
-      - multiply: ${JSON.stringify(multiply)}
-defaultMode: standard
-fallbackModel: ${unavailableFallbackReference}
-modes:
-  standard:
-      middle: [{model: zai/glm-5.2}]
-      reviewer: [{model: zai/glm-5.3-flash}]
-agents:
-  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
-      assert.match(result.error ?? "", /rule has an invalid multiply/, `multiply: ${multiply}`);
-    }
-  });
-
-  it("splits a namespaced multiply at the last dot", () => {
-    const result = parseAgentConfig(`default: manager
 settings:
   a.b:
-    scoreRules:
-      - multiply: a.b.urgency
-defaultMode: standard
-fallbackModel: ${unavailableFallbackReference}
+    score: 'cron("* 1-3 * * 1-5") ? 0.0 : 1.0'
+  zai:
+    score: "0.0"
 modes:
   standard:
-      middle: [{model: a.b/glm-5.2}]
-      reviewer: [{model: zai/glm-5.3-flash}]
+    middle:
+      - model: zai/a
+      - model: zai/b
+        settings: { score: 'providers["a.b"].urgency' }
 agents:
-  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
+  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}`);
     assert.equal(result.error, undefined);
-    assert.deepEqual(result.config?.settings, {
-      "a.b": [{ multiply: { provider: "a.b" } }],
-    });
+    assert.ok(result.config?.settings);
+    assert.equal(typeof result.config.settings["a.b"]?.score, "function");
+    const candidates = result.config.modes.standard!.middle!;
+    const ranked = scoreCandidates(candidates, new Map(), result.config.settings, new Date());
+    assert.deepEqual(ranked, [candidates[1]]);
   });
 
-  it("rejects a non-object settings section, non-object provider entries, non-array rules, and candidate settings", () => {
+  it.each([
+    { score: "urgency +", reason: /invalid/ },
+    { score: "unknown", reason: /unknown variable/i },
+    { score: "weight", reason: /unknown variable: weight/i },
+    { score: "now", reason: /unknown variable/i },
+    { score: "unknown(urgency)", reason: /unknown/i },
+    { score: "urgency / 2", reason: /double \/ int/ },
+    { score: "urgency > 1", reason: /expected double, got bool/ },
+    { score: "1", reason: /expected double, got int/ },
+    { score: 'cron("@daily") ? 1.0 : 0.0', reason: /cron/ },
+    { score: 'cron("* * * JAN *") ? urgency : 0.0', reason: /cron/ },
+    { score: 'cron("* * * * SUN") ? urgency : 0.0', reason: /cron/ },
+    { score: 'cron("* * * " + "* *") ? urgency : 0.0', reason: /string literal/ },
+    { score: '["* * * * *"].exists(x, cron(x)) ? urgency : 0.0', reason: /string literal/ },
+    { score: '"* * * * *".cron() ? urgency : 0.0', reason: /cron/ },
+    { score: "cron(urgency) ? urgency : 0.0", reason: /cron/ },
+    { score: 1, reason: /must be a string/ },
+  ])("rejects invalid provider and candidate score $score at load time", ({ score, reason }) => {
+    const document = {
+      default: "manager",
+      defaultMode: "standard",
+      fallbackModel: unavailableFallbackReference,
+      agents: { manager: { class: "middle", tools: [], subagents: [], systemPrompt: [] } },
+    };
+    const provider = parseAgentConfig(
+      stringifyYaml({
+        ...document,
+        settings: { unused: { score } },
+        modes: { standard: { middle: [] } },
+      }),
+    );
+    assert.match(provider.error ?? "", /settings\.unused\.score/);
+    assert.match(provider.error ?? "", reason);
+    const candidate = parseAgentConfig(
+      stringifyYaml({
+        ...document,
+        modes: { standard: { middle: [{ model: "zai/m", settings: { score } }] } },
+      }),
+    );
+    assert.match(candidate.error ?? "", /mode standard class middle candidate settings\.score/);
+    assert.match(candidate.error ?? "", reason);
+  });
+
+  it("rejects invalid settings shapes and unknown keys", () => {
     const cases: Array<{ settings?: unknown; candidateSettings?: unknown; expected: RegExp }> = [
       { settings: { zai: 123 }, expected: /settings\.zai must be an object/ },
-      {
-        settings: { zai: { scoreRules: 123 } },
-        expected: /settings\.zai\.scoreRules must be an array of rules/,
-      },
+      { settings: { zai: { scoreRules: [] } }, expected: /unknown key: scoreRules/ },
       { settings: 123, expected: /settings must be an object/ },
+      { candidateSettings: [], expected: /candidate settings must be an object/ },
+      { candidateSettings: {}, expected: /settings\.score must be a string/ },
       {
-        candidateSettings: 123,
-        expected: /mode standard class middle candidate settings must be an array/,
+        candidateSettings: { score: "1.0", concurrencyLimit: 1 },
+        expected: /unknown key: concurrencyLimit/,
       },
     ];
     for (const { settings, candidateSettings, expected } of cases) {
@@ -8756,46 +8704,6 @@ agents:
       );
       assert.match(result.error ?? "", expected);
     }
-  });
-
-  it("rejects an invalid cron expression in a settings rule", () => {
-    for (const cron of ["* 6-9 * *", "60 * * * *", "* 9-6 * * *", "@daily", "* * * JAN *"]) {
-      const result = parseAgentConfig(`default: manager
-settings:
-  zai:
-    scoreRules:
-      - cron: ${JSON.stringify(cron)}
-        multiply: 0
-defaultMode: standard
-fallbackModel: ${unavailableFallbackReference}
-modes:
-  standard:
-      middle: [{model: zai/glm-5.2}]
-      reviewer: [{model: zai/glm-5.3-flash}]
-agents:
-  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
-      assert.match(result.error ?? "", /rule has an invalid cron expression/, `cron: ${cron}`);
-    }
-  });
-
-  it("rejects a non-string cron expression", () => {
-    const result = parseAgentConfig(`default: manager
-settings:
-  zai:
-    scoreRules:
-      - cron: 123
-        multiply: 0
-defaultMode: standard
-fallbackModel: ${unavailableFallbackReference}
-modes:
-  standard:
-      middle: [{model: zai/glm-5.2}]
-      reviewer: [{model: zai/glm-5.3-flash}]
-agents:
-  manager: {class: middle, tools: [], subagents: [], systemPrompt: []}
-  reviewer: {class: reviewer, tools: [], subagents: [], systemPrompt: []}`);
-    assert.match(result.error ?? "", /rule has an invalid cron expression/);
   });
 });
 
@@ -8945,7 +8853,7 @@ describe("usage scoring and ordering", () => {
   const baseCandidates: ModelCandidate[] = ["a", "u", "b", "d"].map((provider) => ({
     provider,
     model: "m",
-    settings: [{ multiply: { provider } }],
+    settings: { score: compileScore("urgency") },
   }));
   const routedConfig: AgentConfig = {
     ...config,
@@ -8991,9 +8899,9 @@ describe("usage scoring and ordering", () => {
       candidates,
       urgencies,
       {
-        "openai-codex": [{ multiply: { provider: "openai-codex" } }],
-        zai: [{ multiply: { provider: "zai" } }],
-        commandcode: [{ multiply: { provider: "commandcode" } }, { multiply: 0.1 }],
+        "openai-codex": { score: compileScore("urgency") },
+        zai: { score: compileScore("urgency") },
+        commandcode: { score: compileScore("urgency * 0.1") },
       },
       new Date(nowMs),
     );
@@ -9121,7 +9029,7 @@ describe("usage scoring and ordering", () => {
     }
   });
 
-  it("treats unknown urgency as a multiplier of 1", async () => {
+  it("treats unknown urgency as 1.0", async () => {
     const extension = captureAgentsExtension(
       { config: routedConfig },
       {
@@ -9143,21 +9051,23 @@ describe("usage scoring and ordering", () => {
     }
   });
 
-  it("keeps duplicate provider/model candidates with separate weights and settings", async () => {
+  it("keeps duplicate provider/model candidates with separate score expressions", async () => {
     const duplicates: ModelCandidate[] = [
       {
         provider: "zai",
         model: "flash",
-        weight: 2,
-        settings: [{ multiply: { provider: "zai" } }],
+        settings: { score: compileScore('2.0 * providers["zai"].urgency') },
       },
       {
         provider: "zai",
         model: "flash",
-        weight: 0.5,
-        settings: [{ multiply: { provider: "zai" } }],
+        settings: { score: compileScore('0.5 * providers["zai"].urgency') },
       },
-      { provider: "codex", model: "luna", settings: [{ multiply: { provider: "codex" } }] },
+      {
+        provider: "codex",
+        model: "luna",
+        settings: { score: compileScore('providers["codex"].urgency') },
+      },
     ];
     const duplicateConfig: AgentConfig = {
       ...config,
@@ -9198,35 +9108,32 @@ describe("usage scoring and ordering", () => {
     }
   });
 
-  it("excludes zero-score candidates and applies cron and namespace multipliers from CLI facts", async () => {
-    // "0 0 31 2 *" (Feb 31) never matches, so its rule stays inactive.
+  it("excludes zero scores and evaluates cron and provider references against CLI facts", async () => {
     const scheduled: ModelCandidate[] = [
       {
         provider: "zai",
         model: "glm-5.3",
-        settings: [
-          { multiply: { provider: "zai" } },
-          { cron: parseCronExpression("* * * * *"), multiply: 0 },
-        ],
+        settings: { score: compileScore('cron("* * * * *") ? 0.0 : urgency') },
       },
       {
         provider: "codex",
         model: "luna",
-        weight: 0.5,
-        settings: [{ multiply: { provider: "commandcode" } }, { multiply: 1.5 }],
+        settings: { score: compileScore('providers["commandcode"].urgency * 0.75') },
       },
-      { provider: "cmd", model: "flash", settings: [{ multiply: { provider: "cmd" } }] },
+      {
+        provider: "cmd",
+        model: "flash",
+        settings: { score: compileScore('providers["cmd"].urgency') },
+      },
       {
         provider: "zai",
         model: "glm-5.2",
-        settings: [
-          { multiply: { provider: "zai" } },
-          { cron: parseCronExpression("0 0 31 2 *"), multiply: 0 },
-        ],
+        settings: { score: compileScore('cron("0 0 31 2 *") ? 0.0 : urgency') },
       },
     ];
     const scheduledConfig: AgentConfig = {
       ...config,
+      settings: { commandcode: {} },
       defaultMode: "standard",
       modes: { standard: { ...config.modes.standard!, middle: scheduled } },
     };
@@ -9266,17 +9173,47 @@ describe("usage scoring and ordering", () => {
     }
   });
 
+  it("warns about a failing score and selects the next candidate", async () => {
+    const middle = [
+      {
+        provider: "a",
+        model: "bad",
+        settings: { score: compileScore('providers["unknown"].urgency') },
+      },
+      { provider: "b", model: "good" },
+    ];
+    const extension = captureAgentsExtension(
+      {
+        config: { ...config, modes: { standard: { ...config.modes.standard!, middle } } },
+      },
+      {
+        async executeUsage() {
+          return { exitCode: 0, stdout: "[]" };
+        },
+      },
+    );
+    try {
+      await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, [{ provider: "b", id: "good" }]);
+      const warnings = extension.notificationEvents.filter(({ level }) => level === "warning");
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0]!.message, /a\/bad.*unknown/);
+    } finally {
+      extension.restore();
+    }
+  });
+
   it("replaces provider settings with candidate settings instead of merging", async () => {
     const replacementConfig: AgentConfig = {
       ...config,
-      settings: { zai: [{ multiply: 0 }] },
+      settings: { zai: { score: compileScore("0.0") } },
       defaultMode: "standard",
       modes: {
         standard: {
           ...config.modes.standard!,
           middle: [
             { provider: "zai", model: "b" },
-            { provider: "zai", model: "a", settings: [{ multiply: 2 }] },
+            { provider: "zai", model: "a", settings: { score: compileScore("2.0") } },
           ],
         },
       },
@@ -9314,30 +9251,30 @@ describe("usage scoring and ordering", () => {
     }
   });
 
-  it("treats empty candidate settings as replacing provider settings", async () => {
-    const emptySettingsConfig: AgentConfig = {
+  it("lets a candidate use a constant instead of the provider score", async () => {
+    const constantScoreConfig: AgentConfig = {
       ...config,
-      settings: { zai: [{ multiply: { provider: "zai" } }] },
+      settings: { zai: { score: compileScore('providers["zai"].urgency') } },
       defaultMode: "standard",
       modes: {
         standard: {
           ...config.modes.standard!,
           middle: [
-            { provider: "zai", model: "a", settings: [] },
+            { provider: "zai", model: "a", settings: { score: compileScore("1.0") } },
             { provider: "zai", model: "b" },
           ],
         },
       },
     };
     const extension = captureAgentsExtension(
-      { config: emptySettingsConfig },
+      { config: constantScoreConfig },
       {
         setModelSucceeds: false,
         async executeUsage() {
           return {
             exitCode: 0,
             stdout: usageFixture(
-              emptySettingsConfig.modes.standard!.middle!.map((candidate) => ({
+              constantScoreConfig.modes.standard!.middle!.map((candidate) => ({
                 provider: candidate.provider,
                 model: candidate.model,
                 long: 100,
@@ -9364,31 +9301,39 @@ describe("usage scoring and ordering", () => {
     }
   });
 
-  it("resolves namespace multipliers across providers from CLI facts", async () => {
-    const namespaced: ModelCandidate[] = [
-      { provider: "codex", model: "luna", settings: [{ multiply: { provider: "zai" } }] },
+  it("resolves urgency references across providers from CLI facts", async () => {
+    const crossProvider: ModelCandidate[] = [
+      {
+        provider: "codex",
+        model: "luna",
+        settings: { score: compileScore('providers["zai"].urgency') },
+      },
       {
         provider: "zai",
         model: "flash",
-        weight: 0.5,
-        settings: [{ multiply: { provider: "zai" } }],
+        settings: { score: compileScore('0.5 * providers["zai"].urgency') },
       },
-      { provider: "cmd", model: "flash", settings: [{ multiply: { provider: "missing" } }] },
+      {
+        provider: "cmd",
+        model: "flash",
+        settings: { score: compileScore('providers["missing"].urgency') },
+      },
     ];
-    const namespacedConfig: AgentConfig = {
+    const crossProviderConfig: AgentConfig = {
       ...config,
+      settings: { missing: {} },
       defaultMode: "standard",
-      modes: { standard: { ...config.modes.standard!, middle: namespaced } },
+      modes: { standard: { ...config.modes.standard!, middle: crossProvider } },
     };
     const extension = captureAgentsExtension(
-      { config: namespacedConfig },
+      { config: crossProviderConfig },
       {
         setModelSucceeds: false,
         async executeUsage() {
           return {
             exitCode: 0,
             stdout: usageFixture(
-              namespaced.map((candidate) => ({
+              crossProvider.map((candidate) => ({
                 provider: candidate.provider,
                 model: candidate.model,
                 long: candidate.provider === "zai" ? 75 : 100,
@@ -9530,8 +9475,16 @@ describe("セッション中のモデル維持", () => {
   const minute = 60_000;
   const start = Date.UTC(2026, 9, 30, 5, 59);
   const candidates: ModelCandidate[] = [
-    { provider: "a", model: "m", settings: [{ multiply: { provider: "a" } }] },
-    { provider: "b", model: "m", settings: [{ multiply: { provider: "b" } }] },
+    {
+      provider: "a",
+      model: "m",
+      settings: { score: compileScore('providers["a"].urgency') },
+    },
+    {
+      provider: "b",
+      model: "m",
+      settings: { score: compileScore('providers["b"].urgency') },
+    },
   ];
   const policy: AgentConfig = {
     ...config,
@@ -9600,8 +9553,7 @@ describe("セッション中のモデル維持", () => {
             {
               provider: "a",
               model: "m",
-              weight: 2,
-              settings: [{ cron: parseCronExpression("* 6 * * *"), multiply: 0 }],
+              settings: { score: compileScore('cron("* 6 * * *") ? 0.0 : 2.0') },
             },
             { provider: "b", model: "m" },
           ],
@@ -9854,11 +9806,15 @@ describe("zero-score input gates", () => {
           [config.defaultMode]: {
             ...config.modes[config.defaultMode],
             middle: [
-              { provider: "a", model: "numeric", settings: [{ multiply: 0 }] },
+              {
+                provider: "a",
+                model: "numeric",
+                settings: { score: compileScore("0.0") },
+              },
               {
                 provider: "a",
                 model: "scheduled",
-                settings: [{ cron: parseCronExpression("* * * * *"), multiply: 0 }],
+                settings: { score: compileScore('cron("* * * * *") ? 0.0 : 1.0') },
               },
             ],
           },
@@ -9910,7 +9866,7 @@ describe("zero-score input gates", () => {
           ...config.modes,
           [config.defaultMode]: {
             ...config.modes[config.defaultMode],
-            middle: [{ provider: "a", model: "m", settings: [{ multiply: 0 }] }],
+            middle: [{ provider: "a", model: "m", settings: { score: compileScore("0.0") } }],
           },
         },
       };
@@ -9966,12 +9922,12 @@ describe("short quota routing", () => {
                   {
                     provider: "other",
                     model: "fallback",
-                    settings: [{ multiply: { provider: "other" } }],
+                    settings: { score: compileScore('providers["other"].urgency') },
                   },
                   {
                     provider: "commandcode",
                     model: "preferred",
-                    settings: [{ multiply: { provider: "long-budget" } }],
+                    settings: { score: compileScore('providers["long-budget"].urgency') },
                   },
                 ],
               },
@@ -10044,25 +10000,69 @@ describe("short quota routing", () => {
 });
 
 describe("provider urgency routing boundaries", () => {
+  it("keeps usage-only providers without warnings when all queries fail with exit code 1", async () => {
+    const middle = [
+      {
+        provider: "a",
+        model: "first",
+        settings: { score: compileScore('providers["commandcode"].urgency * 2.0') },
+      },
+      { provider: "b", model: "second" },
+    ];
+    const extension = captureAgentsExtension(
+      { config: { ...config, modes: { standard: { ...config.modes.standard!, middle } } } },
+      {
+        async executeUsage() {
+          return {
+            exitCode: 1,
+            stdout: JSON.stringify([
+              {
+                provider: "commandcode",
+                short: null,
+                shortResetsAt: null,
+                long: null,
+                longResetsAt: null,
+                longWindowMinutes: null,
+              },
+            ]),
+          };
+        },
+      },
+    );
+    try {
+      await extension.sessionStart();
+      assert.deepEqual(extension.selectedModels, [{ provider: "a", id: "first" }]);
+      assert.deepEqual(
+        extension.notificationEvents.filter(({ level }) => level === "warning"),
+        [],
+      );
+    } finally {
+      extension.restore();
+    }
+  });
+
   it("uses one for null or missing references and excludes zero", async () => {
     const candidates: ModelCandidate[] = [
-      { provider: "a", model: "zero", weight: 100, settings: [{ multiply: { provider: "zero" } }] },
+      {
+        provider: "a",
+        model: "zero",
+        settings: { score: compileScore('100.0 * providers["zero"].urgency') },
+      },
       {
         provider: "a",
         model: "null",
-        weight: 3,
-        settings: [{ multiply: { provider: "unknown" } }],
+        settings: { score: compileScore('3.0 * providers["unknown"].urgency') },
       },
       {
         provider: "a",
         model: "missing",
-        weight: 2,
-        settings: [{ multiply: { provider: "absent" } }],
+        settings: { score: compileScore('2.0 * providers["absent"].urgency') },
       },
       { provider: "a", model: "plain" },
     ];
     const policy: AgentConfig = {
       ...config,
+      settings: { absent: {} },
       defaultMode: "standard",
       modes: { standard: { ...config.modes.standard!, middle: candidates } },
     };
@@ -10111,10 +10111,13 @@ describe("provider urgency routing boundaries", () => {
               {
                 provider: "a",
                 model: "m",
-                weight: 3,
-                settings: [{ multiply: 0.5 }, { multiply: { provider: "a" } }],
+                settings: { score: compileScore("1.5 * urgency") },
               },
-              { provider: "b", model: "m", weight: 1, settings: [{ multiply: 2 }] },
+              {
+                provider: "b",
+                model: "m",
+                settings: { score: compileScore("2.0") },
+              },
             ],
           },
         },
@@ -10172,21 +10175,18 @@ describe("provider urgency routing boundaries", () => {
             {
               provider: "commandcode",
               model: "m",
-              weight: 1,
-              settings: [{ multiply: { provider: "commandcode" } }],
+              settings: { score: compileScore('providers["commandcode"].urgency') },
             },
-            { provider: "zai", model: "plain", weight: 3 },
+            { provider: "zai", model: "plain", settings: { score: compileScore("3.0") } },
             {
               provider: "zai",
               model: "outside",
-              weight: 2,
-              settings: [{ multiply: { provider: "other" } }],
+              settings: { score: compileScore('2.0 * providers["other"].urgency') },
             },
             {
               provider: "zai",
               model: "canonical",
-              weight: 1.5,
-              settings: [{ multiply: { provider: "command-code" } }],
+              settings: { score: compileScore('1.5 * providers["command-code"].urgency') },
             },
           ],
         },
@@ -10397,12 +10397,16 @@ describe("shipped agents.yaml through the shared usage entry", () => {
     const parsed = parseAgentConfig(readFileSync(shippedPath, "utf8"));
     assert.equal(parsed.error, undefined);
     assert.ok(parsed.config);
-    assert.equal(parsed.config.settings?.zai?.length, 3);
-    assert.equal(parsed.config.settings?.deepseek?.length, 2);
-    assert.deepEqual(parsed.config.settings?.commandcode, [
-      { multiply: { provider: "commandcode" } },
-      { multiply: 0.1 },
-    ]);
+    const variables = { urgency: 0.5, providers: new Map() };
+    const peak = new Date("2026-06-17T06:00:00Z");
+    assert.equal(parsed.config.settings?.zai?.score?.(variables, peak), 0);
+    assert.equal(parsed.config.settings?.deepseek?.score?.(variables, peak), 0);
+    assert.equal(
+      parsed.config.settings?.deepseek?.score?.(variables, new Date("2026-06-17T02:00:00Z")),
+      0,
+    );
+    assert.equal(parsed.config.settings?.commandcode?.score?.(variables, peak), 0.05);
+    assert.equal(parsed.config.settings?.["openai-codex"]?.score?.(variables, peak), 0.5);
     assert.deepEqual(parsed.config.providerConcurrencyLimits, { zai: 5 });
 
     const nowMs = Date.parse("2026-06-17T12:00:00Z");
@@ -10530,7 +10534,7 @@ describe("titles through the agents owner resolver", () => {
     const candidates = ["unconfigured", "invalid", "valid"].map((model, index) => ({
       provider: "test",
       model,
-      weight: 3 - index,
+      settings: { score: compileScore(`${3 - index}.0`) },
     }));
     const injected = {
       ...config,
@@ -10588,8 +10592,8 @@ describe("titles through the agents owner resolver", () => {
 
   it("does not retain the parent model when a different candidate has a higher score", async () => {
     const candidates = [
-      { provider: "test", model: "preferred", weight: 2 },
-      { provider: "test", model: "parent", weight: 1 },
+      { provider: "test", model: "preferred", settings: { score: compileScore("2.0") } },
+      { provider: "test", model: "parent" },
     ];
     const injected = {
       ...config,
@@ -10623,8 +10627,8 @@ describe("titles through the agents owner resolver", () => {
 describe("shared owner candidate selection for titles", () => {
   it("uses one usage entrance for ordinary routing and titles after a failed query", async () => {
     const candidates = [
-      { provider: "test", model: "preferred", weight: 2 },
-      { provider: "test", model: "other", weight: 1 },
+      { provider: "test", model: "preferred", settings: { score: compileScore("2.0") } },
+      { provider: "test", model: "other" },
     ];
     const extension = captureAgentsExtension(
       {
@@ -10659,10 +10663,10 @@ describe("shared owner candidate selection for titles", () => {
   it("resolves latest and filters missing models and cooldowns before one scoring pass", async () => {
     const models = ["version-1.2", "version-1.10", "cooling", "preferred"];
     const candidates = [
-      { provider: "test", model: "version-<LATEST>", weight: 1 },
-      { provider: "test", model: "missing", weight: 20 },
-      { provider: "test", model: "cooling", weight: 10 },
-      { provider: "test", model: "preferred", weight: 2 },
+      { provider: "test", model: "version-<LATEST>" },
+      { provider: "test", model: "missing", settings: { score: compileScore("20.0") } },
+      { provider: "test", model: "cooling", settings: { score: compileScore("10.0") } },
+      { provider: "test", model: "preferred", settings: { score: compileScore("2.0") } },
       { provider: "test", model: "unresolved-<LATEST>" },
     ];
     let queries = 0;
@@ -10721,7 +10725,7 @@ describe("shared owner candidate selection for titles", () => {
                   {
                     provider: "test",
                     model: "zero",
-                    settings: [{ multiply: zero === "score" ? 0 : 1 }],
+                    settings: { score: compileScore(zero === "score" ? "0.0" : "1.0") },
                   },
                 ],
               },

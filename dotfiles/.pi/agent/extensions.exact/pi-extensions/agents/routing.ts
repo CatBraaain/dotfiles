@@ -3,22 +3,14 @@
 // extension. Every routing decision lives in these dependency-injected pure
 // functions so tests need neither the pi runtime nor bash.
 
-import { type CronSchedule } from "./cron.ts";
+import type { Score } from "./score.ts";
 
-export interface NamespaceUrgencyMultiply {
-  readonly provider: string;
-}
-
-export interface SettingsRule {
-  readonly cron?: CronSchedule;
-  readonly multiply: number | NamespaceUrgencyMultiply;
-}
+export type ProviderSettings = Readonly<Record<string, { score?: Score }>>;
 
 export interface ModelCandidate {
   readonly provider: string;
   readonly model: string;
-  readonly weight?: number;
-  readonly settings?: readonly SettingsRule[];
+  readonly settings?: { readonly score: Score };
 }
 
 export const DEFAULT_COOLDOWN_MS = 30 * 60 * 1000;

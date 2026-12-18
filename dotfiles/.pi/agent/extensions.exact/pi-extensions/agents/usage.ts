@@ -7,8 +7,7 @@ import { promisify } from "node:util";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
-import { cronMatches } from "./cron.ts";
-import type { ModelCandidate, SettingsRule } from "./routing.ts";
+import type { ModelCandidate, ProviderSettings } from "./routing.ts";
 
 const USAGE_TIMEOUT_MS = 25_000;
 const FORCE_KILL_DELAY_MS = 5_000;
@@ -53,26 +52,32 @@ export function parseUsageFacts(stdout: string): Map<string, ProviderUsageFacts>
 export function scoreCandidates(
   candidates: readonly ModelCandidate[],
   providerUrgency: ReadonlyMap<string, number | null>,
-  providerSettings: Readonly<Record<string, readonly SettingsRule[]>>,
+  providerSettings: ProviderSettings,
   now: Date,
+  warn: (message: string) => void = console.warn,
 ): ModelCandidate[] {
-  return candidates
-    .map((candidate) => {
-      let score = candidate.weight ?? 1;
-      const rules = candidate.settings ?? providerSettings[candidate.provider] ?? [];
-      for (const rule of rules) {
-        if (rule.cron !== undefined && !cronMatches(rule.cron, now)) continue;
-        const multiply =
-          typeof rule.multiply === "number"
-            ? rule.multiply
-            : (providerUrgency.get(rule.multiply.provider) ?? 1);
-        score *= multiply;
-      }
-      return { candidate, score };
-    })
-    .filter(({ score }) => score !== 0)
-    .sort((a, b) => b.score - a.score)
-    .map(({ candidate }) => candidate);
+  const providerIds = new Set([
+    ...providerUrgency.keys(),
+    ...candidates.map(({ provider }) => provider),
+    ...Object.keys(providerSettings),
+  ]);
+  const providers = new Map(
+    Array.from(providerIds, (id) => [id, { urgency: providerUrgency.get(id) ?? 1 }]),
+  );
+  const ranked: Array<{ candidate: ModelCandidate; score: number }> = [];
+  for (const candidate of candidates) {
+    const { provider, model } = candidate;
+    const evaluate = candidate.settings?.score ?? providerSettings[provider]?.score;
+    const urgency = providers.get(provider)!.urgency;
+    try {
+      const score = evaluate ? evaluate({ urgency, providers }, now) : 1;
+      if (score > 0 && Number.isFinite(score)) ranked.push({ candidate, score });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      warn(`Could not score ${provider}/${model}: ${reason}`);
+    }
+  }
+  return ranked.sort((a, b) => b.score - a.score).map(({ candidate }) => candidate);
 }
 
 export async function runUsage(

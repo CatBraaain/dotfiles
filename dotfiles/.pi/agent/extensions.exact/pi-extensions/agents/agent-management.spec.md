@@ -19,27 +19,22 @@ fallbackModel: <provider>/<model>
 
 settings:
   zai:
-    concurrencyLimit: 2
-    scoreRules:
-      - multiply: zai.urgency
-      - cron: "* 6-9 * * 1-5"
-        multiply: 0
+    concurrencyLimit: 5
+    score: 'cron("* 6-9 * * 1-5") ? 0.0 : urgency'
+  openai-codex:
+    score: urgency
+  commandcode:
+    score: urgency * 0.1
   deepseek:
-    scoreRules:
-      - cron: "* 1-3 * * 1-5"
-        multiply: 0
+    score: 'cron("* 1-3 * * 1-5") || cron("* 6-9 * * 1-5") ? 0.0 : 1.0'
 
 modes:
   standard:
     high:
+      - model: zai/glm-5.3
       - model: <provider>/<model>
-      # usage スコアリングでの静的な重み。省略時は 1
-      - model: <provider>/<model>
-        weight: 1
-      # この候補だけで使う採点ルール。provider の scoreRules を置き換える
-      - model: <provider>/<model>
-        settings:
-          - multiply: <provider>.urgency
+      - model: zai/glm-5.3-flash
+        settings: { score: "urgency > 0.8 ? 2.0 : 0.1" }
     middle:
       - model: <provider>/<model>
       - model: <provider>/<model>
@@ -79,12 +74,11 @@ agents:
 | `agents.<name>` | agent の定義 |
 | `defaultMode` | 初期mode の既定値。定義済みのmode名を指定する。配布設定は `standard` |
 | `fallbackModel` | 全mode・classで共通の[最終フォールバック](model-routing.spec.md#最終フォールバック)。必須。候補の `model` と同じ形式の文字列を1件指定する。配布値は `agents.yaml` が定め、暗黙の既定値はない |
-| `modes.<mode>.<class>` | modeごとの完全なclassテーブル。値はモデル候補の配列で、配列の先頭から fallback順序として評価する。mode名・class名はいずれも設定で定める文字列 |
+| `modes.<mode>.<class>` | modeごとの完全なclassテーブル。値はモデル候補の配列で、候補の優先順は[モデル選択](model-routing.spec.md#usage-スコアリングによる候補の並べ替え)に従う。mode名・class名はいずれも設定で定める文字列 |
 | 候補の `model` | 候補のモデル。`<provider>/<model>` 形式の文字列で、最初の `/` で provider と model に分割する（`commandcode/z-ai/glm-5.3-flash` なら provider が `commandcode`、model が `z-ai/glm-5.3-flash`）。model 部分には `<LATEST>` トークンを含められる（[モデル選択](model-routing.spec.md)） |
-| 候補の `weight` | usage スコアリング（[モデル選択](model-routing.spec.md)）での静的な重み。正の有限数。省略時は `1` |
-| 候補の `settings` | この候補だけで使う [採点ルール](model-routing.spec.md#settings-ルールprovider設定cron名前空間multiply)の配列。provider の `scoreRules` だけを置き換える |
+| 候補の `settings` | この候補だけに使う [CEL の採点式](model-routing.spec.md#cel-による採点)を `score` に文字列で指定するオブジェクト。省略可。provider の採点式だけを置き換える |
 | `settings` | provider ID をキーとする設定オブジェクト。省略可。候補から参照されない provider の定義も許可する |
-| `settings.<provider>.scoreRules` | provider の [採点ルール](model-routing.spec.md#settings-ルールprovider設定cron名前空間multiply)の配列。省略可 |
+| `settings.<provider>.score` | provider ごとの [CEL の採点式](model-routing.spec.md#cel-による採点)。文字列。省略可 |
 | `settings.<provider>.concurrencyLimit` | [同じホストの pi が共有する同時実行枠](model-routing.spec.md#provider-ごとの同時実行枠)の上限。正の安全な整数。省略した provider は枠の対象外 |
 | `class` | agent の既定class。必須 |
 | `tools` | pi標準ツールと拡張機能の allowlist。指定したツールを実行し、未指定のツールを拒否してセッションを継続する。`["*"]` はすべてのツールを許可する。ただし、組み込みの `tool_search` は、allowlist の適用直前に有効か、名前で明示指定されている場合だけ含める。`[]` はツールなしを許可する。`"!<tool-name>"` は `"*"` を含んでもそのツールを除外する。`["*", "!<tool-name>"]` は有効である。 |
@@ -118,13 +112,12 @@ agents:
 - 各modeのclass名集合が `defaultMode` のclass名集合と異なる（欠落・余分なclassがある）
 - agent がmodeテーブルに定義されていないclass を参照している
 - class の値が配列でない
-- 候補が `model` / `weight` / `settings` 以外のキーを持つ
-- 候補の `model` がない・文字列でない・最初の `/` で空にならない provider と model に分割できない、`weight` が正の有限数でない、`settings` が配列でない
-- `settings` または `settings.<provider>` がオブジェクトでない、provider ID が空または空白のみ、または `settings.<provider>` が `scoreRules` / `concurrencyLimit` 以外のキーを持つ
+- 候補が `model` / `settings` 以外のキーを持つ
+- 候補の `model` がない・文字列でない・最初の `/` で空にならない provider と model に分割できない
+- 候補に `settings` を指定したが、値がオブジェクトでない、`score` がない、または `score` 以外のキーを持つ
+- `settings` または `settings.<provider>` がオブジェクトでない、provider ID が空または空白のみ、または `settings.<provider>` が `score` / `concurrencyLimit` 以外のキーを持つ。`scoreRules` は未知キーとして設定エラーになる
 - `settings.<provider>.concurrencyLimit` が正の安全な整数でない、または同時実行枠をトップレベルの `providerConcurrencyLimits` に指定している
-- `settings.<provider>.scoreRules` が配列でない、またはルールがオブジェクトでない
-- ルールが `cron` / `multiply` 以外のキーを持つ、`multiply` が非負の有限数でも `<provider>.urgency` 形式でもない
-- ルールの `cron` が文字列でない、5フィールドの標準構文として不正（フィールド数が違う・値がフィールド範囲外・範囲の下限が上限より大きい・名前やマクロを含む）
+- 候補または provider の `score` が文字列でない、または [CEL の採点式](model-routing.spec.md#cel-による採点) の条件を満たさない
 - `tools`・`subagents`・`systemPrompt` が配列でない、要素が文字列でない
 - `tools` の否定指定が `!` だけ、または `"*"` 以外の同じツール名を許可と否定の両方で指定する
 - `default` が未定義の agent を指している

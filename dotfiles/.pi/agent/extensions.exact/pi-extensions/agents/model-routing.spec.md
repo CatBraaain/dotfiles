@@ -4,7 +4,7 @@ mode・classによる候補選択、usageによる採点、セッション中の
 
 ## mode の選択
 
-通常候補は実効mode の `modes.<mode>.<実効class>` から取得する。全modeが同じclass名集合を持ち、候補・順序・重み・settings はmodeごとに指定する。
+通常候補は実効mode の `modes.<mode>.<実効class>` から取得する。全modeが同じclass名集合を持ち、候補・順序・settings はmodeごとに指定する。
 
 初期mode は次の優先順で決める。セッション開始・`/new`・セッション切替・分岐では、この初期modeへ戻す。
 
@@ -33,7 +33,7 @@ class はモデル候補の配列であり、モデルの種類による制限�
 | cooldown待機中（[待機状態](rate-limit.spec.md#cooldown待機状態)） | 除外して次へ |
 | 上記いずれにも該当しない | 生存候補とする |
 
-解決1回につき `<LATEST>` の解決とハードフィルタを1回評価し、候補が1件でも「usage スコアリングによる候補の並べ替え」に従って採点し、最終スコア0の候補を除外する。候補の適用に失敗しても同じ配列の次へ進み、再照会・再ソートはしない。
+解決1回につき `<LATEST>` の解決とハードフィルタを1回評価し、候補が1件でも[採点と除外](#usage-スコアリングによる候補の並べ替え)を行う。候補の適用に失敗しても同じ配列の次へ進み、再照会・再ソートはしない。
 
 | 状態 | 結果 |
 | --- | --- |
@@ -58,63 +58,53 @@ class はモデル候補の配列であり、モデルの種類による制限�
 
 ## usage スコアリングによる候補の並べ替え
 
-class のハードフィルタを通った生存候補のうち、`usage --json` で `short` が `0` の provider の候補を採点前に除外する。`short` が正または不明の provider の候補は、`long` 枠から算出する urgency に従ってスコア順に並べ替える。CLI の入出力は `dotfiles/.agents/cli.exact/usage/SPEC.md` に従い、urgency の算出は拡張が担う。policy の解釈・並べ替え、モデルへのリクエスト、レート制限・cooldown の管理は拡張が担う。
+class のハードフィルタを通った生存候補のうち、`usage --json` で `short` が `0` の provider の候補を採点前に除外する。`short` が正または不明の provider の候補は、[CEL による採点](#cel-による採点)に従ってスコアを決める。CLI の入出力は `dotfiles/.agents/cli.exact/usage/SPEC.md` に従い、urgency の算出は拡張が担う。採点式の評価・候補の並べ替え、モデルへのリクエスト、レート制限・cooldown の管理は拡張が担う。
 
-通常のセッションルーティングと補助推論のusage照会は、拡張が決めた固定補助処理として通常のプロセス起動で `usage --json` を実行する。候補や設定ファイルを引数へ渡さず、stdoutとstderrを分離する。呼び出し元の中断信号を伝え、開始済みプロセスの終端を待つ。解決1回につき各候補のスコアを1回だけ計算し、降順に安定ソートする。同点は設定の配列順を維持し、CLIの出力順は順序の判断に使わない。同一 provider/model の重複候補も、それぞれの `weight` と `settings` で独立にスコア付けする。
+通常のセッションルーティングと補助推論のusage照会は、拡張が決めた固定補助処理として通常のプロセス起動で `usage --json` を実行する。候補や設定ファイルを引数へ渡さず、stdoutとstderrを分離する。呼び出し元の中断信号を伝え、開始済みプロセスの終端を待つ。
 
-スコアの計算式は「settings ルール（provider設定・cron・名前空間multiply）」が定める。候補別settingsを適用した最終スコアが0の候補は選択対象から除外する。同一モデルの重複候補は独立に判定し、0でないスコアの候補が残ればそのモデルを選択できる。
+解決1回につき、全候補に共通の現在時刻を使い、各候補を1回だけ採点する。同一 provider/model の重複候補も、それぞれの `settings` で独立に採点する。[採点結果による除外](#cel-による採点)の後、残った候補をスコアの降順に安定ソートする。同点の場合は CLI の出力順ではなく、設定の配列順を維持する。
 
 | 項目 | 挙動 |
 | --- | --- |
 | 利用状況の取得 | 生存候補が1件以上なら解決ごとに照会する。キャッシュや別の予熱は行わない |
-| CLI 不在（起動時のENOENT・終了コード127）・出力不正 | セッション内で以後のCLI照会を無効化する。urgencyを不明として、数値weight・multiply・cronによる採点と0除外を続ける |
-| 全provider照会失敗（終了コード1） | 全providerのurgencyを不明として、数値weight・multiplyによる採点を続ける |
-| その他のCLI実行失敗・中断・タイムアウト | その解決だけurgencyを不明として採点し、0除外を続ける。以後の照会は無効化しない。CLI実行の上限は25秒 |
+| CLI 不在（起動時のENOENT・終了コード127）・終了コード0で出力不正 | warm会話の起動時の表示用照会を除き、セッション内で以後の CLI照会を無効化する。全 provider の urgency を不明として採点と除外を続ける |
+| 全 provider の照会失敗（終了コード1） | 有効な JSON 配列は終了コード0と同じ規則で適用する。出力が空または不正なら、その解決だけ全 provider の urgency を不明として採点と除外を続ける。以後の照会は無効化しない |
+| その他の CLI実行失敗・中断・タイムアウト | その解決だけ全 provider の urgency を不明として採点と除外を続ける。以後の照会は無効化しない。CLI実行の上限は25秒 |
 | CLIのstderr診断 | stdoutのJSONと分離し、有効な配列の適用を妨げない |
 | 適用に失敗した候補 | 取得した同じ配列の次候補へ進む。再照会はしない |
 
-## settings ルール（provider設定・cron・名前空間multiply）
+## CEL による採点
 
-ルールは「倍率」であり、候補のスコアは次の形になる。暗黙の倍率はなく、ルールとして書いたときだけ掛かる。
+`score` には CEL（Common Expression Language）の式を文字列で1つ指定する。候補ごとに次の表で最初に該当する行を使う。式の戻り値がそのままスコアになる。
 
-```text
-score = (weight ?? 1) × 有効ルールの multiply₁ × multiply₂ × …
-```
+| 条件 | スコア |
+| --- | --- |
+| 候補に `settings.score` がある | この候補の式の戻り値 |
+| 候補の provider に `settings.<provider>.score` がある | この provider の式の戻り値 |
+| どちらもない | `1.0` |
 
-採点には、候補の `settings` があればその配列だけを使い、なければ候補の provider の `settings.<provider>.scoreRules` を使う。どちらもなければルールなし（×1）とする。
+スコアが0以下または非有限の候補は除外する。式の評価中に実行時エラーが起きた場合は、拡張の診断出力に警告を出してその候補を除外し、ほかの候補の採点を続ける。
 
-```yaml
-settings:
-  zai:
-    scoreRules:
-      - multiply: zai.urgency
-      - cron: "* 6-9 * * 1-5"
-        multiply: 0
-  deepseek:
-    scoreRules:
-      - cron: "* 1-3 * * 1-5"
-        multiply: 0
+[設定例](agent-management.spec.md#設定)の `zai` の採点式は、UTC の月曜から金曜の6:00〜9:59 には `0.0`、それ以外は `urgency` を返す。候補に `settings: { score: 'urgency > 0.8 ? 2.0 : 0.1' }` を指定すると、時間帯にかかわらず `urgency` が `0.8` を超えれば `2.0`、それ以外は `0.1` になる。
 
-defaultMode: standard
-modes:
-  standard:
-    high:
-      - model: zai/glm-5.3
-      - model: zai/glm-5.3-flash
-        settings:
-          - multiply: zai.urgency
-```
+### 式の変数と型
 
-ルールは2種類である。どちらも `multiply` は非負の有限数（0・0.5・1.5 などを許す）、または `<provider>.urgency` 形式の名前空間参照である。
+採点に使える変数は次の2つだけである。
 
-| ルール | 有効条件 | multiply |
+| 変数 | 型 | 値 |
 | --- | --- | --- |
-| `{multiply: <値>}` | 常に有効 | 数値はそのまま、名前空間参照は該当providerのurgency |
-| `{cron: <式>, multiply: <値>}` | 現在時刻（UTC）が cron 式にマッチする間だけ有効 | 同上 |
+| `urgency` | `double` | 候補自身の provider の urgency。不明なら `1.0` |
+| `providers` | `map` | `providers["<provider>"].urgency` で指定した provider の urgency（`double`）を参照する。キーに対応する usage 行がない場合や urgency が不明の場合は `1.0` |
 
-### 名前空間multiply
+`providers` のキーは、終了コード0または1の有効な usage JSON の各行の `provider`、採点対象の各候補の provider、トップレベルの `settings` のキーの和集合とする。キーの存在は `"openai-codex" in providers` で判定できる。識別子として書けるキーには `has(providers.zai)` も使える。存在しないキーへの添字アクセスは CEL の実行時エラーになる。
 
-`<provider>.urgency` は、最後の `.` で provider 部分と field 部分に分割し、field は `urgency` のみを認める（それ以外は設定エラー）。provider 部分は usage JSON の `provider` と完全一致で照合し、その行の `long`・`longResetsAt`・`longWindowMinutes` から拡張内部で算出するurgencyを倍率に使う。参照先providerの候補の有無には依存せず、自己参照と別provider参照を同じように扱う。参照するprovider名は設定の `multiply` で指定する。
+拡張が提供する関数は、現在時刻を判定する [`cron(string) -> bool`](#cron-式) だけである。CEL 標準の演算子とマクロは、CEL の言語仕様とライブラリの既定に従う。
+
+式は CEL の型規則に従い、戻り値の型を `double` とする。構文エラー、未知の変数や関数、型の不一致、`bool` や `int` など `double` 以外の戻り値は[設定エラー](agent-management.spec.md#設定の検証)とする。`urgency / 2` は型が一致しないため設定エラーだが、`urgency / 2.0` は有効である。比較には `urgency > 1` のように `int` リテラルを使える。
+
+### urgency の算出
+
+候補自身と `providers` の参照先のどちらも、provider ID が usage JSON の `provider` と完全一致する行の `long`・`longResetsAt`・`longWindowMinutes` を使う。候補にない provider も参照できる。
 
 算出式は `resetRate = max((resetMs - nowMs) / 60000, 60) / longWindowMinutes`、`urgency = (long / 100) / resetRate**2.5` とする。`resetMs` は `longResetsAt` をepochミリ秒へ変換した値、`nowMs` は拡張が採点する時点の現在時刻である。リセットまでの残り時間は60分を下限とし、resetRateとurgencyの丸めは行わない。
 
@@ -123,24 +113,26 @@ modes:
 | JSON全体が配列でない、各行の `provider` が非空文字列でない、または `long` が有限数値でも `null` でもない | 出力不正 |
 | `longResetsAt` が `null` でもパース可能なオフセット付き時刻文字列（`Z` または `±HH:mm`）でもない | 出力不正 |
 | `longWindowMinutes` が `null` でも正の有限数値でもない | 出力不正 |
-| 参照先provider行がない、または `long`・`longResetsAt`・`longWindowMinutes` のいずれかが `null` | urgency 不明として1を掛け、候補は保持する |
-| リセット済み（`resetMs ≤ nowMs`）、現在時刻が非有限、または算出結果が非有限 | urgency 不明として1を掛け、候補は保持する |
-| 有効な期間・未来のリセット日時があり、残量が0 | urgency は0。最終スコア0の除外規則に従う |
+| 参照先provider行がない、または `long`・`longResetsAt`・`longWindowMinutes` のいずれかが `null` | urgency 不明（`1.0`） |
+| リセット済み（`resetMs ≤ nowMs`）、現在時刻が非有限、または算出結果が非有限 | urgency 不明（`1.0`） |
+| 有効な期間・未来のリセット日時があり、残量が0 | urgency は `0.0`。除外はスコアで判定する |
 
 算出では、パース不能な日時と非正・非有限の期間もurgency不明として扱う。CLI JSONにこれらが含まれる場合は、上表の出力不正の規則を適用する。
 
 ### cron 式
 
-標準の5フィールド構文（分 時 日 月 曜日）で、UTC の現在時刻で評価する。分・時・日・月・曜日の全フィールドがマッチする瞬間のみルールが有効である。各フィールドで使える項目は次のとおり。名前（`JAN`・`SUN`）とマクロ（`@daily`）は拒否する。
+`cron(string) -> bool` の引数は、標準の5フィールド構文（分 時 日 月 曜日）の文字列リテラルに限る。変数や文字列の連結など、リテラル以外の式を渡すと設定エラーになる。UTC の現在時刻が全フィールドにマッチするときだけ `true` を返す。各フィールドで使える項目は次のとおり。名前（`JAN`・`SUN`）とマクロ（`@daily`）は拒否する。
 
 | 項目 | 意味 |
 | --- | --- |
 | `*` | フィールドの全範囲 |
 | 数値 | その値だけ |
 | `a-b` | a 以上 b 以下の範囲（両端を含む） |
-| `a,b,c` | リスト。各要素は上記のいずれか |
-| `*/n` | フィールド最小値から n Step ごと |
-| `a-b/n` | a から b まで n Step ごと |
+| `*/n` | フィールド最小値から n ごと |
+| `a-b/n` | a から b まで n ごと |
+| `a,b,c` | カンマ区切りのリスト |
+
+ステップ幅 `n` は1以上の整数とする。リストの各要素には、`*`、数値、範囲、ステップ付きの項目を指定できる。
 
 | フィールド | 範囲 |
 | --- | --- |
@@ -151,16 +143,6 @@ modes:
 | 曜日 | 0〜7（7 は 0 と同じ日曜） |
 
 範囲の下限が上限より大きい式、フィールド範囲外の値、フィールド数が5でない式は設定エラーである。曜日の 0 と 7 の同値扱い以外に特殊規則は作らない（日と曜日の OR 合成などもしない）。
-
-| 項目 | 挙動 |
-| --- | --- |
-| 複数のルール | すべて評価し、有効なルールの `multiply` を乗算する |
-| cron非マッチのルール | そのルールは無効（×1） |
-| ルールなし | 補正なし（×1）。候補は重みだけのスコアになる |
-| 名前空間参照・urgency 不明 | 1 を掛ける。候補は保持する |
-| 候補・ルールの未知キー、負や無限の `multiply`、不正な cron 式 | 設定検証で失敗させる |
-| 候補から参照されない provider の設定 | 許可する |
-| スコア0の候補 | 「usage スコアリングによる候補の並べ替え」の除外規則に従う |
 
 ## <LATEST> トークンの解決
 

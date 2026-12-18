@@ -20,9 +20,9 @@ import {
   recordCooldown,
   resolveCandidates,
   type ModelCandidate,
-  type SettingsRule,
+  type ProviderSettings,
 } from "./routing.ts";
-import { parseCronExpression } from "./cron.ts";
+import { compileScore, type Score } from "./score.ts";
 import { subagentSessionDir } from "./session-path.ts";
 import { registerAgentTool } from "./agent.ts";
 import { previewPromptSubmission } from "../send-delay/preview.ts";
@@ -102,7 +102,7 @@ export interface AgentDefinition {
 
 export interface AgentConfig {
   default: Agent;
-  settings?: Record<string, readonly SettingsRule[]>;
+  settings?: ProviderSettings;
   defaultMode: string;
   fallbackModel: Pick<ModelCandidate, "provider" | "model">;
   providerConcurrencyLimits?: ProviderConcurrencyLimits;
@@ -123,53 +123,14 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
-const NAMESPACE_MULTIPLY = /^(.+)\.urgency$/;
-
-function isSettingsMultiply(value: unknown): value is number | string {
-  if (typeof value === "number") return Number.isFinite(value) && value >= 0;
-  return typeof value === "string" && NAMESPACE_MULTIPLY.test(value);
-}
-
-function parseSettingsRules(raw: unknown, context: string): readonly SettingsRule[] | string {
-  if (!Array.isArray(raw)) return `${context} must be an array of rules`;
-  const rules: SettingsRule[] = [];
-  for (const entry of raw) {
-    if (!isRecord(entry)) return `${context} rule must be an object`;
-    for (const key of Object.keys(entry)) {
-      if (key !== "cron" && key !== "multiply") {
-        return `${context} rule has an unknown key: ${key}`;
-      }
-    }
-    const { cron, multiply } = entry;
-    if (!isSettingsMultiply(multiply)) {
-      return `${context} rule has an invalid multiply`;
-    }
-    let schedule: ReturnType<typeof parseCronExpression> | undefined;
-    if (cron !== undefined) {
-      if (typeof cron !== "string") {
-        return `${context} rule has an invalid cron expression`;
-      }
-      try {
-        schedule = parseCronExpression(cron);
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        return `${context} rule has an invalid cron expression: ${reason}`;
-      }
-    }
-    if (typeof multiply === "string") {
-      const provider = NAMESPACE_MULTIPLY.exec(multiply)![1]!;
-      rules.push({
-        ...(schedule === undefined ? {} : { cron: schedule }),
-        multiply: { provider },
-      });
-      continue;
-    }
-    rules.push({
-      ...(schedule === undefined ? {} : { cron: schedule }),
-      multiply,
-    });
+function parseScore(raw: unknown, path: string): Score | string {
+  if (typeof raw !== "string") return `${path} must be a string`;
+  try {
+    return compileScore(raw);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return `${path} is invalid: ${reason}`;
   }
-  return rules;
 }
 
 function parseProviderSettings(
@@ -178,18 +139,18 @@ function parseProviderSettings(
   if (raw === undefined) return {};
   if (!isRecord(raw)) return "settings must be an object keyed by provider ID";
 
-  const ruleEntries: Array<[string, readonly SettingsRule[]]> = [];
+  const entries: Array<[string, { score?: Score }]> = [];
   const limitEntries: Array<[string, number]> = [];
   for (const [provider, entry] of Object.entries(raw)) {
     if (provider.trim() === "") return "settings has a blank provider ID";
     const path = `settings.${provider}`;
     if (!isRecord(entry)) return `${path} must be an object`;
     for (const key of Object.keys(entry)) {
-      if (key !== "scoreRules" && key !== "concurrencyLimit")
+      if (key !== "score" && key !== "concurrencyLimit")
         return `${path} has an unknown key: ${key}`;
     }
 
-    const { scoreRules, concurrencyLimit } = entry;
+    const { score, concurrencyLimit } = entry;
     if (concurrencyLimit !== undefined) {
       if (
         typeof concurrencyLimit !== "number" ||
@@ -200,15 +161,13 @@ function parseProviderSettings(
       }
       limitEntries.push([provider, concurrencyLimit]);
     }
-    if (scoreRules !== undefined) {
-      const parsed = parseSettingsRules(scoreRules, `${path}.scoreRules`);
-      if (typeof parsed === "string") return parsed;
-      ruleEntries.push([provider, parsed]);
-    }
+    const parsed = score === undefined ? undefined : parseScore(score, `${path}.score`);
+    if (typeof parsed === "string") return parsed;
+    entries.push([provider, parsed === undefined ? {} : { score: parsed }]);
   }
 
   return {
-    ...(ruleEntries.length === 0 ? {} : { settings: Object.fromEntries(ruleEntries) }),
+    ...(entries.length === 0 ? {} : { settings: Object.fromEntries(entries) }),
     ...(limitEntries.length === 0
       ? {}
       : { providerConcurrencyLimits: Object.fromEntries(limitEntries) }),
@@ -229,11 +188,11 @@ function parseCandidates(raw: unknown, className: string): ModelCandidate[] | st
   for (const entry of raw) {
     if (!isRecord(entry)) return `class ${className} candidate must be an object`;
     for (const key of Object.keys(entry)) {
-      if (key !== "model" && key !== "weight" && key !== "settings") {
+      if (key !== "model" && key !== "settings") {
         return `class ${className} candidate has an unknown key: ${key}`;
       }
     }
-    const { model, weight, settings } = entry;
+    const { model, settings } = entry;
     if (!isNonEmptyString(model)) {
       return `class ${className} candidate needs a model string`;
     }
@@ -243,23 +202,21 @@ function parseCandidates(raw: unknown, className: string): ModelCandidate[] | st
     if (separator === -1 || provider === "" || modelName === "") {
       return `class ${className} candidate model must be <provider>/<model>: ${model}`;
     }
-    if (
-      weight !== undefined &&
-      (typeof weight !== "number" || !Number.isFinite(weight) || weight <= 0)
-    ) {
-      return `class ${className} candidate has an invalid weight`;
-    }
-    let rules: readonly SettingsRule[] | undefined;
+    let score: Score | undefined;
     if (settings !== undefined) {
-      const parsed = parseSettingsRules(settings, `class ${className} candidate settings`);
+      const path = `class ${className} candidate settings`;
+      if (!isRecord(settings)) return `${path} must be an object`;
+      for (const key of Object.keys(settings)) {
+        if (key !== "score") return `${path} has an unknown key: ${key}`;
+      }
+      const parsed = parseScore(settings.score, `${path}.score`);
       if (typeof parsed === "string") return parsed;
-      rules = parsed;
+      score = parsed;
     }
     candidates.push({
       provider,
       model: modelName,
-      ...(weight === undefined ? {} : { weight }),
-      ...(rules === undefined ? {} : { settings: rules }),
+      ...(score === undefined ? {} : { settings: { score } }),
     });
   }
   return candidates;
@@ -1325,16 +1282,16 @@ export default function agentsExtension(
 
   async function routeCandidates(
     candidates: readonly ModelCandidate[],
-    cwd: string,
+    ctx: ExtensionContext,
     signal?: AbortSignal,
     { recordUsageFailure = true } = {},
   ): Promise<readonly ModelCandidate[]> {
-    let usageStdout: string | undefined;
+    let result: Awaited<ReturnType<typeof runUsage>> | undefined;
     if (!routingUsageDisabled) {
       try {
-        const { exitCode, stdout } = await executeUsage(pi, signal, { cwd });
-        if (exitCode === 127 && recordUsageFailure && !signal?.aborted) routingUsageDisabled = true;
-        if (exitCode === 0) usageStdout = stdout;
+        result = await executeUsage(pi, signal, { cwd: ctx.cwd });
+        if (result.exitCode === 127 && recordUsageFailure && !signal?.aborted)
+          routingUsageDisabled = true;
       } catch (error) {
         if (
           recordUsageFailure &&
@@ -1348,8 +1305,13 @@ export default function agentsExtension(
       }
     }
     const nowMs = Date.now();
-    const usage = usageStdout === undefined ? undefined : parseRoutingUsage(usageStdout, nowMs);
-    if (usage === null && recordUsageFailure && !signal?.aborted) routingUsageDisabled = true;
+    const usage =
+      result?.exitCode === 0 || result?.exitCode === 1
+        ? parseRoutingUsage(result.stdout, nowMs)
+        : undefined;
+    if (result?.exitCode === 0 && usage === null && recordUsageFailure && !signal?.aborted) {
+      routingUsageDisabled = true;
+    }
     const eligible = usage
       ? candidates.filter(({ provider }) => !usage.shortExhaustedProviders.has(provider))
       : candidates;
@@ -1358,6 +1320,10 @@ export default function agentsExtension(
       usage?.urgencies ?? new Map(),
       config.settings ?? {},
       new Date(nowMs),
+      (message) => {
+        if (ctx.hasUI) ctx.ui.notify(message, "warning");
+        else process.stderr.write(`${message}\n`);
+      },
     );
   }
 
@@ -1408,7 +1374,7 @@ export default function agentsExtension(
       cooldowns,
       (provider, id) => ctx.modelRegistry.find(provider, id),
       Date.now(),
-      (survivors) => routeCandidates(survivors, ctx.cwd, signal, usageOptions),
+      (survivors) => routeCandidates(survivors, ctx, signal, usageOptions),
     );
   }
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "bun:test";
+import { compileScore } from "./score.ts";
 import {
   compareVersionStrings,
   isManualSelect,
@@ -194,10 +195,11 @@ describe("<LATEST> テンプレートの解決", () => {
       zai: ["glm-5.2", "glm-5.3"],
       commandcode: ["z-ai/glm-5.3-flash"],
     };
+    const settings = { score: compileScore("urgency") };
     const resolved = resolveCandidates(
       [
         { provider: "commandcode", model: "z-ai/glm-<LATEST>-flash" },
-        { provider: "zai", model: "glm-<LATEST>", weight: 2 },
+        { provider: "zai", model: "glm-<LATEST>", settings },
         { provider: "zai", model: "glm-5.2" },
         { provider: "zai", model: "glm-<LATEST>-air" },
       ],
@@ -205,7 +207,7 @@ describe("<LATEST> テンプレートの解決", () => {
     );
     assert.deepEqual(resolved, [
       { provider: "commandcode", model: "z-ai/glm-5.3-flash" },
-      { provider: "zai", model: "glm-5.3", weight: 2 },
+      { provider: "zai", model: "glm-5.3", settings },
       { provider: "zai", model: "glm-5.2" },
     ]);
   });

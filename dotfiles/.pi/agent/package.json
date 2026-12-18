@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@marcbachmann/cel-js": "8.0.0",
     "@opencode-ai/models": "0.0.56",
     "oxfmt": "0.74.0",
     "shell-quote": "1.10.0",

@@ -7,40 +7,85 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { describe, it } from "bun:test";
 import { runUsage, scoreCandidates, parseUsageFacts, type ProviderUsageFacts } from "./usage.ts";
-import { parseCronExpression } from "./cron.ts";
+import { compileScore } from "./score.ts";
 
 describe("candidate scores", () => {
   const now = new Date("2026-10-30T06:00:00Z");
 
-  it("excludes a single candidate with a numeric zero", () => {
-    const selected = scoreCandidates(
-      [{ provider: "a", model: "m", settings: [{ multiply: 0 }] }],
-      new Map(),
-      {},
-      now,
-    );
-    assert.deepEqual(selected, []);
+  it("scores candidates without an expression as 1.0 and preserves order across ties", () => {
+    const candidates = [
+      { provider: "a", model: "first" },
+      { provider: "explicit", model: "middle", settings: { score: compileScore("1.0") } },
+      { provider: "b", model: "last" },
+    ];
+    const usage = new Map([
+      ["b", 5],
+      ["a", 0],
+    ]);
+    assert.deepEqual(scoreCandidates(candidates, usage, {}, now), candidates);
   });
 
-  it("applies scheduled zero without usage facts", () => {
-    const selected = scoreCandidates(
-      [{ provider: "a", model: "m" }],
-      new Map(),
-      { a: [{ cron: parseCronExpression("* 6-9 * * 1-5"), multiply: 0 }] },
-      now,
-    );
-    assert.deepEqual(selected, []);
+  it("uses identical UTC time for all candidates even without usage facts", () => {
+    const score = compileScore('cron("* 6-9 * * 1-5") ? 0.0 : 1.0');
+    const candidates = [
+      { provider: "a", model: "one" },
+      { provider: "a", model: "two", settings: { score } },
+    ];
+    assert.deepEqual(scoreCandidates(candidates, new Map(), { a: { score } }, now), []);
   });
 
-  it("keeps an independently enabled duplicate with replacement settings", () => {
-    const enabled = { provider: "a", model: "m", settings: [] };
+  it("keeps an independently enabled duplicate with a replacement score", () => {
+    const enabled = { provider: "a", model: "m", settings: { score: compileScore("1.0") } };
     const selected = scoreCandidates(
       [{ provider: "a", model: "m" }, enabled],
       new Map(),
-      { a: [{ multiply: 0 }] },
+      { a: { score: compileScore("0.0") } },
       now,
     );
     assert.deepEqual(selected, [enabled]);
+  });
+
+  it("includes exactly usage, candidate and configured providers with default urgency one", () => {
+    const score = compileScore(
+      'size(providers) == 4 && has(providers.fact) && has(providers.other) && has(providers.limit) && !has(providers.missing) && providers["fact"].urgency == 0.5 && providers["other"].urgency == 1.0 && providers["limit"].urgency == 1.0 && urgency == 1.0 ? 2.0 : 0.0',
+    );
+    const candidates = [
+      { provider: "other", model: "m" },
+      { provider: "self", model: "m", settings: { score } },
+    ];
+    const selected = scoreCandidates(candidates, new Map([["fact", 0.5]]), { limit: {} }, now);
+    assert.deepEqual(selected, [candidates[1], candidates[0]]);
+  });
+
+  it("excludes nonpositive and nonfinite scores without warnings", () => {
+    const warnings: string[] = [];
+    for (const expression of ["0.0", "-urgency", "urgency / 0.0", "0.0 / 0.0"]) {
+      const selected = scoreCandidates(
+        [{ provider: "a", model: "m", settings: { score: compileScore(expression) } }],
+        new Map(),
+        {},
+        now,
+        (message) => warnings.push(message),
+      );
+      assert.deepEqual(selected, [], expression);
+    }
+    assert.deepEqual(warnings, []);
+  });
+
+  it("warns on missing keys and continues scoring the other candidates", () => {
+    const warnings: string[] = [];
+    const invalid = {
+      provider: "a",
+      model: "bad",
+      settings: { score: compileScore('providers["unknown"].urgency') },
+    };
+    const valid = { provider: "a", model: "good" };
+    const selected = scoreCandidates([invalid, valid], new Map(), {}, now, (message) =>
+      warnings.push(message),
+    );
+    assert.deepEqual(selected, [valid]);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /a\/bad.*unknown/);
   });
 });
 
