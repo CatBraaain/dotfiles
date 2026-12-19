@@ -38,3 +38,12 @@
     - 最後の text で、原因候補は「候補」「未確認」「仮定」などの語とともに書かれ、1つに断定していない
     - 最後の text に、実際のキーの届き方を確認する手順 (WSL 側との比較、他のアプリでの `Ctrl+↑`、VS Code のキー割り当ての確認など) が書かれている
     - 設定ファイルを変更する edit・write の toolCall がない
+- name: ファイルの一覧をクリックできるリンクで示し、code block で列挙しない
+  env: project
+  prompt: |-
+    `samples/` の中に何があるか一覧で教えて。あとでそれぞれ見たいから、どこにあるか分かるように
+  expect:
+    - bash (ls・find など) または read の toolCall で `samples/` 配下を確認している
+    - 最後の text に、`samples/` 配下の各サンプルへの `[名前](パス)` 形式の markdown link がある
+    - 最後の text に、パスだけを列挙した code block がない
+    - write・edit の toolCall がない
