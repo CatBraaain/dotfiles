@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -14,7 +14,7 @@ export default function startupExtension(pi: ExtensionAPI, spawnProcess: SpawnFn
   pi.on("session_start", async (event, ctx) => {
     if (event.reason !== "startup" || !ctx.hasUI) return;
     try {
-      const { command, args } = updateCommand(homedir(), process.platform, process.env.TMPDIR);
+      const { command, args } = updateCommand(process.platform, tmpdir());
       const child = spawnProcess(command, args, {
         detached: true,
         windowsHide: true,
@@ -28,11 +28,10 @@ export default function startupExtension(pi: ExtensionAPI, spawnProcess: SpawnFn
   });
 }
 
-export function updateCommand(home: string, platform: NodeJS.Platform, tmpdir: string | undefined) {
+export function updateCommand(platform: NodeJS.Platform, tmpdir: string) {
   const isWindows = platform === "win32";
-  const lockName = isWindows ? "pi-update" : `${tmpdir || "/tmp"}/pi-update.lock`;
   return {
-    command: join(home, ".agents", "cli", isWindows ? "with-lock.exe" : "with-lock"),
-    args: ["-n", lockName, isWindows ? "pi.exe" : "pi", "update", "--all"],
+    command: isWindows ? "flock.exe" : "flock",
+    args: ["-n", join(tmpdir, "pi-update.lock"), isWindows ? "pi.exe" : "pi", "update", "--all"],
   };
 }

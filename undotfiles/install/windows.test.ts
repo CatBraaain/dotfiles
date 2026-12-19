@@ -22,7 +22,7 @@ import { PI_LAUNCHER_NAME } from "./windows-pi";
 
 const wingetSourceId = "Microsoft.Winget.Source_8wekyb3d8bbwe";
 const customBucketDir = join(import.meta.dir, "scoop", "bucket");
-const customManifestApps = new Set(["runx", "wintasks"]);
+const customManifestApps = new Set(["runx", "wintasks", "flock"]);
 const refreshPath = [
   "powershell",
   "-NoProfile",
@@ -61,7 +61,7 @@ const workWinget = `w4po.ExplorerTabUtility AdrienAllard.FileConverter LocalSend
 const personalWinget = `Guru3D.Afterburner CPUID.CPU-Z Rem0o.FanControl HaraldBoegeholz.h2testw
   Mojang.MinecraftLauncher OBSProject.OBSStudio Guru3D.RTSS Valve.Steam Anki.Anki`;
 
-const devScoopApps = ["microsoft-coreutils", "psmux", "gh", "uv", "ripgrep"];
+const devScoopApps = ["microsoft-coreutils", "psmux", "gh", "uv", "ripgrep", "flock"];
 const workScoopApps = [
   "autologon",
   "easy-context-menu",
@@ -460,7 +460,7 @@ test("dev runs winget installs, Scoop installs/updates, and npm/custom in order"
       wingetInstall(devWinget),
       refreshPath,
       fixture.runningAppsQuery,
-      ...devScoopApps.map((app) => fixture.userScoop("install", app)),
+      ...devScoopApps.map((app) => fixture.userScoop("install", scoopTarget(app))),
       fixture.userScoop("update", ...devScoopApps),
       piInstall,
       piPrefixQuery,

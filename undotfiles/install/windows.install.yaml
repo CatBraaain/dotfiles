@@ -19,6 +19,7 @@ dev:
   - scoop: gh
   - scoop: uv
   - scoop: ripgrep
+  - scoop: flock
 
   - custom: pi
   - npm: "@playwright/cli@0.1.22"

@@ -38,7 +38,6 @@ const dotfiles = process.env.PI_REVIEW_DOTFILES ?? join(homedir(), "projects/dot
 const realPi = execFileSync("which", ["pi"], { encoding: "utf8" }).trim();
 const realTmux = execFileSync("which", ["tmux"], { encoding: "utf8" }).trim();
 let compiledPiMux: string | undefined;
-let compiledWithLock: string | undefined;
 const executablePath =
   process.env.PI_REVIEW_VSCODE ??
   join(homedir(), ".cache/agent-kit-screenshots/vscode-1.138.0/VSCode-linux-x64/code");
@@ -557,7 +556,7 @@ export class VSCodeFixture {
 
   tmux(args: string[]): string {
     const stopping = args[0] === "kill-server";
-    const command = stopping ? prepareWithLock() : join(this.directory, "bin/tmux");
+    const command = stopping ? "flock" : join(this.directory, "bin/tmux");
     const prefix = stopping ? [this.tmuxLock, realTmux, "-N"] : [];
     const result = spawnSync(
       command,
@@ -689,7 +688,7 @@ export class VSCodeFixture {
     }
     symlinkSync(compiledPiMux, join(this.directory, "bin/pi-mux"));
     symlinkSync(realPi, join(this.directory, "bin/pi"));
-    const withLock = prepareWithLock();
+    // flock -o keeps the lock out of the daemonized tmux server so kill-server can take it: https://man7.org/linux/man-pages/man1/flock.1.html
     write(
       join(this.directory, "bin/tmux"),
       `#!/bin/sh
@@ -700,7 +699,7 @@ fi
 for arg do
   case "$arg" in
     start-server|start|new-session|new)
-      exec '${withLock}' '${this.tmuxLock}' /bin/sh -c '
+      exec flock -o '${this.tmuxLock}' /bin/sh -c '
         if [ -e "$1" ]; then
           echo "Fixture tmux environment is closed" >&2
           exit 64
@@ -840,15 +839,6 @@ exec '${realTmux}' -N "$@"
       },
     }).trim();
   }
-}
-
-function prepareWithLock(): string {
-  if (compiledWithLock !== undefined) return compiledWithLock;
-  const source = join(dotfiles, ".agents/cli.exact/with-lock/src/main.ts");
-  const executable = join(fixtureDirectory(), "with-lock");
-  execFileSync("bun", ["build", "--compile", source, "--outfile", executable]);
-  compiledWithLock = executable;
-  return executable;
 }
 
 function fixtureDirectory(): string {
