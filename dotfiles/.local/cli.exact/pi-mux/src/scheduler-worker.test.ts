@@ -77,8 +77,9 @@ function makeFixture() {
   mkdirSync(extension, { recursive: true });
   writeFileSync(join(extension, "index.ts"), "");
   writeFileSync(join(config, "pi.conf"), "set-option -s exit-empty off\n");
+  writeFileSync(join(root, "uvx"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   const env = {
-    PATH: process.env.PATH,
+    PATH: `${root}:${process.env.PATH}`,
     HOME: home,
     XDG_RUNTIME_DIR: runtime,
     PI_CODING_AGENT_DIR: agentDir,

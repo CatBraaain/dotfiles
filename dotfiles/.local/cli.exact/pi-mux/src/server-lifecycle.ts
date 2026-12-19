@@ -1,7 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import type { Operation } from "./cli-arguments";
 import { type Config, prepareDirectory, type TmuxConfig } from "./configuration";
 import { windowsClaimLock, withLock } from "./locks";
@@ -262,17 +259,14 @@ async function windowsServerLifecycle(
         status,
       );
       if (!stoppedPanes) return undefined;
+      const browserStatus = original ? await stopSharedBrowser(config) : 0;
       if (operation.kind === "stop") {
-        await stopMachineServers(config);
         if (original) await pruneStoppedEmptySessions(config, original.instance, stoppedPanes);
-        return 0;
+        return browserStatus;
       }
       prepareDirectory(config.directory);
-      if (!original)
-        return (await startAndRestore(config, true, undefined, "fresh")).failures > 0 ? 2 : 0;
-      return await restoreAfterMachineServerStop(config, () =>
-        startAndRestore(config, true, undefined, "fresh"),
-      );
+      const restored = await startAndRestore(config, true, undefined, "fresh");
+      return restored.failures > 0 ? 2 : browserStatus;
     });
     if (result !== undefined) return result;
     await Bun.sleep(POLL_INTERVAL_MS);
@@ -412,37 +406,27 @@ async function pruneStoppedEmptySessions(config: TmuxConfig, generation: string,
   writeSnapshot(config, { ...snapshot, sessions });
 }
 
-async function stopMachineServers(config: Config): Promise<void> {
-  const piServers = join(
-    homedir(),
-    ".agents",
-    "cli",
-    platform.windows ? "pi-servers.exe" : "pi-servers",
-  );
-  if (!existsSync(piServers)) return;
-  const child = Bun.spawn([piServers, "stop"], {
-    env: config.env,
-    stdin: "ignore",
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  const exitCode = await child.exited;
-  if (exitCode !== 0) throw new Error(`pi-servers stop failed with exit code ${exitCode}`);
-}
-
-async function restoreAfterMachineServerStop(
-  config: Config,
-  restore: () => Promise<{ failures: number }>,
-): Promise<number> {
-  let machineServersStopped = true;
+async function stopSharedBrowser(config: Config): Promise<number> {
   try {
-    await stopMachineServers(config);
+    const child = Bun.spawn(
+      [
+        "uvx",
+        "--from",
+        "git+https://github.com/CatBraaain/stealthweb",
+        "stealthweb",
+        "serve",
+        "stop",
+      ],
+      { env: config.env, stdin: "ignore", stdout: "ignore", stderr: "inherit" },
+    );
+    const exitCode = await child.exited;
+    if (!child.signalCode && exitCode === 0) return 0;
+    const reason = child.signalCode ?? `exit code ${exitCode}`;
+    console.error(`pi-mux: stealthweb serve stop failed with ${reason}`);
   } catch (error) {
-    machineServersStopped = false;
-    console.error(`pi-mux: ${errorMessage(error)}`);
+    console.error(`pi-mux: cannot run stealthweb serve stop via uvx: ${errorMessage(error)}`);
   }
-  if ((await restore()).failures > 0) return 2;
-  return machineServersStopped ? 0 : 1;
+  return 1;
 }
 
 export async function serverLifecycle(config: Config, operation: ServerOperation): Promise<number> {
@@ -561,13 +545,14 @@ async function linuxServerLifecycle(
       }
       if (await serverLifetime(config))
         throw new Error(`Dedicated server did not remain stopped during ${operation.kind}`);
+      const browserStatus = await stopSharedBrowser(config);
       if (operation.kind === "stop") {
-        await stopMachineServers(config);
         await pruneStoppedEmptySessions(config, original.generation, panes);
-        return 0;
+        return browserStatus;
       }
       prepareDirectory(config.directory);
-      return await restoreAfterMachineServerStop(config, () => startAndRestore(config, true));
+      const restored = await startAndRestore(config, true);
+      return restored.failures > 0 ? 2 : browserStatus;
     });
     if (result !== undefined) return result;
     await Bun.sleep(POLL_INTERVAL_MS);

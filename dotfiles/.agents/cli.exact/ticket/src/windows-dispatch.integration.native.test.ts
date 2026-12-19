@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Database } from "bun:sqlite";
 import { dispatcherName } from "./dispatch";
+import { fixturePathWithUvx } from "../../../../.local/cli.exact/pi-mux/src/windows/test-support/windows-native-cleanup";
 import { writeWindowsNpmPiFixture } from "../../../../.local/cli.exact/pi-mux/src/windows/test-support/windows-npm-fixture";
 
 const ticketMain = join(import.meta.dir, "main.ts");
@@ -119,7 +120,7 @@ async function nativeFixture(
   const root = mkdtempSync(join(tmpdir(), "ticket-native-"));
   const systemEnv: NodeJS.ProcessEnv = {
     ...process.env,
-    PATH: `${root};${dirname(psmux)};${process.env.PATH}`,
+    PATH: fixturePathWithUvx(root, `${root};${dirname(psmux)};${process.env.PATH}`),
   };
   for (const key of Object.keys(systemEnv)) {
     if (

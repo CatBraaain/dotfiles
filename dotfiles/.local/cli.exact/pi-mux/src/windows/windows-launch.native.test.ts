@@ -17,7 +17,10 @@ import { INITIAL_REQUEST_DIRECTORY } from "../initial-request-files";
 import { metadataFileIdentity } from "../session-metadata";
 import { WindowsManagement, windowsManagementScope } from "./windows-management";
 import { runWindowsPeerPaneCommands } from "./windows-lifecycle";
-import { registerWindowsNativeCleanup } from "./test-support/windows-native-cleanup";
+import {
+  fixturePathWithUvx,
+  registerWindowsNativeCleanup,
+} from "./test-support/windows-native-cleanup";
 import { writeWindowsNpmPiFixture } from "./test-support/windows-npm-fixture";
 import { isUncPath } from "./windows-pi-command";
 import { inspectWindowsProcess, readWindowsProcessGroup } from "./windows-process";
@@ -133,7 +136,7 @@ test.skipIf(!tmux || !node)(
       PSMUX_DATA_DIR: data,
       PSMUX_NO_WARM: "1",
       npm_config_prefix: root,
-      PATH: `${root};${dirname(tmux)};${process.env.PATH}`,
+      PATH: fixturePathWithUvx(root, `${root};${dirname(tmux)};${process.env.PATH}`),
       RECEIVED_PATH: received,
       PI_HARDWARE_CURSOR: "0",
       TICKET_TEST_TMUX_SOCKET: socket,
@@ -522,7 +525,7 @@ test
       PSMUX_DATA_DIR: join(root, "registry"),
       PSMUX_NO_WARM: "1",
       npm_config_prefix: root,
-      PATH: `${root};${dirname(tmux)};${process.env.PATH}`,
+      PATH: fixturePathWithUvx(root, `${root};${dirname(tmux)};${process.env.PATH}`),
     };
     for (const key of Object.keys(env)) {
       if (
@@ -710,7 +713,10 @@ test.skipIf(!tmux || !node || !isUncPath(uncCwd))(
       LOCALAPPDATA: root,
       PI_MUX_TEST_RELOAD_READINESS: "1",
       npm_config_prefix: root,
-      PATH: `${root};${dirname(tmux)};${dirname(node)};${process.env.PATH}`,
+      PATH: fixturePathWithUvx(
+        root,
+        `${root};${dirname(tmux)};${dirname(node)};${process.env.PATH}`,
+      ),
     };
     for (const key of Object.keys(env)) {
       if (
@@ -868,7 +874,7 @@ test.skipIf(!tmux || !node)(
       PSMUX_DATA_DIR: registry,
       PSMUX_NO_WARM: "1",
       npm_config_prefix: root,
-      PATH: `${dirname(tmux)};${dirname(node)};${process.env.PATH}`,
+      PATH: fixturePathWithUvx(root, `${dirname(tmux)};${dirname(node)};${process.env.PATH}`),
     });
     async function run(args: string[], overrides: NodeJS.ProcessEnv = {}) {
       const child = Bun.spawn(args, {
@@ -1455,7 +1461,7 @@ function windowsPeerFixture() {
     PSMUX_DATA_DIR: registry,
     PSMUX_NO_WARM: "1",
     npm_config_prefix: root,
-    PATH: `${dirname(tmux)};${dirname(node)};${process.env.PATH}`,
+    PATH: fixturePathWithUvx(root, `${dirname(tmux)};${dirname(node)};${process.env.PATH}`),
   });
   async function run(args: string[], overrides: NodeJS.ProcessEnv = {}) {
     const child = Bun.spawn(args, {
@@ -1575,7 +1581,7 @@ for (const hasSavedMatch of [false, true]) {
         PSMUX_DATA_DIR: registry,
         PSMUX_NO_WARM: "1",
         npm_config_prefix: root,
-        PATH: `${dirname(tmux)};${dirname(node)};${process.env.PATH}`,
+        PATH: fixturePathWithUvx(root, `${dirname(tmux)};${dirname(node)};${process.env.PATH}`),
       });
       async function run(args: string[]) {
         const child = Bun.spawn(args, {

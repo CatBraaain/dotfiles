@@ -6,7 +6,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { INITIAL_REQUEST_DIRECTORY } from "../initial-request-files";
 import type { ListedWorkspace } from "../session-list";
-import { registerWindowsNativeCleanup } from "./test-support/windows-native-cleanup";
+import {
+  fixturePathWithUvx,
+  registerWindowsNativeCleanup,
+} from "./test-support/windows-native-cleanup";
 import { writeWindowsNpmPiFixture } from "./test-support/windows-npm-fixture";
 import {
   observeWindowsIdentity,
@@ -130,7 +133,7 @@ it.skipIf(!tmux || !node)(
       PSMUX_DATA_DIR: registry,
       PSMUX_NO_WARM: "1",
       npm_config_prefix: root,
-      PATH: [root, dirname(tmux), process.env.PATH].join(";"),
+      PATH: fixturePathWithUvx(root, [root, dirname(tmux), process.env.PATH].join(";")),
       RELOAD_LOG_DIR: root,
       PI_HARDWARE_CURSOR: "0",
     };

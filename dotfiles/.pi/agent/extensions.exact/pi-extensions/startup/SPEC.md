@@ -1,26 +1,24 @@
 # startup拡張機能Spec
 
-pi 起動時の準備を行う実行ファイルを detached で呼ぶ。自動更新と検索サービスの先行起動は [pi-servers CLI の仕様](../../../../../.agents/cli.exact/pi-servers/SPEC.md) に従う。
+この仕様は、pi本体とパッケージの自動更新について、起動条件、更新コマンド、`with-lock` による排他、セッションへの影響を定める。それ以外の実現方法は実装に委ねる。
 
 ## 起動条件
 
-`session_start.reason` が `startup` で、TUI / RPC モードのときだけ実行ファイルを起動する。
+`session_start.reason` が `startup` で `ctx.hasUI` が真のとき（TUI・RPC）に限り、起動ごとに1回、`pi update --all` をバックグラウンドで試みる。
 
-## spawn の条件
+## 更新と排他
 
-| 項目 | 契約 |
+`~/.agents/cli/` の `with-lock` を使い、次の引数で PATH 上の更新コマンドを実行する。
+
+| 環境 | コマンド |
 | --- | --- |
-| コマンド | `piServersExecutablePath()` = `~/.agents/cli/pi-servers`（windows は `pi-servers.exe`）。直接実行する |
-| 引数 | なし |
-| `detached` | `true`（pi終了後も子プロセスが生きる） |
-| `stdio` | `"ignore"` |
+| Windows | `with-lock.exe -n pi-update pi.exe update --all` |
+| Windows 以外 | `with-lock -n <ロック名> pi update --all` |
 
-コマンドはこのスクリプトを単一の実行ファイルにしたもので、`bun` を介さずに起動する。
+Windows では `pi.exe` だけを使い、`pi.cmd` と `pi.ps1` は起動しない。Windows 以外のロック名は `${TMPDIR:-/tmp}/pi-update.lock` とする。
 
-spawnした子プロセスは `unref()` し、pi の終了を妨げない。
+Windows・Linux・macOS では、更新プロセスが終了するまでロックを保持する。同じロックを取得できなければ、待機せずその回の更新を見送る。`with-lock` または更新コマンドがない場合も更新を見送る。
 
-## 失敗時
+## セッションへの影響
 
-- spawn が同期的に throwした場合は握り潰す
-- スクリプト不在（ENOENT）など非同期の `error` イベントは空のリスナーで握り潰す（リスナー未登録だと uncaught exception で pi が落ちるため）
-- どの失敗でもセッションの開始には影響しない
+`with-lock` は標準入出力と標準エラーを切り離して detached で起動する。セッション開始は更新を待たず、pi と更新は互いの終了を妨げない。起動時の同期例外、非同期の起動エラー、更新失敗のいずれもセッションに影響しない。

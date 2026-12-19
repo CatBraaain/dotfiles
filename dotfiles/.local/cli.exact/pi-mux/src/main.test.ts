@@ -1287,6 +1287,7 @@ async function waitUntil(condition: () => boolean, timeoutMs = 5_000): Promise<v
 
 class SessionFixture {
   readonly directory: string;
+  readonly uvxLog: string;
   readonly socket: string;
   readonly cwd: string;
   readonly agentDir: string;
@@ -1328,6 +1329,15 @@ class SessionFixture {
       "workspace",
     ])
       mkdirSync(join(this.directory, directory), { recursive: true, mode: 0o700 });
+    this.uvxLog = join(this.directory, "uvx-calls.log");
+    writeFileSync(
+      join(this.directory, "bin/uvx"),
+      `#!/bin/sh
+tmux -S ${JSON.stringify(this.socket)} display-message -p "#{pid}" >/dev/null 2>&1
+printf '%s\\n' "tmux exit=$?" "$@" >> ${JSON.stringify(this.uvxLog)}
+`,
+      { mode: 0o700 },
+    );
     writeFileSync(join(this.directory, "agent/extensions/pi-extensions/index.ts"), "");
     writeFileSync(
       join(this.directory, "bin/tmux"),
@@ -4457,27 +4467,9 @@ function addUnmanagedSession(fixture: SessionFixture, name: string, state: strin
   return id;
 }
 
-function installPiServers(
-  fixture: SessionFixture,
-  { exitCode = 0, stderr = "" }: { exitCode?: number; stderr?: string } = {},
-): string {
-  const log = join(fixture.directory, "pi-servers-calls.log");
-  const piServers = join(fixture.directory, "home/.agents/cli/pi-servers");
-  mkdirSync(dirname(piServers), { recursive: true });
-  writeFileSync(
-    piServers,
-    [
-      "#!/bin/sh",
-      `tmux -S ${JSON.stringify(fixture.socket)} display-message -p "#{pid}" >/dev/null 2>&1`,
-      `printf '%s exit=%s\\n' "$*" "$?" >> ${JSON.stringify(log)}`,
-      ...(stderr ? [`printf '%s\\n' ${JSON.stringify(stderr)} >&2`] : []),
-      `exit ${exitCode}`,
-      "",
-    ].join("\n"),
-    { mode: 0o700 },
-  );
-  return log;
-}
+const browserStopLog =
+  "tmux exit=1\n--from\ngit+https://github.com/CatBraaain/stealthweb\nstealthweb\nserve\nstop\n";
+const failingUvx = "#!/bin/sh\necho 'cannot stop browser' >&2\nexit 17\n";
 
 function dedicatedServerIsStopped(fixture: SessionFixture): boolean {
   const server = spawnSync(
@@ -7109,16 +7101,45 @@ describe("stop", () => {
     ["stop", "waiting-user", []],
     ["stop --force", "running", ["--force"]],
   ] as const)(
-    "runs pi-servers stop after the dedicated server stops (%s)",
+    "stops the shared browser after the dedicated server stops (%s)",
     async (_command, state, flags) => {
       const fixture = new SessionFixture();
       try {
         prepareManagedPi(fixture);
         const id = addManagedSession(fixture, "target", state);
-        const log = installPiServers(fixture);
         const result = fixture.run(["stop", ...flags]);
         assert.equal(result.status, 0, result.stderr);
-        assert.equal(readFileSync(log, "utf8"), "stop exit=1\n");
+        assert.equal(readFileSync(fixture.uvxLog, "utf8"), browserStopLog);
+        assert.equal(dedicatedServerIsStopped(fixture), true);
+        assert.deepEqual(restoreDocument(fixture).workspaces, [
+          { cwd: fixture.cwd, sessions: [id] },
+        ]);
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    20_000,
+  );
+
+  it.skipIf(process.platform !== "linux").each([
+    [
+      "exits nonzero",
+      failingUvx,
+      /^cannot stop browser\npi-mux: stealthweb serve stop failed with exit code 17\n$/,
+    ],
+    ["receives a signal", "#!/bin/sh\nkill -TERM $$\n", /stealthweb serve stop.*SIGTERM/],
+    ["cannot start", "#!/no-such-interpreter\n", /stealthweb serve stop.*uvx.*ENOENT/],
+  ] as const)(
+    "keeps the dedicated server stopped and reports why uvx %s",
+    async (_reason, script, diagnostic) => {
+      const fixture = new SessionFixture();
+      try {
+        prepareManagedPi(fixture);
+        const id = addManagedSession(fixture, "target", "waiting-user");
+        writeFileSync(join(fixture.directory, "bin/uvx"), script);
+        const result = fixture.run(["stop"], { PATH: join(fixture.directory, "bin") });
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, diagnostic);
         assert.equal(dedicatedServerIsStopped(fixture), true);
         assert.deepEqual(restoreDocument(fixture).workspaces, [
           { cwd: fixture.cwd, sessions: [id] },
@@ -7131,56 +7152,14 @@ describe("stop", () => {
   );
 
   it.skipIf(process.platform !== "linux")(
-    "fails after stopping the dedicated server when pi-servers stop fails",
+    "does not run uvx when the dedicated server is absent",
     async () => {
       const fixture = new SessionFixture();
       try {
         prepareManagedPi(fixture);
-        addManagedSession(fixture, "target", "waiting-user");
-        installPiServers(fixture, { exitCode: 1, stderr: "pi-servers: cannot stop a server" });
-        const result = fixture.run(["stop"]);
-        assert.equal(result.status, 1);
-        assert.equal(
-          result.stderr,
-          "pi-servers: cannot stop a server\npi-mux: pi-servers stop failed with exit code 1\n",
-        );
-        assert.equal(dedicatedServerIsStopped(fixture), true);
-      } finally {
-        await fixture.cleanup();
-      }
-    },
-    20_000,
-  );
-
-  it.skipIf(process.platform !== "linux")(
-    "succeeds without running pi-servers when it is not installed",
-    async () => {
-      const fixture = new SessionFixture();
-      try {
-        prepareManagedPi(fixture);
-        addManagedSession(fixture, "target", "waiting-user");
-        assert.equal(existsSync(join(fixture.directory, "home/.agents/cli")), false);
         const result = fixture.run(["stop"]);
         assert.equal(result.status, 0, result.stderr);
-        assert.equal(result.stderr, "");
-        assert.equal(dedicatedServerIsStopped(fixture), true);
-      } finally {
-        await fixture.cleanup();
-      }
-    },
-    20_000,
-  );
-
-  it.skipIf(process.platform !== "linux")(
-    "does not run pi-servers stop when the dedicated server is absent",
-    async () => {
-      const fixture = new SessionFixture();
-      try {
-        prepareManagedPi(fixture);
-        const log = installPiServers(fixture);
-        const result = fixture.run(["stop"]);
-        assert.equal(result.status, 0, result.stderr);
-        assert.equal(existsSync(log), false);
+        assert.equal(existsSync(fixture.uvxLog), false);
         assert.equal(existsSync(fixture.socket), false);
       } finally {
         await fixture.cleanup();
@@ -7545,16 +7524,15 @@ describe("restart", () => {
     }
   }, 20000);
 
-  it("runs pi-servers stop before starting the new server", async () => {
+  it("stops the shared browser before starting the new server", async () => {
     const fixture = new SessionFixture();
     try {
       prepareManagedPi(fixture);
       const id = addManagedSession(fixture, "target", "waiting-user");
       const previousPid = fixture.tmux(["display-message", "-p", "#{pid}"]);
-      const log = installPiServers(fixture);
       const result = fixture.run(["restart"]);
       assert.equal(result.status, 0, result.stderr);
-      assert.equal(readFileSync(log, "utf8"), "stop exit=1\n");
+      assert.equal(readFileSync(fixture.uvxLog, "utf8"), browserStopLog);
       assert.notEqual(fixture.tmux(["display-message", "-p", "#{pid}"]), previousPid);
       const launched = JSON.parse(
         readFileSync(join(fixture.directory, "launches.jsonl"), "utf8").trim(),
@@ -7565,17 +7543,17 @@ describe("restart", () => {
     }
   }, 20000);
 
-  it("restores the conversation and exits 1 when pi-servers stop fails", async () => {
+  it("restores the conversation and exits 1 when the shared browser fails to stop", async () => {
     const fixture = new SessionFixture();
     try {
       prepareManagedPi(fixture);
       const id = addManagedSession(fixture, "target", "waiting-user");
-      installPiServers(fixture, { exitCode: 1, stderr: "pi-servers: cannot stop a server" });
-      const result = fixture.run(["restart"]);
+      writeFileSync(join(fixture.directory, "bin/uvx"), failingUvx);
+      const result = fixture.run(["restart", "--force"]);
       assert.equal(result.status, 1);
       assert.equal(
         result.stderr,
-        "pi-servers: cannot stop a server\npi-mux: pi-servers stop failed with exit code 1\n",
+        "cannot stop browser\npi-mux: stealthweb serve stop failed with exit code 17\n",
       );
       const launched = JSON.parse(
         readFileSync(join(fixture.directory, "launches.jsonl"), "utf8").trim(),
@@ -7587,31 +7565,30 @@ describe("restart", () => {
     }
   }, 20000);
 
-  it("exits 2 when the restoration fails even if pi-servers stop failed", async () => {
+  it("exits 2 when restoration and shared browser shutdown both fail", async () => {
     const fixture = new SessionFixture();
     try {
       prepareManagedPi(fixture);
       const id = addManagedSession(fixture, "target", "waiting-user");
       writeFileSync(join(fixture.directory, "bin/pi"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
-      installPiServers(fixture, { exitCode: 1 });
+      writeFileSync(join(fixture.directory, "bin/uvx"), failingUvx);
       const result = fixture.run(["restart"]);
       assert.equal(result.status, 2, result.stderr);
       assert.match(result.stderr, new RegExp(id));
-      assert.match(result.stderr, /pi-servers stop failed with exit code 1/);
+      assert.match(result.stderr, /stealthweb serve stop failed with exit code 17/);
       assert.deepEqual(restoreDocument(fixture).workspaces, [{ cwd: fixture.cwd, sessions: [id] }]);
     } finally {
       await fixture.cleanup();
     }
   }, 20000);
 
-  it("does not run pi-servers stop when the dedicated server is absent", async () => {
+  it("does not run uvx when the dedicated server is absent", async () => {
     const fixture = new SessionFixture();
     try {
       prepareManagedPi(fixture);
-      const log = installPiServers(fixture);
       const result = fixture.run(["restart"]);
       assert.equal(result.status, 0, result.stderr);
-      assert.equal(existsSync(log), false);
+      assert.equal(existsSync(fixture.uvxLog), false);
       assert.equal(existsSync(fixture.socket), true);
     } finally {
       await fixture.cleanup();

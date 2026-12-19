@@ -1,9 +1,26 @@
 import { onTestFinished } from "bun:test";
-import { existsSync, rmSync } from "node:fs";
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 const MUX_STOP_TIMEOUT_MS = 30_000;
 const PSMUX_KILL_TIMEOUT_MS = 5_000;
 const CLEANUP_TIMEOUT_MS = 45_000;
+
+export function fixturePathWithUvx(root: string, originalPath: string): string {
+  const source = join(root, "uvx.ts");
+  const bin = join(root, "uvx-bin");
+  mkdirSync(bin);
+  const exe = join(bin, "uvx.exe");
+  writeFileSync(source, "process.exit(0);\n");
+  const built = Bun.spawnSync([process.execPath, "build", "--compile", source, "--outfile", exe], {
+    windowsHide: true,
+  });
+  assert.equal(built.exitCode, 0, built.stderr.toString());
+  const path = `${bin};${originalPath}`;
+  assert.equal(Bun.which("uvx", { PATH: path }), exe);
+  return path;
+}
 
 export function registerWindowsNativeCleanup({
   root,

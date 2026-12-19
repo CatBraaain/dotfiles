@@ -1,53 +1,17 @@
 import assert from "node:assert/strict";
-import { describe, it } from "bun:test";
-import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { describe, it, mock } from "bun:test";
+import { ChildProcess } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import startupExtension, { piServersExecutablePath, type SpawnFn } from "./extension";
-
-interface FakeChild {
-  errorListener: (() => void) | undefined;
-  unrefCount: number;
-  on(event: string, listener: () => void): void;
-  unref(): void;
-}
-
-function fakeChild(): FakeChild & ChildProcess {
-  const child: FakeChild = {
-    errorListener: undefined,
-    unrefCount: 0,
-    on(event, listener) {
-      if (event === "error") child.errorListener = listener;
-    },
-    unref() {
-      child.unrefCount += 1;
-    },
-  };
-  return child as unknown as FakeChild & ChildProcess;
-}
-
-interface SpawnCall {
-  command: string;
-  args: readonly string[];
-  options: SpawnOptions;
-}
-
-function recordingSpawn(
-  child: FakeChild & ChildProcess,
-  throws = false,
-): { spawnProcess: SpawnFn; calls: SpawnCall[] } {
-  const calls: SpawnCall[] = [];
-  const spawnProcess: SpawnFn = (command, args, options) => {
-    calls.push({ command, args, options });
-    if (throws) throw new Error("spawn failed");
-    return child;
-  };
-  return { spawnProcess, calls };
-}
+import startupExtension, { updateCommand, type SpawnFn } from "./extension";
 
 type SessionStartHandler = (event: { reason: string }, ctx: { hasUI: boolean }) => Promise<void>;
 
-function loadExtension(spawnProcess: SpawnFn): { sessionStart: SessionStartHandler | undefined } {
+function loadExtension() {
+  const child = new ChildProcess();
+  const unref = mock(() => {});
+  child.unref = unref;
+  const spawnProcess = mock<SpawnFn>(() => child);
   let sessionStart: SessionStartHandler | undefined;
   startupExtension(
     {
@@ -57,92 +21,87 @@ function loadExtension(spawnProcess: SpawnFn): { sessionStart: SessionStartHandl
     } as never,
     spawnProcess,
   );
-  return { sessionStart };
+  assert.ok(sessionStart);
+  return { sessionStart, spawnProcess, child, unref };
 }
 
-async function startSession(
-  spawnProcess: SpawnFn,
-  reason: string,
-  ctx = { hasUI: true },
-): Promise<ReturnType<typeof loadExtension>> {
-  const captured = loadExtension(spawnProcess);
-  assert.ok(captured.sessionStart);
-  await captured.sessionStart({ reason }, ctx);
-  return captured;
-}
-
-describe("スクリプトのパス", () => {
-  it("POSIX では .agents/cli/pi-servers を指す", () => {
-    const home = join(homedir(), "test home");
-    assert.equal(
-      piServersExecutablePath(home, "linux"),
-      join(home, ".agents", "cli", "pi-servers"),
-    );
+describe("session start", () => {
+  it("starts one detached update without waiting for it to finish", async () => {
+    const { sessionStart, spawnProcess, unref } = loadExtension();
+    await sessionStart({ reason: "startup" }, { hasUI: true });
+    const { command, args } = updateCommand(homedir(), process.platform, process.env.TMPDIR);
+    assert.deepEqual(spawnProcess.mock.calls, [
+      [command, args, { detached: true, windowsHide: true, stdio: "ignore" }],
+    ]);
+    assert.equal(unref.mock.calls.length, 1);
   });
 
-  it("windows では .agents/cli/pi-servers.exe を指す", () => {
-    assert.equal(
-      piServersExecutablePath("C:\\Users\\u", "win32"),
-      join("C:\\Users\\u", ".agents", "cli", "pi-servers.exe"),
-    );
-  });
-});
-
-describe("spawn 条件", () => {
-  it("reason が startup のとき pi-servers スクリプトを引数なしで spawn する", async () => {
-    const { spawnProcess, calls } = recordingSpawn(fakeChild());
-    await startSession(spawnProcess, "startup");
-    assert.deepEqual(
-      calls.map(({ command, args }) => [command, args]),
-      [[piServersExecutablePath(), []]],
-    );
-  });
-
-  it("does not spawn startup without a UI", async () => {
-    const { spawnProcess, calls } = recordingSpawn(fakeChild());
-    await startSession(spawnProcess, "startup", { hasUI: false });
-    assert.equal(calls.length, 0);
+  it("skips startup without a UI", async () => {
+    const { sessionStart, spawnProcess } = loadExtension();
+    await sessionStart({ reason: "startup" }, { hasUI: false });
+    assert.equal(spawnProcess.mock.calls.length, 0);
   });
 
   for (const reason of ["new", "resume", "fork", "reload"]) {
-    it(`reason が ${reason} のときは spawn しない`, async () => {
-      const { spawnProcess, calls } = recordingSpawn(fakeChild());
-      await startSession(spawnProcess, reason);
-      assert.equal(calls.length, 0);
+    it(`skips updates on ${reason}`, async () => {
+      const { sessionStart, spawnProcess } = loadExtension();
+      await sessionStart({ reason }, { hasUI: true });
+      assert.equal(spawnProcess.mock.calls.length, 0);
     });
   }
 });
 
-describe("spawn オプション", () => {
-  it("detached かつ stdio ignore で起動する", async () => {
-    const { spawnProcess, calls } = recordingSpawn(fakeChild());
-    await startSession(spawnProcess, "startup");
-    assert.equal(calls[0]?.options.detached, true);
-    assert.equal(calls[0]?.options.stdio, "ignore");
+describe("nonblocking update lock", () => {
+  const home = join(homedir(), "test home");
+
+  it("runs only pi.exe on Windows", () => {
+    assert.deepEqual(updateCommand(home, "win32", "ignored"), {
+      command: join(home, ".agents", "cli", "with-lock.exe"),
+      args: ["-n", "pi-update", "pi.exe", "update", "--all"],
+    });
+  });
+
+  it("uses TMPDIR in the lock name outside Windows", () => {
+    assert.deepEqual(updateCommand(home, "darwin", "/temp dir"), {
+      command: join(home, ".agents", "cli", "with-lock"),
+      args: ["-n", "/temp dir/pi-update.lock", "pi", "update", "--all"],
+    });
+  });
+
+  it("uses /tmp when TMPDIR is missing or empty", () => {
+    for (const tmpdir of [undefined, ""]) {
+      assert.deepEqual(
+        updateCommand(home, "linux", tmpdir),
+        {
+          command: join(home, ".agents", "cli", "with-lock"),
+          args: ["-n", "/tmp/pi-update.lock", "pi", "update", "--all"],
+        },
+        `TMPDIR=${JSON.stringify(tmpdir)}`,
+      );
+    }
   });
 });
 
-describe("子プロセスの扱い", () => {
-  it("unref して pi の終了を妨げない", async () => {
-    const child = fakeChild();
-    const { spawnProcess } = recordingSpawn(child);
-    await startSession(spawnProcess, "startup");
-    assert.equal(child.unrefCount, 1);
+describe("update failures", () => {
+  it("continues the session when spawn throws", async () => {
+    const { sessionStart, spawnProcess } = loadExtension();
+    spawnProcess.mockImplementation(() => {
+      throw new Error("spawn failed");
+    });
+    await sessionStart({ reason: "startup" }, { hasUI: true });
+    assert.equal(spawnProcess.mock.calls.length, 1);
   });
 
-  it("async の error イベントを握り潰すリスナーを登録する", async () => {
-    const child = fakeChild();
-    const { spawnProcess } = recordingSpawn(child);
-    await startSession(spawnProcess, "startup");
-    assert.ok(child.errorListener, "error リスナーが未登録");
-    assert.doesNotThrow(() => child.errorListener?.());
+  it("handles asynchronous spawn errors when with-lock is missing", async () => {
+    const { sessionStart, child } = loadExtension();
+    await sessionStart({ reason: "startup" }, { hasUI: true });
+    assert.doesNotThrow(() => child.emit("error", new Error("ENOENT")));
   });
-});
 
-describe("失敗時", () => {
-  it("spawn が throw してもセッション開始を壊さない", async () => {
-    const { spawnProcess } = recordingSpawn(fakeChild(), true);
-    const captured = await startSession(spawnProcess, "startup");
-    assert.ok(captured.sessionStart, "handler は登録されたまま");
+  it("does not retry on lock contention or a failed update", async () => {
+    const { sessionStart, spawnProcess, child } = loadExtension();
+    await sessionStart({ reason: "startup" }, { hasUI: true });
+    child.emit("exit", 1, null);
+    assert.equal(spawnProcess.mock.calls.length, 1);
   });
 });

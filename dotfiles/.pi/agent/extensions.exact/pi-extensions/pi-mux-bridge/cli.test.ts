@@ -271,6 +271,7 @@ exec ${quote([realTmux])} "$@"
 `,
   );
   chmodSync(join(bin, "tmux"), 0o700);
+  writeFileSync(join(bin, "uvx"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   const env = {
     PATH: bin + ":" + process.env.PATH!,
     HOME: home,
