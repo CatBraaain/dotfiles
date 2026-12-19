@@ -168,6 +168,8 @@ function sandbox(kind: "skill" | "AGENTS.md" | "AGENTS.md.data" = "skill") {
   );
   put(join(extensions, "tools", "read.ts"), "export {};\n");
   put(join(extensions, "guardrails", "api.ts"), 'export default "frozen Guardrails";\n');
+  put(join(extensions, "shared", "approval-dialog.ts"), "export {};\n");
+  put(join(extensions, "agents", "agent-approval.ts"), "export {};\n");
   copyFileSync(agentManifest, join(piSource, "package.json"));
   put(join(workspaceRoot, "bun.lock"), "{}");
   const target = join(dir, "sand skill");

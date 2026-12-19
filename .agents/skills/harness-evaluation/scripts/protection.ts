@@ -149,6 +149,8 @@ function captureEvaluationSources() {
     `${extensionDirectory}/tools/run-tools.ts`,
     `${extensionDirectory}/tools/read.ts`,
     ...guardrailFiles.map((name) => `${guardrails}/${name}`),
+    `${extensionDirectory}/shared/approval-dialog.ts`,
+    `${extensionDirectory}/agents/agent-approval.ts`,
     "package.json",
   ];
   return [
