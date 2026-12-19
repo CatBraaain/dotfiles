@@ -63,7 +63,6 @@ const customInstallers = new Map<string, CustomInstaller>([
   ["pi", { install: installPi, required: true }],
   ["playwright-chromium", { install: installPlaywrightChromium }],
   ["rustdesk", { install: installRustDesk }],
-  ["trafilatura", { install: installTrafilatura }],
 ]);
 
 async function main(): Promise<void> {
@@ -628,12 +627,6 @@ function normalizePathEntry(entry: string): string {
     .normalize(entry.trim().replace(/^"(.*)"$/, "$1"))
     .replace(/\\+$/, "")
     .toLowerCase();
-}
-
-async function installTrafilatura(): Promise<void> {
-  const uv = scoopShimExecutable("uv.exe");
-  run([uv, "tool", "install", "trafilatura"]);
-  run([uv, "tool", "update-shell"]);
 }
 
 const rustDeskRepo = "rustdesk/rustdesk";

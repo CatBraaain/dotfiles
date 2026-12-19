@@ -28,8 +28,6 @@ dev:
   - npm: prettier
   - npm: prettier-markdown-table
 
-  - custom: trafilatura
-
 work:
   - winget:
       id: Google.Chrome

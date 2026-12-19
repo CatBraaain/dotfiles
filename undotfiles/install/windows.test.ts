@@ -82,8 +82,6 @@ type FailingCommand =
   | "pi-build"
   | "playwright"
   | "chromium"
-  | "trafilatura"
-  | "update-shell"
   | "running-apps"
   | "checkver"
   | `unresolved:${string}`
@@ -144,7 +142,6 @@ function windowsFixture(
   }
 
   const scoopCmd = scoopShim("scoop.cmd");
-  const uvExe = scoopShim("uv.exe");
 
   function seedScoopBucket(name: string): string {
     const bucketPath = join(userProfile, "scoop", "buckets", name);
@@ -183,8 +180,6 @@ function windowsFixture(
     "-Command",
     `Get-Process | Where-Object { $_.Path -like '${scoopAppsWin32Dir.replaceAll("'", "''")}\\*' } | Select-Object -ExpandProperty Path`,
   ];
-  const trafilaturaInstall = [uvExe, "tool", "install", "trafilatura"];
-  const uvUpdateShell = [uvExe, "tool", "update-shell"];
 
   function directScoop(...args: string[]): string[] {
     return ["cmd", "/c", scoopCmd, ...args];
@@ -340,13 +335,6 @@ function windowsFixture(
           (failingCommands.includes("pi") && args.at(-1) === piInstall.at(-1)) ||
           (failingCommands.includes("playwright") && args.at(-1) === playwrightInstall.at(-1)) ||
           (failingCommands.includes("chromium") && args[2] === "playwright-cli") ||
-          (failingCommands.includes("trafilatura") &&
-            command === uvExe &&
-            args[2] === "install" &&
-            args[3] === "trafilatura") ||
-          (failingCommands.includes("update-shell") &&
-            command === uvExe &&
-            args[2] === "update-shell") ||
           (failingCommands.includes("running-apps") && queriesRunningApps) ||
           (failingCommands.includes("checkver") && args.includes(checkverScript)) ||
           isFailingScoopInstall ||
@@ -456,8 +444,6 @@ function windowsFixture(
     scoopTarget,
     elevationCheck,
     runningAppsQuery,
-    trafilaturaInstall,
-    uvUpdateShell,
     scoopShim,
     scoopAppCurrent,
     seedScoopBucket,
@@ -507,8 +493,6 @@ test("dev runs winget installs, Scoop installs/updates, and npm/custom in order"
       vitePlusInstall,
       prettierInstall,
       markdownTableInstall,
-      fixture.trafilaturaInstall,
-      fixture.uvUpdateShell,
     ]);
     assert.deepEqual(npmPaths, Array(6).fill("machine;user"));
     assert.equal(readFileSync(join(fixture.npmPrefix, "pi.exe"), "utf8"), PI_LAUNCHER_NAME);
@@ -1213,26 +1197,6 @@ personal: []
   }
 });
 
-test("installs trafilatura with uv and updates the shell", async () => {
-  const fixture = windowsFixture(`dev:
-  - custom: trafilatura
-work: []
-personal: []
-`);
-  try {
-    const { commands, errors } = await fixture.run("dev");
-    assert.deepEqual(commands, [
-      fixture.elevationCheck,
-      refreshPath,
-      fixture.trafilaturaInstall,
-      fixture.uvUpdateShell,
-    ]);
-    assert.deepEqual(errors, []);
-  } finally {
-    fixture.dispose();
-  }
-});
-
 test("installs and replaces only the managed pi.exe, leaving both npm shims intact", async () => {
   const fixture = windowsFixture(`dev:
   - custom: pi
@@ -1599,8 +1563,6 @@ test.each(["work", "personal"] as const)(
         vitePlusInstall,
         prettierInstall,
         markdownTableInstall,
-        fixture.trafilaturaInstall,
-        fixture.uvUpdateShell,
       ];
       assert.deepEqual(commands.slice(0, installerCommands.length), installerCommands);
       assert.deepEqual(
@@ -1642,41 +1604,6 @@ test.each([
     const { commands, errors } = await fixture.run("dev");
     assert.deepEqual(commands, [fixture.elevationCheck, wingetInstall("Example.App"), refreshPath]);
     assert.deepEqual(errors, []);
-  } finally {
-    fixture.dispose();
-  }
-});
-
-test.each([
-  ["trafilatura", "install"],
-  ["update-shell", "update-shell"],
-] as const)("reports a failed uv %s command and continues installing", async (failure, stage) => {
-  const fixture = windowsFixture(`dev: []
-work:
-  - scoop: uv
-  - custom: trafilatura
-  - npm: next-tool
-personal: []
-`);
-  fixture.seedScoopApp("uv");
-  try {
-    fixture.packageExe("test", "test.exe");
-    const uvCommands =
-      stage === "install"
-        ? [fixture.trafilaturaInstall]
-        : [fixture.trafilaturaInstall, fixture.uvUpdateShell];
-    const { commands, errors } = await fixture.run("work", failure);
-    assert.deepEqual(commands, [
-      fixture.elevationCheck,
-      refreshPath,
-      fixture.runningAppsQuery,
-      fixture.userScoop("update", "uv"),
-      ...uvCommands,
-      [...npmInstall, "next-tool"],
-    ]);
-    assert.deepEqual(errors, [
-      `trafilatura install failed: command failed with exit code 1: ${uvCommands.at(-1)!.join(" ")}`,
-    ]);
   } finally {
     fixture.dispose();
   }

@@ -122,7 +122,6 @@ work:
   # LLM-only CLI tools
   - brew: officecli
   - brew: pdfcpu
-  - uv: "trafilatura[all]"
   - uv: "mineru[all]"
 
   # General CLI tools
