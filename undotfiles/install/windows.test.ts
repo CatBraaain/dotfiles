@@ -153,10 +153,10 @@ function windowsFixture(
     rmSync(join(userProfile, "scoop", "buckets", name), { recursive: true, force: true });
   }
 
-  function seedScoopApp(app: string): string {
+  function seedScoopApp(app: string, version = "1.0.0"): string {
     const currentPath = scoopAppCurrent(app);
     mkdirSync(currentPath, { recursive: true });
-    writeFileSync(join(currentPath, "scoop-manifest.json"), "{}");
+    writeFileSync(join(currentPath, "scoop-manifest.json"), JSON.stringify({ version }));
     writeFileSync(join(currentPath, "scoop-install.json"), "{}");
     return currentPath;
   }
@@ -248,6 +248,7 @@ function windowsFixture(
         const commandPath = options?.env?.Path ?? options?.env?.PATH;
         commandPaths.push(commandPath);
         const [command] = args;
+        const checkverLines: string[] = [];
         const compilesLauncher = command === process.execPath && args[1] === "build";
         if (compilesLauncher) {
           const binary = args.at(-1);
@@ -262,11 +263,22 @@ function windowsFixture(
             const path = join(stage, file);
             const manifest = JSON.parse(readFileSync(path, "utf8"));
             assert.equal(manifest.checkver, "github");
-            assert.equal(manifest.version, "0");
+            const app = file.slice(0, -5);
+            if (!existsSync(scoopTarget(app))) assert.equal(manifest.version, "0");
             const arch = manifest.architecture["64bit"];
             assert.deepEqual(arch, { url: "pending", hash: "pending" });
-            if (failingCommands.includes(`unresolved:${file.slice(0, -5)}`)) continue;
-            manifest.version = "2.0.0";
+            if (failingCommands.includes(`unresolved:${app}`)) {
+              checkverLines.push(`${app}: couldn't find new version`);
+              continue;
+            }
+            if (manifest.version === fixture.latestVersion) {
+              checkverLines.push(`${app}: ${manifest.version}`);
+              continue;
+            }
+            checkverLines.push(
+              `${app}: ${fixture.latestVersion} (scoop version is ${manifest.version}) autoupdate available`,
+            );
+            manifest.version = fixture.latestVersion;
             arch.url = manifest.autoupdate.architecture["64bit"].url.replace(
               "$version",
               manifest.version,
@@ -344,7 +356,7 @@ function windowsFixture(
         const wingetExitCode =
           command === "winget" && args[1] === "install" ? fixture.wingetExitCode : 0;
         return {
-          stdout: Buffer.from(stdout),
+          stdout: Buffer.from(args.includes(checkverScript) ? checkverLines.join("\r\n") : stdout),
           stderr: Buffer.alloc(0),
           exitCode: fails ? 1 : wingetExitCode,
         } as ReturnType<typeof Bun.spawnSync>;
@@ -441,6 +453,7 @@ function windowsFixture(
     scoopAppsWin32Dir,
     bucketDir,
     checkver,
+    latestVersion: "2.0.0",
     scoopTarget,
     elevationCheck,
     runningAppsQuery,
@@ -484,7 +497,7 @@ test("dev runs winget installs, Scoop installs/updates, and npm/custom in order"
       fixture.runningAppsQuery,
       fixture.checkver,
       ...devScoopApps.map((app) => fixture.userScoop("install", fixture.scoopTarget(app))),
-      fixture.userScoop("update", ...devScoopApps),
+      fixture.userScoop("update", ...devScoopApps.filter((app) => !customManifestApps.has(app))),
       piInstall,
       piPrefixQuery,
       piBuild,
@@ -894,7 +907,7 @@ personal: []
   }
 });
 
-test("installs custom-manifest Scoop apps by manifest path and updates them by app name", async () => {
+test("installs custom Scoop apps from the resolved manifest without a redundant update", async () => {
   const fixture = windowsFixture(`dev:
   - scoop: ripgrep
   - scoop: runx
@@ -914,9 +927,138 @@ personal: []
       fixture.userScoop("install", fixture.scoopTarget("runx")),
       fixture.userScoop("install", fixture.scoopTarget("wintasks")),
       fixture.userScoop("install", "autohotkey"),
-      fixture.userScoop("update", "ripgrep", "runx", "wintasks", "autohotkey"),
+      fixture.userScoop("update", "ripgrep", "autohotkey"),
     ]);
     assert.deepEqual(errors, []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("keeps current manifests untouched and only installs missing or updates outdated apps", async () => {
+  const fixture = windowsFixture(`dev:
+  - scoop: runx
+  - scoop: wintasks
+  - scoop: flock
+work: []
+personal: []
+`);
+  try {
+    fixture.seedScoopApp("runx");
+    const first = await fixture.run("dev", "scoop-update:runx");
+    assert.match(first.errors.join("\n"), /update runx/);
+    fixture.seedScoopApp("flock", fixture.latestVersion);
+    const manifest = fixture.scoopTarget("flock");
+    fs.utimesSync(manifest, 1000, 1000);
+    fixture.commands.length = 0;
+
+    const { commands, logs, errors } = await fixture.run("dev");
+    assert.deepEqual(commands, [
+      fixture.elevationCheck,
+      refreshPath,
+      fixture.runningAppsQuery,
+      fixture.checkver,
+      fixture.userScoop("install", fixture.scoopTarget("wintasks")),
+      fixture.userScoop("update", "runx"),
+    ]);
+    assert.equal(fs.statSync(manifest).mtimeMs, 1000000);
+    assert.deepEqual(logs, []);
+    assert.deepEqual(errors, []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("isolates unreadable cached and installed manifests from other apps", async () => {
+  const fixture = windowsFixture(`dev:
+  - scoop: runx
+  - scoop: wintasks
+  - scoop: flock
+work: []
+personal: []
+`);
+  try {
+    mkdirSync(fixture.scoopTarget("runx"), { recursive: true });
+    const current = fixture.seedScoopApp("wintasks");
+    const installed = join(current, "scoop-manifest.json");
+    rmSync(installed);
+    mkdirSync(installed);
+    const { commands, errors } = await fixture.run("dev");
+    assert.deepEqual(commands, [
+      fixture.elevationCheck,
+      refreshPath,
+      fixture.runningAppsQuery,
+      fixture.checkver,
+      fixture.userScoop("install", fixture.scoopTarget("flock")),
+    ]);
+    assert.equal(errors.length, 2);
+    assert.match(errors[0]!, /^Skipping runx: /);
+    assert.match(errors[1]!, /^Skipping wintasks: /);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("resolves a newer release against the last saved version", async () => {
+  const fixture = windowsFixture(`dev:
+  - scoop: runx
+work: []
+personal: []
+`);
+  try {
+    await fixture.run("dev");
+    fixture.seedScoopApp("runx", fixture.latestVersion);
+    fixture.latestVersion = "3.0.0";
+    fixture.commands.length = 0;
+    const { commands, logs, errors } = await fixture.run("dev");
+    assert.deepEqual(logs, ["runx: 3.0.0 (scoop version is 2.0.0) autoupdate available"]);
+    assert.deepEqual(commands.at(-1), fixture.userScoop("update", "runx"));
+    const manifest = JSON.parse(readFileSync(fixture.scoopTarget("runx"), "utf8"));
+    assert.equal(manifest.version, "3.0.0");
+    assert.deepEqual(errors, []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("rebuilds a cached manifest with fields outside the template before installing", async () => {
+  const fixture = windowsFixture(`dev:
+  - scoop: runx
+work: []
+personal: []
+`);
+  try {
+    await fixture.run("dev");
+    const path = fixture.scoopTarget("runx");
+    const original = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify({ ...original, pre_install: "unexpected" }));
+    const { logs, errors } = await fixture.run("dev");
+    assert.deepEqual(logs, ["runx: 2.0.0 (scoop version is 0) autoupdate available"]);
+    assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), original);
+    assert.deepEqual(errors, []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("does not use a valid cache when checkver cannot confirm the version", async () => {
+  const fixture = windowsFixture(`dev:
+  - scoop: runx
+work: []
+personal: []
+`);
+  try {
+    await fixture.run("dev");
+    fixture.commands.length = 0;
+    const { commands, logs, errors } = await fixture.run("dev", "unresolved:runx");
+    assert.deepEqual(commands, [
+      fixture.elevationCheck,
+      refreshPath,
+      fixture.runningAppsQuery,
+      fixture.checkver,
+    ]);
+    assert.deepEqual(logs, ["runx: couldn't find new version"]);
+    assert.deepEqual(errors, ["Skipping runx: checkver did not resolve the manifest"]);
   } finally {
     fixture.dispose();
   }
@@ -1554,7 +1696,7 @@ test.each(["work", "personal"] as const)(
         fixture.runningAppsQuery,
         fixture.checkver,
         ...scoopApps.map((app) => fixture.userScoop("install", fixture.scoopTarget(app))),
-        fixture.userScoop("update", ...scoopApps),
+        fixture.userScoop("update", ...scoopApps.filter((app) => !customManifestApps.has(app))),
         piInstall,
         piPrefixQuery,
         piBuild,

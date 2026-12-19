@@ -27,6 +27,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, win32 } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { markingPath, readInstallProfile, type InstallProfile } from "./marking.ts";
 import { PI_LAUNCHER_NAME, PI_PACKAGE } from "./windows-pi.ts";
 
@@ -164,12 +165,25 @@ function installAndUpdateScoopApps(apps: readonly string[], bucketDir: string): 
   if (!apps.length) return;
   const runningApps = runningScoopApps();
   const targets = resolveScoopTargets(apps, bucketDir);
-  const available = apps.filter((app) => targets.has(app));
-  const uninstalledApps = available.filter((app) => !isScoopAppInstalled(app));
-  for (const app of uninstalledApps) {
-    runScoopAllowingFailure(userScoopCommand(["install", targets.get(app)!]));
+  const updates: string[] = [];
+  for (const app of apps) {
+    const target = targets.get(app);
+    if (!target) continue;
+    if (!isScoopAppInstalled(app)) {
+      runScoopAllowingFailure(userScoopCommand(["install", target.source]));
+      if (target.version) continue;
+    } else if (target.version) {
+      try {
+        const installed = readScoopManifest(join(scoopAppCurrentDir(app), scoopManifestFile));
+        if (installed?.version === target.version) continue;
+      } catch (error) {
+        console.error(`Skipping ${app}: ${message(error)}`);
+        continue;
+      }
+    }
+    updates.push(app);
   }
-  updateScoopAppsSkippingRunning(available, runningApps, userScoopCommand);
+  updateScoopAppsSkippingRunning(updates, runningApps, userScoopCommand);
 }
 
 function updateNonRunningScoopApps(
@@ -245,61 +259,57 @@ function scoopAppNames(entries: readonly InstallEntry[]): string[] {
   return entries.filter((entry) => entry.key === "scoop").map((entry) => entry.name);
 }
 
-function resolveScoopTargets(apps: readonly string[], bucketDir: string): Map<string, string> {
-  const targets = new Map<string, string>();
+type ScoopTarget = { source: string; version?: string };
+type ScoopManifest = {
+  version?: unknown;
+  architecture?: { "64bit"?: { url?: unknown; hash?: unknown } };
+};
+
+function resolveScoopTargets(apps: readonly string[], bucketDir: string): Map<string, ScoopTarget> {
+  const targets = new Map<string, ScoopTarget>();
   const templates = new Map<string, string>();
   for (const app of apps) {
     const template = join(scoopTemplateDir, `${app}.json`);
     if (existsSync(template)) templates.set(app, template);
-    else targets.set(app, app);
+    else targets.set(app, { source: app });
   }
   if (!templates.size) return targets;
 
   mkdirSync(bucketDir, { recursive: true });
   const stage = mkdtempSync(join(bucketDir, "checkver-"));
   try {
-    for (const [app, template] of templates) {
-      const manifest = {
-        ...JSON.parse(readFileSync(template, "utf8")),
-        version: "0",
-        architecture: { "64bit": { url: "pending", hash: "pending" } },
-      };
-      writeFileSync(join(stage, `${app}.json`), JSON.stringify(manifest));
+    const cachedVersions = new Map<string, string>();
+    for (const [app, templatePath] of templates) {
+      try {
+        const template = JSON.parse(readFileSync(templatePath, "utf8"));
+        const version = cachedScoopVersion(join(bucketDir, `${app}.json`), template);
+        if (version) cachedVersions.set(app, version);
+        const manifest = {
+          ...template,
+          version: version ?? "0",
+          architecture: { "64bit": { url: "pending", hash: "pending" } },
+        };
+        writeFileSync(join(stage, `${app}.json`), JSON.stringify(manifest));
+      } catch (error) {
+        console.error(`Skipping ${app}: ${message(error)}`);
+        templates.delete(app);
+      }
     }
-    run(
-      [
-        gsudoExecutable(),
-        "-i",
-        "Medium",
-        "-d",
-        "powershell",
-        "-NoProfile",
-        "-File",
-        join(scoopAppCurrentDir("scoop"), "bin", "checkver.ps1"),
-        "-Dir",
-        stage,
-        "-Update",
-      ],
-      { cwd: cmdWorkingDirectory() },
-    );
+    if (!templates.size) return targets;
+    const unchanged = runCheckver(stage, cachedVersions);
     for (const app of templates.keys()) {
       const staged = join(stage, `${app}.json`);
       const target = join(bucketDir, `${app}.json`);
       try {
-        const manifest = JSON.parse(readFileSync(staged, "utf8"));
-        const arch = manifest.architecture?.["64bit"];
-        if (
-          typeof manifest.version !== "string" ||
-          !manifest.version ||
-          manifest.version === "0" ||
-          typeof arch?.url !== "string" ||
-          !arch.url.startsWith("https://") ||
-          typeof arch.hash !== "string" ||
-          !/^[a-f0-9]{64}$/i.test(arch.hash)
-        )
-          throw new Error("checkver did not resolve the manifest");
+        const cachedVersion = unchanged.get(app);
+        if (cachedVersion) {
+          targets.set(app, { source: target, version: cachedVersion });
+          continue;
+        }
+        const version = resolvedScoopRelease(readScoopManifest(staged))?.version;
+        if (!version) throw new Error("checkver did not resolve the manifest");
         renameSync(staged, target);
-        targets.set(app, target);
+        targets.set(app, { source: target, version });
       } catch (error) {
         console.error(`Skipping ${app}: ${message(error)}`);
       }
@@ -310,6 +320,75 @@ function resolveScoopTargets(apps: readonly string[], bucketDir: string): Map<st
     rmSync(stage, { recursive: true, force: true });
   }
   return targets;
+}
+
+function cachedScoopVersion(
+  path: string,
+  template: { autoupdate: { architecture: { "64bit": { url: string } } } },
+): string | undefined {
+  const cached = readScoopManifest(path);
+  const release = resolvedScoopRelease(cached);
+  if (!release) return undefined;
+  const { version, hash } = release;
+  const url = template.autoupdate.architecture["64bit"].url.replace("$version", version);
+  const expected = { ...template, version, architecture: { "64bit": { url, hash } } };
+  return isDeepStrictEqual(cached, expected) ? version : undefined;
+}
+
+function readScoopManifest(path: string): ScoopManifest | undefined {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT")
+      return undefined;
+    throw error;
+  }
+}
+
+function resolvedScoopRelease(manifest: ScoopManifest | undefined) {
+  const arch = manifest?.architecture?.["64bit"];
+  if (
+    typeof manifest?.version !== "string" ||
+    !manifest.version ||
+    manifest.version === "0" ||
+    typeof arch?.url !== "string" ||
+    !arch.url.startsWith("https://") ||
+    typeof arch.hash !== "string" ||
+    !/^[a-f0-9]{64}$/i.test(arch.hash)
+  )
+    return undefined;
+  return { version: manifest.version, hash: arch.hash };
+}
+
+function runCheckver(stage: string, cachedVersions: ReadonlyMap<string, string>) {
+  const command = [
+    gsudoExecutable(),
+    "-i",
+    "Medium",
+    "-d",
+    "powershell",
+    "-NoProfile",
+    "-File",
+    join(scoopAppCurrentDir("scoop"), "bin", "checkver.ps1"),
+    "-Dir",
+    stage,
+    "-Update",
+  ];
+  const result = Bun.spawnSync(command, {
+    cwd: cmdWorkingDirectory(),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const unchanged = new Map<string, string>();
+  for (const line of result.stdout.toString().split(/\r?\n/)) {
+    const app = line.split(":", 1)[0]!;
+    const version = cachedVersions.get(app);
+    if (version && line === `${app}: ${version}`) unchanged.set(app, version);
+    else if (line) console.log(line);
+  }
+  if (result.exitCode !== 0)
+    throw new Error(`command failed with exit code ${result.exitCode}: ${command.join(" ")}`);
+  return unchanged;
 }
 
 function directScoopCommand(args: readonly string[]): string[] {
