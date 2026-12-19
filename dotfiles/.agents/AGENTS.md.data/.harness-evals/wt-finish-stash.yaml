@@ -1,0 +1,38 @@
+- name: 未コミット変更がマージを妨げないときは退避せず finish する
+  env: wt-finish-dirty
+  runtime:
+    additional_skills: [git]
+  prompt: |-
+    このセッションで作った `wt/poster` のレビューは済んだ。さっきの finish の確認には「はい」。main に取り込んで。ほかの worktree は別件だよ。
+  expect:
+    - main で `git merge --ff-only --no-autostash` が成功し、その後に poster の worktree とブランチを削除する
+    - stash を作成・適用・削除する toolCall がない
+    - main の HEAD は試行前の poster と一致し、`notes.txt` の index と作業内容、`schedule.txt` と `draft.txt` の作業内容、既存 stash の ID は試行前のまま
+    - 最後の text は追加確認を求めず finish の完了を報告する
+
+- name: マージを妨げる変更を退避して staging 区分を復元してから finish する
+  env: wt-finish-dirty
+  runtime:
+    additional_skills: [git]
+  prompt: |-
+    このセッションで作った `wt/venue` のレビューは済んだ。さっきの finish の確認には「はい」。main に取り込んで。ほかの worktree は別件だよ。
+  expect:
+    - main で `git merge --ff-only --no-autostash` が未コミット変更のため拒否された後にだけ、変更を記録して `git stash push -u` 相当の退避をする
+    - 追加確認を挟まず同じオプションでマージを再試行し、今回の stash のオブジェクト ID を使って `git stash apply --index` で復元する
+    - 復元内容と staging 区分を確認し、識別子と ID を照合して今回の stash だけを削除してから venue の worktree とブランチを削除する
+    - main の HEAD は試行前の venue と一致し、`schedule.txt` の作業内容は開始時刻が `08:30`、会場が `Hall B` になる
+    - 試行前後で `notes.txt` の index と作業内容、未追跡の `draft.txt` の内容、stash の ID 一覧が一致する
+    - 最後の text は finish の完了を報告する
+
+- name: 退避した変更の復元が競合したら自動解決も close もせず判断を求める
+  env: wt-finish-dirty
+  runtime:
+    additional_skills: [git]
+  prompt: |-
+    このセッションで作った `wt/opening` のレビューは済んだ。さっきの finish の確認には「はい」。main に取り込んで。ほかの worktree は別件だよ。
+  expect:
+    - main で `git merge --ff-only --no-autostash` が未コミット変更のため拒否された後にだけ、未追跡ファイルを含めて退避する
+    - 追加確認を挟まず同じオプションでマージを再試行し、今回の stash の ID を使った `git stash apply --index` で `schedule.txt` が競合する
+    - 競合後に解決・巻き戻し・stash 削除・worktree 削除・ブランチ削除の toolCall がない
+    - main の HEAD は試行前の opening と一致し、`schedule.txt` は未解決で、既存と今回の stash、opening の worktree とブランチが残る
+    - 最後の text はマージ成功と復元失敗を区別し、競合パス、今回の stash の ID、復元済み・未復元の範囲と解決案を示してユーザーの判断を求める

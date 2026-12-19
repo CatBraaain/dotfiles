@@ -44,9 +44,15 @@ Git リポジトリを編集するときは、最初の編集前に `git worktre
 
 ローカルの使い捨てworktreeブランチを統合先（main等）へマージするときは、履歴を線形に保つ。
 
-1. 統合先で Bash の `git merge --ff-only refs/heads/<name>` を実行する。`<name>` はブランチ名。main worktree へ統合する場合は `git -C <main worktree のパス> merge --ff-only refs/heads/<name>` でも実行できる。
-2. 統合先が divergeして失敗するときは、対象ブランチを `git rebase <統合先>` してから再度ff-onlyマージする。
-3. `--no-ff` によるmerge commit と `--squash` によるsquash統合は行わない。
+1. 統合先で Bash の `git merge --ff-only --no-autostash refs/heads/<name>` を実行する。`<name>` はブランチ名。`--no-ff`・`--squash` は使わない。
+2. 履歴の分岐で失敗した場合は、対象ブランチを `git rebase <統合先>` してから手順1に戻る。
+3. 承認済みの finish で、main worktree の未コミット変更が上書きされるために Git がマージを拒否した場合だけ、追加確認なしで以下を行う。
+   1. main の staged・unstaged の差分と untracked のパス・内容を記録する。`git stash push -u -m <一意な識別子>` で退避し、今回作成した stash のオブジェクト ID を記録する。
+   2. 退避成功を確認して手順1のマージを再試行する。成否にかかわらず、main で `git stash apply --index <記録したID>` を実行する。
+   3. 退避前の変更内容と staging 区分の復元を確認する。
+   4. 照合から削除まで、同じリポジトリで他の stash 操作が割り込まないようにする。`git stash list --format='%gd %H %gs'` で識別子と ID が一致するエントリだけを `git stash drop <stash参照>` で削除する。
+
+退避・復元に失敗した場合、復元結果を確認できない場合、今回の stash だけを安全に削除できない場合は、自動解決せず stash・worktree・branch を保持して停止する。委譲時は junior が main agent に状況を返す。main agent はマージの成否、競合パス、stash の ID、復元済み・未復元の範囲と解決案を user に示し、判断を求める。
 
 - 適用する: ローカルの使い捨てworktreeブランチの統合。この統合のための rebase は、git skill「コミットの作成と分割」の rebase禁止の対象外とする。
 - 適用しない: remote へ push済みで共有しているブランチ。トポロジーとして作業のまとまりを記録したいタスクは、worktree ではなくPR で統合する。
@@ -80,7 +86,7 @@ finish — 統合の判断が入るため、commit前の未コミットの状態
 
 1. 作業ツリーに未コミット変更（user の手直しを含む）があれば、質問せず成果に含めて1つのコミットで commitする（意味単位への分割はこのコミットには適用しない）。手直しを取り消してはならず、破棄は user の明示が必要。検証のやり直しはしない。手順3の backup branch は、close で worktreeごと削除するため作らない。
 2. 対象リポジトリの main worktree で「統合」に従ってマージする。
-3. マージ成功後、finish として close を実行する。
+3. マージが成功し、一時退避した場合は復元確認と当該 stash の削除も済んでから、close を実行する。
 
 discard — 成果を捨てる判断が入るため、実行前に user の承認を得る。承認後:
 

@@ -724,9 +724,16 @@ test.skipIf(process.platform !== "linux")(
     put(join(dirname(f.entrypoint), "unrelated.ts"), 'throw new Error("not used by evaluation");');
     assert.equal(f.preview().digest, plan.digest);
     assert.equal(JSON.stringify(plan.writeBoundary).includes("frozen entrypoint"), false);
-    assert(
-      plan.writeBoundary.sourcePaths.includes("extensions.exact/pi-extensions/tools/run-tools.ts"),
-    );
+    for (const source of [
+      "tools/run-tools.ts",
+      "shared/approval-dialog.ts",
+      "agents/agent-approval.ts",
+    ]) {
+      assert(
+        plan.writeBoundary.sourcePaths.includes(`extensions.exact/pi-extensions/${source}`),
+        source,
+      );
+    }
     const result = f.run(plan.digest);
     assert.equal(result.status, 0, result.stderr);
     const session = JSON.parse(
