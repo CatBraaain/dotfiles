@@ -98,10 +98,6 @@ describe("Linux install profile configuration", () => {
     assert.equal(dev.length, 74);
     assert.equal(work.length, 20);
     assert.ok(dev.some((entry) => entry.key === "brew" && entry.value === "gh"));
-    assert.deepEqual(
-      dev.filter((entry) => entry.key === "bun" && entry.value.startsWith("@playwright/cli")),
-      [{ key: "bun", value: "@playwright/cli@0.1.22" }],
-    );
     assert.deepEqual(personal, [
       { key: "custom", value: "blender" },
       { key: "custom", value: "musescore" },
@@ -137,16 +133,30 @@ describe("Linux install profile configuration", () => {
 
 describe("Linux Playwright browser install", () => {
   it.each(["dev", "work", "personal"] as const)(
-    "shows the selected browsers and only enables browser cache protection in dev (%s)",
+    "keeps stealthweb installed and only enables browser cache protection in dev (%s)",
     async (profile) => {
       const source = await Bun.file(new URL("./linux.install.yaml", import.meta.url)).text();
       const { runtime, logs } = mockRuntime();
+      const output = runtime.output;
+      runtime.output = (command) =>
+        command.join(" ") === "uv tool list"
+          ? "stealthweb v0.1.0\n- stealthweb\n- sweb"
+          : output(command);
       assert.equal(await invoke("diff", profile, source, runtime), 0);
+      assert.ok(!logs.includes("remove uv: stealthweb"));
       assert.deepEqual(
         logs.filter((line) => line.startsWith("install / update bun: @playwright/cli")),
-        ["install / update bun: @playwright/cli@0.1.22"],
+        [],
       );
-      const browserInstall = '"$(bun pm bin -g)/playwright-cli" install-browser chrome-for-testing';
+      const browserInstall = "uvx playwright install chrome-for-testing";
+      const uvInstall = logs.indexOf("install / update brew: uv");
+      const stealthwebInstall = logs.indexOf(
+        "install / update uv: stealthweb @ git+https://github.com/CatBraaain/stealthweb",
+      );
+      assert.ok(uvInstall >= 0 && uvInstall < stealthwebInstall);
+      assert.ok(
+        uvInstall >= 0 && uvInstall < logs.findIndex((line) => line.endsWith(browserInstall)),
+      );
       const runCalls = logs.filter((line) => line.startsWith("run: "));
       assert.deepEqual(
         runCalls,

@@ -69,7 +69,7 @@ usage: htmlshot shot <input.html> [-o <output.png>] [--width <n>] [--height <n>]
 - レンダで得たPNG の `IEND` 直前に `iTXt` を挿入し、出力先へ書き出す。他の chunk は変更しない。
 - 出力先の既定は正本名から拡張子 `.html` を除いた名前に `.html.png` を付けたパス（`a.html` → `a.html.png`）。`-o` で変更できる。既存ファイルの上書きは確認せずに行う。
 - 成功時は stdout に `shot: <output> (<width>x<height>@<scale>x, html <bytes> bytes)` と出す。
-- Playwright 管理の Chromium が標準キャッシュにないときは、見つからなかった旨と導入コマンド `playwright-cli install-browser chrome-for-testing --no-shell` を stderr に案内し、終了コード非0 で終了する。レンダが失敗したときや出力PNG が妥当な PNG でないときも、エラーを stderr へ出し、終了コード非0 で終了する。
+- Playwright 管理の Chromium が標準キャッシュにないときは、見つからなかった旨と導入コマンド `uvx playwright install chrome-for-testing --no-shell` を stderr に案内し、終了コード非0 で終了する。レンダが失敗したときや出力PNG が妥当な PNG でないときも、エラーを stderr へ出し、終了コード非0 で終了する。
 
 ## extract
 

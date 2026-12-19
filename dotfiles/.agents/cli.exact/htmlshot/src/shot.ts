@@ -95,7 +95,7 @@ export async function shotFile(inputPath: string, settings: ShotSettings): Promi
   const browserPath = resolveBrowser();
   if (browserPath === null)
     throw new Error(
-      "Playwright Chromium not found. Run: playwright-cli install-browser chrome-for-testing --no-shell",
+      "Playwright Chromium not found. Run: uvx playwright install chrome-for-testing --no-shell",
     );
   const scale = resolveScale(settings.width, settings.height, settings.scale);
   const render: RenderSettings = { width: settings.width, height: settings.height, scale };

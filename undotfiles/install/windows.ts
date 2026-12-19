@@ -38,6 +38,7 @@ type InstallEntry =
   | WingetPackage
   | ScoopPackage
   | { key: "npm"; name: string }
+  | { key: "uv"; name: string; spec: string }
   | ({ key: "custom"; name: string } & CustomInstaller);
 type ScoopCommandBuilder = (args: readonly string[]) => string[];
 
@@ -56,6 +57,12 @@ const wingetVersion = /^[a-z0-9][a-z0-9.+_-]*$/i;
 const npmPackageSpec =
   /^((?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*)(?:@(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2})?$/;
 const npmArchiveSuffix = /\.(?:tgz|tar\.gz|tar)$/;
+const uvName = "[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?";
+const uvGitSource = String.raw`git\+https://[a-z0-9.-]+/[a-z0-9_-]+/[a-z0-9_-][a-z0-9._-]*`;
+const uvPackageSpec = new RegExp(
+  String.raw`^(${uvName})(?:\[${uvName}(?:,${uvName})*\])?(?: @ ${uvGitSource})?$`,
+  "i",
+);
 const wingetVersionFlag = "--version";
 const windowsExitCodeMask = 0xff;
 const wingetUpToDateExitCodes = [0x2b, 0x61];
@@ -130,11 +137,13 @@ async function installInOrder(
       case "npm":
         installNpmPackage(entry.name);
         break;
+      case "uv":
       case "custom":
         try {
-          await entry.install();
+          if (entry.key === "uv") runUserScoopShim("uv.exe", ["tool", "install", "-q", entry.spec]);
+          else await entry.install();
         } catch (error) {
-          if (entry.required) throw error;
+          if (entry.key === "custom" && entry.required) throw error;
           console.error(`${entry.name} install failed: ${message(error)}`);
         }
         break;
@@ -479,6 +488,11 @@ function parseInstallEntry(rawEntry: unknown, label: string): InstallEntry {
       if (!isNpmPackageSpec(value))
         throw new Error(`${label} has an invalid npm package name or version`);
       return { key, name: value };
+    case "uv": {
+      const match = typeof value === "string" ? uvPackageSpec.exec(value) : null;
+      if (!match) throw new Error(`${label} has an invalid uv package spec`);
+      return { key, name: match[1]!, spec: match[0] };
+    }
     case "custom": {
       if (typeof value !== "string") throw new Error(`${label} custom name must be a string`);
       const installer = customInstallers.get(value);
@@ -654,7 +668,7 @@ function hasManagedPiLauncher(path: string): boolean {
   return true;
 }
 
-async function installPlaywrightChromium(): Promise<void> {
+function installPlaywrightChromium(): void {
   const browserEnv = {
     PLAYWRIGHT_BROWSERS_PATH: join(localAppData(), "ms-playwright"),
     PLAYWRIGHT_SKIP_BROWSER_GC: "1",
@@ -662,9 +676,16 @@ async function installPlaywrightChromium(): Promise<void> {
   const inheritedEnv = Object.fromEntries(
     Object.entries(process.env).filter(([name]) => !Object.hasOwn(browserEnv, name.toUpperCase())),
   );
-  runCmd(["playwright-cli", "install-browser", "chrome-for-testing", "--no-shell"], {
+  runUserScoopShim("uvx.exe", ["playwright", "install", "chrome-for-testing", "--no-shell"], {
     ...inheritedEnv,
     ...browserEnv,
+  });
+}
+
+function runUserScoopShim(name: string, args: readonly string[], env?: NodeJS.ProcessEnv): void {
+  run([gsudoExecutable(), "-i", "Medium", "-d", scoopShimExecutable(name), ...args], {
+    cwd: cmdWorkingDirectory(),
+    env,
   });
 }
 
@@ -672,8 +693,8 @@ function cmdWorkingDirectory(): string | undefined {
   return process.cwd().startsWith("\\\\") ? process.env.SystemRoot : undefined;
 }
 
-function runCmd(command: readonly string[], env?: NodeJS.ProcessEnv): void {
-  run(["cmd", "/c", ...command], { cwd: cmdWorkingDirectory(), env });
+function runCmd(command: readonly string[]): void {
+  run(["cmd", "/c", ...command], { cwd: cmdWorkingDirectory() });
 }
 
 function refreshProcessPath(): void {

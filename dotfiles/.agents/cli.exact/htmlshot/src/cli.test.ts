@@ -139,7 +139,7 @@ it("reports missing Playwright Chromium even when other browser paths exist", ()
     assert.equal(result.exitCode, 1);
     assert.match(
       result.stderr.toString(),
-      /Playwright Chromium not found\. Run: playwright-cli install-browser chrome-for-testing --no-shell/,
+      /Playwright Chromium not found\. Run: uvx playwright install chrome-for-testing --no-shell/,
     );
     assert.equal(existsSync(join(root, "sample.html.png")), false);
   } finally {

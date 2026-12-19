@@ -2,7 +2,7 @@
 
 エージェントはコマンド実行時に GUI ウィンドウを表示させない。playwright、chromium、storybook 等のブラウザや GUI を開くツールは headless で動かし、headless ができないものは仮想ディスプレイ上で実行する。
 
-- headless モード・オプションがあるものはそれを使う。playwright-cli は既定 headless なので `--headed` を付けない。playwright test は `--headed` や `headless: false` を指定しない
+- headless モード・オプションがあるものはそれを使う。`stealthweb browse` は `--headed` を付けずに共有ブラウザを使う。playwright test は `--headed` や `headless: false` を指定しない
 - ブラウザの自動オープンは無効化する。storybook dev は `--no-open` を付ける
 - headless が無い・不可能な GUI 起動は `xvfb-run -a <command>` で仮想ディスプレイ上で実行する。`npx playwright show-report`、chromium 等の直起動が該当する
 - ユーザーに内容を見せるときは、URL や生成物のパスを伝えてユーザー自身に開いてもらう

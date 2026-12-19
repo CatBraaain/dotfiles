@@ -41,15 +41,7 @@ const piBuild = [
   "--outfile",
   "<staged pi.exe>",
 ];
-const playwrightInstall = [...npmInstall, "@playwright/cli@0.1.22"];
-const chromiumInstall = [
-  "cmd",
-  "/c",
-  "playwright-cli",
-  "install-browser",
-  "chrome-for-testing",
-  "--no-shell",
-];
+const pinnedNpmInstall = [...npmInstall, "@example/cli@1.2.3"];
 const vitePlusInstall = [...npmInstall, "vite-plus"];
 const prettierInstall = [...npmInstall, "prettier"];
 const markdownTableInstall = [...npmInstall, "prettier-markdown-table"];
@@ -80,7 +72,8 @@ type FailingCommand =
   | "bun"
   | "pi"
   | "pi-build"
-  | "playwright"
+  | "pinned-npm"
+  | "uv"
   | "chromium"
   | "running-apps"
   | "checkver"
@@ -122,6 +115,21 @@ function windowsFixture(
   }
 
   const gsudo = join(scoopAppCurrent("gsudo"), "gsudo.exe");
+  function uvInstall(spec: string): string[] {
+    return [gsudo, "-i", "Medium", "-d", scoopShim("uv.exe"), "tool", "install", "-q", spec];
+  }
+  const stealthwebInstall = uvInstall("stealthweb @ git+https://github.com/CatBraaain/stealthweb");
+  const chromiumInstall = [
+    gsudo,
+    "-i",
+    "Medium",
+    "-d",
+    scoopShim("uvx.exe"),
+    "playwright",
+    "install",
+    "chrome-for-testing",
+    "--no-shell",
+  ];
   const bucketDir = join(userProfile, "local bucket");
   const checkverScript = join(scoopAppCurrent("scoop"), "bin", "checkver.ps1");
   const checkver = [
@@ -345,8 +353,9 @@ function windowsFixture(
             command?.endsWith("bun.exe") &&
             args[1] === "upgrade") ||
           (failingCommands.includes("pi") && args.at(-1) === piInstall.at(-1)) ||
-          (failingCommands.includes("playwright") && args.at(-1) === playwrightInstall.at(-1)) ||
-          (failingCommands.includes("chromium") && args[2] === "playwright-cli") ||
+          (failingCommands.includes("pinned-npm") && args.at(-1) === pinnedNpmInstall.at(-1)) ||
+          (failingCommands.includes("uv") && args.includes(scoopShim("uv.exe"))) ||
+          (failingCommands.includes("chromium") && args.includes(scoopShim("uvx.exe"))) ||
           (failingCommands.includes("running-apps") && queriesRunningApps) ||
           (failingCommands.includes("checkver") && args.includes(checkverScript)) ||
           isFailingScoopInstall ||
@@ -449,6 +458,9 @@ function windowsFixture(
     commands,
     links,
     gsudo,
+    uvInstall,
+    stealthwebInstall,
+    chromiumInstall,
     scoopCmd,
     scoopAppsWin32Dir,
     bucketDir,
@@ -501,13 +513,13 @@ test("dev runs winget installs, Scoop installs/updates, and npm/custom in order"
       piInstall,
       piPrefixQuery,
       piBuild,
-      playwrightInstall,
-      chromiumInstall,
+      fixture.stealthwebInstall,
+      fixture.chromiumInstall,
       vitePlusInstall,
       prettierInstall,
       markdownTableInstall,
     ]);
-    assert.deepEqual(npmPaths, Array(6).fill("machine;user"));
+    assert.deepEqual(npmPaths, Array(5).fill("machine;user"));
     assert.equal(readFileSync(join(fixture.npmPrefix, "pi.exe"), "utf8"), PI_LAUNCHER_NAME);
     assert.deepEqual(errors, []);
     assert.equal(readFileSync(fixture.desktopShortcut, "utf8"), "desktop shortcut");
@@ -1409,6 +1421,52 @@ personal: []`);
   },
 );
 
+test("passes uv package names and extras as single arguments in config order", async () => {
+  const fixture = windowsFixture(`dev:
+  - uv: harlequin
+  - npm: cli-tool
+  - uv: "mineru[all]"
+work: []
+personal: []
+`);
+  try {
+    const { commands, errors } = await fixture.run("dev");
+    assert.deepEqual(commands, [
+      fixture.elevationCheck,
+      refreshPath,
+      fixture.uvInstall("harlequin"),
+      [...npmInstall, "cli-tool"],
+      fixture.uvInstall("mineru[all]"),
+    ]);
+    assert.deepEqual(errors, []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("reports a failed uv install by package name and still installs Chromium", async () => {
+  const fixture = windowsFixture(`dev:
+  - uv: "stealthweb @ git+https://github.com/CatBraaain/stealthweb"
+  - custom: playwright-chromium
+work: []
+personal: []
+`);
+  try {
+    const { commands, errors } = await fixture.run("dev", "uv");
+    assert.deepEqual(commands, [
+      fixture.elevationCheck,
+      refreshPath,
+      fixture.stealthwebInstall,
+      fixture.chromiumInstall,
+    ]);
+    assert.deepEqual(errors, [
+      `stealthweb install failed: command failed with exit code 1: ${fixture.stealthwebInstall.join(" ")}`,
+    ]);
+  } finally {
+    fixture.dispose();
+  }
+});
+
 test("uses the standard cache and disables browser GC only for the Chromium install process", async () => {
   const fixture = windowsFixture(`dev:
   - custom: playwright-chromium
@@ -1424,7 +1482,7 @@ personal: []
     const { browserEnvOverrides } = await fixture.run("dev");
     assert.deepEqual(browserEnvOverrides, [
       {
-        args: chromiumInstall,
+        args: fixture.chromiumInstall,
         path: "machine;user",
         env: {
           PLAYWRIGHT_BROWSERS_PATH: join(fixture.appData, "ms-playwright"),
@@ -1445,7 +1503,6 @@ personal: []
 
 test("reports a failed Chromium install and continues to later packages", async () => {
   const fixture = windowsFixture(`dev:
-  - npm: "@playwright/cli@0.1.22"
   - custom: playwright-chromium
   - npm: next-tool
 work: []
@@ -1456,12 +1513,11 @@ personal: []
     assert.deepEqual(commands, [
       fixture.elevationCheck,
       refreshPath,
-      playwrightInstall,
-      chromiumInstall,
+      fixture.chromiumInstall,
       [...npmInstall, "next-tool"],
     ]);
     assert.deepEqual(errors, [
-      `playwright-chromium install failed: command failed with exit code 1: ${chromiumInstall.join(" ")}`,
+      `playwright-chromium install failed: command failed with exit code 1: ${fixture.chromiumInstall.join(" ")}`,
     ]);
   } finally {
     fixture.dispose();
@@ -1469,19 +1525,14 @@ personal: []
 });
 
 test.each([
-  [
-    String.raw`\\wsl.localhost\Ubuntu\home\user\dotfiles`,
-    [
-      { args: playwrightInstall, cwd: String.raw`C:\Windows` },
-      { args: chromiumInstall, cwd: String.raw`C:\Windows` },
-    ],
-  ],
-  [String.raw`C:\Users\user\dotfiles`, []],
+  [String.raw`\\wsl.localhost\Ubuntu\home\user\dotfiles`, true],
+  [String.raw`C:\Users\user\dotfiles`, false],
 ])(
-  "sets a local working directory for npm and Playwright only when launched from a UNC path: %s",
-  async (cwd, expected) => {
+  "sets a local working directory for npm, uv and Playwright only on a UNC path: %s",
+  async (cwd, expectOverride) => {
     const fixture = windowsFixture(`dev:
-  - npm: "@playwright/cli@0.1.22"
+  - npm: "@example/cli@1.2.3"
+  - uv: harlequin
   - custom: playwright-chromium
 work: []
 personal: []
@@ -1491,6 +1542,13 @@ personal: []
     process.env.SystemRoot = String.raw`C:\Windows`;
     try {
       const { workingDirectoryOverrides } = await fixture.run("dev");
+      const expected = expectOverride
+        ? [
+            { args: pinnedNpmInstall, cwd: String.raw`C:\Windows` },
+            { args: fixture.uvInstall("harlequin"), cwd: String.raw`C:\Windows` },
+            { args: fixture.chromiumInstall, cwd: String.raw`C:\Windows` },
+          ]
+        : [];
       assert.deepEqual(workingDirectoryOverrides, expected);
     } finally {
       if (previousSystemRoot === undefined) delete process.env.SystemRoot;
@@ -1700,8 +1758,8 @@ test.each(["work", "personal"] as const)(
         piInstall,
         piPrefixQuery,
         piBuild,
-        playwrightInstall,
-        chromiumInstall,
+        fixture.stealthwebInstall,
+        fixture.chromiumInstall,
         vitePlusInstall,
         prettierInstall,
         markdownTableInstall,
@@ -1792,22 +1850,22 @@ test("runs npm and custom in cumulative config order and continues after nonfata
   - npm: cli-tool
   - winget: Test.WorkOnly
 dev:
-  - npm: "@playwright/cli@0.1.22"
+  - npm: "@example/cli@1.2.3"
   - winget: Test.DevOnly
 personal:
   - npm: not-selected
 `);
   try {
     fixture.packageExe("test", "test.exe");
-    const { commands, errors } = await fixture.run("work", "playwright");
+    const { commands, errors } = await fixture.run("work", "pinned-npm");
     assert.deepEqual(commands, [
       fixture.elevationCheck,
       wingetInstall("Test.DevOnly Test.WorkOnly"),
       refreshPath,
-      playwrightInstall,
+      pinnedNpmInstall,
       [...npmInstall, "cli-tool"],
     ]);
-    assert.deepEqual(errors, [`command failed with exit code 1: ${playwrightInstall.join(" ")}`]);
+    assert.deepEqual(errors, [`command failed with exit code 1: ${pinnedNpmInstall.join(" ")}`]);
     assert.equal(existsSync(fixture.desktopShortcut), false);
   } finally {
     fixture.dispose();
@@ -1962,7 +2020,15 @@ test.each([
   ["{ npm: 'cli@https://example.test/cli.tgz' }", /invalid npm package name/],
   ["{ npm: 'cli@1.2.3&echo' }", /invalid npm package name/],
   [`{ npm: ${JSON.stringify("@scope/cli@1.2.3\n")} }`, /invalid npm package name/],
+  ["{ uv: 1 }", /invalid uv package spec/],
+  ["{ uv: '' }", /invalid uv package spec/],
+  ["{ uv: '--force' }", /invalid uv package spec/],
+  ["{ uv: 'tool --force' }", /invalid uv package spec/],
+  ["{ uv: 'tool & echo' }", /invalid uv package spec/],
+  ["{ uv: 'tool[]' }", /invalid uv package spec/],
+  ["{ uv: 'tool @ git+https://github.com/user/tool;echo' }", /invalid uv package spec/],
   ["{ custom: true }", /custom name must be a string/],
+  ["{ custom: stealthweb }", /unknown custom installer/],
   ["{ custom: constructor }", /unknown custom installer/],
 ])("rejects invalid entries before external operations: %s", async (entry, error) => {
   const fixture = windowsFixture(`dev: [{ npm: valid }, ${entry}]\nwork: []\npersonal: []`);

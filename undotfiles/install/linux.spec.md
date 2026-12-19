@@ -37,7 +37,7 @@
 | `custom` | Custom Handler名 | Handlerによる存在保証 |
 | `run` | シェルコマンド | 毎回実行 |
 
-現行の `dev` 配列は、Bun グローバルに `@playwright/cli@0.1.22` を導入し、Bun のグローバル実行ファイルディレクトリにある `playwright-cli` を直接呼び出して `chrome-for-testing` を導入する。
+`dev` 配列では、`uvx playwright install chrome-for-testing` で Chrome for Testing を導入する。
 
 設定の例:
 
