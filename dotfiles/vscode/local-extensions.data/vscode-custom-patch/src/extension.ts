@@ -41,7 +41,8 @@ function applyPatch(): EnsureResult | undefined {
       }),
       plugins: [],
       scmSelectionSource: BUNDLED_SCM_SELECTION,
-      sortExplorer: true,
+      sortFiles: true,
+      sortWorkspaceFolders: true,
       editorPreview: true,
     });
   } catch (error) {

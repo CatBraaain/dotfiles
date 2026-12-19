@@ -16,7 +16,8 @@ const result = ensurePatched({
   bundleCacheRoot: process.env.DOTFILES_HOME_ROOT,
   scmSelectionSource: BUNDLED_SCM_SELECTION,
   plugins: [],
-  sortExplorer: true,
+  sortFiles: true,
+  sortWorkspaceFolders: true,
   editorPreview: true,
 });
 

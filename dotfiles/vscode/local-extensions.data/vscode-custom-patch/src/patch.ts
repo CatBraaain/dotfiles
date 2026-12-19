@@ -156,7 +156,8 @@ export function ensurePatched(
     mode?: EnsureMode;
     bundleCacheRoot?: string;
     scmSelectionSource?: string;
-    sortExplorer?: boolean;
+    sortFiles?: boolean;
+    sortWorkspaceFolders?: boolean;
     editorPreview?: boolean;
   } & ({ pluginsDir: string } | { plugins: PluginEntry[] }),
 ): EnsureResult {

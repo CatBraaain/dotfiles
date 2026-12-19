@@ -392,7 +392,7 @@ var Sorter = class {
   assert.equal(await readFile(join(selectedOut, workbenchFile), "utf8"), original);
   assert.equal(await readFile(join(oldOut, workbenchFile), "utf8"), original);
   const patchedBundle = await readFile(join(selectedOut, bundleFile), "utf8");
-  assert.match(patchedBundle, /vscode-custom-patch: sort-explorer start/);
+  assert.match(patchedBundle, /vscode-custom-patch: sort-files start/);
   assert.ok(patchedBundle.endsWith(legacyBridge));
   assert.match(legacyBridge, /agentKit\.scm\.selectRepositories/);
   assert.equal(await readFile(join(oldOut, bundleFile), "utf8"), originalBundle);

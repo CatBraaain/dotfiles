@@ -87,7 +87,7 @@ const restartNotice =
 const restartButton = "Relaunch VS Code";
 
 function defaultOptions() {
-  return { scmSelectionSource, sortExplorer: true };
+  return { scmSelectionSource, sortFiles: true, sortWorkspaceFolders: true };
 }
 
 it("shows instructions without a button when the renderer predates workbench state reporting", async () => {
@@ -162,7 +162,7 @@ it("does not ask to restart when the running workbench reports the installed rev
 it("reports workbench state even when the SCM bridge cannot be patched", () => {
   const noScmView = source.replace('createService("scmView")', 'createService("oldScmView")');
   writeFileSync(bundle, noScmView);
-  assert.equal(ensureWorkbenchBundle(appOut, { sortExplorer: true }), "patched");
+  assert.equal(ensureWorkbenchBundle(appOut, { sortFiles: true }), "patched");
   const registry = loadRenderer().registry;
   const readState = registry.getCommand(WORKBENCH_STATE_COMMAND);
   assert.ok(readState);

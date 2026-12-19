@@ -21,7 +21,7 @@ it("restores all outputs for unchanged build inputs and keeps two cache generati
     const dist = join(root, "dist");
     const vscode = join(dist, "vscode");
     const project = join(vscode, "local-extensions.data/vscode-custom-patch");
-    const sorter = "src/sort-explorer.ts";
+    const sorter = "src/sort-files.ts";
     const vsix = "vscode-custom-patch-0.0.1.data.vsix";
     const outputNames = [
       vsix,
@@ -38,6 +38,7 @@ it("restores all outputs for unchanged build inputs and keeps two cache generati
         "scripts/build.ts",
         "src/editor-preview.ts",
         "src/extension.ts",
+        "src/file-sorter.ts",
         "src/inject.ts",
         "src/installed-live-preview.ts",
         "src/integrity-warning.ts",
@@ -45,6 +46,7 @@ it("restores all outputs for unchanged build inputs and keeps two cache generati
         "src/patch.ts",
         "src/scm-bridge.ts",
         "src/scm-selection.ts",
+        "src/sort-workspace-folders.ts",
         "src/workbench-bundle.ts",
         "src/workbench-state.ts",
         sorter,

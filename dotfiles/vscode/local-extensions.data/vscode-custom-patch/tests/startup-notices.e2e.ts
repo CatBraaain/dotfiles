@@ -181,7 +181,7 @@ test("REQUIREMENTS.md: a pre-applied patch works without restart notices from th
     }
 
     await test.step("Relaunch VS Code from the stale workbench notice", async () => {
-      expect(ensureWorkbenchBundle(appOut, { sortExplorer: true })).toBe("patched");
+      expect(ensureWorkbenchBundle(appOut, { sortFiles: true })).toBe("patched");
       const relaunchMarker = join(directory, "relaunch");
       await withWorkbench(async (page, app) => {
         await app.evaluate(({ app }, marker) => {

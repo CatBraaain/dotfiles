@@ -386,8 +386,17 @@ var Sorter = class {
     writeFileSync(bundlePath, bundleSource);
     chmodSync(htmlPath, 0o444);
     try {
-      assert.equal(ensurePatched({ searchDirs, plugins: [], sortExplorer: true }), "patched");
-      assert.match(readHtml(bundlePath), /sort-explorer start/);
+      assert.equal(
+        ensurePatched({
+          searchDirs,
+          plugins: [],
+          sortFiles: true,
+          sortWorkspaceFolders: true,
+        }),
+        "patched",
+      );
+      assert.match(readHtml(bundlePath), /sort-files start/);
+      assert.match(readHtml(bundlePath), /sort-workspace-folders start/);
       assert.equal(ensurePatched({ searchDirs, mode: "remove", plugins: [] }), "unpatched");
       assert.equal(readHtml(bundlePath), bundleSource);
       assert.equal(readHtml(htmlPath), PRISTINE_HTML);

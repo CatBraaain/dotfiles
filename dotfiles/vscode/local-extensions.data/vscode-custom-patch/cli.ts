@@ -44,7 +44,8 @@ const result = ensurePatched({
         plugins: [],
         bundleCacheRoot: process.env.DOTFILES_HOME_ROOT,
         scmSelectionSource: BUNDLED_SCM_SELECTION,
-        sortExplorer: true,
+        sortFiles: true,
+        sortWorkspaceFolders: true,
         editorPreview: true,
       }
     : { pluginsDir: pathOption }),

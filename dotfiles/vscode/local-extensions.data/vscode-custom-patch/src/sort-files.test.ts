@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
 import { it } from "bun:test";
-import { prepareExplorerSort } from "./sort-explorer.ts";
+import { prepareFileSort } from "./sort-files.ts";
 
 const source = `
 var $sorter = class {
@@ -92,17 +92,14 @@ it("keeps the original mixed ordering", () => {
 
 it("skips missing and ambiguous sorters", () => {
   assert.equal(
-    prepareExplorerSort(source.replace("this.contextService =", "this.otherService =")),
+    prepareFileSort(source.replace("this.contextService =", "this.otherService =")),
     undefined,
   );
-  assert.equal(
-    prepareExplorerSort(source + source.replaceAll("$sorter", "otherSorter")),
-    undefined,
-  );
+  assert.equal(prepareFileSort(source + source.replaceAll("$sorter", "otherSorter")), undefined);
 });
 
 function namesAfterSort(sortOrder: string, reverse = false, patched = true): string[] {
-  const patch = prepareExplorerSort(source);
+  const patch = prepareFileSort(source);
   assert.ok(patch);
   const { Sorter } = runInNewContext(`${source}\n${patched ? patch : ""}\n({ Sorter });`);
   const sorter = new Sorter(

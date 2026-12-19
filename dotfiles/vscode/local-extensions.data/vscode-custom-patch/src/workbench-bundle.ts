@@ -15,7 +15,8 @@ import { basename, dirname, join } from "node:path";
 import { prepareEditorPreview } from "./editor-preview.ts";
 import { prepareIntegrityWarning } from "./integrity-warning.ts";
 import { prepareAgentWorktreeVisibility, prepareScmBridge } from "./scm-bridge.ts";
-import { prepareExplorerSort } from "./sort-explorer.ts";
+import { prepareFileSort } from "./sort-files.ts";
+import { prepareWorkspaceFolderSort } from "./sort-workspace-folders.ts";
 import {
   appendWorkbenchState,
   prepareWorkbenchCommands,
@@ -26,13 +27,15 @@ type BundleResult = "patched" | "unpatched" | "fresh" | "bundle-unwritable" | "b
 type BundleOptions = {
   bundleCacheRoot?: string;
   scmSelectionSource?: string;
-  sortExplorer?: boolean;
+  sortFiles?: boolean;
+  sortWorkspaceFolders?: boolean;
   editorPreview?: boolean;
 };
 
 const bundleRelativePath = join("vs", "workbench", "workbench.desktop.main.js");
 const scmBridge = sectionMarkers("SCM bridge");
-const explorerSort = sectionMarkers("sort-explorer");
+const fileSort = sectionMarkers("sort-files");
+const workspaceFolderSort = sectionMarkers("sort-workspace-folders");
 const editorPreview = sectionMarkers("editor preview");
 const agentWorktrees = sectionMarkers("agent worktree visibility");
 const integrityWarning = sectionMarkers("integrity warning");
@@ -63,7 +66,8 @@ export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {
       workbenchState,
       integrityWarning,
       scmBridge,
-      explorerSort,
+      workspaceFolderSort,
+      fileSort,
       agentWorktrees,
       editorPreview,
     ]) {
@@ -73,7 +77,10 @@ export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {
     }
 
     const preview = options.editorPreview ? prepareEditorPreview(original) : undefined;
-    const sort = options.sortExplorer ? prepareExplorerSort(original) : undefined;
+    const fileSorting = options.sortFiles ? prepareFileSort(original) : undefined;
+    const folderSorting = options.sortWorkspaceFolders
+      ? prepareWorkspaceFolderSort(original)
+      : undefined;
     const bridge = options.scmSelectionSource
       ? prepareScmBridge(original, options.scmSelectionSource)
       : undefined;
@@ -84,7 +91,8 @@ export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {
       original +
       wrapSection(editorPreview, preview) +
       wrapSection(agentWorktrees, visibility) +
-      wrapSection(explorerSort, sort) +
+      wrapSection(fileSort, fileSorting) +
+      wrapSection(workspaceFolderSort, folderSorting) +
       wrapSection(scmBridge, bridge);
     const updated =
       patched === original ? original : appendPatchedWorkbenchState(original, patched);
@@ -96,7 +104,9 @@ export function ensureWorkbenchBundle(appOut: string, options: BundleOptions = {
 
     replaceWorkbenchFile(bundlePath, updated, stats.mode);
     cache?.save(updated);
-    return preview || sort || bridge || visibility ? "patched" : "unpatched";
+    return preview || fileSorting || folderSorting || bridge || visibility
+      ? "patched"
+      : "unpatched";
   } catch (error) {
     if (isWorkbenchWriteUnavailable(error)) return "bundle-unwritable";
     throw error;
