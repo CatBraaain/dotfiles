@@ -73,6 +73,6 @@ toolのcontentは最大50 KiBまたは2,000行とする。上限を超えると�
 
 | 依存 | 用途 | 場所 |
 | --- | --- | --- |
-| `typebox` | tool引数の schema | pi本体が拡張向けに提供（`web-search` と同様、`agent/package.json` 未記載） |
+| `typebox` | tool引数の schema | pi本体が拡張向けに提供（`agent/package.json` 未記載） |
 | `@earendil-works/pi-coding-agent` | `ExtensionAPI`・`truncateHead` 等の型と関数 | `agent/package.json` の devDependencies |
 | `bun:test` / `node:assert/strict` | テスト | `@types/bun`（devDependencies）、Bun組み込み |

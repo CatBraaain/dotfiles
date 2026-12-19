@@ -225,8 +225,6 @@ function windowsFixture(
     const errors: string[] = [];
     const relaunches: string[][] = [];
     const relaunchPaths: (string | undefined)[] = [];
-    const lookups: { executable: string; after: string[] | undefined; path: string | undefined }[] =
-      [];
     const workingDirectoryOverrides: { args: string[]; cwd: string }[] = [];
     const browserEnvOverrides: {
       args: string[];
@@ -346,10 +344,6 @@ function windowsFixture(
           exitedCode = typeof code === "number" ? code : undefined;
           throw stopped;
         });
-    const which = spyOn(Bun, "which").mockImplementation((executable, options) => {
-      lookups.push({ executable, after: commands.at(-1), path: options?.PATH });
-      return fixture.hasOpenSerp ? join(links, "openserp.exe") : null;
-    });
     const stdoutSpy = spyOn(console, "log").mockImplementation((line) => logs.push(String(line)));
     const stderr = spyOn(console, "error").mockImplementation((error) =>
       errors.push(String(error)),
@@ -372,7 +366,6 @@ function windowsFixture(
         npmPaths,
         logs,
         errors,
-        lookups,
         relaunches,
         relaunchPaths,
         exitedCode,
@@ -382,7 +375,6 @@ function windowsFixture(
     } finally {
       stderr.mockRestore();
       stdoutSpy.mockRestore();
-      which.mockRestore();
       exitSpy?.mockRestore();
       relaunch.mockRestore();
       spawn.mockRestore();
@@ -443,7 +435,6 @@ function windowsFixture(
     runUnelevated,
     userProfile,
     runningProcessPaths: [] as string[],
-    hasOpenSerp: true,
     wingetExitCode: 0,
     dispose: () => {
       rmSync(userProfile, { recursive: true, force: true });
@@ -462,7 +453,7 @@ function seedNativeBun(binDir: string): string {
 test("dev runs winget installs, Scoop installs/updates, and npm/custom in order", async () => {
   const fixture = windowsFixture();
   try {
-    const { commands, npmPaths, errors, lookups } = await fixture.run("dev");
+    const { commands, npmPaths, errors } = await fixture.run("dev");
     assert.deepEqual(commands, [
       fixture.elevationCheck,
       wingetInstall("Docker.DockerDesktop Microsoft.PowerShell", "--no-upgrade"),
@@ -484,9 +475,6 @@ test("dev runs winget installs, Scoop installs/updates, and npm/custom in order"
     ]);
     assert.deepEqual(npmPaths, Array(6).fill("machine;user"));
     assert.equal(readFileSync(join(fixture.npmPrefix, "pi.exe"), "utf8"), PI_LAUNCHER_NAME);
-    assert.deepEqual(lookups, [
-      { executable: "openserp", after: markdownTableInstall, path: "machine;user" },
-    ]);
     assert.deepEqual(errors, []);
     assert.equal(readFileSync(fixture.desktopShortcut, "utf8"), "desktop shortcut");
   } finally {
@@ -707,7 +695,11 @@ test("throws ENOENT during elevation check when gsudo is missing", async () => {
   const homedirSpy = spyOn(os, "homedir").mockReturnValue(userHome);
   try {
     await assert.rejects(
-      installWindows("dev", join(userHome, "Desktop"), async () => "dev: []\nwork: []\npersonal: []\n"),
+      installWindows(
+        "dev",
+        join(userHome, "Desktop"),
+        async () => "dev: []\nwork: []\npersonal: []\n",
+      ),
       /ENOENT|Executable not found/,
     );
   } finally {
@@ -772,11 +764,7 @@ personal: []
 `);
   try {
     const { commands } = await fixture.run("dev");
-    assert.deepEqual(commands, [
-      fixture.elevationCheck,
-      refreshPath,
-      [...npmInstall, "cli-tool"],
-    ]);
+    assert.deepEqual(commands, [fixture.elevationCheck, refreshPath, [...npmInstall, "cli-tool"]]);
   } finally {
     fixture.dispose();
   }
@@ -880,31 +868,6 @@ personal: []
     assert.deepEqual(errors, [
       `command failed with exit code 1: ${fixture.userScoop("bucket", "add", "extras").join(" ")}`,
     ]);
-  } finally {
-    fixture.dispose();
-  }
-});
-
-test("uses Scoop gh.exe shim when downloading openserp", async () => {
-  const fixture = windowsFixture(`dev:
-  - custom: openserp
-work: []
-personal: []
-`);
-  fixture.hasOpenSerp = false;
-  try {
-    const { commands, errors } = await fixture.run("dev");
-    const ghCommand = commands.find((args) => args[0] === fixture.scoopShim("gh.exe"));
-    assert.ok(ghCommand);
-    assert.deepEqual(ghCommand.slice(0, 5), [
-      fixture.scoopShim("gh.exe"),
-      "release",
-      "download",
-      "--repo",
-      "karust/openserp",
-    ]);
-    assert.equal(readFileSync(join(fixture.links, "openserp.exe"), "utf8"), "extracted binary");
-    assert.deepEqual(errors, []);
   } finally {
     fixture.dispose();
   }
@@ -1488,10 +1451,7 @@ test.each(["work", "personal"] as const)(
   async (profile) => {
     const fixture = windowsFixture();
     try {
-      const nonDevExecutable = fixture.packageExe(
-        `ShareX.ShareX_${wingetSourceId}`,
-        "ShareX.exe",
-      );
+      const nonDevExecutable = fixture.packageExe(`ShareX.ShareX_${wingetSourceId}`, "ShareX.exe");
       const replacedLink = join(fixture.links, "ShareX.exe");
       writeFileSync(replacedLink, "previous file");
       const bunAliases = ["bun.exe", "bunx.exe"];
@@ -1502,7 +1462,7 @@ test.each(["work", "personal"] as const)(
         symlinkSync(wingetBun, join(fixture.links, alias), "file");
       }
 
-      const { commands, lookups, errors } = await fixture.run(profile, "winget");
+      const { commands, errors } = await fixture.run(profile, "winget");
       const wingetCommands = [
         wingetInstall("Docker.DockerDesktop Microsoft.PowerShell", "--no-upgrade"),
         wingetInstall(devWinget),
@@ -1543,9 +1503,6 @@ test.each(["work", "personal"] as const)(
         errors,
         wingetCommands.map((args) => `command failed with exit code 1: ${args.join(" ")}`),
       );
-      assert.deepEqual(lookups, [
-        { executable: "openserp", after: markdownTableInstall, path: "machine;user" },
-      ]);
       assert.deepEqual(commands[installerCommands.length], [
         fixture.scoopShim("gh.exe"),
         "release",
@@ -1589,47 +1546,43 @@ test.each([
 test.each([
   ["trafilatura", "install"],
   ["update-shell", "update-shell"],
-] as const)(
-  "reports a failed uv %s command and continues installing",
-  async (failure, stage) => {
-    const fixture = windowsFixture(`dev: []
+] as const)("reports a failed uv %s command and continues installing", async (failure, stage) => {
+  const fixture = windowsFixture(`dev: []
 work:
   - scoop: uv
   - custom: trafilatura
   - npm: next-tool
 personal: []
 `);
-    fixture.seedScoopApp("uv");
-    try {
-      fixture.packageExe("test", "test.exe");
-      const uvCommands =
-        stage === "install"
-          ? [fixture.trafilaturaInstall]
-          : [fixture.trafilaturaInstall, fixture.uvUpdateShell];
-      const { commands, errors } = await fixture.run("work", failure);
-      assert.deepEqual(commands, [
-        fixture.elevationCheck,
-        refreshPath,
-        fixture.runningAppsQuery,
-        fixture.userScoop("update", "uv"),
-        ...uvCommands,
-        [...npmInstall, "next-tool"],
-      ]);
-      assert.deepEqual(errors, [
-        `trafilatura install failed: command failed with exit code 1: ${uvCommands.at(-1)!.join(" ")}`,
-      ]);
-    } finally {
-      fixture.dispose();
-    }
-  },
-);
+  fixture.seedScoopApp("uv");
+  try {
+    fixture.packageExe("test", "test.exe");
+    const uvCommands =
+      stage === "install"
+        ? [fixture.trafilaturaInstall]
+        : [fixture.trafilaturaInstall, fixture.uvUpdateShell];
+    const { commands, errors } = await fixture.run("work", failure);
+    assert.deepEqual(commands, [
+      fixture.elevationCheck,
+      refreshPath,
+      fixture.runningAppsQuery,
+      fixture.userScoop("update", "uv"),
+      ...uvCommands,
+      [...npmInstall, "next-tool"],
+    ]);
+    assert.deepEqual(errors, [
+      `trafilatura install failed: command failed with exit code 1: ${uvCommands.at(-1)!.join(" ")}`,
+    ]);
+  } finally {
+    fixture.dispose();
+  }
+});
 
 test("installs pinned WinGet entries first, then batches consecutive identical args", async () => {
   const fixture = windowsFixture(`dev:
   - npm: cli-tool
   - winget: Test.First
   - winget: { id: Test.Pinned1, args: [--version, "1.2"] }
-  - custom: openserp
   - winget: { id: Test.Second, args: [] }
   - winget: { id: Test.Silent1, args: [--silent] }
   - winget: { id: Test.Silent2, args: [--silent] }
@@ -1663,7 +1616,6 @@ personal: []
 
 test("runs npm and custom in cumulative config order and continues after nonfatal failures", async () => {
   const fixture = windowsFixture(`work:
-  - custom: openserp
   - npm: cli-tool
   - winget: Test.WorkOnly
 dev:
@@ -1674,16 +1626,13 @@ personal:
 `);
   try {
     fixture.packageExe("test", "test.exe");
-    const { commands, lookups, errors } = await fixture.run("work", "playwright");
+    const { commands, errors } = await fixture.run("work", "playwright");
     assert.deepEqual(commands, [
       fixture.elevationCheck,
       wingetInstall("Test.DevOnly Test.WorkOnly"),
       refreshPath,
       playwrightInstall,
       [...npmInstall, "cli-tool"],
-    ]);
-    assert.deepEqual(lookups, [
-      { executable: "openserp", after: playwrightInstall, path: "machine;user" },
     ]);
     assert.deepEqual(errors, [`command failed with exit code 1: ${playwrightInstall.join(" ")}`]);
     assert.equal(existsSync(fixture.desktopShortcut), false);
@@ -1723,9 +1672,8 @@ work: [{ winget: Test.WorkOnly }]
 personal: []
 `);
   try {
-    const { commands, lookups } = await fixture.run("dev");
+    const { commands } = await fixture.run("dev");
     assert.deepEqual(commands, [fixture.elevationCheck, refreshPath, [...npmInstall, "last"]]);
-    assert.deepEqual(lookups, []);
   } finally {
     fixture.dispose();
   }

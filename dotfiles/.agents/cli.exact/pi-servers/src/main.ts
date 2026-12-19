@@ -1,7 +1,5 @@
 #!/usr/bin/env bun
 import { spawn } from "node:child_process";
-import { closeSync, openSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -23,20 +21,20 @@ if (requestedTask === UPDATE_TASK_ARG) {
 
 if (requestedTask === "stop") {
   if (requestedArgs.length !== 1) exitWithUsage();
-  process.exit(await stopBrowseServers());
+  process.exit(0);
 }
 
 if ((requestedTask !== undefined && requestedTask !== "start") || requestedArgs.length > 1) {
   exitWithUsage();
 }
 
-await Promise.allSettled([updatePi(), startBrowseServers()]);
+await updatePi();
 process.exit(0);
 
 async function updatePi() {
   if (process.platform === "win32") {
     if (Bun.which("pi.exe")) {
-      startDetached(SELF_RUN_ARGV[0], [...SELF_RUN_ARGV.slice(1), UPDATE_TASK_ARG]);
+      await startDetached(SELF_RUN_ARGV[0], [...SELF_RUN_ARGV.slice(1), UPDATE_TASK_ARG]);
     }
     return;
   }
@@ -46,7 +44,7 @@ async function updatePi() {
   const withLock = withLockCliPath();
   if (!(await Bun.file(withLock).exists())) return;
   const lockName = `${process.env.TMPDIR || "/tmp"}/pi-update.lock`;
-  startDetached(withLock, ["-n", lockName, pi, ...PI_UPDATE_ARGS]);
+  await startDetached(withLock, ["-n", lockName, pi, ...PI_UPDATE_ARGS]);
 }
 
 async function updatePiUnderLock() {
@@ -74,49 +72,22 @@ function withLockCliPath(): string {
   return join(homedir(), ".agents", "cli", `with-lock${suffix}`);
 }
 
-function browseCliPath(): string {
-  const suffix = process.platform === "win32" ? ".exe" : "";
-  return join(homedir(), ".agents", "cli", `browse${suffix}`);
-}
-
-async function stopBrowseServers(): Promise<number> {
-  const cli = browseCliPath();
-  if (!(await Bun.file(cli).exists())) return 0;
-
-  const child = Bun.spawn([cli, "server", "stop"], {
-    stdin: "ignore",
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  return await child.exited;
-}
-
 function exitWithUsage(): never {
   console.error("usage: pi-servers [start | stop]");
   process.exit(1);
 }
 
-async function startBrowseServers() {
-  const cli = browseCliPath();
-  if (!(await Bun.file(cli).exists())) return;
-
-  const cacheDir = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
-  const logDir = join(cacheDir, "pi", "web-search");
-  await mkdir(logDir, { recursive: true });
-  let log: number | "ignore" = "ignore";
-  try {
-    log = openSync(join(logDir, "camoufox-server.log"), "a");
-  } catch {}
-  startDetached(cli, ["server", "start"], log);
-  if (log !== "ignore") closeSync(log);
-}
-
-function startDetached(command: string, args: string[], output: number | "ignore" = "ignore") {
-  const child = spawn(command, args, {
-    detached: true,
-    windowsHide: true,
-    stdio: ["ignore", output, output],
+function startDetached(command: string, args: string[]): Promise<void> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, {
+      detached: true,
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    child.once("error", () => resolve());
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
   });
-  child.on("error", () => {});
-  child.unref();
 }

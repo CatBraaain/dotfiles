@@ -59,7 +59,6 @@ const windowsExitCodeMask = 0xff;
 const wingetUpToDateExitCodes = [0x2b, 0x61];
 const customInstallers = new Map<string, CustomInstaller>([
   ["bun", { install: upgradeBun }],
-  ["openserp", { install: installOpenSerp }],
   ["pi", { install: installPi, required: true }],
   ["playwright-chromium", { install: installPlaywrightChromium }],
   ["rustdesk", { install: installRustDesk }],
@@ -114,9 +113,7 @@ export async function installWindows(
   installWingetPackages(entries.filter((entry) => entry.key === "winget"));
   refreshProcessPath();
   installAndUpdateScoopApps(scoopAppNames(entries));
-  await installInOrder(
-    entries.filter((entry) => entry.key !== "winget" && entry.key !== "scoop"),
-  );
+  await installInOrder(entries.filter((entry) => entry.key !== "winget" && entry.key !== "scoop"));
 
   if (profile === "dev") return;
   removeDesktopShortcuts(desktop);
@@ -571,36 +568,6 @@ async function installTrafilatura(): Promise<void> {
   const uv = scoopShimExecutable("uv.exe");
   run([uv, "tool", "install", "trafilatura"]);
   run([uv, "tool", "update-shell"]);
-}
-
-async function installOpenSerp(): Promise<void> {
-  if (Bun.which("openserp", { PATH: process.env.Path ?? "" })) return;
-  const releaseArch = process.arch === "x64" ? "amd64" : process.arch;
-  const directory = await mkdtemp(join(tmpdir(), "bootstrap-openserp-"));
-  const archive = join(directory, "openserp.tgz");
-  try {
-    run([
-      scoopShimExecutable("gh.exe"),
-      "release",
-      "download",
-      "--repo",
-      "karust/openserp",
-      "--pattern",
-      `openserp-windows-${releaseArch}-*.tgz`,
-      "--output",
-      archive,
-    ]);
-    run(["tar.exe", "-xzf", archive, "-C", directory, "openserp.exe"]);
-    const linksDir = wingetLinksDir();
-    mkdirSync(linksDir, { recursive: true });
-    copyFileSync(
-      join(directory, "openserp.exe"),
-      join(linksDir, "openserp.exe"),
-      constants.COPYFILE_EXCL,
-    );
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
 }
 
 const rustDeskRepo = "rustdesk/rustdesk";

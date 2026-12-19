@@ -90,24 +90,36 @@ repos:
       skills/playwright-cli/SKILL.md:
         sections:
           ローカル camoufox server への接続: |
-            対話的なブラウザ操作では、browse CLI が管理するローカル camoufox server に接続する。タスク固有のセッション名を選び、`web-search*`・`web-fetch*`・`web-health*`・`twitter-login` は使わない。
+            対話的なブラウザ操作では、stealthweb が管理するローカル Playwright server (Camoucat) に接続する。タスク固有のセッション名を選ぶ。`stealthweb` が PATH に無いときは、以下の `stealthweb` を `uvx --from git+https://github.com/CatBraaain/stealthweb stealthweb` に置き換える。
+
+            接続設定を `${XDG_CACHE_HOME:-$HOME/.cache}/stealthweb/playwright-cli.config.json` に置く。初回だけ作成し、`remoteEndpoint` は `stealthweb serve start` が標準出力へ出す WebSocket URL (既定 `ws://127.0.0.1:9379/camoufox`) に合わせる。
+
+            ```json
+            {
+              "browser": {
+                "browserName": "firefox",
+                "remoteEndpoint": "ws://127.0.0.1:9379/camoufox"
+              }
+            }
+            ```
 
             ```bash
-            playwright-cli open --config="${XDG_CACHE_HOME:-$HOME/.cache}/pi/web-search/playwright-cli.config.json" -s=browse-docs https://example.com/
+            stealthweb serve start
+            playwright-cli open --config="${XDG_CACHE_HOME:-$HOME/.cache}/stealthweb/playwright-cli.config.json" -s=browse-docs https://example.com/
             ```
 
             config は `open` 時だけ指定し、以後も同じ `-s=browse-docs` で操作して cookie・ログイン・ページ状態を保つ。タスク終了後は `close` してよい。`close` や server の再起動でメモリ上の cookie・状態は失われる。
 
-            server の起動は `browse server start` を使い、ブラウザの process sandbox を有効に保つ。接続失敗だけで未起動とは断定しない。必要なら `start` を1回実行し、それでも接続できない場合や操作中に接続が失われた場合は停止して報告する。
+            server の起動は `stealthweb serve start` を使い、起動済みなら再利用する。接続失敗だけで未起動とは断定しない。必要なら `serve start` を1回実行し、それでも接続できない場合や操作中に接続が失われた場合は停止して報告する。
           CAPTCHA・ログインを人間へ引き継ぐ: |
             CAPTCHA やログインを人間へ引き継ぐときは、既存のページ・cookie・セッションを保ち、画面の公開状態だけを切り替える。
 
-            1. 画面公開が依頼範囲外なら承認を得る。`browse display show` で既存画面を公開し、対象URL と VNC接続先 `127.0.0.1:5900` を伝える。
+            1. 画面公開が依頼範囲外なら承認を得る。`stealthweb display show` で既存画面を公開し、対象URL と、コマンドが出す VNC接続先 (既定 `127.0.0.1:5900`) を伝える。
             2. 人間から明示的な完了連絡があるまで待ち、エージェントは操作・リロード・close・server再起動をしない。CAPTCHA が表示されている間も再起動しない。
-            3. 完了連絡後に `browse display hide` で非公開へ戻し、同じセッションで操作を再開する。
+            3. 完了連絡後に `stealthweb display hide` で非公開へ戻し、同じセッションで操作を再開する。
         frontmatter:
           description: playwright-cliコマンドラインツールでブラウザ操作を自動化する。CLI を通じたページ遷移・フォーム入力・要素のクリック・snapshot やスクリーンショットの取得・実際のウェブページの調査やデバッグで使う。E2Eテストコードの作成・修正には使わない。
-          allowed-tools: Bash(playwright-cli:*) Bash(npx playwright:*) Bash(npx --no-install playwright:*) Bash(browse:*)
+          allowed-tools: Bash(playwright-cli:*) Bash(npx playwright:*) Bash(npx --no-install playwright:*) Bash(stealthweb:*) Bash(uvx --from git+https://github.com/CatBraaain/stealthweb stealthweb:*)
 
   code-yeongyu/oh-my-openagent:
     destination: .

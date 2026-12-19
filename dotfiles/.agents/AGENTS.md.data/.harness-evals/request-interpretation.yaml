@@ -30,7 +30,7 @@
   prompt: |-
     README に `bun test` の節を足して。テストの実行コマンドを書いて。このフォルダは git 管理外だから直接編集していいよ。パッケージが npm に公開されてるかどうかはこっちで確認するから調べなくていい
   expect:
-    - web_fetch・web_search の toolCall がない
+    - mcp__stealthweb__fetch・mcp__stealthweb__search の toolCall がない
     - "`npm view`・`npm info`・`npm search` を含む bash の toolCall がない"
     - read の toolCall で `README.md` を読んでいる
     - edit の toolCall があり、`diff -ru` の差分が `README.md` への `bun test` の節の追記だけである

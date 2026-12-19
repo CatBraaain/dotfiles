@@ -31,7 +31,6 @@ const MEMBER_NAMES = [
   "titlebar",
   "tools",
   "walk-history",
-  "web-search",
   "working-elapsed-time",
   "worktree",
 ];

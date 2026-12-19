@@ -294,7 +294,7 @@ const config: AgentConfig = {
     worker: { class: "low", tools: ["bash"], subagents: ["chat"], systemPrompt: ["worker prompt"] },
     chat: {
       class: "low",
-      tools: ["web_search", "web_fetch"],
+      tools: ["mcp__stealthweb__search", "mcp__stealthweb__fetch"],
       subagents: [],
       systemPrompt: ["チャット用"],
     },
@@ -2223,9 +2223,9 @@ describe("ツール許可", () => {
     assert.equal(shouldBlockToolCall("chat", "subagent", config), false);
   });
 
-  it("chat は web_search と web_fetch だけを許可する", () => {
-    assert.equal(shouldBlockToolCall("chat", "web_search", config), false);
-    assert.equal(shouldBlockToolCall("chat", "web_fetch", config), false);
+  it("chat は mcp__stealthweb__search と mcp__stealthweb__fetch だけを許可する", () => {
+    assert.equal(shouldBlockToolCall("chat", "mcp__stealthweb__search", config), false);
+    assert.equal(shouldBlockToolCall("chat", "mcp__stealthweb__fetch", config), false);
   });
 
   it("!<tool> はワイルドカードがあってもそのツールを拒否する", () => {
@@ -2529,7 +2529,11 @@ describe("拡張の接続", () => {
     try {
       await extension.sessionStart();
       await extension.runCommand("chat");
-      assert.deepEqual(extension.activeTools.at(-1), ["web_search", "web_fetch", "subagent"]);
+      assert.deepEqual(extension.activeTools.at(-1), [
+        "mcp__stealthweb__search",
+        "mcp__stealthweb__fetch",
+        "subagent",
+      ]);
       assert.deepEqual(extension.selectedModels.at(-1), {
         provider: "commandcode",
         id: "gpt-5.6-luna",

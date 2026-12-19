@@ -72,29 +72,6 @@ function getPiServersCommand(args: string[]): string[] {
   return [process.execPath, join(import.meta.dir, "main.ts"), ...args];
 }
 
-function writeBrowseStub(home: string): void {
-  const cliDir = join(home, ".agents", "cli");
-  mkdirSync(cliDir, { recursive: true });
-  if (isWindows) {
-    installArgvStub(join(cliDir, "browse"));
-    return;
-  }
-  writeShStub(join(cliDir, "browse"), `${LOG_ARGS}echo ${STUB_STDOUT_LINE}\n`);
-}
-
-function writeBrowseStopStub(home: string): void {
-  const cliDir = join(home, ".agents", "cli");
-  mkdirSync(cliDir, { recursive: true });
-  if (isWindows) {
-    installArgvStub(join(cliDir, "browse"));
-    return;
-  }
-  writeShStub(
-    join(cliDir, "browse"),
-    `${LOG_ARGS}printf "%s\\n" "$STUB_STDERR" >&2\nexit "\${STUB_EXIT_CODE:-0}"\n`,
-  );
-}
-
 async function runScript(
   env: Record<string, string>,
   args: string[] = [],
@@ -121,123 +98,13 @@ async function runScript(
   return { exitCode, stdout, stderr };
 }
 
-test(
-  "launches browse server start when browse exists",
-  async () => {
-    const home = mkdtempSync(join(tmpdir(), "pi-servers-browse-"));
-    const spawnLog = join(home, "spawn.log");
-    writeBrowseStub(home);
-
-    const serverLog = join(home, "pi", "web-search", "camoufox-server.log");
-    mkdirSync(dirname(serverLog), { recursive: true });
-    writeFileSync(serverLog, "existing\n");
-
-    try {
-      const result = await runScript({
-        HOME: home,
-        PATH: home,
-        TMPDIR: home,
-        XDG_CACHE_HOME: home,
-        PROBE_LOG: spawnLog,
-      });
-      assert.deepEqual(result, CLEAN_EXIT);
-      assert.deepEqual(await waitForLogLines(spawnLog, 2), ["server", "start"]);
-      assert.deepEqual(await waitForLogLines(serverLog, 2), ["existing", STUB_STDOUT_LINE]);
-    } finally {
-      removeTestDirectory(home);
-    }
-  },
-  PI_SERVERS_TEST_TIMEOUT_MS,
-);
-
-test(
-  "does not launch browse server start when browse is missing",
-  async () => {
-    const home = mkdtempSync(join(tmpdir(), "pi-servers-browse-"));
-    const spawnLog = join(home, "spawn.log");
-
-    try {
-      const result = await runScript({
-        HOME: home,
-        PATH: home,
-        TMPDIR: home,
-        XDG_CACHE_HOME: home,
-        PROBE_LOG: spawnLog,
-      });
-      assert.deepEqual(result, CLEAN_EXIT);
-      await assertNothingLogged(spawnLog);
-    } finally {
-      removeTestDirectory(home);
-    }
-  },
-  PI_SERVERS_TEST_TIMEOUT_MS,
-);
-
-test(
-  "launches browse server start when start is explicit",
-  async () => {
-    const home = mkdtempSync(join(tmpdir(), "pi-servers-browse-"));
-    const spawnLog = join(home, "spawn.log");
-    writeBrowseStub(home);
-    try {
-      const result = await runScript(
-        {
-          HOME: home,
-          PATH: home,
-          TMPDIR: home,
-          XDG_CACHE_HOME: home,
-          PROBE_LOG: spawnLog,
-        },
-        ["start"],
-      );
-      assert.deepEqual(result, CLEAN_EXIT);
-      assert.deepEqual(await waitForLogLines(spawnLog, 2), ["server", "start"]);
-    } finally {
-      removeTestDirectory(home);
-    }
-  },
-  PI_SERVERS_TEST_TIMEOUT_MS,
-);
-
-test("passes browse server stop exit code and waits for completion", async () => {
-  const home = mkdtempSync(join(tmpdir(), "pi-servers-stop-"));
-  const spawnLog = join(home, "spawn.log");
-  writeBrowseStopStub(home);
-  try {
-    const result = await runScript(
-      { HOME: home, PATH: home, PROBE_LOG: spawnLog, STUB_EXIT_CODE: "3" },
-      ["stop"],
-    );
-    assert.equal(result.exitCode, 3);
-    assert.deepEqual(readLogLines(spawnLog), ["server", "stop"]);
-  } finally {
-    removeTestDirectory(home);
-  }
-});
-
-test("does not launch browse server stop when browse is missing", async () => {
+test("stop exits 0 without starting anything", async () => {
   const home = mkdtempSync(join(tmpdir(), "pi-servers-stop-"));
   const spawnLog = join(home, "spawn.log");
   try {
     const result = await runScript({ HOME: home, PATH: home, PROBE_LOG: spawnLog }, ["stop"]);
     assert.deepEqual(result, CLEAN_EXIT);
     await assertNothingLogged(spawnLog);
-  } finally {
-    removeTestDirectory(home);
-  }
-});
-
-test("passes browse server stop stderr through unchanged", async () => {
-  const home = mkdtempSync(join(tmpdir(), "pi-servers-stop-"));
-  const spawnLog = join(home, "spawn.log");
-  writeBrowseStopStub(home);
-  try {
-    const result = await runScript(
-      { HOME: home, PATH: home, PROBE_LOG: spawnLog, STUB_STDERR: "stop-error" },
-      ["stop"],
-    );
-    assert.equal(result.exitCode, 0);
-    assert.equal(result.stderr, "stop-error\n");
   } finally {
     removeTestDirectory(home);
   }

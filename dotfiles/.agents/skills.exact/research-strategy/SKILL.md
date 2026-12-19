@@ -49,7 +49,7 @@ OSS の実装・挙動は、同じref のドキュメントとソースをロー
 
 ## OSS の実装・挙動
 
-共通パスのキャッシュを確認して取得または再利用し、ドキュメントもソースも Git に記録された実ファイルの内容を追う。web_fetch / web_search は一切使わない。
+共通パスのキャッシュを確認して取得または再利用し、ドキュメントもソースも Git に記録された実ファイルの内容を追う。`mcp__stealthweb__fetch` / `mcp__stealthweb__search` は一切使わない。
 
 PR・issue・CHANGELOG の探索もミラーの `git log --all --grep` / `git grep` を先に試し、見つからないときだけ GitHub web 検索に fallback する。この fallback に限り、前段の web 使用禁止の例外とする。shallow cloneの履歴検索はローカルに保持している範囲だけが対象であり、非検出を上流の全履歴に存在しない根拠にしない。保持範囲外の履歴が必要な場合は、ミラーの追跡branchを変えず、対応方法をユーザーに確認する。
 
@@ -111,7 +111,7 @@ git -C "$DEST" show "$COMMIT:path/to/source" | nl -ba
 OSS の実装ではなく仕様・公式の挙動を知りたいとき、またはクローン対象ではないプロプライエタリ・SaaS等を調べるときは公式ドキュメントを読む。
 
 - 公式ドキュメントサイト・README・リファレンス・仕様書を一次情報にする。
-- web_fetch / web_search を使ってよい。ただし一次ソースに当たる。
+- `mcp__stealthweb__fetch` / `mcp__stealthweb__search` を使ってよい。ただし一次ソースに当たる。
 - バージョン・公開日を確認し、手元の環境と合致するかを見る。
 
 ## 人々の実感・トラブル

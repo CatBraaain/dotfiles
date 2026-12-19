@@ -5,7 +5,7 @@ pi TUI のトランスクリプトを構成する各エントリの表示を担�
 ## 仕組み
 
 - `pi.registerToolRenderer` で resolver を1本登録し、ツール名ごとの `renderCall` / `renderResult` を返す。
-- ツール別の整形は `bash` `read` `write` `edit` `grep` `find` `ls` `ask_permission` `codemode` `web_search` `web_fetch` `subagent` `recontext` `session_search` `agent` に適用する。
+- ツール別の整形は `bash` `read` `write` `edit` `grep` `find` `ls` `ask_permission` `codemode` `mcp__stealthweb__search` `mcp__stealthweb__fetch` `subagent` `recontext` `session_search` `agent` に適用する。
 - 登録にないツールの詳細は、残りの resolver → 登録済みツール自身の renderer → pi既定の順で解決する。未知のツールにも共通の1行表示と個別展開を適用する。
 - 描画は結果の `details` と content から行う。スクロール・リサイズ・テーマ変更後も、その時点の展開状態を保って再描画する。
 - 描画実装と resolver API の互換型は `extension.ts` に置く。テキスト表示は共通の描画手順を使い、ツールごとの差をコール行・結果行の定義で表す。main agent と subagent の Actions は同じコール行・成功サマリーの整形処理を使う。
@@ -239,32 +239,27 @@ assistant本文に限り、言語が ansi のコードフェンス内にある `
 
 短縮は、登録された codemode ツールの renderer を resolver チェーン（`next()`）から受け取り、その外側に秒数サマリーを足す形で行う。codemode本体には pi標準のスクリプト実装を使い、表示の変更は対話画面のコール表示と結果表示だけに適用する。短縮の適用は本拡張のロードだけに依存し、guardrail の有効状態に従わない。ツールを使用可能にする選択と codemode の動作設定は pi標準に従う。スクリプトの実行結果、ツールの使用条件、入れ子のツール呼び出し、権限確認、フック、store、モデル機能、セッションへの保存内容は pi標準の codemode と同じである。内部から呼ぶfs/bash は各ツールのアクセス制御と実行規則に従う。
 
-## web_search / web_fetch
+## mcp__stealthweb__search / mcp__stealthweb__fetch
 
 ### 既定1行と展開内容
 
 | ツール | 既定1行（成功時） | 展開時の詳細 |
 | --- | --- | --- |
-| `web_search` | `web_search - "<クエリ>" — ✓ <engine> (<秒数>s)` | 検索結果の本文 |
-| `web_fetch` | `web_fetch - "<URL>" — ✓ <backend> - "<タイトル>" (<秒数>s)` | 取得した本文 |
+| `mcp__stealthweb__search` | `mcp__stealthweb__search - "<クエリ>" — ✓ (<秒数>s)` | 検索結果の本文 |
+| `mcp__stealthweb__fetch` | `mcp__stealthweb__fetch - "<URL>" — ✓ (<秒数>s)` | 取得した本文 |
 
-`web_search` の `lang` 指定時は、クエリの直後、`—` の前に ` [lang=<lang>]` を付ける。サマリーのタイトル・fallback・失敗時の形式は次の表に従う。
+`mcp__stealthweb__search` の `lang` 指定時は、クエリの直後、`—` の前に ` [lang=<lang>]` を付ける。
 
 ### サマリー（実行完了時）
 
-成功時は `✓` に続けて成功したengine または backend名を置く。web_fetch成功時はタイトルがあるとき ` - "<タイトル>"` を続ける。行末に CLI の実測所要時間を ` (1.2s)` 形式で付ける。
+成功時は `✓` に続けてツール実行の実測所要時間を ` (1.2s)` 形式で付ける。MCP の tool 結果の `details` は server 名と tool 名のみで、engine・backend・タイトルは結果本文にのみ含まれるため、サマリーには置かない。
 
 | 状態 | 出力 |
 | --- | --- |
-| 成功（web_search） | `✓ <engine> (1.2s)` |
-| 成功（web_fetch、タイトルあり） | `✓ <backend> - "<タイトル>" (1.2s)` |
-| 成功（web_fetch、fallbackあり） | `✓ <backend> [- "<タイトル>"] (fallback: <backend>: <error>; ...) (1.2s)` |
-| 成功（web_fetch、タイトルなし） | `✓ <backend> (1.2s)` |
-| 失敗 | `✗ <CLI名> - "<エラーメッセージ>"` |
+| 成功 | `✓ (1.2s)`。実行秒数が取れないときは `done` |
+| 失敗 | `✗ <web-search または web-fetch> - "<エラーメッセージ>"` |
 
-失敗行のエラーメッセージは CLI の stderr（全backend失敗の理由に、再試行と camoufox server手動復旧のヒントが含まれることがある。CLI spec「共通の振る舞い」）を引用し、共通の1行表示の規則で切り詰める。展開時には取得した結果本文またはエラー全文を表示する。CLI の JSON に試行（attempts）一覧が無いため、バックエンド試行を1行ずつ列挙する表示は行わない。
-
-最終結果の `details` が空のとき（throw 前に `onUpdate` で通知したエラーdetails を使う場面）、render state に記憶した最後の details を代わりに使う。空の details で state の内容を置き換えない。
+失敗行のエラーメッセージは、MCP server が tool error として返す本文 (`isError` の結果の最初の text block) を引用し、共通の1行表示の規則で切り詰める。展開時には取得した結果本文またはエラー全文を表示する。
 
 ## subagent
 

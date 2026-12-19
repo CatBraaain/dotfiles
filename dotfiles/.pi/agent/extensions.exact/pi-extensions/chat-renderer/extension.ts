@@ -22,7 +22,6 @@ import {
   type TUI,
 } from "@earendil-works/pi-tui";
 import type { AgentToolDetails } from "../agents/extension.ts";
-import type { WebToolDetails } from "../web-search/extension.ts";
 import { isHandoffPayload, type HandoffPayload } from "../recontext/extension.ts";
 import { spinnerFrame } from "../titlebar/extension.ts";
 import { spinnerTimers } from "../shared/spinner-timers.ts";
@@ -78,8 +77,8 @@ const EXPAND_KEYBINDING = "app.tools.expand";
 
 const FS_TOOL_NAMES = ["bash", "read", "write", "edit", "grep", "find", "ls", "ask_permission"];
 const WEB_DISPLAYS = {
-  web_search: { kind: "web-search", source: "engine" },
-  web_fetch: { kind: "web-fetch", source: "backend" },
+  mcp__stealthweb__search: { kind: "web-search", input: "query" },
+  mcp__stealthweb__fetch: { kind: "web-fetch", input: "url" },
 } as const;
 const SESSION_DISPLAYS = {
   session_search: { successStatus: "complete", text: allTextContent },
@@ -113,17 +112,16 @@ const REGISTRY: Record<string, RendererEntry> = {
       name,
       textRenderers({
         call(args, theme) {
-          return formatWebCall(name, args, theme);
+          return formatWebCall(name, args, display.input, theme);
         },
         result(result, options, theme, context) {
-          const details = detailsForRender(result, context?.state);
-          const failure = failureLine(display.kind, result, details, context?.isError ?? false);
+          const failure = failureLine(display.kind, result, context?.isError ?? false);
           if (options.expanded) {
             const text = allTextContent(result) || failure || "";
             return theme.fg(failure ? "error" : "toolOutput", text);
           }
           if (failure) return failure;
-          return details ? successLine(details[display.source] ?? "", details) : "";
+          return webSuccessLine(result.durationMs);
         },
       }),
     ]),
@@ -301,7 +299,10 @@ function latestToolEventMs(row: ToolRowState): number | undefined {
 }
 
 function formatRowCall(name: string, args: Record<string, any>, cwd: string, theme: Theme): string {
-  if (Object.hasOwn(WEB_DISPLAYS, name)) return formatWebCall(name, args, theme);
+  if (Object.hasOwn(WEB_DISPLAYS, name)) {
+    const display = WEB_DISPLAYS[name as keyof typeof WEB_DISPLAYS];
+    return formatWebCall(name, args, display.input, theme);
+  }
   if (Object.hasOwn(SESSION_DISPLAYS, name)) return formatSessionCall(name, args, theme);
   if (name === "subagent") return formatSubagentCall(args, theme);
   if (name === "recontext") return titleLine(TOOL_LABEL, theme);
@@ -319,11 +320,7 @@ function formatRowSummary(
   }
   if (Object.hasOwn(WEB_DISPLAYS, toolName)) {
     const display = WEB_DISPLAYS[toolName as keyof typeof WEB_DISPLAYS];
-    const details = detailsForRender(result, row.rendererState);
-    return (
-      failureLine(display.kind, result, details, result.isError) ??
-      (details ? successLine(details[display.source] ?? "", details) : "done")
-    );
+    return failureLine(display.kind, result, result.isError) ?? webSuccessLine(result.durationMs);
   }
   if (result.isError && !isPermissionDenied(toolName, result.details)) {
     return theme.fg("error", singleLine(allTextContent(result)) || "Error");
@@ -356,10 +353,14 @@ function singleLine(text: string): string {
   return stripTerminalSequences(text).replace(/\s+/g, " ").trim();
 }
 
-function formatWebCall(name: string, args: Record<string, any>, theme: ToolTheme): string {
-  const input = name === "web_search" ? args.query : args.url;
-  const langSuffix = name === "web_search" && args.lang ? ` [lang=${args.lang}]` : "";
-  return titleLine(`${name} - "${input ?? ""}"${langSuffix}`, theme);
+function formatWebCall(
+  name: string,
+  args: Record<string, any>,
+  input: "query" | "url",
+  theme: ToolTheme,
+): string {
+  const langSuffix = input === "query" && args.lang ? ` [lang=${args.lang}]` : "";
+  return titleLine(`${name} - "${args[input] ?? ""}"${langSuffix}`, theme);
 }
 
 function formatSessionCall(name: string, args: Record<string, unknown>, theme: ToolTheme): string {
@@ -625,35 +626,14 @@ export function formatToolResultSummary(
   }
 }
 
-type WebRenderState = { details?: WebToolDetails };
-
-function detailsForRender(
-  result: { details?: unknown },
-  state?: WebRenderState,
-): WebToolDetails | undefined {
-  const details = result.details as WebToolDetails | undefined;
-  const hasDetails = details !== undefined && Object.keys(details).length > 0;
-  if (hasDetails && state) state.details = details;
-  return hasDetails ? details : state?.details;
-}
-
 function webResultText(result: {
   content?: ReadonlyArray<{ type: string; text?: string }>;
 }): string | undefined {
   return result.content?.find((block) => block.type === "text")?.text?.trim() || undefined;
 }
 
-function tookSuffix(tookMs: number | undefined): string {
-  return typeof tookMs === "number" ? ` (${(tookMs / 1000).toFixed(1)}s)` : "";
-}
-
-function fallbackSuffix(fallback: string | undefined): string {
-  return fallback ? ` (fallback: ${fallback})` : "";
-}
-
-function successLine(name: string, details: WebToolDetails): string {
-  const title = details.title ? ` - "${details.title}"` : "";
-  return `✓ ${name}${title}${fallbackSuffix(details.fallback)}${tookSuffix(details.tookMs)}`;
+function webSuccessLine(durationMs: number | undefined): string {
+  return typeof durationMs === "number" ? `✓ (${(durationMs / 1000).toFixed(1)}s)` : "done";
 }
 
 function errorLine(kind: "web-search" | "web-fetch", message: string): string {
@@ -663,11 +643,10 @@ function errorLine(kind: "web-search" | "web-fetch", message: string): string {
 function failureLine(
   kind: "web-search" | "web-fetch",
   result: { content?: ReadonlyArray<{ type: string; text?: string }> },
-  details: WebToolDetails | undefined,
   isError: boolean,
 ): string | undefined {
-  if (!isError && !details?.error) return undefined;
-  return errorLine(kind, details?.error ?? webResultText(result) ?? "Error");
+  if (!isError) return undefined;
+  return errorLine(kind, webResultText(result) ?? "Error");
 }
 
 type CodemodeFormat = { source: string; code?: string };

@@ -3,9 +3,9 @@ dev:
   - apt: flatpak
   # Headless Chromium (Playwright E2E recordings) resolves emoji glyphs via fontconfig.
   - apt: fonts-noto-color-emoji
-  # Camoufox/Playwright's Firefox runtime needs libasound.so.2 (ALSA), even headless.
+  # Camoucat/Playwright's Firefox runtime needs libasound.so.2 (ALSA), even headless.
   - apt: libasound2t64
-  # Camoufox uses Xvfb for a virtual X display and software-rendered WebGL in headless mode.
+  # Camoucat uses Xvfb for a virtual X display and software-rendered WebGL in headless mode.
   - apt: xvfb
   # Kagiroi's Lua translator support.
   - apt: librime-plugin-lua
@@ -106,7 +106,7 @@ work:
   # OpenDesign's Linux native folder picker.
   - apt: zenity
   - apt: fonts-noto-cjk
-  # x11vnc publishes the headed camoufox display for human handoff (CAPTCHA, login).
+  # x11vnc publishes the headed camoucat display for human handoff (CAPTCHA, login).
   - apt: x11vnc
   # Rime Japanese input: Fcitx 5 frontend.
   - apt: fcitx5
@@ -124,14 +124,12 @@ work:
   - brew: pdfcpu
   - uv: "trafilatura[all]"
   - uv: "mineru[all]"
-  - go: github.com/karust/openserp
 
   # General CLI tools
   - apt: btop
   - brew: awscli
   - brew: eza
   - uv: harlequin
-  - uv: yt-dlp
 
   # Apps and SDKs
   - custom: drawio

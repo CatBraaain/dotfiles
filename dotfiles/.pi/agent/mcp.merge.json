@@ -1,0 +1,11 @@
+{
+  "$schema": "https://pi.dev/schemas/mcp.schema.json",
+  "mcpServers": {
+    "stealthweb": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/CatBraaain/stealthweb", "stealthweb", "mcp"],
+      "timeout": 360,
+      "exposure": "direct"
+    }
+  }
+}

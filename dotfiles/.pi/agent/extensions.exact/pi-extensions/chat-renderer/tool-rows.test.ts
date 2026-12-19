@@ -67,8 +67,8 @@ const toolNames = [
   "ls",
   "ask_permission",
   "codemode",
-  "web_search",
-  "web_fetch",
+  "mcp__stealthweb__search",
+  "mcp__stealthweb__fetch",
   "subagent",
   "recontext",
   "session_search",
@@ -1639,8 +1639,8 @@ describe("single tool rows", () => {
     { name: "find", expected: "last output" },
     { name: "ls", expected: "last output" },
     { name: "ask_permission", expected: "last output" },
-    { name: "web_search", expected: "last output" },
-    { name: "web_fetch", expected: "last output" },
+    { name: "mcp__stealthweb__search", expected: "last output" },
+    { name: "mcp__stealthweb__fetch", expected: "last output" },
     { name: "session_search", expected: "last output" },
     { name: "mystery_tool", expected: "last output" },
   ]) {
@@ -1982,42 +1982,20 @@ describe("summary failure boundaries", () => {
 
   for (const entry of [
     {
-      title: "fetch details",
-      name: "web_fetch",
-      details: { error: "detailed failure" },
-      cached: undefined,
-      expected: 'web_fetch - "https://example.test" — ✗ web-fetch - "detailed failure"',
+      title: "fetch",
+      name: "mcp__stealthweb__fetch",
+      expected: 'mcp__stealthweb__fetch - "https://example.test" — ✗ web-fetch - "backend failed"',
     },
     {
-      title: "empty fetch details",
-      name: "web_fetch",
-      details: {},
-      cached: undefined,
-      expected: 'web_fetch - "https://example.test" — ✗ web-fetch - "backend failed"',
-    },
-    {
-      title: "cached fetch details after an empty final update",
-      name: "web_fetch",
-      details: {},
-      cached: { error: "cached failure" },
-      expected: 'web_fetch - "https://example.test" — ✗ web-fetch - "cached failure"',
-    },
-    {
-      title: "missing search details",
-      name: "web_search",
-      details: undefined,
-      cached: undefined,
-      expected: 'web_search - "query" — ✗ web-search - "backend failed"',
+      title: "search",
+      name: "mcp__stealthweb__search",
+      expected: 'mcp__stealthweb__search - "query" — ✗ web-search - "backend failed"',
     },
   ]) {
-    it(`retains the WEB failure format with ${entry.title}`, () => {
+    it(`keeps the WEB failure format for ${entry.title}`, () => {
       const row = createRow(entry.name);
-      if (entry.cached) {
-        row.updateResult({ content: [], details: entry.cached, isError: true }, true);
-      }
       row.updateResult({
         content: [{ type: "text", text: "backend failed" }],
-        details: entry.details,
         isError: true,
       });
       assert.equal(renderedText(row), ` ${entry.expected}`);

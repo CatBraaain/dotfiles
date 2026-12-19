@@ -21,7 +21,7 @@ export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools
 # Prefer Bun's global CLIs over stale npm globals in the Homebrew prefix.
 export PATH="$HOME/.bun/bin:$PATH"
 
-# Agent CLIs (e.g. browse).
+# Agent CLIs.
 export PATH="$HOME/.agents/cli:$PATH"
 export PATH="$HOME/.local/cli:$PATH"
 

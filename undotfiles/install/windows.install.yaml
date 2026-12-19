@@ -27,7 +27,6 @@ dev:
   - npm: prettier
   - npm: prettier-markdown-table
 
-  - custom: openserp
   - custom: trafilatura
 
 work:

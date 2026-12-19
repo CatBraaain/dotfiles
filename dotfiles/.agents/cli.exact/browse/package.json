@@ -1,8 +1,0 @@
-{
-  "name": "browse-cli",
-  "private": true,
-  "main": "./src/main.ts",
-  "devDependencies": {
-    "@types/bun": "latest"
-  }
-}

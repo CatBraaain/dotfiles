@@ -40,7 +40,6 @@ export const CORE_MEMBERS: readonly CoreMember[] = [
   { name: "titlebar", load: () => import("./titlebar/extension.ts") },
   { name: "tools", load: () => import("./tools/extension.ts") },
   { name: "walk-history", load: () => import("./walk-history/extension.ts") },
-  { name: "web-search", load: () => import("./web-search/extension.ts") },
   { name: "working-elapsed-time", load: () => import("./working-elapsed-time/extension.ts") },
   { name: "worktree", load: () => import("./worktree/extension.ts") },
 ];
