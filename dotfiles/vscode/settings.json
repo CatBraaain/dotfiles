@@ -220,7 +220,7 @@
       "languages": ["json"]
     },
     {
-      "command": "oxfmt --stdin-filepath \"${file}.jsonc\"",
+      "command": "prettier --trailing-comma none --print-width 100 --no-config --no-editorconfig --stdin-filepath \"${file}.jsonc\"",
       "languages": ["jsonc"]
     },
     {
@@ -458,6 +458,7 @@
   },
   "gitlens.rebaseEditor.openOnPausedRebase": false,
   // "gitlens.rebaseEditor.revealBehavior": "never",
+  "gitlens.sortBranchesBy": "name:desc",
   "gitlens.statusBar.enabled": false,
   "gitlens.statusBar.format": "${author}, ${date}${' via 'pullRequest}",
   "gitlens.views.branches.files.layout": "tree",
