@@ -25,6 +25,7 @@ write:
       - ~/.local/share/pnpm/store
       - ~/.local/share/uv
       - ~/.local/state/hyperframes
+      - ~/.local/state/stealthweb
       - ~/.yarn/berry/cache
       - ~/.vite-plus/cache
       - ~/.vite-plus/package_manager
