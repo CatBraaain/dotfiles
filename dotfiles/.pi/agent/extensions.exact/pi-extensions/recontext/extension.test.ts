@@ -13,7 +13,7 @@ import { type SessionEntry, type CustomEntry } from "@earendil-works/pi-coding-a
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "bun:test";
+import { describe, it, onTestFinished } from "bun:test";
 import {
   SessionManager,
   convertToLlm,
@@ -28,8 +28,10 @@ import type {
   BoundaryResult,
   ExtensionContext,
   ExtensionAPI,
+  ExtensionHandler,
   ExtensionUIContext,
   InputEvent,
+  SessionShutdownEvent,
   Theme,
   ToolDefinition,
   TurnEndEvent,
@@ -122,6 +124,10 @@ function harness(manager = SessionManager.inMemory()) {
     on(name: string, handler: never) {
       if (name === "input") input = handler;
       if (name === "turn_end") turn = handler;
+      if (name === "session_shutdown") {
+        const shutdown: ExtensionHandler<SessionShutdownEvent> = handler;
+        onTestFinished(() => shutdown({ type: "session_shutdown", reason: "quit" }, ctx as never));
+      }
     },
     registerTool(definition: ToolDefinition) {
       tool = definition;
@@ -477,9 +483,13 @@ async function runtimeHarness(
     await session.prompt("request the phase transition", { source: "extension" });
     await session.waitForIdle();
   }
-  function dispose() {
-    session.dispose();
-    rmSync(directory, { recursive: true, force: true });
+  async function dispose() {
+    try {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    } finally {
+      session.dispose();
+      rmSync(directory, { recursive: true, force: true });
+    }
   }
   return {
     session,
@@ -539,7 +549,7 @@ describe("Max handoff", () => {
       assert.equal(h.manager.getEntries().filter(isHandoffEntry).at(-1)?.data.count, 1);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -555,7 +565,7 @@ describe("Max handoff", () => {
       assert.equal(h.manager.getEntries().filter(isHandoffEntry).at(-1)?.data.count, 0);
       assert.equal(h.requests.at(-1)!.model, "max-middle-model");
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -571,7 +581,7 @@ describe("Max handoff", () => {
       assert.equal(h.manager.getEntries().filter(isHandoffEntry).at(-1)?.data.count, 0);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -594,7 +604,7 @@ describe("Max handoff", () => {
       assert.ok(h.inputs.some((input) => input.text === "no(stay here)"));
       assert.ok(h.requests.every((request) => request.model === "fake-model"));
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -612,7 +622,7 @@ describe("Max handoff", () => {
         assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 0);
         assert.deepEqual(h.errors, []);
       } finally {
-        h.dispose();
+        await h.dispose();
       }
     },
   );
@@ -631,7 +641,7 @@ describe("Max handoff", () => {
       assert.equal(h.requests.at(-1)!.model, "max-middle-model");
       assert.match(JSON.stringify(h.requests.at(-1)!.messages), /later input/);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 });
@@ -655,7 +665,7 @@ describe("real AgentSession delivery with a memory fake provider", () => {
       }
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -676,7 +686,7 @@ describe("real AgentSession delivery with a memory fake provider", () => {
       }
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -702,7 +712,7 @@ describe("real AgentSession delivery with a memory fake provider", () => {
       assert.ok(!h.notices.some((message) => message.includes("session changed while waiting")));
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
   it("saves a changed-model handoff without sending when run is not loaded", async () => {
@@ -718,7 +728,7 @@ describe("real AgentSession delivery with a memory fake provider", () => {
       assert.match(h.notices.at(-1)!, /run restart is unavailable/);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
   for (const delivery of ["steer", "followUp"] as const) {
@@ -790,7 +800,7 @@ describe("real AgentSession delivery with a memory fake provider", () => {
           assert.deepEqual(h.errors, []);
           assert.deepEqual(h.notices, []);
         } finally {
-          h.dispose();
+          await h.dispose();
         }
       });
     }
@@ -807,7 +817,7 @@ describe("real AgentSession delivery with a memory fake provider", () => {
       assert.deepEqual(h.errors, []);
       assert.deepEqual(h.notices, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -827,7 +837,7 @@ describe("real AgentSession delivery with a memory fake provider", () => {
       assert.deepEqual(h.errors, []);
       assert.deepEqual(h.notices, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -871,7 +881,7 @@ describe("real AgentSession delivery with a memory fake provider", () => {
             assert.equal(h.selections.length, 1);
             assert.deepEqual(h.errors, []);
           } finally {
-            h.dispose();
+            await h.dispose();
           }
         });
       }

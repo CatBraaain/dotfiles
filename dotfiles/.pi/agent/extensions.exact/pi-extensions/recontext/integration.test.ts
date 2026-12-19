@@ -238,9 +238,18 @@ async function fixture(options: FixtureOptions = {}) {
       errors.push(error);
     },
   });
-  function dispose() {
-    session.dispose();
-    rmSync(directory, { recursive: true, force: true });
+  let didShutdown = false;
+  async function shutdown(reason: "new" | "quit") {
+    didShutdown = true;
+    await session.extensionRunner.emit({ type: "session_shutdown", reason });
+  }
+  async function dispose() {
+    try {
+      if (!didShutdown) await shutdown("quit");
+    } finally {
+      session.dispose();
+      rmSync(directory, { recursive: true, force: true });
+    }
   }
   function disable() {
     enabled = false;
@@ -266,6 +275,7 @@ async function fixture(options: FixtureOptions = {}) {
     warmingDecision,
     routes,
     dispose,
+    shutdown,
     disable,
     getContext,
     getApi,
@@ -334,7 +344,7 @@ describe("real AgentSession automatic compaction", () => {
         }
         assert.deepEqual(h.errors, []);
       } finally {
-        h.dispose();
+        await h.dispose();
       }
     });
   }
@@ -351,7 +361,7 @@ describe("real AgentSession automatic compaction", () => {
       };
       const pending = h.session.prompt("new user prompt", { source: "extension" });
       await started.promise;
-      await h.session.extensionRunner.emit({ type: "session_shutdown", reason: "new" });
+      await h.shutdown("new");
       const logs = h.manager
         .getEntries()
         .filter((entry) => entry.type === "custom" && entry.customType === AUTO_COMPACTION_REQUEST);
@@ -369,7 +379,7 @@ describe("real AgentSession automatic compaction", () => {
       assert.deepEqual(h.errors, []);
     } finally {
       release.resolve();
-      h.dispose();
+      await h.dispose();
     }
   });
   it("uses physical routing and both context transformations once before the final provider fork", async () => {
@@ -397,7 +407,7 @@ describe("real AgentSession automatic compaction", () => {
       assert.deepEqual(h.callbacks, ["payload", "response:200", "stream"]);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -429,7 +439,7 @@ describe("real AgentSession automatic compaction", () => {
         assert.deepEqual(h.session.getFollowUpMessages(), []);
         assert.deepEqual(h.errors, []);
       } finally {
-        h.dispose();
+        await h.dispose();
       }
     });
   }
@@ -444,7 +454,7 @@ describe("real AgentSession automatic compaction", () => {
       assert.equal(h.notices.length, 1);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -493,7 +503,7 @@ describe("real AgentSession automatic compaction", () => {
       assert.match(h.notices.at(-1)!, /context limit\. The request was not sent\./);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -521,7 +531,7 @@ describe("real AgentSession automatic compaction", () => {
       );
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -546,7 +556,7 @@ describe("real AgentSession automatic compaction", () => {
       assert.match(h.notices[0]!, /not accepted/);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -575,7 +585,7 @@ describe("real AgentSession automatic compaction", () => {
       assert.equal(stateCount(h), 1);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -591,7 +601,7 @@ describe("real AgentSession automatic compaction", () => {
       assert.doesNotMatch(JSON.stringify(h.state.requests.at(-1)!.context), /OLD |old answer/);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -601,11 +611,11 @@ describe("real AgentSession automatic compaction", () => {
       await h.session.prompt("new user prompt", { source: "extension" });
       const gate = h.runtime.getRegisteredNativeProvider(h.provider.id);
       assert.ok(gate && gate !== h.provider);
-      await h.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      await h.shutdown("quit");
       assert.strictEqual(h.runtime.getRegisteredNativeProvider(h.provider.id), gate);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -618,7 +628,7 @@ describe("real AgentSession automatic compaction", () => {
       assert.equal(stateCount(h), 0);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -631,7 +641,7 @@ describe("real AgentSession automatic compaction", () => {
       assert.equal(stateCount(h), 0);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -657,7 +667,7 @@ describe("real AgentSession automatic compaction", () => {
       assert.equal(h.state.maxActive, 1);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -707,7 +717,7 @@ describe("real AgentSession automatic compaction", () => {
       assert.match(JSON.stringify(h.manager.getEntries()), /STEP_RESULT_1:/);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 
@@ -752,7 +762,7 @@ describe("real AgentSession automatic compaction", () => {
       assert.match(currentModelText(h), /TRANSFORMED_LOOP_SUMMARY/);
       assert.deepEqual(h.errors, []);
     } finally {
-      h.dispose();
+      await h.dispose();
     }
   });
 });
