@@ -35,7 +35,6 @@ import {
   type ClassChangeResult,
   type SelectionSource,
 } from "./class-change.ts";
-import { MAX_HANDOFF_EVENT, type MaxHandoffRequest } from "./max-handoff.ts";
 import { STARTUP_MODEL_EVENT, type StartupModelUpdate } from "./startup-model.ts";
 import { AGENT_STATUS_EVENT, type AgentStatusUpdate } from "./agent-status.ts";
 import {
@@ -1355,12 +1354,8 @@ export default function agentsExtension(
 
   registerSessionTitle(pi, resolveClassModels);
 
-  function resolveClassCandidates(
-    className: string,
-    ctx: ExtensionContext,
-    mode = currentMode,
-  ): ModelCandidate[] {
-    return resolveCandidates(config.modes[mode]![className] ?? [], listChatModelIds(ctx));
+  function resolveClassCandidates(className: string, ctx: ExtensionContext): ModelCandidate[] {
+    return resolveCandidates(config.modes[currentMode]![className] ?? [], listChatModelIds(ctx));
   }
 
   function scoreResolvedCandidates(
@@ -1382,16 +1377,14 @@ export default function agentsExtension(
     className: string,
     ctx: ExtensionContext,
     signal?: AbortSignal,
-    mode = currentMode,
   ): Promise<Model<Api>[]> {
-    return scoreResolvedCandidates(resolveClassCandidates(className, ctx, mode), ctx, signal);
+    return scoreResolvedCandidates(resolveClassCandidates(className, ctx), ctx, signal);
   }
 
   interface ModelApplyOptions {
     signal?: AbortSignal;
     notifySwitch?: boolean;
     isCurrent?: () => boolean;
-    tryNextOnError?: boolean;
     onApplyError?: (error: unknown) => void;
   }
 
@@ -1400,7 +1393,7 @@ export default function agentsExtension(
     ctx: ExtensionContext,
     options: ModelApplyOptions,
   ): Promise<string | null> {
-    const { signal, notifySwitch = true, isCurrent, tryNextOnError, onApplyError } = options;
+    const { signal, notifySwitch = true, isCurrent, onApplyError } = options;
     for (const model of models) {
       if (signal?.aborted || isCurrent?.() === false) return null;
       if (ctx.model && ctx.model.provider === model.provider && ctx.model.id === model.id) {
@@ -1410,7 +1403,6 @@ export default function agentsExtension(
       try {
         applied = await switchTo(model, ctx);
       } catch (error) {
-        if (!tryNextOnError) throw error;
         onApplyError?.(error);
         if (ctx.hasUI) ctx.ui.notify(`Could not apply model ${modelKey(model)}.`, "warning");
         continue;
@@ -1426,8 +1418,6 @@ export default function agentsExtension(
   }
 
   interface ClassModelOptions extends ModelApplyOptions {
-    mode?: string;
-    className?: string;
     freeSlotFirst?: boolean;
     preferredModelKey?: string;
   }
@@ -1437,16 +1427,10 @@ export default function agentsExtension(
     ctx: ExtensionContext,
     options: ClassModelOptions = {},
   ): Promise<string | null> {
-    const {
-      mode,
-      className: requestedClass,
-      freeSlotFirst = false,
-      preferredModelKey,
-      ...applyOptions
-    } = options;
-    const className = requestedClass ?? effectiveClass(agent);
+    const { freeSlotFirst = false, preferredModelKey, ...applyOptions } = options;
+    const className = effectiveClass(agent);
     if (!className) return null;
-    const scored = await resolveClassModels(className, ctx, applyOptions.signal, mode);
+    const scored = await resolveClassModels(className, ctx, applyOptions.signal);
     const preferred = scored.find((model) => modelKey(model) === preferredModelKey);
     if (preferred) {
       const applied = await applyModels([preferred], ctx, applyOptions);
@@ -1489,7 +1473,6 @@ export default function agentsExtension(
     const normal = await applyClassModel(currentAgent, ctx, {
       ...applyOptions,
       isCurrent,
-      tryNextOnError: true,
       onApplyError: (error) => {
         firstApplyFailure ??= { error };
       },
@@ -1997,10 +1980,7 @@ export default function agentsExtension(
     if (preserveManualSelection && effectiveClass(currentAgent) === className) return "unchanged";
   }
 
-  async function handleClassChange(
-    request: ClassChangeOptions,
-    handoff?: MaxHandoffRequest,
-  ): Promise<ClassChangeResult> {
+  async function handleClassChange(request: ClassChangeOptions): Promise<ClassChangeResult> {
     const { class: className, context: ctx } = request;
     const blocked = classChangeBlock(request);
     if (blocked === "manual") {
@@ -2013,56 +1993,22 @@ export default function agentsExtension(
       return "ignored";
     }
     if (blocked) return blocked;
-    if (handoff) {
-      if (!className) return "unavailable";
-      clearStartupModel();
-      if (!(await applyHandoffModel(currentMode, className, handoff))) return "unavailable";
-    }
     currentClass = className;
     manual = false;
     selectionSource = request.source ?? "agent";
     publishAgentStatus(ctx);
-    if (!handoff) await applyCurrentClass(ctx);
+    await applyCurrentClass(ctx);
     return "applied";
   }
 
-  async function applyHandoffModel(
-    mode: string,
-    className: string,
-    handoff: MaxHandoffRequest,
-  ): Promise<boolean> {
-    const ctx = handoff.context;
-    const applied = await applyClassModel(currentAgent, ctx, {
-      signal: ctx.signal,
-      mode,
-      className,
-      isCurrent: handoff.isCurrent,
-    });
-    if (!applied || ctx.signal?.aborted || !handoff.isOnRequestBranch()) return false;
-    lastAutoSelection = { key: applied, source: "class" };
-    return true;
-  }
-
-  async function applyMode(
-    mode: string,
-    ctx: ExtensionContext,
-    handoff?: MaxHandoffRequest,
-  ): Promise<boolean> {
-    if (ctx.signal?.aborted) return false;
-    if (handoff) {
-      const className = handoff.class ?? effectiveClass(currentAgent);
-      if (!className || !Object.hasOwn(config.modes[mode]!, className)) return false;
-      clearStartupModel();
-      if (!(await applyHandoffModel(mode, className, handoff))) return false;
-      currentClass = handoff.class ?? currentClass;
-    }
+  async function applyMode(mode: string, ctx: ExtensionContext): Promise<void> {
+    if (ctx.signal?.aborted) return;
     currentMode = mode;
     manual = false;
-    selectionSource = handoff ? "agent" : "manual";
+    selectionSource = "manual";
     publishAgentStatus(ctx);
-    if (!handoff) await applyCurrentClass(ctx);
+    await applyCurrentClass(ctx);
     if (ctx.hasUI) ctx.ui.notify(`agent mode → ${currentMode}`, "info");
-    return true;
   }
 
   function enqueueRoutingChange<T>(change: () => Promise<T>): Promise<T> {
@@ -2077,44 +2023,6 @@ export default function agentsExtension(
     const request = data as unknown as ClassChangeRequest;
     if (startupModelLookup && !classChangeBlock(request)) clearStartupModel();
     request.respond(enqueueRoutingChange(() => handleClassChange(request)));
-  });
-
-  pi.events.on(MAX_HANDOFF_EVENT, (data) => {
-    if (!isRecord(data) || !isRecord(data.context) || typeof data.respond !== "function") return;
-    if (typeof data.approve !== "function" || typeof data.isCurrent !== "function") return;
-    if (typeof data.isOnRequestBranch !== "function") return;
-    if (data.class !== undefined && typeof data.class !== "string") return;
-    const request = data as unknown as MaxHandoffRequest;
-    request.respond(
-      enqueueRoutingChange(async () => {
-        const ctx = request.context;
-        if (currentAgent !== "main" || !ctx.hasUI || !request.isCurrent()) return "stopped";
-        if (!Object.hasOwn(config.modes, "max")) return "unavailable";
-        const changesMode = currentMode !== "max";
-        if (
-          !(await request.approve(changesMode)) ||
-          currentAgent !== "main" ||
-          !request.isCurrent()
-        ) {
-          return "stopped";
-        }
-        if (changesMode) {
-          return (await applyMode("max", ctx, request)) ? "ready" : "unavailable";
-        }
-        if (request.class === undefined) return "ready";
-        const result = await handleClassChange(
-          {
-            class: request.class,
-            context: ctx,
-            source: "agent",
-            preserveManualSelection: true,
-            requiredAgent: "main",
-          },
-          request,
-        );
-        return result === "unavailable" ? "unavailable" : "ready";
-      }),
-    );
   });
 
   for (const agent of Object.keys(config.agents)) {

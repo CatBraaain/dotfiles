@@ -168,7 +168,7 @@ try {
   host.createCodemodeExtension()({ on() {}, registerTool(tool) { codemode = tool; } });
   for (const name of ["read", "codemode", "recontext"]) {
     const row = new host.ToolExecutionComponent(name, name, { code: "text(1)", path: "/project/file" }, {}, extension.renderersOf(name, () => name === "codemode" ? codemode : undefined), mode.ui, "/project");
-    row.updateResult({ content: [{ type: "text", text: "details" }], details: { reason: "reason", handoff: "handoff" }, isError: false });
+    row.updateResult({ content: [{ type: "text", text: "details" }], details: { context: "context details" }, isError: false });
     row.setExpanded(true);
     const raw = row.render(80);
     assert.equal(raw[0], "");

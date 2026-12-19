@@ -22,7 +22,7 @@ import {
   type TUI,
 } from "@earendil-works/pi-tui";
 import type { AgentToolDetails } from "../agents/extension.ts";
-import { isHandoffPayload, type HandoffPayload } from "../recontext/extension.ts";
+import { isRecontextPayload } from "../recontext/extension.ts";
 import { spinnerFrame } from "../titlebar/extension.ts";
 import { spinnerTimers } from "../shared/spinner-timers.ts";
 import { stampSuffix, stampTime } from "./stamp-time.ts";
@@ -855,11 +855,12 @@ function recontextRenderers(): ToolRenderers {
       box.clear();
       addLabel(box, theme);
       box.addChild(new Spacer(1));
-      if (context.isError || !isHandoffPayload(result.details)) {
+      if (context.isError || !isRecontextPayload(result.details)) {
         box.addChild(new Text(theme.fg("error", firstTextContent(result.content)), 0, 0));
       } else if (expanded) {
+        const markdown = `**${COLLAPSED_TEXT}**\n\n${result.details.context}`;
         box.addChild(
-          new Markdown(recontextDetailsMarkdown(result.details), 0, 0, getMarkdownTheme(), {
+          new Markdown(markdown, 0, 0, getMarkdownTheme(), {
             color: (text: string) => theme.fg("customMessageText", text),
           }),
         );
@@ -890,20 +891,6 @@ function collapsedResultLine(theme: any): string {
     theme.fg("dim", expandKeyText()) +
     theme.fg("customMessageText", " to expand)")
   );
-}
-
-function recontextDetailsMarkdown(payload: HandoffPayload): string {
-  return [
-    `**${COLLAPSED_TEXT}**`,
-    "",
-    "**Reason**",
-    "",
-    payload.reason,
-    "",
-    "**Handoff**",
-    "",
-    payload.handoff,
-  ].join("\n");
 }
 
 function expandKeyText(): string {

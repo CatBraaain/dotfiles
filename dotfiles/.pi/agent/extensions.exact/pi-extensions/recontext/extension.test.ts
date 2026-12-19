@@ -7,13 +7,15 @@ import {
   type Api,
   type Credential,
   type Model,
+  type ToolCall,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { type SessionEntry, type CustomEntry } from "@earendil-works/pi-coding-agent";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, onTestFinished } from "bun:test";
+import { Type } from "typebox";
 import {
   SessionManager,
   convertToLlm,
@@ -29,58 +31,36 @@ import type {
   ExtensionContext,
   ExtensionAPI,
   ExtensionHandler,
-  ExtensionUIContext,
   InputEvent,
   SessionShutdownEvent,
-  Theme,
   ToolDefinition,
   TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import {
-  CLASS_CHANGE_EVENT,
-  type ClassChangeRequest,
-  type ClassChangeResult,
-} from "../agents/class-change.ts";
 import agentsExtension from "../agents/extension.ts";
 import runExtension from "../run/extension.ts";
-import { onBlockedRunInput, RUN_RESTART_EVENT, type RunRestartRequest } from "../run/restart.ts";
-import {
-  KeybindingsManager,
-  setKeybindings,
-  stripTerminalSequences,
-  TUI_KEYBINDINGS,
-  TuiMainScreen,
-  type Component,
-} from "@earendil-works/pi-tui";
-import recontextExtension from "./extension";
+import { onBlockedRunInput } from "../run/restart.ts";
+import { KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
+import recontextExtension, { isRecontextPayload } from "./extension.ts";
 import { projectPendingMessages } from "./projection.ts";
 import { renderersOf } from "../chat-renderer/extension.ts";
-import { MemoryTerminal } from "../chat-renderer/test-terminal.ts";
 
-function isHandoffEntry(entry: SessionEntry): entry is CustomEntry<{
-  count: number;
-  requestId: string;
-}> & {
-  data: { count: number; requestId: string };
+function isHandoffEntry(entry: SessionEntry): entry is CustomEntry<{ count: 1 }> & {
+  data: { count: 1 };
 } {
   return (
     entry.type === "custom" &&
     entry.customType === "handoff-session-counter" &&
-    !!entry.data &&
-    typeof (entry.data as { requestId?: unknown }).requestId === "string" &&
-    typeof (entry.data as { count?: unknown }).count === "number"
+    (entry.data as { count?: unknown } | undefined)?.count === 1
   );
 }
 
 function harness(manager = SessionManager.inMemory()) {
   let tool: ToolDefinition;
   let input: (event: InputEvent) => void;
-  let turn: (event: TurnEndEvent, ctx: ExtensionContext) => Promise<BoundaryResult | undefined>;
+  let turn: (event: TurnEndEvent, ctx: ExtensionContext) => BoundaryResult | undefined;
   const sent: string[] = [];
   const notices: string[] = [];
   const selections: string[] = [];
-  const emitted: Array<{ channel: string; data: unknown }> = [];
-  const classChange = { complete: () => Promise.resolve<ClassChangeResult>("applied") };
   const controller = new AbortController();
   const ctx = {
     sessionManager: manager,
@@ -90,35 +70,16 @@ function harness(manager = SessionManager.inMemory()) {
     mode: "rpc" as ExtensionContext["mode"],
     hasUI: true,
     ui: {
-      custom: async () => undefined,
-      select: async (title: string): Promise<string | undefined> => {
+      select: async (title: string) => {
         selections.push(title);
-        return "Yes, recontext";
       },
-      confirm: async () => true,
-      input: async () => "",
       notify: (message: string) => {
         notices.push(message);
       },
     },
   };
   const events = createEventBus();
-  const run = { accepting: false, blocked: false, requests: [] as RunRestartRequest[] };
-  events.on(CLASS_CHANGE_EVENT, (data) => {
-    const request = data as ClassChangeRequest;
-    emitted.push({
-      channel: CLASS_CHANGE_EVENT,
-      data: { class: request.class, source: request.source },
-    });
-    request.respond(classChange.complete());
-  });
-  events.on(RUN_RESTART_EVENT, (data) => {
-    const request = data as RunRestartRequest;
-    run.requests.push(request);
-    if (!run.accepting) return;
-    request.accepted = true;
-    request.context.abort();
-  });
+  const run = { blocked: false };
   onBlockedRunInput(events, () => run.blocked);
   recontextExtension({
     on(name: string, handler: never) {
@@ -142,26 +103,27 @@ function harness(manager = SessionManager.inMemory()) {
   } as never);
 
   async function request(
-    params: Record<string, unknown> = { reason: "phase done", handoff: "next phase" },
+    params: Record<string, unknown> = { context: "next phase" },
     toolCallId = "call",
   ) {
     return tool.execute(toolCallId, params, undefined, undefined, ctx as never);
   }
   async function boundary(
     options: Partial<TurnEndEvent> = {},
-    requestParams: Record<string, unknown> | undefined = undefined,
+    requestParams?: Record<string, unknown>,
+    beforeTurnEnd?: () => void,
   ) {
     if (manager.getEntries().length === 0)
       manager.appendMessage({ role: "user", content: "initial phase", timestamp: Date.now() });
     const result = await request(requestParams);
-    const toolCallId = `call-${manager.getEntries().length}`;
+    const toolCallId = "call";
     const toolResult = {
       role: "toolResult" as const,
       toolName: "recontext",
       toolCallId,
       content: result.content,
       details: result.details as TurnEndEvent["toolResults"][number]["details"],
-      isError: false,
+      isError: result.isError ?? false,
       timestamp: Date.now(),
     };
     const message = {
@@ -182,12 +144,13 @@ function harness(manager = SessionManager.inMemory()) {
       timestamp: Date.now(),
     };
     const messageEntryId = manager.appendMessage(message);
-    const toolResultEntryIds = [manager.appendMessage(toolResult)];
+    const toolResults = options.toolResults ?? [toolResult];
+    const toolResultEntryIds = toolResults.map((result) => manager.appendMessage(result));
     const event: TurnEndEvent = {
       type: "turn_end",
       turnIndex: 0,
       message,
-      toolResults: [toolResult],
+      toolResults,
       messageEntryId,
       toolResultEntryIds,
       entries: [],
@@ -202,6 +165,7 @@ function harness(manager = SessionManager.inMemory()) {
       },
       ...options,
     };
+    beforeTurnEnd?.();
     return turn(event, ctx as unknown as ExtensionContext);
   }
   function commit(result: BoundaryResult | undefined) {
@@ -229,8 +193,6 @@ function harness(manager = SessionManager.inMemory()) {
     sent,
     selections,
     notices,
-    emitted,
-    classChange,
     controller,
     run,
     request,
@@ -248,11 +210,7 @@ interface ProviderRequest {
   tools?: { name: string }[];
 }
 
-async function runtimeHarness(
-  withAgents = false,
-  unavailableModels: string[] = [],
-  { withRun = withAgents } = {},
-) {
+async function runtimeHarness(withAgents = false) {
   const directory = mkdtempSync(join(tmpdir(), "handoff-runtime-"));
   mkdirSync(join(directory, ".git"));
   const requests: ProviderRequest[] = [];
@@ -261,15 +219,10 @@ async function runtimeHarness(
   const selections: string[] = [];
   const notices: string[] = [];
   const errors: unknown[] = [];
-  const classChanges: Array<{ class: string }> = [];
   const hooks: {
     duringTool?: (pi: ExtensionAPI) => Promise<void>;
-    duringSelect?: () => Promise<string | undefined>;
-    duringReason?: () => Promise<string | undefined>;
   } = {};
-  let requestHandoff = false;
-  let requestHandoffClass: string | undefined;
-  let requestHandoffMode: "max" | undefined;
+  let nextArguments: ToolCall["arguments"] | undefined;
   function fakeStream(model: Model<Api>, context: TranscriptContext) {
     const system = getCurrentSystemPrompt(context.messages);
     const isConversationRequest = system.includes("Keep this system marker.");
@@ -280,8 +233,8 @@ async function runtimeHarness(
         system,
         tools: getCurrentTools(context.messages),
       });
-    const handoff = isConversationRequest && requestHandoff;
-    if (isConversationRequest) requestHandoff = false;
+    const handoff = isConversationRequest && nextArguments;
+    if (isConversationRequest) nextArguments = undefined;
     const output = createAssistantMessageEventStream();
     const message = {
       role: "assistant" as const,
@@ -294,12 +247,7 @@ async function runtimeHarness(
               type: "toolCall" as const,
               id: `handoff-${requests.length}`,
               name: "recontext",
-              arguments: {
-                reason: "phase done",
-                handoff: "new phase marker",
-                ...(requestHandoffClass !== undefined ? { class: requestHandoffClass } : {}),
-                ...(requestHandoffMode !== undefined ? { mode: requestHandoffMode } : {}),
-              },
+              arguments: handoff,
             },
           ]
         : [{ type: "text" as const, text: "fake final response" }],
@@ -358,20 +306,18 @@ async function runtimeHarness(
         "max-middle-model",
         "max-high-model",
         "max-low-model",
-      ]
-        .filter((id) => !unavailableModels.includes(id))
-        .map((id) => ({
-          id,
-          provider: "handoff-test",
-          api: "anthropic-messages",
-          baseUrl: "https://fake.invalid",
-          name: id,
-          reasoning: false,
-          input: ["text"],
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: 128000,
-          maxTokens: 1024,
-        }));
+      ].map((id) => ({
+        id,
+        provider: "handoff-test",
+        api: "anthropic-messages",
+        baseUrl: "https://fake.invalid",
+        name: id,
+        reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 128000,
+        maxTokens: 1024,
+      }));
     },
   });
   await modelRuntime.refresh({ allowNetwork: false });
@@ -423,16 +369,11 @@ async function runtimeHarness(
           ]
         : []),
       recontextExtension,
-      ...(withRun ? [runExtension] : []),
+      ...(withAgents ? [runExtension] : []),
       (pi) => {
         pi.on("before_agent_start", (event) => {
           runStarts.push(event.messageType);
         });
-        pi.events.on(CLASS_CHANGE_EVENT, (data) => {
-          classChanges.push({ class: (data as ClassChangeRequest).class! });
-        });
-      },
-      (pi) => {
         pi.on("input", (event) => {
           inputs.push(event);
         });
@@ -463,10 +404,7 @@ async function runtimeHarness(
       ...session.extensionRunner.getUIContext(),
       async select(title) {
         selections.push(title);
-        return hooks.duringSelect ? await hooks.duringSelect() : "Yes, recontext";
-      },
-      async input() {
-        return hooks.duringReason ? await hooks.duringReason() : "";
+        return undefined;
       },
       notify(message) {
         notices.push(message);
@@ -476,10 +414,8 @@ async function runtimeHarness(
       errors.push(error);
     },
   });
-  async function handoff(options: { class?: string; mode?: "max" } = {}) {
-    requestHandoff = true;
-    requestHandoffClass = options.class;
-    requestHandoffMode = options.mode;
+  async function handoff(args: ToolCall["arguments"] = { context: "new phase marker" }) {
+    nextArguments = args;
     await session.prompt("request the phase transition", { source: "extension" });
     await session.waitForIdle();
   }
@@ -500,248 +436,58 @@ async function runtimeHarness(
     selections,
     notices,
     errors,
-    classChanges,
     hooks,
     handoff,
     dispose,
   };
 }
 
-describe("Max handoff", () => {
-  it("rejects modes other than max and stops if the approval UI is unavailable", async () => {
-    const h = harness();
-    const invalid = await h.request({
-      reason: "phase done",
-      handoff: "next phase",
-      mode: "standard",
-    });
-    assert.equal(invalid.isError, true);
-    h.ctx.hasUI = false;
-    const result = await h.boundary(
-      {},
-      { reason: "phase done", handoff: "next phase", mode: "max" },
-    );
-    assert.equal(result, undefined);
-    assert.match(h.notices.at(-1)!, /interactive UI is unavailable/);
-    assert.deepEqual(h.emitted, []);
-  });
-
-  it("approves before switching, then keeps Max for later turns and handoffs", async () => {
-    const h = await runtimeHarness(true);
-    try {
-      h.hooks.duringSelect = async () => {
-        assert.equal(h.session.model?.id, "fake-model");
-        assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 0);
-        return "Yes, recontext";
-      };
-      await h.handoff({ mode: "max" });
-      assert.equal(h.selections.length, 1);
-      assert.match(h.selections[0]!, /Max mode stays active after the handoff/);
-      assert.match(h.selections[0]!, /phase done[\s\S]*new phase marker/);
-      assert.equal(h.requests.at(-1)!.model, "max-middle-model");
-      assert.match(JSON.stringify(h.requests.at(-1)!.messages), /new phase marker/);
-      assert.equal(h.manager.getEntries().filter(isHandoffEntry).at(-1)?.data.count, 0);
-
-      await h.session.prompt("a later phase");
-      assert.equal(h.requests.at(-1)!.model, "max-middle-model");
-      await h.handoff({ mode: "max" });
-      assert.equal(h.selections.length, 1);
-      assert.equal(h.manager.getEntries().filter(isHandoffEntry).at(-1)?.data.count, 1);
-      assert.deepEqual(h.errors, []);
-    } finally {
-      await h.dispose();
-    }
-  });
-
-  it("still asks on the third replacement when already in Max", async () => {
-    const h = await runtimeHarness(true);
-    try {
-      await h.session.prompt("/mode:max");
-      await h.handoff();
-      await h.handoff();
-      await h.handoff({ mode: "max" });
-      assert.equal(h.selections.length, 1);
-      assert.doesNotMatch(h.selections[0]!, /Switch this session to Max/);
-      assert.equal(h.manager.getEntries().filter(isHandoffEntry).at(-1)?.data.count, 0);
-      assert.equal(h.requests.at(-1)!.model, "max-middle-model");
-    } finally {
-      await h.dispose();
-    }
-  });
-
-  it("combines the third-replacement and Max approvals and uses the requested class", async () => {
-    const h = await runtimeHarness(true);
-    try {
-      await h.handoff();
-      await h.handoff();
-      await h.handoff({ mode: "max", class: "high" });
-      assert.equal(h.selections.length, 1);
-      assert.match(h.selections[0]!, /Max mode[\s\S]*handoff limit also requires approval/);
-      assert.equal(h.requests.at(-1)!.model, "max-high-model");
-      assert.equal(h.manager.getEntries().filter(isHandoffEntry).at(-1)?.data.count, 0);
-      assert.deepEqual(h.errors, []);
-    } finally {
-      await h.dispose();
-    }
-  });
-
-  it("leaves the model, context and count unchanged when Max approval is denied", async () => {
-    const h = await runtimeHarness(true);
-    try {
-      await h.handoff();
-      h.hooks.duringSelect = async () => "No, stay (reason next)";
-      h.hooks.duringReason = async () => "stay here";
-      await h.handoff({ mode: "max" });
-      assert.equal(h.selections.length, 1);
-      assert.equal(h.session.model?.id, "fake-model");
-      assert.deepEqual(
-        h.manager
-          .getEntries()
-          .filter(isHandoffEntry)
-          .map((entry) => entry.data.count),
-        [1],
-      );
-      assert.ok(h.inputs.some((input) => input.text === "no(stay here)"));
-      assert.ok(h.requests.every((request) => request.model === "fake-model"));
-    } finally {
-      await h.dispose();
-    }
-  });
-
-  it.each([true, false])(
-    "does not replace context if Max routing is unavailable (agents=%s)",
-    async (withAgents) => {
-      const h = await runtimeHarness(withAgents, ["max-middle-model"]);
+describe("real AgentSession delivery with a memory fake provider", () => {
+  for (const selection of ["standard", "max", "manual"] as const) {
+    it(`preserves the active ${selection} selection and continues in the same run`, async () => {
+      const h = await runtimeHarness(true);
       try {
         await h.session.prompt("old user marker");
-        await h.handoff({ mode: "max" });
-        assert.equal(h.selections.length, withAgents ? 1 : 0);
-        assert.equal(h.session.model?.id, "fake-model");
-        assert.match(h.notices.at(-1)!, /Max mode or its model is unavailable/);
-        assert.match(JSON.stringify(h.requests.at(-1)!.messages), /old user marker/);
-        assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 0);
+        if (selection === "max") await h.session.prompt("/mode:max");
+        await h.session.prompt("/class:high");
+        if (selection === "manual") {
+          await h.session.setModel(h.session.modelRuntime.getModel("handoff-test", "low-model")!);
+        }
+        const expected = { standard: "high-model", max: "max-high-model", manual: "low-model" }[
+          selection
+        ];
+        assert.equal(h.session.model?.id, expected);
+        const before = h.requests.length;
+        const startsBefore = h.runStarts.length;
+        await h.handoff();
+        assert.deepEqual(
+          h.requests.slice(before).map((request) => request.model),
+          [expected, expected],
+        );
+        assert.deepEqual(h.runStarts.slice(startsBefore), ["user"]);
+        const committed = h.manager.getEntries().filter(isHandoffEntry);
+        assert.equal(committed.length, 1);
+        assert.equal(committed[0]!.data.count, 1);
+        assert.ok(h.manager.getEntries().some((entry) => entry.type === "context_edit"));
+        const continuation = JSON.stringify(h.requests.at(-1)!.messages);
+        assert.doesNotMatch(continuation, /old user marker/);
+        assert.match(continuation, /new phase marker/);
+        await h.session.prompt("a later phase");
+        assert.equal(h.requests.at(-1)!.model, expected);
+        assert.deepEqual(h.selections, []);
         assert.deepEqual(h.errors, []);
       } finally {
         await h.dispose();
       }
-    },
-  );
+    });
+  }
 
-  it("keeps context and routing when a requested class cannot be applied in Max", async () => {
-    const h = await runtimeHarness(true, ["max-high-model"]);
-    try {
-      await h.session.prompt("/mode:max");
-      await h.session.prompt("old user marker");
-      await h.handoff({ mode: "max", class: "high" });
-      assert.equal(h.selections.length, 0);
-      assert.match(h.notices.at(-1)!, /Max mode or its model is unavailable/);
-      assert.match(JSON.stringify(h.requests.at(-1)!.messages), /old user marker/);
-      assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 0);
-      await h.session.prompt("later input");
-      assert.equal(h.requests.at(-1)!.model, "max-middle-model");
-      assert.match(JSON.stringify(h.requests.at(-1)!.messages), /later input/);
-    } finally {
-      await h.dispose();
-    }
-  });
-});
-
-describe("real AgentSession delivery with a memory fake provider", () => {
-  it("preserves max mode for the first continuation after each class handoff", async () => {
-    const h = await runtimeHarness(true);
-    try {
-      await h.session.prompt("/mode:max");
-      assert.equal(h.session.model?.id, "max-middle-model");
-      for (const [className, model] of [
-        ["high", "max-high-model"],
-        ["low", "max-low-model"],
-        ["middle", "max-middle-model"],
-      ]) {
-        const before = h.requests.length;
-        await h.handoff({ class: className });
-        assert.equal(h.requests.length, before + 2);
-        assert.equal(h.requests.at(-1)!.model, model);
-        assert.match(JSON.stringify(h.requests.at(-1)!.messages), /new phase marker/);
-      }
-      assert.deepEqual(h.errors, []);
-    } finally {
-      await h.dispose();
-    }
-  });
-
-  it("uses each requested class for the first continuation with the real agents receiver", async () => {
-    const h = await runtimeHarness(true);
-    try {
-      await h.session.prompt("old user marker");
-      for (const [className, model] of [
-        ["high", "high-model"],
-        ["low", "low-model"],
-        ["middle", "fake-model"],
-      ]) {
-        const before = h.requests.length;
-        await h.handoff({ class: className });
-        assert.equal(h.requests.length, before + 2);
-        assert.equal(h.requests.at(-1)!.model, model);
-        assert.match(JSON.stringify(h.requests.at(-1)!.messages), /new phase marker/);
-      }
-      assert.deepEqual(h.errors, []);
-    } finally {
-      await h.dispose();
-    }
-  });
-
-  it("continues a committed class handoff in one new run", async () => {
-    const h = await runtimeHarness(true);
-    try {
-      await h.session.prompt("old user marker");
-      const before = h.requests.length;
-      const startsBefore = h.runStarts.length;
-      await h.handoff({ class: "high" });
-      assert.deepEqual(
-        h.requests.slice(before).map((request) => request.model),
-        ["fake-model", "high-model"],
-      );
-      assert.deepEqual(h.runStarts.slice(startsBefore), ["user", "custom"]);
-      const committed = h.manager.getEntries().filter(isHandoffEntry);
-      assert.equal(committed.length, 1);
-      assert.equal((committed[0]!.data as { count: number }).count, 1);
-      assert.ok(h.manager.getEntries().some((entry) => entry.type === "context_edit"));
-      const continuation = JSON.stringify(h.requests.at(-1)!.messages);
-      assert.doesNotMatch(continuation, /old user marker/);
-      assert.match(continuation, /new phase marker/);
-      assert.ok(!h.notices.some((message) => message.includes("session changed while waiting")));
-      assert.deepEqual(h.errors, []);
-    } finally {
-      await h.dispose();
-    }
-  });
-  it("saves a changed-model handoff without sending when run is not loaded", async () => {
-    const h = await runtimeHarness(true, [], { withRun: false });
-    try {
-      await h.handoff({ class: "high" });
-      assert.equal(h.session.model?.id, "high-model");
-      assert.deepEqual(
-        h.requests.map((request) => request.model),
-        ["fake-model"],
-      );
-      assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 1);
-      assert.match(h.notices.at(-1)!, /run restart is unavailable/);
-      assert.deepEqual(h.errors, []);
-    } finally {
-      await h.dispose();
-    }
-  });
   for (const delivery of ["steer", "followUp"] as const) {
     for (const source of ["interactive", "rpc", "extension"] as const) {
       it(`keeps actual ${delivery} input from ${source} after the handoff boundary`, async () => {
         const h = await runtimeHarness();
         try {
           await h.session.prompt("old user marker");
-          h.manager.appendCustomEntry("handoff-session-counter", {
-            type: "handoff-session-counter",
-            version: 1,
-            count: 2,
-          });
           const start = h.requests.length;
           const queuedText = `queued ${delivery} ${source} marker`;
           h.hooks.duringTool = async (pi) => {
@@ -787,13 +533,10 @@ describe("real AgentSession delivery with a memory fake provider", () => {
           assert.deepEqual(h.session.getSteeringMessages(), []);
           assert.deepEqual(h.session.getFollowUpMessages(), []);
           assert.equal(h.inputs.find((event) => event.text === queuedText)?.source, source);
-          assert.equal(h.selections.length, source === "extension" ? 1 : 0);
-          const compactions = h.manager.getEntries().filter(isHandoffEntry);
-          assert.equal(compactions.length, 1);
-          assert.equal(
-            (compactions[0]!.data as { count: number }).count,
-            source === "extension" ? 0 : 1,
-          );
+          assert.deepEqual(h.selections, []);
+          const replacements = h.manager.getEntries().filter(isHandoffEntry);
+          assert.equal(replacements.length, 1);
+          assert.equal(replacements[0]!.data.count, 1);
           const raw = JSON.stringify(h.manager.getEntries());
           assert.match(raw, /old user marker/);
           assert.match(raw, /Context replacement requested/);
@@ -806,14 +549,30 @@ describe("real AgentSession delivery with a memory fake provider", () => {
     }
   }
 
-  it("delivers the requested class change through a real turn", async () => {
+  it("returns a tool error on repeats without replacing the active context until real input", async () => {
     const h = await runtimeHarness();
     try {
       await h.session.prompt("old user marker");
-      await h.handoff({ class: "high" });
-      assert.deepEqual(h.classChanges, [{ class: "high" }]);
-      const compactions = h.manager.getEntries().filter(isHandoffEntry);
-      assert.equal(compactions.length, 1);
+      await h.handoff();
+      for (const context of ["blocked phase", "another blocked phase"]) {
+        await h.handoff({ context });
+        const result = h.manager
+          .getEntries()
+          .filter((entry) => entry.type === "message" && entry.message.role === "toolResult")
+          .at(-1);
+        assert.ok(result?.type === "message" && result.message.role === "toolResult");
+        assert.equal(result.message.isError, true);
+        assert.match(JSON.stringify(result.message.content), /next user input/);
+        assert.match(JSON.stringify(h.requests.at(-1)!.messages), /new phase marker/);
+        assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 1);
+      }
+      await h.session.prompt("continue", { source: "rpc" });
+      await h.handoff({ context: "allowed phase" });
+      const continuation = JSON.stringify(h.requests.at(-1)!.messages);
+      assert.match(continuation, /allowed phase/);
+      assert.doesNotMatch(continuation, /new phase marker/);
+      assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 2);
+      assert.deepEqual(h.selections, []);
       assert.deepEqual(h.errors, []);
       assert.deepEqual(h.notices, []);
     } finally {
@@ -821,119 +580,65 @@ describe("real AgentSession delivery with a memory fake provider", () => {
     }
   });
 
-  it("runs the two automatic handoffs and approval cycle through actual turns", async () => {
+  it("rejects non-string context before pi can coerce it", async () => {
     const h = await runtimeHarness();
     try {
-      await h.session.prompt("old user marker");
-      for (const [index, count] of [1, 2, 0, 1, 2].entries()) {
-        const start = h.requests.length;
-        await h.handoff();
-        assert.equal(h.requests.length - start, 2);
-        const compactions = h.manager.getEntries().filter(isHandoffEntry);
-        assert.equal(compactions.length, index + 1);
-        assert.equal((compactions.at(-1)!.data as { count: number }).count, count);
-        assert.equal(h.selections.length, index < 2 ? 0 : 1);
-      }
+      await h.handoff({ context: 42 });
+      assert.match(JSON.stringify(h.requests.at(-1)!.messages), /non-empty string/);
+      assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 0);
       assert.deepEqual(h.errors, []);
-      assert.deepEqual(h.notices, []);
     } finally {
       await h.dispose();
     }
   });
-
-  for (const stage of ["select", "reason"] as const) {
-    for (const source of ["interactive", "rpc"] as const) {
-      for (const choice of ["Yes, recontext", "No, stay (reason next)", undefined]) {
-        if (stage === "reason" && choice === "Yes, recontext") continue;
-        it(`resets on real ${source} input during ${stage} and stops choice ${choice}`, async () => {
-          const h = await runtimeHarness();
-          try {
-            await h.session.prompt("old user marker");
-            h.manager.appendCustomEntry("handoff-session-counter", {
-              type: "handoff-session-counter",
-              version: 1,
-              count: 2,
-            });
-            async function receiveInput() {
-              assert.equal(
-                await h.session.steer("new user decision", undefined, { source }),
-                "queued",
-              );
-            }
-            h.hooks.duringSelect = async () => {
-              if (stage === "select") await receiveInput();
-              return choice;
-            };
-            h.hooks.duringReason = async () => {
-              await receiveInput();
-              return "obsolete reason";
-            };
-            await h.handoff();
-            assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 0);
-            assert.match(JSON.stringify(h.requests.at(-1)!.messages), /new user decision/);
-            assert.doesNotMatch(JSON.stringify(h.requests), /no\(/);
-            assert.match(h.notices[0]!, /session changed/);
-            h.hooks.duringSelect = undefined;
-            await h.handoff();
-            const compaction = h.manager.getEntries().find(isHandoffEntry);
-            assert.ok(compaction?.type === "custom");
-            assert.equal((compaction.data as { count: number }).count, 1);
-            assert.equal(h.selections.length, 1);
-            assert.deepEqual(h.errors, []);
-          } finally {
-            await h.dispose();
-          }
-        });
-      }
-    }
-  }
 });
 
-describe("handoff input", () => {
+describe("recontext input", () => {
+  it("declares context as its only required argument", () => {
+    const { parameters } = harness().tool();
+    assert.ok(Type.IsObject(parameters));
+    assert.deepEqual(Object.keys(parameters.properties), ["context"]);
+    assert.deepEqual(parameters.required, ["context"]);
+    assert.ok("additionalProperties" in parameters);
+    assert.equal(parameters.additionalProperties, false);
+  });
   for (const params of [
     {},
-    { reason: "x" },
-    { handoff: "x" },
-    { reason: 1, handoff: "x" },
-    { reason: "x", handoff: null },
-    { reason: " ", handoff: "x" },
-    { reason: "x", handoff: "\n" },
+    { reason: "x", handoff: "y" },
+    { context: 1 },
+    { context: null },
+    { context: " \n" },
+    { context: "next", mode: "max" },
+    { context: "next", class: "high" },
+    { context: "next", reason: "x" },
   ]) {
     it(`rejects invalid input ${JSON.stringify(params)}`, async () => {
       const h = harness();
-      const result = await h.request(params);
-      assert.equal(result.isError, true);
+      assert.equal(isRecontextPayload(params), false);
+      assert.equal((await h.request(params)).isError, true);
       assert.deepEqual(h.sent, []);
     });
   }
-  it("trims the payload without queuing a synthetic user message", async () => {
+  it("trims only outer whitespace without queuing a synthetic user message", async () => {
     const h = harness();
-    const result = await h.request({ reason: " done ", handoff: " next \n" });
-    assert.deepEqual(result.details, { reason: "done", handoff: "next" });
+    const result = await h.request({ context: " next  phase\n\n- item \n" });
+    assert.deepEqual(result.details, { context: "next  phase\n\n- item" });
+    assert.ok(isRecontextPayload(result.details));
     assert.deepEqual(h.sent, []);
   });
 });
 
-describe("handoff approval cycle", () => {
-  it("applies two automatic handoffs, asks on the third, then allows two again", async () => {
-    const h = harness();
-    for (let index = 0; index < 5; index++) {
-      const result = await h.boundary();
-      assert.equal(result?.continue, true);
-      h.commit(result);
-      assert.equal(h.selections.length, index < 2 ? 0 : 1);
-    }
-    assert.match(h.selections[0]!, /phase done/);
-    assert.match(h.selections[0]!, /next phase/);
-  });
+describe("recontext limit", () => {
   for (const source of ["interactive", "rpc"] as const) {
     it(`resets on ${source} input`, async () => {
       const h = harness();
       h.commit(await h.boundary());
-      h.commit(await h.boundary());
+      assert.equal((await h.request()).isError, true);
+      assert.equal(await h.boundary(), undefined);
       h.user(source);
       h.commit(await h.boundary());
-      assert.equal(h.selections.length, 0);
+      assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 2);
+      assert.deepEqual(h.selections, []);
     });
   }
   it("does not reset the counter for input blocked by run", async () => {
@@ -943,246 +648,52 @@ describe("handoff approval cycle", () => {
     const leafBeforeInput = h.manager.getLeafId();
     h.user("rpc");
     assert.equal(h.manager.getLeafId(), leafBeforeInput);
+    assert.equal((await h.request()).isError, true);
   });
   it("does not reset on synthetic extension input or extension reload", async () => {
     const h = harness();
     h.commit(await h.boundary());
-    h.commit(await h.boundary());
     h.user("extension");
+    assert.equal((await h.request()).isError, true);
     const reloaded = harness(h.manager);
-    reloaded.commit(await reloaded.boundary());
-    assert.equal(reloaded.selections.length, 1);
+    assert.equal((await reloaded.request()).isError, true);
+    assert.deepEqual(reloaded.selections, []);
   });
   it("uses the counter of the active branch after tree navigation", async () => {
     const h = harness();
     const root = h.manager.appendCustomEntry("root", {});
     h.commit(await h.boundary());
-    h.commit(await h.boundary());
+    const committed = h.manager.getLeafId()!;
     h.manager.branch(root);
-    h.commit(await h.boundary());
-    assert.equal(h.selections.length, 0);
+    assert.equal((await h.boundary())?.continue, true);
+    h.manager.branch(committed);
+    assert.equal((await h.request()).isError, true);
   });
   for (const state of [
     null,
     { type: "handoff-session-counter", version: 9, count: 0 },
     { type: "handoff-session-counter", version: 1, count: -1 },
+    { type: "handoff-session-counter", version: 1, count: 2 },
+    { type: "handoff-session-counter", version: 1, count: "0" },
   ]) {
-    it(`requires approval for invalid persisted counter ${JSON.stringify(state)}`, async () => {
+    it(`blocks invalid persisted counter ${JSON.stringify(state)} until user input`, async () => {
       const h = harness();
       h.manager.appendCustomEntry("handoff-session-counter", state);
-      h.commit(await h.boundary());
-      assert.equal(h.selections.length, 1);
-    });
-  }
-  for (const choice of ["No, stay (reason next)", undefined]) {
-    it(`sends the refusal reason for choice ${choice}`, async () => {
-      const h = harness();
-      h.commit(await h.boundary());
-      h.commit(await h.boundary());
-      h.ctx.ui.select = async () => choice;
-      h.ctx.ui.input = async () => "  finish tests  ";
+      assert.equal((await h.request()).isError, true);
       assert.equal(await h.boundary(), undefined);
-      assert.deepEqual(h.sent, ["no(finish tests)"]);
-      h.ctx.ui.select = async () => "Yes, recontext";
-      const next = await h.boundary();
-      const compaction = next?.entries?.find(
-        (entry) => entry.type === "custom" && entry.customType === "handoff-session-counter",
-      );
-      assert.ok(compaction?.type === "custom");
-      assert.equal((compaction.data as { count: number }).count, 0);
+      assert.deepEqual(h.selections, []);
+      h.user();
+      assert.equal((await h.boundary())?.continue, true);
     });
   }
-  it("uses confirm when select is unavailable and sends no() for an empty reason", async () => {
-    const h = harness();
-    h.commit(await h.boundary());
-    h.commit(await h.boundary());
-    Object.assign(h.ctx.ui, { select: undefined, confirm: async () => false });
-    assert.equal(await h.boundary(), undefined);
-    assert.deepEqual(h.sent, ["no()"]);
-  });
-  it("opens a scrollable overlay in the TUI so a long handoff keeps both options visible", async () => {
-    const h = harness();
-    h.commit(await h.boundary());
-    h.commit(await h.boundary());
-    const handoff = Array.from({ length: 80 }, (_, index) => `handoff line ${index}`).join("\n");
-    const tui = new TuiMainScreen(new MemoryTerminal());
-    const theme = { fg: (_key: string, text: string) => text } as Theme;
-    let dialog: Component | undefined;
-    h.ctx.mode = "tui";
-    Object.assign(h.ctx.ui, {
-      custom: async (factory: Parameters<ExtensionUIContext["custom"]>[0]) => {
-        dialog = factory(tui, theme, {} as Parameters<typeof factory>[2], () => {}) as Component;
-        return "Yes, recontext";
-      },
-    });
-    const result = await h.boundary({}, { reason: "phase done", handoff });
-    assert.equal(h.selections.length, 0);
-    assert.ok(dialog, "the TUI approval did not open the overlay");
-    const rendered = () => dialog!.render(100).map(stripTerminalSequences).join("\n");
-    const initial = rendered();
-    const renderedRows = initial.split("\n").length;
-    assert.ok(renderedRows <= tui.terminal.rows, `rendered ${renderedRows} rows`);
-    assert.match(initial, /Reason/);
-    assert.match(initial, /handoff line 0/);
-    assert.match(initial, /Yes, recontext/);
-    assert.match(initial, /No, stay \(reason next\)/);
-    dialog!.handleInput!("\x1b[6~");
-    const scrolled = rendered();
-    assert.doesNotMatch(scrolled, /handoff line 0/);
-    assert.match(scrolled, /handoff line \d+/);
-    assert.match(scrolled, /Yes, recontext/);
-    for (let page = 0; page < 10 && !rendered().includes("handoff line 79"); page++) {
-      dialog!.handleInput!("\x1b[6~");
-    }
-    const lastPage = rendered();
-    assert.match(lastPage, /handoff line 79/);
-    assert.match(lastPage, /No, stay \(reason next\)/);
-    assert.ok(result?.continue);
-  });
-  it("keeps the existing no-UI failure contract even for automatic handoffs", async () => {
+  it("keeps the original context and allowance without an interactive UI", async () => {
     const h = harness();
     h.ctx.hasUI = false;
     assert.equal(await h.boundary(), undefined);
     assert.match(h.notices[0]!, /UI is unavailable/);
-  });
-});
-
-describe("handoff class change", () => {
-  it("waits for class application before returning the context boundary", async () => {
-    const h = harness();
-    const started = Promise.withResolvers<void>();
-    const completion = Promise.withResolvers<ClassChangeResult>();
-    h.classChange.complete = () => {
-      started.resolve();
-      return completion.promise;
-    };
-    let finished = false;
-    const boundary = h
-      .boundary({}, { reason: "next", handoff: "next", class: "high" })
-      .then((result) => {
-        finished = true;
-        return result;
-      });
-    await started.promise;
-    assert.equal(finished, false);
-    completion.resolve("applied");
-    assert.equal((await boundary)?.continue, true);
-  });
-
-  it("reports class application errors without replacing the context", async () => {
-    const h = harness();
-    h.classChange.complete = () => Promise.reject(new Error("model failed"));
-    assert.equal(
-      await h.boundary({}, { reason: "next", handoff: "next", class: "high" }),
-      undefined,
-    );
-    assert.match(h.notices.at(-1)!, /class change failed \(model failed\)/);
-  });
-  it("sends the requested class when the boundary applies the handoff", async () => {
-    const h = harness();
-    const result = await h.boundary(
-      {},
-      { reason: "phase done", handoff: "next phase", class: "high" },
-    );
-    assert.equal(result?.continue, true);
-    assert.deepEqual(h.emitted, [
-      { channel: CLASS_CHANGE_EVENT, data: { class: "high", source: "agent" } },
-    ]);
-    assert.deepEqual(h.run.requests, []);
-  });
-
-  it("requests one restart and only accepts its own committed replacement on the active branch", async () => {
-    const h = harness();
-    h.run.accepting = true;
-    const root = h.manager.appendMessage({ role: "user", content: "root", timestamp: 1 });
-    h.classChange.complete = async () => {
-      h.ctx.model = { ...h.ctx.model, provider: "other-provider" };
-      h.manager.appendModelChange(h.ctx.model.provider, h.ctx.model.id);
-      return "applied";
-    };
-    const result = await h.boundary({}, { reason: "next", handoff: "next", class: "high" });
-    assert.equal(result?.continue, false);
-    assert.equal(h.run.requests.length, 1);
-    assert.equal(h.controller.signal.aborted, true);
-    assert.deepEqual(h.sent, []);
-    const request = h.run.requests[0]!;
-    assert.equal(request.isCommitted(request.context), false);
-    const replacementCommit = result?.entries?.find(
-      (entry) => entry.type === "custom" && entry.customType === "recontext-committed",
-    );
-    assert.ok(replacementCommit?.type === "custom");
-    const baseline = h.manager.getLeafId()!;
-    h.commit({ entries: result?.entries?.filter((entry) => entry !== replacementCommit) });
-    assert.equal(request.isCommitted(request.context), false);
-    h.manager.branch(baseline);
-    const counter = result?.entries?.at(-1);
-    assert.ok(counter?.type === "custom");
-    h.commit({ entries: result?.entries?.slice(0, -1) });
-    h.manager.appendCustomEntry(counter.customType, { requestId: "another-request" });
-    assert.equal(request.isCommitted(request.context), false);
-    h.manager.branch(baseline);
-    h.commit(result);
-    assert.equal(request.isCommitted(request.context), true);
-    const anotherSession = { ...request.context, sessionManager: SessionManager.inMemory() };
-    assert.equal(request.isCommitted(anotherSession), false);
-    h.manager.branch(root);
-    assert.equal(request.isCommitted(request.context), false);
-  });
-
-  it("does not restart when the active branch commit is missing from the session file", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "handoff-commit-"));
-    try {
-      const h = harness(SessionManager.create(directory, directory));
-      h.run.accepting = true;
-      h.classChange.complete = async () => {
-        h.ctx.model = { ...h.ctx.model, id: "other-model" };
-        return "applied";
-      };
-      const result = await h.boundary({}, { reason: "next", handoff: "next", class: "high" });
-      const file = h.manager.getSessionFile();
-      assert.ok(file);
-      const beforeCommit = readFileSync(file, "utf8");
-      h.commit(result);
-      const request = h.run.requests[0]!;
-      assert.equal(request.isCommitted(request.context), true);
-      writeFileSync(file, beforeCommit);
-      assert.ok(h.manager.getBranch().some(isHandoffEntry));
-      assert.equal(request.isCommitted(request.context), false);
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  it("sends no class change event when the class parameter is omitted", async () => {
-    const h = harness();
-    const result = await h.boundary();
-    assert.equal(result?.continue, true);
-    assert.deepEqual(h.emitted, []);
-  });
-
-  it("sends no class change event when the handoff is denied", async () => {
-    const h = harness();
-    h.commit(await h.boundary());
-    h.commit(await h.boundary());
-    h.ctx.ui.select = async () => "No, stay (reason next)";
-    assert.equal(
-      await h.boundary({}, { reason: "phase done", handoff: "next phase", class: "high" }),
-      undefined,
-    );
-    assert.deepEqual(h.emitted, []);
-  });
-
-  it("rejects a blank class parameter", async () => {
-    const h = harness();
-    const result = await h.request({ reason: "x", handoff: "y", class: "   " });
-    assert.equal(result.isError, true);
-    assert.deepEqual(h.emitted, []);
-  });
-
-  it("trims the class into the stored details", async () => {
-    const h = harness();
-    const result = await h.request({ reason: " done ", handoff: " next ", class: " high " });
-    assert.deepEqual(result.details, { reason: "done", handoff: "next", class: "high" });
+    assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 0);
+    h.ctx.hasUI = true;
+    assert.equal((await h.boundary())?.continue, true);
   });
 });
 
@@ -1234,71 +745,65 @@ describe("handoff boundaries", () => {
     it(`does not switch or count a turn with outcome ${outcome}`, async () => {
       const h = harness();
       assert.equal(await h.boundary({ outcome }), undefined);
-      h.commit(await h.boundary());
-      h.commit(await h.boundary());
+      assert.equal((await h.boundary())?.continue, true);
       assert.equal(h.selections.length, 0);
     });
   }
+  it("does not switch or count without a persisted tool result", async () => {
+    const h = harness();
+    assert.equal(await h.boundary({ toolResultEntryIds: [] }), undefined);
+    assert.match(h.notices[0]!, /session changed/);
+    assert.equal((await h.boundary())?.continue, true);
+  });
   it("does not switch or ask for approval if already aborted", async () => {
     const h = harness();
     h.controller.abort();
     assert.equal(await h.boundary(), undefined);
     assert.deepEqual(h.selections, []);
   });
-  it("does not switch after abort during approval", async () => {
+  it("accepts session names and context-neutral extension metadata after tool persistence", async () => {
     const h = harness();
-    h.commit(await h.boundary());
-    h.commit(await h.boundary());
-    h.ctx.ui.select = async () => {
-      h.controller.abort();
-      return "Yes, recontext";
-    };
-    assert.equal(await h.boundary(), undefined);
-  });
-  it("honors approval after only the session name and extension metadata were appended", async () => {
-    const h = harness();
-    h.commit(await h.boundary());
-    h.commit(await h.boundary());
-    h.ctx.ui.select = async () => {
+    const result = await h.boundary({}, undefined, () => {
       h.manager.appendSessionInfo("New name");
       h.manager.appendCustomEntry("example-extension-state", { ready: true });
-      return "Yes, recontext";
-    };
-    const result = await h.boundary();
+    });
     assert.equal(result?.continue, true);
     h.commit(result);
-    assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 3);
+    assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 1);
     assert.deepEqual(h.notices, []);
   });
-  it("keeps new user input received during approval", async () => {
-    const h = harness();
-    h.commit(await h.boundary());
-    h.commit(await h.boundary());
-    h.ctx.ui.select = async () => {
-      h.user();
-      h.manager.appendMessage({ role: "user", content: "new decision", timestamp: 1 });
-      return "Yes, recontext";
-    };
-    assert.equal(await h.boundary(), undefined);
-    assert.match(JSON.stringify(h.manager.buildSessionContext().messages), /new decision/);
-  });
-  it("does not switch after confirmation throws", async () => {
-    const h = harness();
-    h.commit(await h.boundary());
-    h.commit(await h.boundary());
-    h.ctx.ui.select = async () => {
-      throw new Error("dialog failed");
-    };
-    assert.equal(await h.boundary(), undefined);
-    assert.match(h.notices[0]!, /dialog failed/);
-  });
+  for (const change of ["leaf", "session", "input", "model", "abort"] as const) {
+    it(`does not replace or count after a change to ${change} before turn end`, async () => {
+      const h = harness();
+      const root = h.manager.appendMessage({ role: "user", content: "root", timestamp: 1 });
+      const result = await h.boundary({}, undefined, () => {
+        if (change === "leaf") h.manager.branch(root);
+        if (change === "session") h.manager.newSession();
+        if (change === "input") {
+          h.user();
+          h.manager.appendMessage({ role: "user", content: "new decision", timestamp: 2 });
+        }
+        if (change === "model") h.manager.appendModelChange("provider", "another-model");
+        if (change === "abort") h.controller.abort();
+      });
+      assert.equal(result, undefined);
+      assert.equal(h.manager.getEntries().filter(isHandoffEntry).length, 0);
+      assert.deepEqual(h.sent, []);
+      if (change === "input")
+        assert.match(JSON.stringify(h.manager.buildSessionContext().messages), /new decision/);
+      if (change !== "abort") {
+        assert.match(h.notices[0]!, /session changed/);
+        assert.equal((await h.boundary())?.continue, true);
+      }
+    });
+  }
   it("rejects multiple handoffs and failed sibling tools without advancing the counter", async () => {
     const h = harness();
     const result = await h.request();
     const request = {
       role: "toolResult" as const,
       toolName: "recontext",
-      toolCallId: "x",
+      toolCallId: "call",
       content: result.content,
       details: result.details as TurnEndEvent["toolResults"][number]["details"],
       isError: false,
@@ -1309,84 +814,14 @@ describe("handoff boundaries", () => {
       undefined,
     );
     assert.equal(
-      await h.boundary({ toolResults: [request, { ...request, toolName: "bash", isError: true }] }),
+      await h.boundary({
+        toolResults: [request, { ...request, toolCallId: "y", toolName: "bash", isError: true }],
+      }),
       undefined,
     );
-    h.commit(await h.boundary());
-    h.commit(await h.boundary());
+    assert.equal((await h.boundary())?.continue, true);
     assert.equal(h.selections.length, 0);
   });
-});
-
-describe("handoff safety while awaiting UI", () => {
-  for (const dialog of ["select", "confirm", "reason"] as const) {
-    for (const change of ["leaf", "session", "abort"] as const) {
-      for (const choice of ["Yes, recontext", "No, stay (reason next)", undefined]) {
-        if (dialog === "reason" && choice === "Yes, recontext") continue;
-        it(`stops after ${change} changes during ${dialog} with choice ${choice}`, async () => {
-          const h = harness();
-          h.commit(await h.boundary());
-          h.commit(await h.boundary());
-          const originalCompactions = h.manager.getEntries().filter(isHandoffEntry);
-          const counterLeaf = h.manager.getLeafId()!;
-          const waiting = Promise.withResolvers<void>();
-          const response = Promise.withResolvers<void>();
-          let reasonPrompts = 0;
-          async function decision() {
-            waiting.resolve();
-            await response.promise;
-            return choice;
-          }
-          h.ctx.ui.input = async () => {
-            reasonPrompts++;
-            if (dialog === "reason") {
-              waiting.resolve();
-              await response.promise;
-            }
-            return "obsolete reason";
-          };
-          if (dialog === "confirm") {
-            Object.assign(h.ctx.ui, { select: undefined });
-            h.ctx.ui.confirm = async () => (await decision()) === "Yes, recontext";
-          } else if (dialog === "select") {
-            h.ctx.ui.select = decision;
-          } else {
-            h.ctx.ui.select = async () => choice;
-          }
-          const pending = h.boundary();
-          await waiting.promise;
-          if (change === "leaf") h.manager.branch(counterLeaf);
-          if (change === "session") {
-            h.manager.newSession();
-            h.manager.appendCustomEntry("handoff-session-counter", {
-              type: "handoff-session-counter",
-              version: 1,
-              count: 2,
-            });
-          }
-          if (change === "abort") h.controller.abort();
-          const entriesAfterChange = h.manager.getEntries();
-          response.resolve();
-          assert.equal(await pending, undefined);
-          assert.deepEqual(h.sent, []);
-          assert.deepEqual(h.manager.getEntries(), entriesAfterChange);
-          assert.equal(reasonPrompts, dialog === "reason" ? 1 : 0);
-          if (change !== "abort") {
-            assert.match(h.notices[0]!, /session changed/);
-            h.ctx.ui.select = async () => "Yes, recontext";
-            const next = await h.boundary();
-            const compaction = next?.entries?.find(
-              (entry) => entry.type === "custom" && entry.customType === "handoff-session-counter",
-            );
-            assert.ok(compaction?.type === "custom");
-            assert.equal((compaction.data as { count: number }).count, 0);
-          } else {
-            assert.deepEqual(h.manager.getEntries().filter(isHandoffEntry), originalCompactions);
-          }
-        });
-      }
-    }
-  }
 });
 
 describe("nested handoff safety", () => {
@@ -1399,9 +834,8 @@ describe("nested handoff safety", () => {
   ] as const) {
     it(`keeps context and counter for ${condition} nested calls`, async () => {
       const h = harness();
-      h.commit(await h.boundary());
       const before = h.manager.getEntries().filter(isHandoffEntry);
-      await h.request(undefined, "second");
+      if (condition === "multiple") await h.request(undefined, "second");
       const nested: TurnEndEvent["toolResults"][number] = {
         role: "toolResult",
         toolName: "outer",
@@ -1435,7 +869,7 @@ describe("nested handoff safety", () => {
           toolName: "recontext",
           toolCallId: "direct",
           nestedCalls: undefined,
-          details: { reason: "done", handoff: "other phase" },
+          details: { context: "other phase" },
         });
       assert.equal(await h.boundary({ toolResults: results }), undefined);
       assert.deepEqual(h.manager.getEntries().filter(isHandoffEntry), before);
@@ -1445,7 +879,7 @@ describe("nested handoff safety", () => {
         (entry) => entry.type === "custom" && entry.customType === "handoff-session-counter",
       );
       assert.ok(compaction?.type === "custom");
-      assert.equal((compaction.data as { count: number }).count, 2);
+      assert.equal((compaction.data as { count: number }).count, 1);
       assert.deepEqual(h.selections, []);
     });
   }
@@ -1459,7 +893,7 @@ describe("persisted session context", () => {
     const legacyId = manager.appendCompaction("LEGACY SUMMARY", null, 1);
     const legacy = structuredClone(manager.getEntry(legacyId));
     const h = harness(manager);
-    const boundary = await h.boundary({}, { reason: "next", handoff: "  EXACT HANDOFF  " });
+    const boundary = await h.boundary({}, { context: "  EXACT HANDOFF  " });
     assert.equal(boundary?.continue, true);
     h.commit(boundary);
     const model = convertToLlm(
@@ -1496,7 +930,6 @@ describe("persisted session context", () => {
       const file = manager.getSessionFile()!;
       const sessionId = manager.getSessionId();
       h.commit(await h.boundary());
-      h.commit(await h.boundary());
       const raw = readFileSync(file, "utf8");
       assert.match(raw, /old user history/);
       assert.match(raw, /toolResult/);
@@ -1508,8 +941,9 @@ describe("persisted session context", () => {
       const resumed = harness(SessionManager.open(file));
       assert.equal(resumed.manager.getSessionId(), sessionId);
       assert.equal(resumed.manager.getSessionFile(), file);
-      resumed.commit(await resumed.boundary());
-      assert.equal(resumed.selections.length, 1);
+      assert.equal((await resumed.request()).isError, true);
+      assert.equal(await resumed.boundary(), undefined);
+      assert.deepEqual(resumed.selections, []);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -1553,7 +987,7 @@ describe("tool rendering", () => {
       content: [
         { type: "text" as const, text: "Context replacement requested for the end of this turn." },
       ],
-      details: { reason: "phase done", handoff: "next phase" },
+      details: { context: "next phase" },
     } as never;
   }
 
@@ -1604,7 +1038,7 @@ describe("tool rendering", () => {
     assert.equal(combined.split("[compaction]").length - 1, 1);
   });
 
-  it("renders reason and handoff as markdown when expanded", () => {
+  it("renders the context below the status when expanded", () => {
     const h = harness();
     const state = {};
     const block = toolBlock(h, state);
@@ -1615,9 +1049,8 @@ describe("tool rendering", () => {
       renderContext(state),
     );
     const expanded = renderedText(block);
-    assert.match(expanded, /Reason/);
-    assert.match(expanded, /phase done/);
-    assert.match(expanded, /Handoff/);
+    assert.match(expanded, /Context will be replaced at end of turn/);
+    assert.doesNotMatch(expanded, /Reason|Handoff/);
     assert.match(expanded, /next phase/);
   });
 
@@ -1627,16 +1060,14 @@ describe("tool rendering", () => {
     const block = toolBlock(h, state);
     renderers().renderResult!(
       {
-        content: [
-          { type: "text" as const, text: "Both reason and handoff must be non-empty strings." },
-        ],
+        content: [{ type: "text" as const, text: "Provide only context, a non-empty string." }],
         details: undefined,
       } as never,
       { expanded: false, isPartial: false },
       plainTheme as never,
       renderContext(state, { isError: true }),
     );
-    assert.match(renderedText(block), /Both reason and handoff must be non-empty strings\./);
+    assert.match(renderedText(block), /Provide only context, a non-empty string\./);
   });
 });
 

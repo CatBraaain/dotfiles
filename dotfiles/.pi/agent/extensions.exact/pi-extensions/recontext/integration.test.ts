@@ -230,9 +230,6 @@ async function fixture(options: FixtureOptions = {}) {
       notify(message) {
         notices.push(message);
       },
-      async select() {
-        return "Yes, recontext";
-      },
     },
     onError(error) {
       errors.push(error);
@@ -508,7 +505,7 @@ describe("real AgentSession automatic compaction", () => {
   });
 
   it("persists successful summary edits even when the ordinary turn ends in error", async () => {
-    const h = await fixture({ counter: 2 });
+    const h = await fixture({ counter: 1 });
     try {
       h.state.normalReason = "error";
       await h.session.prompt("failed ordinary turn", { source: "extension" });
@@ -521,7 +518,7 @@ describe("real AgentSession automatic compaction", () => {
           (entry) => entry.type === "custom" && entry.customType === "handoff-session-counter",
         );
       assert.equal(counters.length, 1);
-      assert.equal((counters[0] as { data: { count: number } }).data.count, 2);
+      assert.equal((counters[0] as { data: { count: number } }).data.count, 1);
       h.state.normalReason = "stop";
       const before = h.state.requests.length;
       await h.session.prompt("retry as a new user request", { source: "extension" });

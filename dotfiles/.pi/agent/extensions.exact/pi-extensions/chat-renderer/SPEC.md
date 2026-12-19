@@ -368,7 +368,7 @@ fullscreen では行を左クリックすると、その項目だけを既存の
 | 状態 | 状態行 |
 | --- | --- |
 | ツール実行中 | `Requesting context replacement...` |
-| 呼出し成功 | `Context will be replaced at end of turn` を見出しに、`Reason` と `Handoff` の見出し付きで `reason` と `handoff` をMarkdown表示 |
+| 呼出し成功 | `Context will be replaced at end of turn` を見出しに、`context` をMarkdown表示 |
 | ツールエラー | ツールが返したエラーメッセージ |
 
 状態行の本文はテーマの `customMessageText` とする。

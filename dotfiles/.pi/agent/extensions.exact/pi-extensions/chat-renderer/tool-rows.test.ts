@@ -1523,7 +1523,7 @@ describe("expanded tool outer spacing", () => {
       const row = createRow(name, fakeTui, custom);
       row.updateResult({
         content: [{ type: "text", text: "details" }],
-        details: { reason: "reason", handoff: "handoff" },
+        details: { context: "context details" },
         isError: false,
       });
       const next = createRow("bash");
@@ -1755,18 +1755,18 @@ describe("single tool rows", () => {
     });
   }
 
-  it("reveals recontext reason and handoff only after expansion", () => {
+  it("renders the recontext context as Markdown only after expansion", () => {
     const row = createRow("recontext");
     row.updateResult({
       content: [{ type: "text", text: "replacing context" }],
-      details: { reason: "reason details", handoff: "handoff details" },
+      details: { context: "**context details**" },
       isError: false,
     });
     assert.equal(row.render(80).length, 1);
-    assert.doesNotMatch(renderedText(row), /handoff details/);
+    assert.match(renderedText(row), /\[compaction\] — Context will be replaced at end of turn/);
+    assert.doesNotMatch(renderedText(row), /context details/);
     toggleExpanded(row);
-    assert.match(renderedText(row), /reason details/);
-    assert.match(renderedText(row), /handoff details/);
+    assert.match(renderedText(row), /Context will be replaced at end of turn\s+context details/);
     toggleExpanded(row);
     assert.equal(row.render(80).length, 1);
   });

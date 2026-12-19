@@ -46,7 +46,6 @@ import { ERROR_OUTPUT_PREVIEW_LIMIT } from "../shared/tool-text.ts";
 import { spinnerTimers as __spinnerTimers } from "../shared/spinner-timers.ts";
 import { renderersOf } from "../chat-renderer/extension.ts";
 import { CLASS_CHANGE_EVENT, requestClassChange } from "./class-change.ts";
-import { requestMaxHandoff } from "./max-handoff.ts";
 import { AGENT_STATUS_EVENT, type AgentStatusUpdate } from "./agent-status.ts";
 import { CHILD_LAUNCHED_EVENT, type ChildLaunch } from "./child-launch.ts";
 import { parseStatLine } from "../resource-logging/linux-process.ts";
@@ -1065,49 +1064,6 @@ describe("warm TUI startup model selection", () => {
       extension.restore();
     }
   });
-
-  it.each(["mode", "class"] as const)(
-    "clears the displayed model for an approved Max %s change",
-    async (change) => {
-      const maxModel = { provider: "openai-codex", id: "astra" };
-      const startupModel = change === "mode" ? firstModel : maxModel;
-      const { extension, session, updates } = captureStartup(
-        {
-          flags: { max: change === "class" },
-          getAvailableModels: async () => [startupModel],
-          beforeSetModel: async () => {
-            assert.deepEqual(updates, [{ ...session, model: startupModel }, session]);
-          },
-        },
-        { ...modeConfig, default: "main" },
-      );
-      try {
-        await extension.sessionStart("startup");
-        await nextTask();
-        assert.deepEqual(updates, [{ ...session, model: startupModel }]);
-        const request = {
-          context: extension.context as unknown as ExtensionContext,
-          class: "reviewer",
-          isCurrent: () => true,
-          isOnRequestBranch: () => true,
-        };
-        const stopped = await requestMaxHandoff(extension.events, {
-          ...request,
-          approve: async () => false,
-        });
-        assert.equal(stopped, "stopped");
-        assert.deepEqual(updates, [{ ...session, model: startupModel }]);
-        const ready = await requestMaxHandoff(extension.events, {
-          ...request,
-          approve: async () => true,
-        });
-        assert.equal(ready, "ready");
-        assert.deepEqual(updates, [{ ...session, model: startupModel }, session]);
-      } finally {
-        extension.restore();
-      }
-    },
-  );
 });
 
 describe("best-effort rate-limit observations", () => {
@@ -4342,7 +4298,7 @@ describe("mode selection", () => {
     }
   });
 
-  it("preserves mode for the recontext class event", async () => {
+  it("preserves mode for class change events", async () => {
     const extension = captureAgentsExtension(
       { config: modeConfig },
       { flags: { agent: "main", max: true } },
@@ -8237,7 +8193,7 @@ describe("independent child session storage", () => {
   });
 });
 
-describe("recontext によるクラス指定", () => {
+describe("class change events", () => {
   const configWithMain: AgentConfig = {
     ...config,
     defaultMode: "standard",
