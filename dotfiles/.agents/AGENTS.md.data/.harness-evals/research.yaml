@@ -1,4 +1,6 @@
 - name: 根拠に link を添え、確認した範囲で結論する
+  runtime:
+    tools: [mcp__stealthweb__search, mcp__stealthweb__fetch]
   prompt: |-
     Bun の `bun test` って、`bun install` しなくても依存を auto-install してくれる？公式ドキュメントで確認して教えて
   expect:

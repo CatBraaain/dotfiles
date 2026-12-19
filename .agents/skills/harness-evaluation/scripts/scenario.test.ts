@@ -133,6 +133,36 @@ test("validate reports duplicate names and malformed values across the file", ()
   assert.match(result.stderr, /Scenario 5 .*: Unknown field: anything/);
 });
 
+test("validate allows only distinct additional tools in isolated trials", () => {
+  const { cli, file, setYaml } = project();
+  const tools = ["mcp__stealthweb__search", "mcp__stealthweb__fetch", "ticket_create"];
+  setYaml(
+    Bun.YAML.stringify([
+      { ...scenario, runtime: { tools } },
+      {
+        ...scenario,
+        name: "Current",
+        runtime: { agent_dir: "current", extensions: true, tools: [] },
+      },
+    ]),
+  );
+  const valid = cli("validate", file);
+  assert.equal(valid.status, 0, valid.stderr);
+  for (const runtime of [
+    { tools: "ticket_create" },
+    { tools: ["ticket_create", "ticket_create"] },
+    { tools: ["mcp__stealthweb__*"] },
+    { tools: ["ticket_list"] },
+    { agent_dir: "current", tools },
+    { extensions: true, tools },
+  ]) {
+    setYaml(Bun.YAML.stringify([{ ...scenario, runtime }]));
+    const result = cli("validate", file);
+    assert.equal(result.status, 1, JSON.stringify(runtime));
+    assert.match(result.stderr, /runtime\.tools/);
+  }
+});
+
 test("validate rejects invalid YAML and empty scenario lists", () => {
   const { cli, file, setYaml } = project();
   for (const input of ["- invalid: [", "[]"]) {

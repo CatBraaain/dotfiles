@@ -95,6 +95,18 @@ Example (計画表示):
     dotfiles/.agents/AGENTS.md.data/.harness-evals/abbreviations.yaml '略語は展開して応答する'
 ```
 
+### 隔離試行の追加ツール
+
+シナリオの `runtime.tools` は、隔離試行で `read`・`bash`・`edit`・`write` に追加するツール名の配列とする。省略時は空配列とする。`scenario.ts validate` と `evaluate.ts` は、次の表にない名前、重複、空でない配列と `agent_dir: current` または `extensions: true` の併用をエラーにする。
+
+| ツール名 | 試行で利用できる操作 |
+| --- | --- |
+| `mcp__stealthweb__search` | stealthweb の MCP サーバーで Web を検索する |
+| `mcp__stealthweb__fetch` | 同じサーバーで Web ページを取得する |
+| `ticket_create` | チケット拡張で試行専用の `TICKET_HOME` 内に起票する |
+
+ランナーは追加ツール名を計画に表示し、承認対象に含める。対象あり・なしのどちらでも、指定したツールだけを追加する。追加で読み込む拡張と MCP サーバーは、指定したツールの提供に必要なものに限る。追加ツールを通じても、下記のファイルアクセス制限を維持する。制限を適用できない環境では追加ツールを指定した評価をエラーにする。
+
 ### 評価対象のファイルアクセス制限
 
 Linux（WSL を含む）で `runtime.agent_dir` が `isolated`、`runtime.extensions` が `false` の試行では、既存の Guardrails で評価対象のツールの書き込みを試行の作業ディレクトリ内に制限する。`TICKET_HOME` はその作業ディレクトリ内を指し、試行用ストアを操作できる。`read` と Bash では、同じ評価の別試行の作業ファイルとセッションを読み取れない。baseline も別の試行として扱う。応答・診断を含む結果の保存先は、実行中の試行から見えない。評価対象はこの制限を解除できない。ランナーによる試行の準備と結果の保存にはこの制限を適用しない。ランナーは通常の pi の設定を変更しない。

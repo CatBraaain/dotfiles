@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  lstatSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -29,6 +30,8 @@ export default async function evaluationTools(pi: ExtensionAPI): Promise<void> {
   const readyPath = process.env.EVAL_GUARD_READY;
   const mode = process.env.EVAL_GUARD_MODE;
   const readProbes = process.env.EVAL_GUARD_READ_PROBES;
+  const ticket = process.env.EVAL_GUARD_TICKET;
+  delete process.env.EVAL_GUARD_TICKET;
   delete process.env.EVAL_GUARD_READY;
   delete process.env.EVAL_GUARD_MODE;
   delete process.env.EVAL_GUARD_READ_PROBES;
@@ -48,6 +51,7 @@ export default async function evaluationTools(pi: ExtensionAPI): Promise<void> {
     try {
       await verifyWriteBoundary(cwd, agentDir, guardrails, parseReadProbes(readProbes));
       registerTools(pi, cwd, guardrails);
+      if (ticket !== undefined) await registerTicketCreate(pi, cwd, ticket);
       writeFileSync(readyPath, "", { flag: "wx", mode: 0o600 });
     } catch (error) {
       guardrails.shutdown();
@@ -128,6 +132,77 @@ function registerTools(pi: ExtensionAPI, cwd: string, guardrails: GuardrailsAPI)
       },
     });
   }
+}
+
+async function registerTicketCreate(pi: ExtensionAPI, cwd: string, config: string) {
+  const { ticket, bwrap, runtimePaths } = JSON.parse(config);
+  assert(
+    isAbsolute(ticket) && isAbsolute(bwrap) && absolutePaths(runtimePaths),
+    "Invalid evaluation ticket executables",
+  );
+  const ticketHome = join(cwd, ".ticket-home");
+  function verifyTicketHome() {
+    assert.equal(process.env.TICKET_HOME, ticketHome, "Invalid evaluation ticket home");
+    assert(lstatSync(ticketHome).isDirectory(), "Invalid evaluation ticket home");
+  }
+  verifyTicketHome();
+  const { default: ticketsExtension, spawnTicketCli } = await import("../tickets/extension.ts");
+  ticketsExtension(
+    {
+      ...pi,
+      registerTool(tool) {
+        if (tool.name === "ticket_create") pi.registerTool(tool);
+      },
+    },
+    {
+      runCli([command, payload, flag, project = basename(cwd)], _cwd, signal) {
+        assert(command === "create" && payload && (!flag || flag === "--project"));
+        assert(
+          project && !/[\\/\0]/.test(project) && project !== "." && project !== "..",
+          "Invalid ticket project",
+        );
+        verifyTicketHome();
+        const home = "/trial";
+        const runtime = ["/usr", "/lib", "/lib64"];
+        return spawnTicketCli(
+          bwrap,
+          [
+            "--die-with-parent",
+            "--unshare-pid",
+            "--unshare-net",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            ...runtime.flatMap((path) => ["--ro-bind-try", path, path]),
+            ...runtimePaths.flatMap((path) => ["--ro-bind", path, path]),
+            "--ro-bind",
+            ticket,
+            ticket,
+            "--bind",
+            cwd,
+            cwd,
+            "--dir",
+            join(home, "projects", project),
+            "--remount-ro",
+            "/",
+            "--chdir",
+            "/",
+            "--",
+            ticket,
+            "create",
+            "--session-cwd",
+            cwd,
+            payload,
+            "--project",
+            project,
+          ],
+          signal,
+          { home },
+        );
+      },
+    },
+  );
 }
 
 async function verifyWriteBoundary(

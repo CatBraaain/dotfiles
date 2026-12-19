@@ -25,6 +25,7 @@ function runtimeOptions(input: unknown = {}, defaults: RuntimeDefaults) {
     "additional_skills",
     "skill_discovery",
     "extensions",
+    "tools",
     "baseline",
     "runs",
     "model",
@@ -35,6 +36,7 @@ function runtimeOptions(input: unknown = {}, defaults: RuntimeDefaults) {
     additional_skills: skills = [],
     skill_discovery: discoverSkills = false,
     extensions = false,
+    tools = [],
     baseline = false,
     runs = 3,
     model = defaults.model,
@@ -66,6 +68,15 @@ function runtimeOptions(input: unknown = {}, defaults: RuntimeDefaults) {
         ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(thinking)),
     "Set a valid runtime.thinking level",
   );
+  const toolNames = stringList(tools, "runtime.tools");
+  const allowedTools = ["mcp__stealthweb__search", "mcp__stealthweb__fetch", "ticket_create"];
+  for (const name of toolNames)
+    assert(allowedTools.includes(name), `Unknown runtime.tools entry: ${name}`);
+  assert(new Set(toolNames).size === toolNames.length, "Duplicate name in runtime.tools");
+  assert(
+    !toolNames.length || (agentDir === "isolated" && !extensions),
+    "runtime.tools requires agent_dir: isolated and extensions: false",
+  );
   const skillNames = stringList(skills, "runtime.additional_skills").map((name) =>
     identifier(name, "runtime.additional_skills"),
   );
@@ -76,6 +87,7 @@ function runtimeOptions(input: unknown = {}, defaults: RuntimeDefaults) {
   return {
     agentDir,
     skills: skillNames,
+    tools: toolNames,
     discoverSkills,
     extensions,
     baseline,

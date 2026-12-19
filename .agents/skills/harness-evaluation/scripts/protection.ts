@@ -7,13 +7,14 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { release, version } from "node:os";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { homedir, release, version } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -52,21 +53,29 @@ function findExecutable(name: string, searchPath: string) {
 }
 
 export function selectWriteBoundary(
-  runtime: { agentDir: string; extensions: unknown },
+  runtime: { agentDir: string; extensions: unknown; tools?: string[] },
   searchPath: string,
 ) {
+  const { tools = [] } = runtime;
   if (
     process.platform !== "linux" ||
     runtime.agentDir !== "isolated" ||
     runtime.extensions !== false
-  )
+  ) {
+    assert(!tools.length, "runtime.tools requires an isolated Linux trial");
     return null;
+  }
+
+  const withTickets = tools.includes("ticket_create");
+  const webTools = tools.filter((name) => name.startsWith("mcp__stealthweb__"));
 
   const executables = {
     bwrap: resolveExecutable("bwrap", searchPath),
     bun: resolveExecutable("bun", searchPath),
     unshare: resolveExecutable("unshare", searchPath),
-    ticket: findExecutable("ticket", searchPath),
+    ticket: withTickets
+      ? resolveExecutable("ticket", join(homedir(), ".agents", "cli"))
+      : findExecutable("ticket", searchPath),
   };
   const isWsl =
     process.env.WSL_INTEROP !== undefined ||
@@ -99,7 +108,8 @@ export function selectWriteBoundary(
     );
   }
 
-  const sourceFiles = captureEvaluationSources();
+  const sourceFiles = captureEvaluationSources(withTickets);
+  const stealthweb = webTools.length ? selectStealthweb(webTools, searchPath) : undefined;
   const manifest = sourceFiles.find(({ relative }) => relative === "package.json");
   assert(manifest, "Missing pi agent package.json");
   const { installManifest, packages } = prepareDependencyManifest(manifest.bytes);
@@ -115,6 +125,12 @@ export function selectWriteBoundary(
     sources.update(JSON.stringify([relative, bytes.length])).update(bytes);
   }
   const mode: WriteBoundaryMode = isWsl ? "cwd-only-no-windows-interop" : "cwd-only";
+  const bun = executables.bun.path;
+  const brewCellar = bun.lastIndexOf("/Cellar/");
+  const runtimePaths =
+    brewCellar > 0
+      ? ["Cellar", "lib", "opt"].map((name) => join(bun.slice(0, brewCellar), name))
+      : [bun];
   return {
     sourceFiles,
     installManifest,
@@ -128,14 +144,21 @@ export function selectWriteBoundary(
       sources: sources.digest("hex"),
       entrypoint,
       launchPrefix,
-      piArgs: ["--no-tools", "--tools", "read,bash,edit,write"],
+      piArgs: [
+        "--no-tools",
+        "--tools",
+        ["read", "bash", "edit", "write", ...tools].join(","),
+        ...(stealthweb ? ["--no-approve", "-e", "builtin:mcp"] : []),
+      ],
+      stealthweb,
+      runtimePaths,
       executables,
       searchPath,
     },
   };
 }
 
-function captureEvaluationSources() {
+function captureEvaluationSources(withTickets: boolean) {
   const guardrails = `${extensionDirectory}/guardrails`;
   const guardrailFiles = readdirSync(join(agentSource, guardrails))
     .filter(
@@ -146,6 +169,7 @@ function captureEvaluationSources() {
   assert(guardrailFiles.includes("api.ts"), "Missing evaluation Guardrails API");
   const paths = [
     entrypoint,
+    ...(withTickets ? [`${extensionDirectory}/tickets/extension.ts`] : []),
     `${extensionDirectory}/tools/run-tools.ts`,
     `${extensionDirectory}/tools/read.ts`,
     ...guardrailFiles.map((name) => `${guardrails}/${name}`),
@@ -157,6 +181,35 @@ function captureEvaluationSources() {
     ...paths.map((relative) => ({ relative, bytes: readRegular(join(agentSource, relative)) })),
     { relative: "bun.lock", bytes: readRegular(join(workspaceRoot, "bun.lock")) },
   ];
+}
+
+function selectStealthweb(webTools: string[], searchPath: string) {
+  const path = join(agentSource, "mcp.merge.json");
+  const server = JSON.parse(readRegular(path).toString("utf8"))?.mcpServers?.stealthweb;
+  assert(
+    server?.command === "uvx" && Array.isArray(server.args),
+    `Invalid stealthweb server: ${path}`,
+  );
+  const [from, source, command, mode] = server.args;
+  assert(
+    from === "--from" &&
+      typeof source === "string" &&
+      source.startsWith("git+https://") &&
+      command === "stealthweb" &&
+      mode === "mcp" &&
+      server.args.length === 4 &&
+      Number.isSafeInteger(server.timeout) &&
+      server.timeout > 0,
+    `Invalid stealthweb command or timeout: ${path}`,
+  );
+  return {
+    uvx: resolveExecutable(server.command, searchPath),
+    source,
+    timeout: Number(server.timeout),
+    toolExposure: Object.fromEntries(
+      webTools.map((name) => [name.slice("mcp__stealthweb__".length), "direct"]),
+    ),
+  };
 }
 
 function prepareDependencyManifest(bytes: Buffer) {
@@ -191,6 +244,99 @@ function installDependencies(boundary: WriteBoundary, depsRoot: string) {
   });
 }
 
+function prepareStealthweb(boundary: WriteBoundary["plan"]) {
+  const server = boundary.stealthweb;
+  if (!server) return;
+  const executable = execFileSync(
+    server.uvx.path,
+    ["--from", server.source, "/usr/bin/which", "stealthweb"],
+    {
+      encoding: "utf8",
+      env: { ...process.env, PATH: boundary.searchPath },
+    },
+  ).trim();
+  assert(
+    isAbsolute(executable) && executable.endsWith("/bin/stealthweb"),
+    "Invalid stealthweb executable",
+  );
+  const venv = dirname(dirname(executable));
+  assert(statSync(join(venv, "pyvenv.cfg")).isFile(), "Missing stealthweb environment");
+  const python = readlinkSync(join(venv, "bin", "python"));
+  assert(
+    isAbsolute(python) && basename(dirname(python)) === "bin",
+    "Invalid stealthweb interpreter",
+  );
+  const pythonRoot = dirname(dirname(python));
+  assert(pythonRoot !== "/", "Invalid stealthweb interpreter root");
+  const cache = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "camoufox");
+  const browser = join(cache, "camoufox-bin");
+  const runtime = [
+    "/usr",
+    "/bin",
+    "/lib",
+    "/lib64",
+    "/etc/ssl",
+    "/etc/fonts",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/etc/resolv.conf",
+    "/etc/ld.so.cache",
+  ];
+  const args = [
+    "--die-with-parent",
+    "--unshare-pid",
+    "--clearenv",
+    "--proc",
+    "/proc",
+    "--dev",
+    "/dev",
+    "--tmpfs",
+    "/tmp",
+    "--chdir",
+    "/tmp",
+    "--setenv",
+    "HOME",
+    "/tmp",
+    "--setenv",
+    "PATH",
+    "/usr/bin:/bin",
+    ...runtime.flatMap((path) => ["--ro-bind-try", path, path]),
+    "--ro-bind",
+    venv,
+    venv,
+    "--ro-bind",
+    pythonRoot,
+    pythonRoot,
+  ];
+  if (existsSync(browser)) {
+    const binary = realpathSync(browser);
+    assert(dirname(binary) !== "/", "Invalid Camoufox directory");
+    args.push(
+      "--ro-bind",
+      dirname(binary),
+      "/browser",
+      "--setenv",
+      "CAMOUFOX_EXECUTABLE_PATH",
+      join("/browser", basename(binary)),
+    );
+    for (const name of ["addons", "fpgen", "geoip", "fontconfig"]) {
+      args.push("--ro-bind-try", join(cache, name), join("/tmp/.cache/camoufox", name));
+    }
+  }
+  args.push("--remount-ro", "/", "--", executable, "mcp");
+  return {
+    mcpServers: {
+      stealthweb: {
+        command: boundary.executables.bwrap.path,
+        args,
+        timeout: server.timeout,
+        exposure: "hidden",
+        toolExposure: server.toolExposure,
+      },
+    },
+  };
+}
+
 export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary, depsRoot: string) {
   const stage = join(runRoot, "write-boundary");
   mkdirSync(stage, { mode: 0o700 });
@@ -204,9 +350,10 @@ export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary, dep
   symlinkSync(boundary.plan.executables.bun.path, join(bin, "bun"), "file");
   const ticket = boundary.plan.executables.ticket;
   if (ticket) symlinkSync(ticket.path, join(bin, "ticket"), "file");
+  const mcp = prepareStealthweb(boundary.plan);
   installDependencies(boundary, depsRoot);
   symlinkSync(join(depsRoot, "node_modules"), join(stage, "node_modules"), "dir");
-  return { root: stage, depsRoot, entrypoint: join(stage, boundary.plan.entrypoint), bin };
+  return { root: stage, depsRoot, entrypoint: join(stage, boundary.plan.entrypoint), bin, mcp };
 }
 
 type BoundaryStage = ReturnType<typeof stageWriteBoundary>;
@@ -216,16 +363,10 @@ function restrictedReadPolicy(
   stage: BoundaryStage,
   inputs: string[],
 ) {
-  const bun = boundary.executables.bun.path;
-  const brewCellar = bun.lastIndexOf("/Cellar/");
-  const runtime =
-    brewCellar > 0
-      ? ["Cellar", "lib", "opt"].map((name) => join(bun.slice(0, brewCellar), name))
-      : [bun];
   const allowed = [
     stage.root,
     stage.depsRoot,
-    ...runtime,
+    ...boundary.runtimePaths,
     ...(boundary.executables.ticket ? [boundary.executables.ticket.path] : []),
     ...inputs,
   ];
@@ -245,6 +386,11 @@ export function prepareWriteBoundary(
   stage: BoundaryStage,
   inputs: string[],
 ): string {
+  if (stage.mcp)
+    writeFileSync(join(agentDir, "mcp.json"), JSON.stringify(stage.mcp), {
+      flag: "wx",
+      mode: 0o600,
+    });
   const config = join(agentDir, "config");
   mkdirSync(config, { mode: 0o700 });
   writeFileSync(join(config, "guardrails.yaml"), restrictedReadPolicy(boundary, stage, inputs), {

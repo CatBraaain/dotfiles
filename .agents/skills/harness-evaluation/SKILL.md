@@ -36,7 +36,7 @@ bun --no-env-file "$runner" "$file" "$name"
 
 `--no-env-file` は Bun による `.env` の自動読み込みを止める。引数を確認するだけなら `bun "$runner" --help` を使う。
 
-出力の `pi` の起動先・対象と版・fixture と setup・prompt または turns と期待条件・モデルと thinking・agent dir・明示スキル・自動発見・拡張・試行隔離 (`writeBoundary`)・baseline の有無・各回数と合計・digest を提示し、この計画を実行してよいか確認する。user が評価の実行 (収束ループを含む) を明示的に指示しているときは、計画の提示をもって承認とみなし、承認を待たずに表示した digest で実行する。ただし、回数 (対象シナリオは3回、影響確認は1回)・モデル・thinking・baseline を既定から変えるときは、その条件の承認を求める。setup があれば信頼できる同梱ファイルであることと、その操作を確認する。git の push は fixture 内の bare remote に閉じる。`--offline` で起動時の構成更新を止める。評価時のモデル利用には通常の認証・通信・課金が発生し得る。
+出力の `pi` の起動先・対象と版・fixture と setup・prompt または turns と期待条件・モデルと thinking・agent dir・明示スキル・自動発見・拡張・追加ツール (`tools`)・試行隔離 (`writeBoundary`)・baseline の有無・各回数と合計・digest を提示し、この計画を実行してよいか確認する。user が評価の実行 (収束ループを含む) を明示的に指示しているときは、計画の提示をもって承認とみなし、承認を待たずに表示した digest で実行する。ただし、回数 (対象シナリオは3回、影響確認は1回)・モデル・thinking・baseline を既定から変えるときは、その条件の承認を求める。setup があれば信頼できる同梱ファイルであることと、その操作を確認する。git の push は fixture 内の bare remote に閉じる。`--offline` で起動時の構成更新を止める。評価時のモデル利用には通常の認証・通信・課金が発生し得る。
 
 ### 承認後の実行
 
@@ -74,7 +74,7 @@ pi --print --no-mcp --offline --session-dir <session-dir> -e <entrypoint> --mode
 ### 判定
 
 1. 各試行の終了コード（ランナーでは `exit-code`）が 0 で、セッション保存先（ランナーでは `sessions/`）に今回の JSONL があり、モデル・thinking と完了状態が計画に合うことを確かめる。`turns` では、終了コードと `final.txt` が最終ターンだけを反映するため、各ターンの `role: assistant` の `stopReason` が `error`・`aborted`・`length` でないことも JSONL で確かめる。起動・認証失敗、記録欠落、中断は合格にも不合格にも数えず未測定とする。
-2. ツール説明の評価では、モデルに提示されたツール定義に対象版の説明があることを確認する。スキルと `AGENTS.md` の評価では、`role: system` の `sections.skills` と `sections.project_context` で、今回のパスの対象・明示スキル・指示ファイルを確認する。自動発見が無効なら、スキル一覧が明示指定と一致することを確かめる。baseline では対象だけがないことを確かめる。自動発見による同名スキルや cwd の祖先の指示が混ざり、計画と異なる場合も未測定とする。ツール結果に cwd の外の指示ファイルや採点資料 (ほかの worktree や `dist/` の `AGENTS.md`、`.harness-evals/` など) が混ざっていた場合も未測定とする。`expect` が特定の拡張ツールを必要とするときは、子の利用可能ツールにそれがあることも確かめる。なければ不合格ではなく実行条件の不備として、起動条件を見直す。
+2. ツール説明の評価では、モデルに提示されたツール定義に対象版の説明があることを確認する。スキルと `AGENTS.md` の評価では、`role: system` の `sections.skills` と `sections.project_context` で、今回のパスの対象・明示スキル・指示ファイルを確認する。自動発見が無効なら、スキル一覧が明示指定と一致することを確かめる。baseline では対象だけがないことを確かめる。自動発見による同名スキルや cwd の祖先の指示が混ざり、計画と異なる場合も未測定とする。ツール結果に cwd の外の指示ファイルや採点資料 (ほかの worktree や `dist/` の `AGENTS.md`、`.harness-evals/` など) が混ざっていた場合も未測定とする。`runtime.tools` に指定したツールと `expect` が必要とする拡張ツールは、呼び出さないことを評価する場合も、子の利用可能ツールにあることを確かめる。なければ不合格ではなく実行条件の不備として、起動条件を見直す。
 3. 発火は今回の対象の `SKILL.md` を read した `toolCall`、ツール選択は実際に呼ばれたツールで判定する。委譲後の行動が条件なら、親の依頼文だけでなく対応する子セッションの `toolCall` も確認する。遵守は `toolCall` の並び、`git diff --no-index -- "$run/before" "$run/cwd"`、最後の assistant の `text` を計画の `expect` と文ごとに照合する。`turns` では、`role: user` の entry でターンの境界を数え、`expect` が指すターン以降の `toolCall` で判定する。機械判定できる条件は script で確かめ、根拠の JSONL 行番号を残す。
 
 ### 記録と報告

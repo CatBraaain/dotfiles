@@ -247,7 +247,7 @@ async function execute(
         cpSync(cwd, join(result, "before"), { recursive: true, verbatimSymlinks: true });
         const args = [
           "--print",
-          "--no-mcp",
+          ...(plan.writeBoundary?.stealthweb ? [] : ["--no-mcp"]),
           "--offline",
           "--session-dir",
           join(run, "sessions"),
@@ -328,7 +328,20 @@ async function execute(
               ...messages,
             ],
             ...options,
-            env: { ...options.env, PATH: [boundaryStage.bin, searchPath].join(delimiter) },
+            env: {
+              ...options.env,
+              PATH: [boundaryStage.bin, searchPath].join(delimiter),
+              ...(boundaryStage.mcp
+                ? { TMPDIR: options.cwd, NODE_DISABLE_COMPILE_CACHE: "1" }
+                : {}),
+              EVAL_GUARD_TICKET: plan.tools.includes("ticket_create")
+                ? JSON.stringify({
+                    ticket: plan.writeBoundary.executables.ticket?.path,
+                    runtimePaths: plan.writeBoundary.runtimePaths,
+                    bwrap: plan.writeBoundary.executables.bwrap.path,
+                  })
+                : undefined,
+            },
             readProbes,
             stdout,
             stderr,

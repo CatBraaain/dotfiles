@@ -28,6 +28,7 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAgentSession, createBashTool, createEditTool, createReadTool, createWriteTool, DefaultResourceLoader, SessionManager, SettingsManager } from ${JSON.stringify(import.meta.resolve("@earendil-works/pi-coding-agent"))};
 const cwd = process.cwd();
+const withTickets = Boolean(process.env.EVAL_GUARD_TICKET);
 const agentDir = dirname(process.env.EVAL_GUARD_READY);
 const extensionPath = fileURLToPath(${JSON.stringify(extensionUrl)});
 const settingsManager = SettingsManager.inMemory();
@@ -44,7 +45,7 @@ const resourceLoader = new DefaultResourceLoader({
 });
 await resourceLoader.reload();
 assert.deepEqual(resourceLoader.getExtensions().errors, []);
-const names = ["read", "bash", "edit", "write"];
+const names = ["read", "bash", "edit", "write", ...(withTickets ? ["ticket_create"] : [])];
 const { session } = await createAgentSession({
   cwd,
   agentDir,
@@ -85,6 +86,7 @@ function withEvaluationTools(body: string) {
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import evaluationTools from ${JSON.stringify(extensionUrl)};
+const expectedExtraTools = process.env.EVAL_GUARD_TICKET ? ["ticket_create"] : [];
 const tools = new Map();
 let shutdown;
 try {
@@ -92,7 +94,7 @@ try {
     registerTool(tool) { tools.set(tool.name, tool); },
     on(event, handler) { if (event === "session_shutdown") shutdown = handler; },
   });
-  assert.deepEqual([...tools.keys()], ["read", "bash", "edit", "write"]);
+  assert.deepEqual([...tools.keys()], ["read", "bash", "edit", "write", ...expectedExtraTools]);
   const run = (name, params) => tools.get(name).execute("test", params, undefined, undefined, {
     hasUI: true,
     ui: { confirm() { throw new Error("Unexpected approval prompt"); } },
@@ -146,12 +148,14 @@ function runEvaluationTools(
     maskBaseline = true,
     mode = platformMode,
     program = script,
+    ticketTool,
     withGuide,
   }: {
     maskWsl?: boolean;
     maskBaseline?: boolean;
     mode?: string | null;
     program?: string;
+    ticketTool?: string;
     withGuide?: boolean;
   } = {},
 ) {
@@ -222,6 +226,10 @@ function runEvaluationTools(
     }
     args.push("--tmpfs", target, "--bind", trial, trial);
     if (maskBaseline) args.push("--tmpfs", baseline);
+    const bun = realpathSync(process.execPath);
+    const cellar = bun.lastIndexOf("/Cellar/");
+    const runtimePaths =
+      cellar > 0 ? ["Cellar", "lib", "opt"].map((name) => join(bun.slice(0, cellar), name)) : [bun];
     const child = spawnSync(
       "bwrap",
       [...args, "--", process.execPath, "--no-env-file", "-e", program],
@@ -234,6 +242,9 @@ function runEvaluationTools(
           LC_ALL: "C",
           PI_OFFLINE: "1",
           EVAL_GUARD_READY: readyPath,
+          EVAL_GUARD_TICKET: ticketTool
+            ? JSON.stringify({ ticket: ticketTool, bwrap: Bun.which("bwrap"), runtimePaths })
+            : undefined,
           EVAL_GUARD_MODE: mode ?? undefined,
           EVAL_GUARD_READ_PROBES:
             withGuide === undefined
@@ -354,6 +365,37 @@ describe.skipIf(process.platform !== "linux")("evaluation tools", () => {
     20_000,
   );
 
+  it.skipIf(!ticket)(
+    "registers only ticket_create and confines the real CLI to the trial store",
+    () => {
+      const program = withEvaluationTools(`
+        const { readdirSync, renameSync, symlinkSync } = await import("node:fs");
+        const { join, resolve } = await import("node:path");
+        const project = "dotfiles";
+        const input = { title: "Trial only", body: "Do not run $(touch unexpected)", project };
+        const result = await run("ticket_create", input);
+        assert(!result.isError, result.content[0].text);
+        const home = process.env.TICKET_HOME;
+        const store = join(home, ".agents", "tickets", project);
+        const [file] = readdirSync(store);
+        assert.match(result.content[0].text, /created [0-9]{8}-[0-9]{6}/);
+        assert(result.content[0].text.includes(join(store, file)));
+        assert(readFileSync(join(store, file), "utf8").includes(input.body));
+        await assert.rejects(run("ticket_create", { ...input, project: "../../outside" }), /Invalid ticket project/);
+        renameSync(home, home + "-saved");
+        const outside = resolve("../../../home");
+        symlinkSync(outside, home);
+        await assert.rejects(run("ticket_create", input), /Invalid evaluation ticket home/);
+        assert.deepEqual(readdirSync(join(outside, ".agents", "tickets")), ["evaluation-fixture"]);
+      `);
+      const result = runEvaluationTools(guardedPolicy, { program, ticketTool: ticket! });
+      assert.equal(result.child.status, 0, result.child.stderr);
+      assert.equal(result.ready, true);
+      assert.equal(result.outside, "seed");
+    },
+    20_000,
+  );
+
   it("does not confirm readiness when the baseline is visible", () => {
     const result = runEvaluationTools(guardedPolicy, { maskBaseline: false });
     assert.notEqual(result.child.status, 0);
@@ -367,6 +409,19 @@ describe.skipIf(process.platform !== "linux")("evaluation tools", () => {
     assert.equal(result.child.status, 0, result.child.stderr);
     assert.equal(result.ready, true);
   }, 20_000);
+
+  it.skipIf(!ticket)(
+    "keeps ticket_create active with the four guarded tools in the offline registry",
+    () => {
+      const result = runEvaluationTools(guardedPolicy, {
+        program: registryScript,
+        ticketTool: ticket!,
+      });
+      assert.equal(result.child.status, 0, result.child.stderr);
+      assert.equal(result.ready, true);
+    },
+    20_000,
+  );
 
   it("does not confirm a write boundary when the Bash probe can write outside cwd", () => {
     const result = runEvaluationTools(

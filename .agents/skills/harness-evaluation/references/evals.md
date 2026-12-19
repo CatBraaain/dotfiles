@@ -83,12 +83,13 @@ runtime:
 | `additional_skills` | `[]` | 追加するスキル名を列挙。プロジェクト専用（`.agents/skills/`）、導入済み共有スキル（`~/.agents/skills/`）の順に最初の一致を使う |
 | `skill_discovery` | `false` | `true` は通常のスキル自動発見を有効にする。隔離試行 (既定) では指定できない |
 | `extensions` | `false` | `true` はその agent dir と cwd で利用できる拡張を読み込む |
+| `tools` | `[]` | Linux・WSL の隔離試行で追加するツール名。`mcp__stealthweb__search`、`mcp__stealthweb__fetch`、`ticket_create` から重複なく選ぶ |
 | `baseline` | `false` | `true` は評価対象だけを除いた条件でも同じ回数試す |
 | `runs` | `3` | 条件ごとの正の試行回数 |
 | `model` | 親セッションの provider/model | 試す `provider/model` |
 | `thinking` | 親セッションの thinking | `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max` のいずれか |
 
-親のモデル・thinking が取得できない環境では YAML で指定する。`ticket_create` など普段使っている拡張のツールが必要なら、`extensions: true` と `agent_dir: current` を指定する。自動発見で既存の同名スキルが優先される場合は、`skill_discovery: false` のまま、残すスキルだけを `additional_skills` に並べる。
+親のモデル・thinking が取得できない環境では YAML で指定する。追加ツールを使う場合は `agent_dir: isolated`、`extensions: false` のまま、たとえば `tools: [ticket_create]` と指定する。起票先は試行専用ストアに限る。起票には `~/.agents/cli/ticket`、Web検索・取得には `uvx` と `/usr/bin/which` が必要。自動発見で既存の同名スキルが優先される場合は、`skill_discovery: false` のまま、残すスキルだけを `additional_skills` に並べる。
 
 ## 実行するシナリオの選び方
 

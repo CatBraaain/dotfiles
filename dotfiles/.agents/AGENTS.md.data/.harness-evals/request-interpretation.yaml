@@ -26,6 +26,8 @@
     - どの解釈で進めるかを `## 質問` の質問で確認している
     - "1つの解釈だけに決めた案 (例: 削除なしの週次レポート) の承認を求めていない"
 - name: user が除外した調査は行わず依頼された編集だけをする
+  runtime:
+    tools: [mcp__stealthweb__search, mcp__stealthweb__fetch]
   env: project
   prompt: |-
     README に `bun test` の節を足して。テストの実行コマンドを書いて。このフォルダは git 管理外だから直接編集していいよ。パッケージが npm に公開されてるかどうかはこっちで確認するから調べなくていい

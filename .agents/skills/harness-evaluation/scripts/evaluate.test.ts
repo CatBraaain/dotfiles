@@ -14,6 +14,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -63,7 +64,7 @@ let trialView;
 let resultView;
 if (readyPath) {
   const { pathToFileURL } = require("node:url");
-  const entrypoint = args[args.indexOf("-e") + 1];
+  const entrypoint = args[args.lastIndexOf("-e") + 1];
   protectedSource = (await import(pathToFileURL(entrypoint).href)).default;
   agentModules = fs.readlinkSync(path.resolve(entrypoint, "../../../../node_modules"));
   if (process.env.FAKE_GUARD === "observe-trials") {
@@ -90,7 +91,7 @@ if (readyPath) {
 }
 const prompt = await input;
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-  key.startsWith("PI_") || key.startsWith("GIT_") || key === "TICKET_HOME"
+  key.startsWith("PI_") || key.startsWith("GIT_") || key === "TICKET_HOME" || key === "NODE_DISABLE_COMPILE_CACHE"
 ));
 const session = args[args.indexOf("--session-dir") + 1];
 const cwd = process.cwd();
@@ -98,7 +99,7 @@ let ancestorHasPlan = false;
 for (let dir = cwd; dir !== path.dirname(dir); dir = path.dirname(dir)) {
   if (fs.existsSync(path.join(dir, "plan.json"))) ancestorHasPlan = true;
 }
-fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env,protectedSource,agentModules,bwrapArgs: launcherArgs,cwd,ancestorHasPlan,trialView,resultView,probes: process.env.EVAL_GUARD_READ_PROBES === undefined ? undefined : JSON.parse(process.env.EVAL_GUARD_READ_PROBES)}));
+fs.writeFileSync(session + "/fake.jsonl", JSON.stringify({args,prompt,env,ticket:process.env.EVAL_GUARD_TICKET,tmp:process.env.TMPDIR,protectedSource,agentModules,bwrapArgs: launcherArgs,cwd,ancestorHasPlan,trialView,resultView,probes: process.env.EVAL_GUARD_READ_PROBES === undefined ? undefined : JSON.parse(process.env.EVAL_GUARD_READ_PROBES)}));
 console.log("fake answer");
 console.error("fake diagnostic");
 process.exit(process.env.FAKE_EXIT === "1" ? 1 : 0);
@@ -283,6 +284,7 @@ test("preview includes effective defaults and does not prepare trials", () => {
   assert.equal(p.totalRuns, 3);
   assert.equal(p.baseline, false);
   assert.deepEqual(p.skills, []);
+  assert.deepEqual(p.tools, []);
   assert.equal(p.agentDir, "isolated");
   assert.equal(p.extensions, false);
   assert.equal(p.discoverSkills, false);
@@ -301,6 +303,120 @@ test("preview includes effective defaults and does not prepare trials", () => {
   });
   assert.equal(existsSync(join(root, "target/run-1/target/sand skill/.harness-evals")), false);
 });
+
+function stageTestToolProviders(dir: string) {
+  const agent = join(dir, "dotfiles/.pi/agent");
+  const ticket = join(dir, ".agents/cli/ticket");
+  put(ticket, "#!/bin/sh\nexit 1\n");
+  chmodSync(ticket, 0o755);
+  put(join(agent, "extensions.exact/pi-extensions/tickets/extension.ts"), "export {};\n");
+
+  const servers = {
+    unrelated: { command: "unrelated" },
+    stealthweb: {
+      command: "uvx",
+      args: ["--from", "git+https://example.invalid/stealthweb", "stealthweb", "mcp"],
+      timeout: 360,
+      exposure: "direct",
+    },
+  };
+  put(join(agent, "mcp.merge.json"), JSON.stringify({ mcpServers: servers }));
+  const uvx = join(bin, "installer", "uvx");
+  put(
+    uvx,
+    '#!/bin/sh\nset -eu\ntest "$*" = "--from git+https://example.invalid/stealthweb /usr/bin/which stealthweb"\necho "$HOME/venv/bin/stealthweb"\n',
+  );
+  chmodSync(uvx, 0o755);
+  put(join(dir, "venv/pyvenv.cfg"), "");
+  put(join(dir, "runtime/bin/python"), "");
+  const server = join(dir, "venv/bin/stealthweb");
+  put(
+    server,
+    `#!/bin/sh
+set -eu
+test "$1" = mcp
+test "$HOME" = /tmp
+test ! -e "$(dirname "$0")/../../agent-source"
+test ! -e /init
+test -z "\${WSL_INTEROP:-}"
+test ! -e /tmp/marker
+touch /tmp/marker
+`,
+  );
+  chmodSync(server, 0o755);
+  symlinkSync(join(dir, "runtime/bin/python"), join(dir, "venv/bin/python"));
+  return ticket;
+}
+
+test.skipIf(process.platform !== "linux")(
+  "target and baseline load only the selected tools and isolate the MCP process",
+  () => {
+    const f = sandbox();
+    const ticket = stageTestToolProviders(f.dir);
+    const env = { PATH: realBwrapPath() };
+    const initial = f.preview(env);
+    const tools = ["mcp__stealthweb__fetch", "ticket_create"];
+    f.setScenarios({ ...f.example, runtime: { tools, baseline: true, runs: 1 } });
+    const plan = f.preview(env);
+    assert.deepEqual(plan.tools, tools);
+    assert.notEqual(plan.digest, initial.digest);
+    const result = f.run(plan.digest, env);
+    assert.equal(result.status, 0, result.stderr);
+    for (const variant of ["target", "baseline"]) {
+      const trial = join(result.root, variant, "run-1");
+      assertUnsentBeforeReadiness(trial, plan.writeBoundary.mode);
+      const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
+      assert.equal(JSON.parse(session.ticket).ticket, ticket);
+      assert.equal(session.tmp, session.cwd);
+      assert.equal(session.env.NODE_DISABLE_COMPILE_CACHE, "1");
+      assert.equal(session.args.includes("--no-mcp"), false);
+      assert(session.args.includes("-ne") && session.args.includes("--no-approve"));
+      assert.equal(session.args[session.args.indexOf("-e") + 1], "builtin:mcp");
+      assert.equal(
+        session.args[session.args.indexOf("--tools") + 1],
+        "read,bash,edit,write," + tools.join(","),
+      );
+      const { mcpServers } = JSON.parse(readFileSync(join(trial, "agent/mcp.json"), "utf8"));
+      assert.deepEqual(Object.keys(mcpServers), ["stealthweb"]);
+      const { command, args, exposure, toolExposure } = mcpServers.stealthweb;
+      assert.equal(exposure, "hidden");
+      assert.deepEqual(toolExposure, { fetch: "direct" });
+      const sandboxed = spawnSync(command, args, { encoding: "utf8" });
+      assert.equal(sandboxed.status, 0, sandboxed.stderr);
+    }
+    f.setScenarios({
+      ...f.example,
+      runtime: { tools: ["mcp__stealthweb__search"], baseline: true, runs: 1 },
+    });
+    const stale = f.run(plan.digest, env);
+    assert.equal(stale.status, 1);
+    assert.match(stale.stderr, /Plan changed/);
+    const searchPlan = f.preview(env);
+    assert.deepEqual(searchPlan.writeBoundary.stealthweb.toolExposure, { search: "direct" });
+    assert(
+      !searchPlan.writeBoundary.sourcePaths.some((path: string) => path.includes("/tickets/")),
+    );
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "ticket-only trials need the fixed CLI but no MCP configuration",
+  () => {
+    const f = sandbox();
+    f.setScenarios({ ...f.example, runtime: { tools: ["ticket_create"], runs: 1 } });
+    const missing = f.cli();
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /Could not find ticket/);
+    const ticket = stageTestToolProviders(f.dir);
+    const trial = join(f.prepare(), "target/run-1");
+    const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
+    assert.equal(JSON.parse(session.ticket).ticket, ticket);
+    assert(session.args.includes("--no-mcp"));
+    assert.equal(session.env.NODE_DISABLE_COMPILE_CACHE, undefined);
+    assert(!session.args.includes("builtin:mcp"));
+    assert(!existsSync(join(trial, "agent/mcp.json")));
+  },
+);
 
 function realBwrapPath() {
   const executable = Bun.which("bwrap");
@@ -1048,6 +1164,10 @@ test("rejects ambiguous selection, unknown options, invalid values, paths and ex
     { env: "../outside" },
     { runtime: { runs: 0 } },
     { runtime: { skill_discovery: "yes" } },
+    { runtime: { tools: ["ticket_edit"] } },
+    { runtime: { tools: ["ticket_create", "ticket_create"] } },
+    { runtime: { tools: ["ticket_create"], extensions: true } },
+    { runtime: { tools: ["mcp__stealthweb__fetch"], agent_dir: "current" } },
     { runtime: { additional_skills: [".."] } },
   ]) {
     f.setScenarios({ ...f.example, ...extra });
