@@ -21,7 +21,6 @@ import { installWindows } from "./windows";
 import { PI_LAUNCHER_NAME } from "./windows-pi";
 
 const wingetSourceId = "Microsoft.Winget.Source_8wekyb3d8bbwe";
-const customBucketDir = join(import.meta.dir, "scoop", "bucket");
 const customManifestApps = new Set(["runx", "wintasks", "flock"]);
 const refreshPath = [
   "powershell",
@@ -86,6 +85,8 @@ type FailingCommand =
   | "trafilatura"
   | "update-shell"
   | "running-apps"
+  | "checkver"
+  | `unresolved:${string}`
   | "scoop-batch-update"
   | `scoop-install:${string}`
   | `scoop-update:${string}`
@@ -93,14 +94,6 @@ type FailingCommand =
 
 function wingetInstall(packageIds: string, ...options: string[]): string[] {
   return ["winget", "install", ...packageIds.trim().split(/\s+/), ...options, "--source", "winget"];
-}
-
-function customManifestPath(app: string): string {
-  return join(customBucketDir, `${app}.json`);
-}
-
-function scoopTarget(app: string): string {
-  return customManifestApps.has(app) ? customManifestPath(app) : app;
 }
 
 function windowsFixture(
@@ -131,6 +124,25 @@ function windowsFixture(
   }
 
   const gsudo = join(scoopAppCurrent("gsudo"), "gsudo.exe");
+  const bucketDir = join(userProfile, "local bucket");
+  const checkverScript = join(scoopAppCurrent("scoop"), "bin", "checkver.ps1");
+  const checkver = [
+    gsudo,
+    "-i",
+    "Medium",
+    "-d",
+    "powershell",
+    "-NoProfile",
+    "-File",
+    checkverScript,
+    "-Dir",
+    "<stage>",
+    "-Update",
+  ];
+  function scoopTarget(app: string): string {
+    return customManifestApps.has(app) ? join(bucketDir, `${app}.json`) : app;
+  }
+
   const scoopCmd = scoopShim("scoop.cmd");
   const uvExe = scoopShim("uv.exe");
 
@@ -247,6 +259,26 @@ function windowsFixture(
           assert.ok(binary);
           writeFileSync(binary, PI_LAUNCHER_NAME);
           commands.push([...args.slice(0, -1), "<staged pi.exe>"]);
+        } else if (args.includes(checkverScript)) {
+          const stage = args[args.indexOf("-Dir") + 1];
+          assert.ok(stage && dirname(stage) === bucketDir);
+          commands.push(args.map((arg) => (arg === stage ? "<stage>" : arg)));
+          for (const file of readdirSync(stage)) {
+            const path = join(stage, file);
+            const manifest = JSON.parse(readFileSync(path, "utf8"));
+            assert.equal(manifest.checkver, "github");
+            assert.equal(manifest.version, "0");
+            const arch = manifest.architecture["64bit"];
+            assert.deepEqual(arch, { url: "pending", hash: "pending" });
+            if (failingCommands.includes(`unresolved:${file.slice(0, -5)}`)) continue;
+            manifest.version = "2.0.0";
+            arch.url = manifest.autoupdate.architecture["64bit"].url.replace(
+              "$version",
+              manifest.version,
+            );
+            arch.hash = "a".repeat(64);
+            writeFileSync(path, JSON.stringify(manifest));
+          }
         } else {
           if (command === "tar.exe" && args[3] === "-C" && args[4] && args[5]) {
             writeFileSync(join(args[4], args[5]), "extracted binary");
@@ -316,6 +348,7 @@ function windowsFixture(
             command === uvExe &&
             args[2] === "update-shell") ||
           (failingCommands.includes("running-apps") && queriesRunningApps) ||
+          (failingCommands.includes("checkver") && args.includes(checkverScript)) ||
           isFailingScoopInstall ||
           isFailingScoopBatchUpdate ||
           isFailingScoopSingleUpdate ||
@@ -353,10 +386,10 @@ function windowsFixture(
     try {
       const readConfig = configText === undefined ? undefined : async () => configText;
       if (elevated) {
-        await installWindows(profile, desktop, readConfig);
+        await installWindows(profile, desktop, readConfig, bucketDir);
       } else {
         await assert.rejects(
-          installWindows(profile, desktop, readConfig),
+          installWindows(profile, desktop, readConfig, bucketDir),
           expectedError ?? stopped,
         );
       }
@@ -418,6 +451,9 @@ function windowsFixture(
     gsudo,
     scoopCmd,
     scoopAppsWin32Dir,
+    bucketDir,
+    checkver,
+    scoopTarget,
     elevationCheck,
     runningAppsQuery,
     trafilaturaInstall,
@@ -460,7 +496,8 @@ test("dev runs winget installs, Scoop installs/updates, and npm/custom in order"
       wingetInstall(devWinget),
       refreshPath,
       fixture.runningAppsQuery,
-      ...devScoopApps.map((app) => fixture.userScoop("install", scoopTarget(app))),
+      fixture.checkver,
+      ...devScoopApps.map((app) => fixture.userScoop("install", fixture.scoopTarget(app))),
       fixture.userScoop("update", ...devScoopApps),
       piInstall,
       piPrefixQuery,
@@ -888,13 +925,79 @@ personal: []
       fixture.elevationCheck,
       refreshPath,
       fixture.runningAppsQuery,
+      fixture.checkver,
       fixture.userScoop("install", "ripgrep"),
-      fixture.userScoop("install", customManifestPath("runx")),
-      fixture.userScoop("install", customManifestPath("wintasks")),
+      fixture.userScoop("install", fixture.scoopTarget("runx")),
+      fixture.userScoop("install", fixture.scoopTarget("wintasks")),
       fixture.userScoop("install", "autohotkey"),
       fixture.userScoop("update", "ripgrep", "runx", "wintasks", "autohotkey"),
     ]);
     assert.deepEqual(errors, []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("refreshes installed local apps and skips unresolved manifests without using stale files", async () => {
+  const fixture = windowsFixture(`dev:
+  - scoop: runx
+  - scoop: wintasks
+  - scoop: ripgrep
+work: []
+personal: []
+`);
+  try {
+    fixture.seedScoopApp("runx");
+    mkdirSync(fixture.bucketDir);
+    for (const app of ["runx", "wintasks", "ripgrep"]) {
+      writeFileSync(join(fixture.bucketDir, `${app}.json`), "stale");
+    }
+    const { commands, errors } = await fixture.run("dev", "unresolved:wintasks");
+    assert.deepEqual(commands, [
+      fixture.elevationCheck,
+      refreshPath,
+      fixture.runningAppsQuery,
+      fixture.checkver,
+      fixture.userScoop("install", "ripgrep"),
+      fixture.userScoop("update", "runx", "ripgrep"),
+    ]);
+    const manifest = JSON.parse(readFileSync(fixture.scoopTarget("runx"), "utf8"));
+    assert.equal(manifest.version, "2.0.0");
+    assert.deepEqual(manifest.architecture["64bit"], {
+      url: "https://github.com/CatBraaain/runx/releases/download/v2.0.0/runx.exe",
+      hash: "a".repeat(64),
+    });
+    assert.equal(readFileSync(fixture.scoopTarget("wintasks"), "utf8"), "stale");
+    assert.deepEqual(readdirSync(fixture.bucketDir).sort(), [
+      "ripgrep.json",
+      "runx.json",
+      "wintasks.json",
+    ]);
+    assert.deepEqual(errors, ["Skipping wintasks: checkver did not resolve the manifest"]);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("does not publish or use manifests when checkver exits with an error", async () => {
+  const fixture = windowsFixture(`dev:
+  - scoop: flock
+  - scoop: gh
+work: []
+personal: []
+`);
+  try {
+    const { commands, errors } = await fixture.run("dev", "checkver");
+    assert.deepEqual(commands, [
+      fixture.elevationCheck,
+      refreshPath,
+      fixture.runningAppsQuery,
+      fixture.checkver,
+      fixture.userScoop("install", "gh"),
+      fixture.userScoop("update", "gh"),
+    ]);
+    assert.deepEqual(readdirSync(fixture.bucketDir), []);
+    assert.match(errors.join("\n"), /command failed with exit code 1: .*checkver\.ps1/);
   } finally {
     fixture.dispose();
   }
@@ -1485,7 +1588,8 @@ test.each(["work", "personal"] as const)(
         ...wingetCommands,
         refreshPath,
         fixture.runningAppsQuery,
-        ...scoopApps.map((app) => fixture.userScoop("install", scoopTarget(app))),
+        fixture.checkver,
+        ...scoopApps.map((app) => fixture.userScoop("install", fixture.scoopTarget(app))),
         fixture.userScoop("update", ...scoopApps),
         piInstall,
         piPrefixQuery,

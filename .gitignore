@@ -3,6 +3,7 @@ node_modules
 *.vsix
 /.cache
 /.env
+/undotfiles/install/scoop/bucket/
 
 dotfiles/**/*.machine-build.ts
 dotfiles/**/*.machine-postbuild.ts

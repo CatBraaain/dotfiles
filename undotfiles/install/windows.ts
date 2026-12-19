@@ -23,6 +23,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, win32 } from "node:path";
@@ -40,7 +41,7 @@ type InstallEntry =
 type ScoopCommandBuilder = (args: readonly string[]) => string[];
 
 const configPath = join(import.meta.dir, "windows.install.yaml");
-const customScoopBucketDir = join(import.meta.dir, "scoop", "bucket");
+const scoopTemplateDir = join(import.meta.dir, "scoop", "templates");
 const bunExe = "bun.exe";
 const gsudoExe = "gsudo.exe";
 const scoopCmd = "scoop.cmd";
@@ -98,6 +99,7 @@ export async function installWindows(
   profile: InstallProfile,
   desktop = join(homedir(), "Desktop"),
   readConfig = () => Bun.file(configPath).text(),
+  bucketDir = join(import.meta.dir, "scoop", "bucket"),
 ): Promise<void> {
   const { necessary, entries } = parseInstallEntries(await readConfig(), profile);
   if (process.env.Path !== undefined) {
@@ -112,7 +114,7 @@ export async function installWindows(
   ensureScoopBuckets();
   installWingetPackages(entries.filter((entry) => entry.key === "winget"));
   refreshProcessPath();
-  installAndUpdateScoopApps(scoopAppNames(entries));
+  installAndUpdateScoopApps(scoopAppNames(entries), bucketDir);
   await installInOrder(entries.filter((entry) => entry.key !== "winget" && entry.key !== "scoop"));
 
   if (profile === "dev") return;
@@ -159,14 +161,16 @@ function ensureScoopBuckets(): void {
   }
 }
 
-function installAndUpdateScoopApps(apps: readonly string[]): void {
+function installAndUpdateScoopApps(apps: readonly string[], bucketDir: string): void {
   if (!apps.length) return;
   const runningApps = runningScoopApps();
-  const uninstalledApps = apps.filter((app) => !isScoopAppInstalled(app));
+  const targets = resolveScoopTargets(apps, bucketDir);
+  const available = apps.filter((app) => targets.has(app));
+  const uninstalledApps = available.filter((app) => !isScoopAppInstalled(app));
   for (const app of uninstalledApps) {
-    runScoopAllowingFailure(userScoopCommand(["install", scoopInstallTarget(app)]));
+    runScoopAllowingFailure(userScoopCommand(["install", targets.get(app)!]));
   }
-  updateScoopAppsSkippingRunning(apps, runningApps, userScoopCommand);
+  updateScoopAppsSkippingRunning(available, runningApps, userScoopCommand);
 }
 
 function updateNonRunningScoopApps(
@@ -242,9 +246,71 @@ function scoopAppNames(entries: readonly InstallEntry[]): string[] {
   return entries.filter((entry) => entry.key === "scoop").map((entry) => entry.name);
 }
 
-function scoopInstallTarget(app: string): string {
-  const manifestPath = join(customScoopBucketDir, `${app}.json`);
-  return existsSync(manifestPath) ? manifestPath : app;
+function resolveScoopTargets(apps: readonly string[], bucketDir: string): Map<string, string> {
+  const targets = new Map<string, string>();
+  const templates = new Map<string, string>();
+  for (const app of apps) {
+    const template = join(scoopTemplateDir, `${app}.json`);
+    if (existsSync(template)) templates.set(app, template);
+    else targets.set(app, app);
+  }
+  if (!templates.size) return targets;
+
+  mkdirSync(bucketDir, { recursive: true });
+  const stage = mkdtempSync(join(bucketDir, "checkver-"));
+  try {
+    for (const [app, template] of templates) {
+      const manifest = {
+        ...JSON.parse(readFileSync(template, "utf8")),
+        version: "0",
+        architecture: { "64bit": { url: "pending", hash: "pending" } },
+      };
+      writeFileSync(join(stage, `${app}.json`), JSON.stringify(manifest));
+    }
+    run(
+      [
+        gsudoExecutable(),
+        "-i",
+        "Medium",
+        "-d",
+        "powershell",
+        "-NoProfile",
+        "-File",
+        join(scoopAppCurrentDir("scoop"), "bin", "checkver.ps1"),
+        "-Dir",
+        stage,
+        "-Update",
+      ],
+      { cwd: cmdWorkingDirectory() },
+    );
+    for (const app of templates.keys()) {
+      const staged = join(stage, `${app}.json`);
+      const target = join(bucketDir, `${app}.json`);
+      try {
+        const manifest = JSON.parse(readFileSync(staged, "utf8"));
+        const arch = manifest.architecture?.["64bit"];
+        if (
+          typeof manifest.version !== "string" ||
+          !manifest.version ||
+          manifest.version === "0" ||
+          typeof arch?.url !== "string" ||
+          !arch.url.startsWith("https://") ||
+          typeof arch.hash !== "string" ||
+          !/^[a-f0-9]{64}$/i.test(arch.hash)
+        )
+          throw new Error("checkver did not resolve the manifest");
+        renameSync(staged, target);
+        targets.set(app, target);
+      } catch (error) {
+        console.error(`Skipping ${app}: ${message(error)}`);
+      }
+    }
+  } catch (error) {
+    console.error(`Failed to prepare local Scoop manifests: ${message(error)}`);
+  } finally {
+    rmSync(stage, { recursive: true, force: true });
+  }
+  return targets;
 }
 
 function directScoopCommand(args: readonly string[]): string[] {

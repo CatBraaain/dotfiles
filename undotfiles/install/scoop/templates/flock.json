@@ -1,18 +1,9 @@
 {
-    "version": "0.0.1",
     "description": "Cross-platform flock(1) replacement in Rust that prevents concurrent command runs with exclusive or shared file locks",
     "homepage": "https://github.com/CatBraaain/flock",
     "license": "Proprietary",
-    "architecture": {
-        "64bit": {
-            "url": "https://github.com/CatBraaain/flock/releases/download/v0.0.1/flock.exe",
-            "hash": "1efd70dd24f967c82bce9ced141591c3d9d07b371aa26d7c88e91497514aa5d4"
-        }
-    },
     "bin": "flock.exe",
-    "checkver": {
-        "github": "https://github.com/CatBraaain/flock"
-    },
+    "checkver": "github",
     "autoupdate": {
         "architecture": {
             "64bit": {
