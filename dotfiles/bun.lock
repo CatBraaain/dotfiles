@@ -18,7 +18,6 @@
       "name": "pi-agent-extensions",
       "dependencies": {
         "@marcbachmann/cel-js": "8.0.0",
-        "@opencode-ai/models": "0.0.56",
         "oxfmt": "0.74.0",
         "shell-quote": "1.10.0",
         "tree-sitter-bash": "0.25.1",
@@ -101,8 +100,6 @@
     "@isaacs/nonrecursive-glob-match": ["@isaacs/nonrecursive-glob-match@1.1.0", "", {}, "sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw=="],
 
     "@marcbachmann/cel-js": ["@marcbachmann/cel-js@8.0.0", "", { "bin": { "cel-evaluate": "bin/cel-evaluate.js" } }, "sha512-oaTrAziGr3zDLFiMt/yLU3nZuRMawyWQB5X1a0I7s9eGy3JYzX9l8ZXXHyMd64nzbeVFZTewuUShwsZQdK6UCA=="],
-
-    "@opencode-ai/models": ["@opencode-ai/models@0.0.56", "", { "peerDependencies": { "effect": "4.0.0-beta.83" }, "optionalPeers": ["effect"] }, "sha512-mIIRuD7Rk0qQoLvKs+S7CRwl1/zWIuIQZ/NhdsjkqRTx4h1XwZQ2SgLaYbAxaWa4kdWe0xMsVULK+DqJDEGfkA=="],
 
     "@oxfmt/binding-android-arm-eabi": ["@oxfmt/binding-android-arm-eabi@0.74.0", "", { "os": "android", "cpu": "arm" }, "sha512-xxQwrf5EPI5zxvuCTW8r6tzCTjPQ+h6+HqJ0iRKRy2zS1yBllt/xLVjoIyUc+FnR7g0a5g1SZv2yyDYhTItLbA=="],
 

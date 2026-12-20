@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it, spyOn } from "bun:test";
+import { describe, it, jest, spyOn } from "bun:test";
 import {
   InMemoryCredentialStore,
   InMemoryModelsStore,
@@ -1343,6 +1343,50 @@ describe("openai-codex template sync integration", () => {
     }
   });
 
+  for (const { scenario, response, failure } of [
+    { scenario: "invalid JSON", response: new Response("{"), failure: "MalformedResponse" },
+    { scenario: "an array", response: jsonResponse([]), failure: "invalid models.dev response" },
+  ]) {
+    it(`skips openai-codex when models.dev returns ${scenario}`, async () => {
+      const harness = await createCodexHarness({
+        codexAuthenticated: true,
+        fetchImpl: (async () => response) as unknown as typeof fetch,
+      });
+
+      try {
+        await harness.runModelSyncCommand();
+        assert.equal(harness.registerCalls.length, 0);
+        assert.ok(harness.notifications[0]?.message.includes(`✗ openai-codex: ${failure}`));
+      } finally {
+        await harness.cleanup();
+      }
+    });
+  }
+
+  it("aborts the models.dev request after 15 seconds and skips openai-codex", async () => {
+    let signal: AbortSignal | null | undefined;
+    const harness = await createCodexHarness({
+      codexAuthenticated: true,
+      fetchImpl: (async (_input: unknown, init?: RequestInit) => {
+        signal = init?.signal;
+        jest.advanceTimersByTime(15_000);
+        signal?.throwIfAborted();
+        return jsonResponse({ openai: { models: {} } });
+      }) as typeof fetch,
+    });
+
+    try {
+      jest.useFakeTimers();
+      await harness.runModelSyncCommand();
+      assert.equal(signal?.aborted, true);
+      assert.equal(harness.registerCalls.length, 0);
+      assert.match(harness.notifications[0]?.message ?? "", /✗ openai-codex: Transport/);
+    } finally {
+      jest.useRealTimers();
+      await harness.cleanup();
+    }
+  });
+
   it("preserves cached openai metadata and stale fetchedAt when models.dev HTTP 200 omits openai and reapplies it on next startup", async () => {
     const synthetic = await probeSyntheticAstraFixture();
     const staleFetchedAt = Date.now() - CACHE_TTL_MS - 1_000;
@@ -1815,6 +1859,37 @@ describe("openai-codex template sync integration", () => {
       assert.deepEqual(harness.notifications, [
         { message: "model-sync: all providers failed", level: "warning" },
       ]);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it("uses the last models.dev metadata for endpoint models after an HTTP error", async () => {
+    const modelId = "catalog-test";
+    const modelsDev = {
+      fetchedAt: Date.now() - CACHE_TTL_MS - 1,
+      providers: { openai: { models: { [modelId]: { limit: { context: 42_000 } } } } },
+    };
+    const unavailable = Response.json({ openai: { models: {} } }, { status: 503 });
+    const harness = await createCodexHarness({
+      codexAuthenticated: true,
+      openaiApiKey: "sk-test-openai",
+      cacheContent: { version: 1, providers: {}, modelsDev },
+      fetchImpl: (async (input: string | URL | Request) => {
+        if (String(input) === "https://models.dev/api.json") return unavailable;
+        return jsonResponse({ data: [{ id: modelId }] });
+      }) as typeof fetch,
+    });
+
+    try {
+      await harness.runModelSyncCommand();
+      assert.equal(unavailable.bodyUsed, true);
+      assert.equal(harness.registry.find("openai", modelId)?.contextWindow, 42_000);
+      assert.match(harness.notifications[0]?.message ?? "", /✗ openai-codex: UnexpectedStatus/);
+      const savedCache = parseCache(
+        JSON.parse(await readFile(join(harness.agentDir, "model-sync-cache.json"), "utf8")),
+      );
+      assert.deepEqual(savedCache?.modelsDev, modelsDev);
     } finally {
       await harness.cleanup();
     }

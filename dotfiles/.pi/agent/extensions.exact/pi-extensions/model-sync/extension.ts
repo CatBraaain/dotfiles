@@ -4,7 +4,6 @@ import {
   type ExtensionContext,
   type ProviderConfig,
 } from "@earendil-works/pi-coding-agent";
-import { Models } from "@opencode-ai/models";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { registerProviderUpdate } from "../recontext/provider-update.ts";
@@ -602,7 +601,7 @@ async function fetchProviderModels(
 
 async function fetchModelsDevProviders(): Promise<ModelsDevFetchResult> {
   try {
-    const rawCatalog = await withTimeout((signal) => Models.make().providers({ signal }));
+    const rawCatalog = await withTimeout(fetchModelsDevCatalog);
     const catalog = asRecord(rawCatalog);
     if (!catalog) throw new Error("invalid models.dev response");
     const providers: Record<string, ModelsDevProvider> = {};
@@ -617,6 +616,19 @@ async function fetchModelsDevProviders(): Promise<ModelsDevFetchResult> {
   } catch (error) {
     return { ok: false, error: errorMessage(error) };
   }
+}
+
+async function fetchModelsDevCatalog(signal: AbortSignal): Promise<unknown> {
+  const response = await fetch("https://models.dev/api.json", { signal }).catch((cause) => {
+    throw new Error("Transport", { cause });
+  });
+  if (!response.ok) {
+    const cancelError = await response.body?.cancel().catch((error: unknown) => error);
+    throw new Error("UnexpectedStatus", { cause: { status: response.status, cancelError } });
+  }
+  return response.json().catch((cause) => {
+    throw new Error(cause instanceof SyntaxError ? "MalformedResponse" : "Transport", { cause });
+  });
 }
 
 async function readCustomModelIds(): Promise<CustomModelIds> {
