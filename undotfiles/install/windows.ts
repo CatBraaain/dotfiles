@@ -39,6 +39,7 @@ type InstallEntry =
   | ScoopPackage
   | { key: "bun"; name: string }
   | { key: "uv"; name: string; spec: string }
+  | { key: "run"; command: string }
   | ({ key: "custom"; name: string } & CustomInstaller);
 type ScoopCommandBuilder = (args: readonly string[]) => string[];
 
@@ -137,6 +138,9 @@ async function installInOrder(
     switch (entry.key) {
       case "bun":
         installBunPackage(entry.name);
+        break;
+      case "run":
+        runUserPowerShell(entry.command);
         break;
       case "uv":
       case "custom":
@@ -466,12 +470,11 @@ function parseNecessary(config: Record<string, unknown>): InstallEntry[] {
 
 function parseEntryList(rawEntries: unknown, list: string): InstallEntry[] {
   if (!Array.isArray(rawEntries)) throw new Error(`windows.install.yaml ${list} must be a list`);
-  return rawEntries.map((entry: unknown, position) =>
-    parseInstallEntry(entry, `windows.install.yaml ${list} entry ${position + 1}`),
-  );
+  return rawEntries.map((entry: unknown, position) => parseInstallEntry(entry, list, position));
 }
 
-function parseInstallEntry(rawEntry: unknown, label: string): InstallEntry {
+function parseInstallEntry(rawEntry: unknown, list: string, position: number): InstallEntry {
+  const label = `windows.install.yaml ${list} entry ${position + 1}`;
   if (!isConfigMap(rawEntry)) throw new Error(`${label} must be a map`);
   const pairs = Object.entries(rawEntry);
   const pair = pairs[0];
@@ -494,6 +497,11 @@ function parseInstallEntry(rawEntry: unknown, label: string): InstallEntry {
       if (!match) throw new Error(`${label} has an invalid uv package spec`);
       return { key, name: match[1]!, spec: match[0] };
     }
+    case "run":
+      if (list === "necessary") throw new Error(`${label} cannot use run`);
+      if (typeof value !== "string" || !value.trim())
+        throw new Error(`${label} run must be a non-blank string`);
+      return { key, command: value };
     case "custom": {
       if (typeof value !== "string") throw new Error(`${label} custom name must be a string`);
       const installer = customInstallers.get(value);
@@ -684,19 +692,23 @@ function installPlaywrightChromium(): void {
 }
 
 function installVitePlus(): void {
-  run(
-    [
-      gsudoExecutable(),
-      "-i",
-      "Medium",
-      "-d",
-      "pwsh",
-      "-NoProfile",
-      "-Command",
-      "irm https://vite.plus/ps1 | iex",
-    ],
-    { cwd: cmdWorkingDirectory() },
-  );
+  const command = userPowerShellCommand("$env:CI = 'true'; irm https://vite.plus/ps1 | iex");
+  run(command, { cwd: cmdWorkingDirectory() });
+}
+
+function userPowerShellCommand(command: string): string[] {
+  return [gsudoExecutable(), "-i", "Medium", "-d", "pwsh", "-NoProfile", "-Command", command];
+}
+
+function runUserPowerShell(command: string): void {
+  try {
+    const exitCode = runInheritingIO(userPowerShellCommand(command), {
+      cwd: cmdWorkingDirectory(),
+    });
+    if (exitCode !== 0) console.error(`command failed with exit code ${exitCode}: ${command}`);
+  } catch (error) {
+    console.error(`failed to run ${command}: ${message(error)}`);
+  }
 }
 
 function runUserScoopShim(name: string, args: readonly string[], env?: NodeJS.ProcessEnv): void {

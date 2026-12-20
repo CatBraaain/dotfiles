@@ -74,7 +74,8 @@ type FailingCommand =
   | "pinned-bun"
   | "uv"
   | "chromium"
-  | "vite-plus"
+  | "pwsh"
+  | "pwsh-spawn"
   | "running-apps"
   | "checkver"
   | `unresolved:${string}`
@@ -130,16 +131,10 @@ function windowsFixture(
     "chrome-for-testing",
     "--no-shell",
   ];
-  const vitePlusInstall = [
-    gsudo,
-    "-i",
-    "Medium",
-    "-d",
-    "pwsh",
-    "-NoProfile",
-    "-Command",
-    "irm https://vite.plus/ps1 | iex",
-  ];
+  function userPowerShell(command: string): string[] {
+    return [gsudo, "-i", "Medium", "-d", "pwsh", "-NoProfile", "-Command", command];
+  }
+  const vitePlusInstall = userPowerShell("$env:CI = 'true'; irm https://vite.plus/ps1 | iex");
   const bucketDir = join(userProfile, "local bucket");
   const checkverScript = join(scoopAppCurrent("scoop"), "bin", "checkver.ps1");
   const checkver = [
@@ -363,6 +358,9 @@ function windowsFixture(
           scoopArgs[1] === "add" &&
           failingCommands.includes(`scoop-bucket:${scoopArgs[2]}` as FailingCommand);
 
+        const runsPowerShell = command === gsudo && args[4] === "pwsh";
+        if (runsPowerShell && failingCommands.includes("pwsh-spawn"))
+          throw new Error("spawn failed");
         const fails =
           (isElevationProbe && !elevated) ||
           (failingCommands.includes("pi-build") && compilesLauncher) ||
@@ -374,7 +372,7 @@ function windowsFixture(
           (failingCommands.includes("pinned-bun") && args.at(-1) === pinnedBunInstall.at(-1)) ||
           (failingCommands.includes("uv") && args.includes(scoopShim("uv.exe"))) ||
           (failingCommands.includes("chromium") && args.includes(scoopShim("uvx.exe"))) ||
-          (failingCommands.includes("vite-plus") && args.at(-1) === vitePlusInstall.at(-1)) ||
+          (failingCommands.includes("pwsh") && runsPowerShell) ||
           (failingCommands.includes("running-apps") && queriesRunningApps) ||
           (failingCommands.includes("checkver") && args.includes(checkverScript)) ||
           isFailingScoopInstall ||
@@ -480,6 +478,7 @@ function windowsFixture(
     uvInstall,
     stealthwebInstall,
     chromiumInstall,
+    userPowerShell,
     vitePlusInstall,
     scoopCmd,
     scoopAppsWin32Dir,
@@ -518,7 +517,7 @@ function seedNativeBun(binDir: string): string {
   return bunExe;
 }
 
-test("dev runs winget installs, Scoop installs/updates, and bun/custom in order", async () => {
+test("dev runs WinGet, Scoop and the remaining entries in order", async () => {
   const fixture = windowsFixture();
   try {
     const { commands, npmPaths, errors } = await fixture.run("dev");
@@ -1585,40 +1584,99 @@ for (const { installed, shouldInstall } of [
   });
 }
 
-test("reports a failed Vite+ install and continues to later packages", async () => {
+test("executes each run verbatim in a separate user PowerShell in cumulative profile order", async () => {
   const fixture = windowsFixture(`dev:
-  - custom: vite-plus
-  - bun: next-tool
-work: []
-personal: []
+  - run: '  $env:DEMO = "a b"; Write-Output $env:DEMO  '
+  - uv: harlequin
+work:
+  - custom: playwright-chromium
+  - run: Write-Output $env:DEMO
+personal:
+  - bun: cli-tool
+  - run: Get-Date
 `);
   try {
-    const { commands, errors } = await fixture.run("dev", "vite-plus");
+    fixture.packageExe("test", "test.exe");
+    const { commands, errors } = await fixture.run("personal");
     assert.deepEqual(commands, [
       fixture.elevationCheck,
       refreshPath,
-      fixture.vitePlusInstall,
-      [...bunInstall, "next-tool"],
+      fixture.userPowerShell('  $env:DEMO = "a b"; Write-Output $env:DEMO  '),
+      fixture.uvInstall("harlequin"),
+      fixture.chromiumInstall,
+      fixture.userPowerShell("Write-Output $env:DEMO"),
+      [...bunInstall, "cli-tool"],
+      fixture.userPowerShell("Get-Date"),
     ]);
-    assert.deepEqual(errors, [
-      `vite-plus install failed: command failed with exit code 1: ${fixture.vitePlusInstall.join(" ")}`,
-    ]);
+    assert.deepEqual(errors, []);
   } finally {
     fixture.dispose();
   }
 });
 
+for (const { failure, cause } of [
+  { failure: "pwsh", cause: /exit code 1/ },
+  { failure: "pwsh-spawn", cause: /spawn failed/ },
+] as const) {
+  test(`reports the Vite+ installer name and cause once on ${failure} failure and continues`, async () => {
+    const fixture = windowsFixture(`dev:
+  - custom: vite-plus
+  - bun: next-tool
+work: []
+personal: []
+`);
+    try {
+      const { commands, errors } = await fixture.run("dev", failure);
+      assert.deepEqual(commands, [
+        fixture.elevationCheck,
+        refreshPath,
+        fixture.vitePlusInstall,
+        [...bunInstall, "next-tool"],
+      ]);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0]!, /^vite-plus install failed:/);
+      assert.match(errors[0]!, cause);
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  test(`reports the run command and cause once on ${failure} failure and continues`, async () => {
+    const fixture = windowsFixture(`dev:
+  - run: exit 1
+  - bun: next-tool
+work: []
+personal: []
+`);
+    try {
+      const { commands, errors } = await fixture.run("dev", failure);
+      assert.deepEqual(commands, [
+        fixture.elevationCheck,
+        refreshPath,
+        fixture.userPowerShell("exit 1"),
+        [...bunInstall, "next-tool"],
+      ]);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0]!, /exit 1/);
+      assert.match(errors[0]!, cause);
+    } finally {
+      fixture.dispose();
+    }
+  });
+}
+
 test.each([
   [String.raw`\\wsl.localhost\Ubuntu\home\user\dotfiles`, true],
   [String.raw`C:\Users\user\dotfiles`, false],
 ])(
-  "sets a local working directory for bun, uv, Playwright and Vite+ only on a UNC path: %s",
+  "sets a local working directory for bun, uv, Playwright, Vite+ and run only on a UNC path: %s",
   async (cwd, expectOverride) => {
     const fixture = windowsFixture(`dev:
   - bun: "@example/cli@1.2.3"
   - uv: harlequin
   - custom: playwright-chromium
   - custom: vite-plus
+  - run: Get-Date
 work: []
 personal: []
 `);
@@ -1633,6 +1691,7 @@ personal: []
             { args: fixture.uvInstall("harlequin"), cwd: String.raw`C:\Windows` },
             { args: fixture.chromiumInstall, cwd: String.raw`C:\Windows` },
             { args: fixture.vitePlusInstall, cwd: String.raw`C:\Windows` },
+            { args: fixture.userPowerShell("Get-Date"), cwd: String.raw`C:\Windows` },
           ]
         : [];
       assert.deepEqual(workingDirectoryOverrides, expected);
@@ -2053,6 +2112,14 @@ test.each([
   ["dev: []\nwork: []\npersonal: []\nother: []", /Unknown .* profile: other/],
   ["necessary: {}\ndev: []\nwork: []\npersonal: []", /necessary must be a list/],
   ["dev: []\nwork: []\npersonal: [{ custom: unknown }]", /unknown custom installer/],
+  [
+    "dev: []\nwork: []\npersonal: [{ run: ' ' }]",
+    /personal entry 1 run must be a non-blank string/,
+  ],
+  [
+    "necessary: [{ run: Get-Date }]\ndev: []\nwork: []\npersonal: []",
+    /necessary entry 1 cannot use run/,
+  ],
 ])("rejects invalid profiles before external operations: %s", async (configText, error) => {
   const fixture = windowsFixture(configText);
   try {
@@ -2069,7 +2136,9 @@ test.each([
   ["Test.Tool", /must be a map/],
   ["{}", /must have one key/],
   ["{ winget: Test.Tool, bun: cli-tool }", /must have one key/],
-  ["{ run: anything }", /unknown key: run/],
+  ["{ run: true }", /dev entry 2 run must be a non-blank string/],
+  ["{ run: '' }", /dev entry 2 run must be a non-blank string/],
+  ["{ run: '   ' }", /dev entry 2 run must be a non-blank string/],
   ["{ github: { repo: example/tool, asset: '^tool\\.exe$' } }", /unknown key: github/],
   ["{ scoop: 123 }", /invalid Scoop app name/],
   ["{ scoop: '' }", /invalid Scoop app name/],
