@@ -5,7 +5,6 @@ import { existsSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { parse as parseIni } from "js-ini";
 import { parse as parseToml } from "smol-toml";
 import { parse as parseYaml } from "yaml";
 import { ApplyHookLog } from "./apply-log.ts";
@@ -1214,9 +1213,19 @@ if (import.meta.main) {
         Object.entries(values)
           .map(([key, value]) => `${key}=${value}\n`)
           .join(""),
-      parse: parseIni,
     },
   ]) {
+    const parseSettings: ((content: string) => object) | undefined = parse;
+
+    function expectedSettings(values: Record<string, string>) {
+      return parseSettings ? values : serialize(values);
+    }
+
+    async function readSettings() {
+      const content = await readFile(join(distRoot, `kit/settings.${format}`), "utf8");
+      return parseSettings ? { ...parseSettings(content) } : content;
+    }
+
     it(`composes a standalone ${format} machine merge layer over home`, async () => {
       await put(
         homeRoot,
@@ -1231,8 +1240,10 @@ if (import.meta.main) {
 
       await main(root, "linux", homeRoot);
 
-      const output = parse(await readFile(join(distRoot, `kit/settings.${format}`), "utf8"));
-      assert.deepEqual({ ...output }, { mode: "machine", homeOnly: "present" });
+      assert.deepEqual(
+        await readSettings(),
+        expectedSettings({ mode: "machine", homeOnly: "present" }),
+      );
       assert.equal(existsSync(join(distRoot, `kit/settings.machine-merge.${format}`)), false);
     });
 
@@ -1288,19 +1299,18 @@ if (import.meta.main) {
 
         await main(root, "linux", homeRoot);
 
-        const output = parse(await readFile(join(distRoot, `kit/settings.${format}`), "utf8"));
         const expected = {
           ...(hasBase ? { plainOnly: "present" } : { homeOnly: "present" }),
-          shared: "present",
-          existing: "present",
-          machine: "present",
-          existingMachine: "present",
           baseVsShared: "shared",
+          shared: "present",
           sharedVsExisting: "existing",
+          existing: "present",
           existingVsMachine: "machine",
+          machine: "present",
           machineVsExistingMachine: "existing-machine",
+          existingMachine: "present",
         };
-        assert.deepEqual({ ...output }, expected);
+        assert.deepEqual(await readSettings(), expectedSettings(expected));
         for (const suffix of [
           "merge",
           "merge-existing",
@@ -1337,8 +1347,10 @@ if (import.meta.main) {
 
       await main(root, "linux", homeRoot);
 
-      const output = parse(await readFile(join(distRoot, `kit/settings.${format}`), "utf8"));
-      assert.deepEqual({ ...output }, { plainOnly: "present", shared: "present" });
+      assert.deepEqual(
+        await readSettings(),
+        expectedSettings({ plainOnly: "present", shared: "present" }),
+      );
       assert.equal(await readFile(join(homeRoot, `kit/settings.${format}`), "utf8"), "[");
     });
 
@@ -1349,8 +1361,7 @@ if (import.meta.main) {
 
       await main(root, "linux", homeRoot);
 
-      const output = parse(await readFile(join(distRoot, `kit/settings.${format}`), "utf8"));
-      assert.deepEqual({ ...output }, { shared: "present" });
+      assert.deepEqual(await readSettings(), expectedSettings({ shared: "present" }));
     });
 
     it(`copies a standalone ${format} plain base without changing its content`, async () => {

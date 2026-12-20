@@ -5,7 +5,6 @@ import { existsSync } from "node:fs";
 import { lstat, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, sep } from "node:path";
 import { homeRelPath } from "./home-path.ts";
-import { parse as parseIni, stringify as stringifyIni } from "js-ini";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { isMap, isNode, isScalar, parseDocument, visit, type Document, type YAMLMap } from "yaml";
 import { toJS, type ToJSContext } from "yaml/util";
@@ -303,33 +302,60 @@ function rewriteJsonNumbers(document: Document.Parsed): void {
 }
 
 function parseIniLayer(content: string): Layer {
+  const normal: PlainObject = {};
   const operations: Operations = new Map();
   const operationSections = new Set<string>();
-  const normal = parseIni(prepareIniLines(content), {
-    comment: "#",
-    delimiter: "=",
-    nothrow: false,
-    autoTyping: (guarded, section, key) => {
-      if (typeof section !== "string") throw new Error("INI section name must be a string");
-      const value = guarded.slice(1, -1).replace(/\\([\\rn])/g, (_, escaped: string) => {
-        if (escaped === "r") return "\r";
-        if (escaped === "n") return "\n";
-        return "\\";
-      });
-      const operation = matchOperationKey(key);
-      if (operation) {
-        const path = section ? `${section}.${operation.path}` : operation.path;
-        registerOperation(operations, path, operation.op, `${path}.$${operation.op}`, value);
-        if (section) operationSections.add(section);
+  let section = "";
+  let currentValues = normal;
+  let firstDuplicateKey: string | undefined;
+
+  for (const [index, rawLine] of content.split(/\r?\n/).entries()) {
+    const lineNumber = index + 1;
+    if (/[\0\r]/.test(rawLine)) throw new Error(`invalid INI character at line ${lineNumber}`);
+    const line = rawLine.replace(/^[ \t]+/, "");
+    if (line.trim() === "" || line.startsWith("#")) continue;
+    if (line.startsWith("[")) {
+      const header = /^\[([^[\]]+)\][ \t]*$/.exec(line);
+      if (!header) throw new Error(`invalid INI header at line ${lineNumber}`);
+      section = header[1]!;
+      validateIniName(section);
+      if (typeof normal[section] === "string")
+        throw new Error(`INI root/section collision: ${section}`);
+      if (Object.hasOwn(normal, section)) throw new Error(`duplicate INI section: ${section}`);
+      currentValues = Object.create(null);
+      setOwnProperty(normal, section, currentValues);
+      continue;
+    }
+
+    const delimiter = line.indexOf("=");
+    const key = delimiter === -1 ? line : line.slice(0, delimiter);
+    validateIniKey(key);
+    const operation = matchOperationKey(key);
+    if (operation) {
+      validateIniName(operation.path);
+      if (operation.path.includes(".") || section.includes(".")) {
+        throw new Error(`ambiguous INI operation: ${section ? `${section}.` : ""}${key}`);
       }
-      return value;
-    },
-    keyMergeStrategy: (section, key, value: unknown) => {
-      if (matchOperationKey(key)) return;
-      if (Object.hasOwn(section, key)) throw new Error(`duplicate INI key: ${key}`);
-      setOwnProperty(section, key, value);
-    },
-  });
+    }
+    if (delimiter === -1 && operation?.op !== "unset") {
+      throw new Error(`INI key requires '=' at line ${lineNumber}: ${key}`);
+    }
+
+    const value = delimiter === -1 ? "" : unescapeIniValue(line.slice(delimiter + 1));
+    if (operation) {
+      const path = section ? `${section}.${operation.path}` : operation.path;
+      registerOperation(operations, path, operation.op, `${path}.$${operation.op}`, value);
+      if (section) operationSections.add(section);
+      continue;
+    }
+    if (Object.hasOwn(currentValues, key)) {
+      firstDuplicateKey ??= key;
+      continue;
+    }
+    setOwnProperty(currentValues, key, value);
+  }
+
+  if (firstDuplicateKey !== undefined) throw new Error(`duplicate INI key: ${firstDuplicateKey}`);
   for (const section of operationSections) {
     const values = normal[section];
     if (isPlainObject(values) && Object.keys(values).length === 0) delete normal[section];
@@ -343,50 +369,12 @@ function parseIniLayer(content: string): Layer {
   return { normal, operations };
 }
 
-function prepareIniLines(content: string): string {
-  const sections = new Set<string>();
-  const rootKeys = new Set<string>();
-  let section = "";
-  return content
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((rawLine, index) => {
-      const lineNumber = index + 1;
-      if (/[\0\r]/.test(rawLine)) throw new Error(`invalid INI character at line ${lineNumber}`);
-      const line = rawLine.replace(/^[ \t]+/, "");
-      if (line.trim() === "" || line.startsWith("#")) return "";
-      if (line.startsWith("[")) {
-        const header = /^\[([^[\]]+)\][ \t]*$/.exec(line);
-        if (!header) throw new Error(`invalid INI header at line ${lineNumber}`);
-        section = header[1]!;
-        validateIniName(section);
-        if (sections.has(section)) throw new Error(`duplicate INI section: ${section}`);
-        if (rootKeys.has(section)) throw new Error(`INI root/section collision: ${section}`);
-        sections.add(section);
-        return `[${section}]`;
-      }
-      const delimiter = line.indexOf("=");
-      const key = delimiter === -1 ? line : line.slice(0, delimiter);
-      validateIniKey(key);
-      const operation = matchOperationKey(key);
-      if (operation) {
-        validateIniName(operation.path);
-        if (operation.path.includes(".") || section.includes(".")) {
-          throw new Error(`ambiguous INI operation: ${section ? `${section}.` : ""}${key}`);
-        }
-      }
-      if (delimiter === -1 && operation?.op !== "unset") {
-        throw new Error(`INI key requires '=' at line ${lineNumber}: ${key}`);
-      }
-      if (!section && !operation) {
-        if (sections.has(key)) throw new Error(`INI root/section collision: ${key}`);
-        rootKeys.add(key);
-      }
-      const value = delimiter === -1 ? "" : line.slice(delimiter + 1);
-      // js-ini trims values; guards protect their edges without replacing the real value.
-      return `${key}=~${value}~`;
-    })
-    .join("\n");
+function unescapeIniValue(value: string): string {
+  return value.replace(/\\([\\rn])/g, (_, escaped: string) => {
+    if (escaped === "r") return "\r";
+    if (escaped === "n") return "\n";
+    return "\\";
+  });
 }
 
 function validateIniName(name: string): void {
@@ -414,31 +402,25 @@ function validateIniMerge(base: unknown, normal: unknown): void {
 
 function stringifyIniMerge(value: unknown): string {
   if (!isPlainObject(value)) throw new Error("INI root must be a map");
-  const rootValues: Record<string, string> = {};
-  const sections: Record<string, Record<string, string>> = {};
+  const rootLines: string[] = [];
+  const sectionLines: string[] = [];
   for (const [key, child] of Object.entries(value)) {
     validateIniName(key);
     if (typeof child === "string") {
       validateIniKey(key);
-      rootValues[key] = escapeIniValue(child);
+      rootLines.push(`${key}=${escapeIniValue(child)}`);
       continue;
     }
     if (!isPlainObject(child)) throw new Error(`INI section must be a map: ${key}`);
     if (key.includes("[") || key.includes("]")) throw new Error(`invalid INI section: ${key}`);
-    const values: Record<string, string> = {};
+    sectionLines.push(`[${key}]`);
     for (const [name, text] of Object.entries(child)) {
       validateIniKey(name);
       if (typeof text !== "string") throw new Error(`INI value must be a string: ${key}.${name}`);
-      values[name] = escapeIniValue(text);
+      sectionLines.push(`${name}=${escapeIniValue(text)}`);
     }
-    sections[key] = values;
   }
-  const options = { blankLine: false, spaceBefore: false, spaceAfter: false };
-  return (
-    [stringifyIni(rootValues, options), stringifyIni(sections, options)]
-      .filter((block) => block !== "")
-      .join("\n") + "\n"
-  );
+  return rootLines.concat(sectionLines).join("\n") + "\n";
 }
 
 function escapeIniValue(value: string): string {
