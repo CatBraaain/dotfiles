@@ -24,9 +24,9 @@ dev:
   - custom: pi
   - uv: "stealthweb @ git+https://github.com/CatBraaain/stealthweb"
   - custom: playwright-chromium
-  - npm: vite-plus
-  - npm: prettier
-  - npm: prettier-markdown-table
+  - bun: vite-plus
+  - bun: prettier
+  - bun: prettier-markdown-table
 
 work:
   - winget:

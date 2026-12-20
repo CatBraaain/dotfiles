@@ -37,7 +37,7 @@ type CustomInstaller = { install: () => void | Promise<void>; required?: true };
 type InstallEntry =
   | WingetPackage
   | ScoopPackage
-  | { key: "npm"; name: string }
+  | { key: "bun"; name: string }
   | { key: "uv"; name: string; spec: string }
   | ({ key: "custom"; name: string } & CustomInstaller);
 type ScoopCommandBuilder = (args: readonly string[]) => string[];
@@ -54,9 +54,9 @@ const profiles = ["dev", "work", "personal"] as const;
 const scoopAppName = /^[a-z0-9][a-z0-9._-]*$/i;
 const wingetPackageId = /^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)+$/i;
 const wingetVersion = /^[a-z0-9][a-z0-9.+_-]*$/i;
-const npmPackageSpec =
+const bunPackageSpec =
   /^((?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*)(?:@(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2})?$/;
-const npmArchiveSuffix = /\.(?:tgz|tar\.gz|tar)$/;
+const bunArchiveSuffix = /\.(?:tgz|tar\.gz|tar)$/;
 const uvName = "[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?";
 const uvGitSource = String.raw`git\+https://[a-z0-9.-]+/[a-z0-9_-]+/[a-z0-9_-][a-z0-9._-]*`;
 const uvPackageSpec = new RegExp(
@@ -134,8 +134,8 @@ async function installInOrder(
 ): Promise<void> {
   for (const entry of entries) {
     switch (entry.key) {
-      case "npm":
-        installNpmPackage(entry.name);
+      case "bun":
+        installBunPackage(entry.name);
         break;
       case "uv":
       case "custom":
@@ -484,9 +484,9 @@ function parseInstallEntry(rawEntry: unknown, label: string): InstallEntry {
       if (typeof value !== "string" || !scoopAppName.test(value))
         throw new Error(`${label} has an invalid Scoop app name`);
       return { key, name: value };
-    case "npm":
-      if (!isNpmPackageSpec(value))
-        throw new Error(`${label} has an invalid npm package name or version`);
+    case "bun":
+      if (!isBunPackageSpec(value))
+        throw new Error(`${label} has an invalid bun package name or version`);
       return { key, name: value };
     case "uv": {
       const match = typeof value === "string" ? uvPackageSpec.exec(value) : null;
@@ -504,10 +504,10 @@ function parseInstallEntry(rawEntry: unknown, label: string): InstallEntry {
   }
 }
 
-function isNpmPackageSpec(spec: unknown): spec is string {
+function isBunPackageSpec(spec: unknown): spec is string {
   if (typeof spec !== "string") return false;
-  const name = npmPackageSpec.exec(spec)?.[1];
-  return name !== undefined && (name.startsWith("@") || !npmArchiveSuffix.test(name));
+  const name = bunPackageSpec.exec(spec)?.[1];
+  return name !== undefined && (name.startsWith("@") || !bunArchiveSuffix.test(name));
 }
 
 function parseWingetPackage(rawPackage: unknown, label: string): WingetPackage {
@@ -584,9 +584,9 @@ function installWingetBatch(ids: readonly string[], args: readonly string[]): vo
   );
 }
 
-function installNpmPackage(name: string): void {
+function installBunPackage(name: string): void {
   try {
-    runCmd(["npm", "install", "-g", "--ignore-scripts", name]);
+    run([process.execPath, "add", "-g", "--silent", name], { cwd: cmdWorkingDirectory() });
   } catch (error) {
     console.error(message(error));
   }

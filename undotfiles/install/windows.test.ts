@@ -28,8 +28,8 @@ const refreshPath = [
   "-Command",
   "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')",
 ];
-const npmInstall = ["cmd", "/c", "npm", "install", "-g", "--ignore-scripts"];
-const piInstall = [...npmInstall, "@earendil-works/pi-coding-agent"];
+const piNpmInstall = ["cmd", "/c", "npm", "install", "-g", "--ignore-scripts"];
+const piInstall = [...piNpmInstall, "@earendil-works/pi-coding-agent"];
 const piPrefixQuery = ["cmd", "/c", "npm", "prefix", "--global"];
 const piBuild = [
   process.execPath,
@@ -41,10 +41,11 @@ const piBuild = [
   "--outfile",
   "<staged pi.exe>",
 ];
-const pinnedNpmInstall = [...npmInstall, "@example/cli@1.2.3"];
-const vitePlusInstall = [...npmInstall, "vite-plus"];
-const prettierInstall = [...npmInstall, "prettier"];
-const markdownTableInstall = [...npmInstall, "prettier-markdown-table"];
+const bunInstall = [process.execPath, "add", "-g", "--silent"];
+const pinnedBunInstall = [...bunInstall, "@example/cli@1.2.3"];
+const vitePlusInstall = [...bunInstall, "vite-plus"];
+const prettierInstall = [...bunInstall, "prettier"];
+const markdownTableInstall = [...bunInstall, "prettier-markdown-table"];
 
 const devWinget = `Git.Git OpenJS.NodeJS.LTS Microsoft.VisualStudioCode`;
 const workWinget = `w4po.ExplorerTabUtility AdrienAllard.FileConverter LocalSend.LocalSend
@@ -72,7 +73,7 @@ type FailingCommand =
   | "bun"
   | "pi"
   | "pi-build"
-  | "pinned-npm"
+  | "pinned-bun"
   | "uv"
   | "chromium"
   | "running-apps"
@@ -353,7 +354,7 @@ function windowsFixture(
             command?.endsWith("bun.exe") &&
             args[1] === "upgrade") ||
           (failingCommands.includes("pi") && args.at(-1) === piInstall.at(-1)) ||
-          (failingCommands.includes("pinned-npm") && args.at(-1) === pinnedNpmInstall.at(-1)) ||
+          (failingCommands.includes("pinned-bun") && args.at(-1) === pinnedBunInstall.at(-1)) ||
           (failingCommands.includes("uv") && args.includes(scoopShim("uv.exe"))) ||
           (failingCommands.includes("chromium") && args.includes(scoopShim("uvx.exe"))) ||
           (failingCommands.includes("running-apps") && queriesRunningApps) ||
@@ -497,7 +498,7 @@ function seedNativeBun(binDir: string): string {
   return bunExe;
 }
 
-test("dev runs winget installs, Scoop installs/updates, and npm/custom in order", async () => {
+test("dev runs winget installs, Scoop installs/updates, and bun/custom in order", async () => {
   const fixture = windowsFixture();
   try {
     const { commands, npmPaths, errors } = await fixture.run("dev");
@@ -519,7 +520,7 @@ test("dev runs winget installs, Scoop installs/updates, and npm/custom in order"
       prettierInstall,
       markdownTableInstall,
     ]);
-    assert.deepEqual(npmPaths, Array(5).fill("machine;user"));
+    assert.deepEqual(npmPaths, Array(2).fill("machine;user"));
     assert.equal(readFileSync(join(fixture.npmPrefix, "pi.exe"), "utf8"), PI_LAUNCHER_NAME);
     assert.deepEqual(errors, []);
     assert.equal(readFileSync(fixture.desktopShortcut, "utf8"), "desktop shortcut");
@@ -783,7 +784,7 @@ personal: []
 
 test("skips existing Scoop buckets and adds only missing buckets when elevated", async () => {
   const fixture = windowsFixture(`dev:
-  - npm: cli-tool
+  - bun: cli-tool
 work: []
 personal: []
 `);
@@ -794,7 +795,7 @@ personal: []
       fixture.elevationCheck,
       fixture.userScoop("bucket", "add", "sysinternals"),
       refreshPath,
-      [...npmInstall, "cli-tool"],
+      [...bunInstall, "cli-tool"],
     ]);
     assert.deepEqual(errors, []);
   } finally {
@@ -804,13 +805,13 @@ personal: []
 
 test("does not query running apps or run bare scoop update when elevated and no Scoop apps are configured", async () => {
   const fixture = windowsFixture(`dev:
-  - npm: cli-tool
+  - bun: cli-tool
 work: []
 personal: []
 `);
   try {
     const { commands } = await fixture.run("dev");
-    assert.deepEqual(commands, [fixture.elevationCheck, refreshPath, [...npmInstall, "cli-tool"]]);
+    assert.deepEqual(commands, [fixture.elevationCheck, refreshPath, [...bunInstall, "cli-tool"]]);
   } finally {
     fixture.dispose();
   }
@@ -896,7 +897,7 @@ personal: []
 
 test("warns when adding a Scoop bucket fails and continues installing when elevated", async () => {
   const fixture = windowsFixture(`dev:
-  - npm: next-tool
+  - bun: next-tool
 work: []
 personal: []
 `);
@@ -909,7 +910,7 @@ personal: []
       fixture.userScoop("bucket", "add", "extras"),
       fixture.userScoop("bucket", "add", "sysinternals"),
       refreshPath,
-      [...npmInstall, "next-tool"],
+      [...bunInstall, "next-tool"],
     ]);
     assert.deepEqual(errors, [
       `command failed with exit code 1: ${fixture.userScoop("bucket", "add", "extras").join(" ")}`,
@@ -1168,7 +1169,7 @@ test("warns and continues when a Scoop app install fails", async () => {
   const fixture = windowsFixture(`dev:
   - scoop: uv
   - scoop: ripgrep
-  - npm: next-tool
+  - bun: next-tool
 work: []
 personal: []
 `);
@@ -1181,7 +1182,7 @@ personal: []
       fixture.userScoop("install", "uv"),
       fixture.userScoop("install", "ripgrep"),
       fixture.userScoop("update", "uv", "ripgrep"),
-      [...npmInstall, "next-tool"],
+      [...bunInstall, "next-tool"],
     ]);
     assert.deepEqual(errors, [
       `command failed with exit code 1: ${fixture.userScoop("install", "uv").join(" ")}`,
@@ -1196,7 +1197,7 @@ test("falls back to per-app Scoop update when a batch update fails and warns for
   - scoop: gh
   - scoop: uv
   - scoop: ripgrep
-  - npm: next-tool
+  - bun: next-tool
 work: []
 personal: []
 `);
@@ -1213,7 +1214,7 @@ personal: []
       fixture.userScoop("update", "gh"),
       fixture.userScoop("update", "uv"),
       fixture.userScoop("update", "ripgrep"),
-      [...npmInstall, "next-tool"],
+      [...bunInstall, "next-tool"],
     ]);
     assert.deepEqual(errors, [
       `command failed with exit code 1: ${fixture.userScoop("update", "uv").join(" ")}`,
@@ -1226,7 +1227,7 @@ personal: []
 test("warns once without retrying when a single Scoop app fails to update", async () => {
   const fixture = windowsFixture(`dev:
   - scoop: ripgrep
-  - npm: next-tool
+  - bun: next-tool
 work: []
 personal: []
 `);
@@ -1238,7 +1239,7 @@ personal: []
       refreshPath,
       fixture.runningAppsQuery,
       fixture.userScoop("update", "ripgrep"),
-      [...npmInstall, "next-tool"],
+      [...bunInstall, "next-tool"],
     ]);
     assert.deepEqual(errors, [
       `command failed with exit code 1: ${fixture.userScoop("update", "ripgrep").join(" ")}`,
@@ -1424,7 +1425,7 @@ personal: []`);
 test("passes uv package names and extras as single arguments in config order", async () => {
   const fixture = windowsFixture(`dev:
   - uv: harlequin
-  - npm: cli-tool
+  - bun: cli-tool
   - uv: "mineru[all]"
 work: []
 personal: []
@@ -1435,7 +1436,7 @@ personal: []
       fixture.elevationCheck,
       refreshPath,
       fixture.uvInstall("harlequin"),
-      [...npmInstall, "cli-tool"],
+      [...bunInstall, "cli-tool"],
       fixture.uvInstall("mineru[all]"),
     ]);
     assert.deepEqual(errors, []);
@@ -1470,7 +1471,7 @@ personal: []
 test("uses the standard cache and disables browser GC only for the Chromium install process", async () => {
   const fixture = windowsFixture(`dev:
   - custom: playwright-chromium
-  - npm: next-tool
+  - bun: next-tool
 work: []
 personal: []
 `);
@@ -1504,7 +1505,7 @@ personal: []
 test("reports a failed Chromium install and continues to later packages", async () => {
   const fixture = windowsFixture(`dev:
   - custom: playwright-chromium
-  - npm: next-tool
+  - bun: next-tool
 work: []
 personal: []
 `);
@@ -1514,7 +1515,7 @@ personal: []
       fixture.elevationCheck,
       refreshPath,
       fixture.chromiumInstall,
-      [...npmInstall, "next-tool"],
+      [...bunInstall, "next-tool"],
     ]);
     assert.deepEqual(errors, [
       `playwright-chromium install failed: command failed with exit code 1: ${fixture.chromiumInstall.join(" ")}`,
@@ -1528,10 +1529,10 @@ test.each([
   [String.raw`\\wsl.localhost\Ubuntu\home\user\dotfiles`, true],
   [String.raw`C:\Users\user\dotfiles`, false],
 ])(
-  "sets a local working directory for npm, uv and Playwright only on a UNC path: %s",
+  "sets a local working directory for bun, uv and Playwright only on a UNC path: %s",
   async (cwd, expectOverride) => {
     const fixture = windowsFixture(`dev:
-  - npm: "@example/cli@1.2.3"
+  - bun: "@example/cli@1.2.3"
   - uv: harlequin
   - custom: playwright-chromium
 work: []
@@ -1544,7 +1545,7 @@ personal: []
       const { workingDirectoryOverrides } = await fixture.run("dev");
       const expected = expectOverride
         ? [
-            { args: pinnedNpmInstall, cwd: String.raw`C:\Windows` },
+            { args: pinnedBunInstall, cwd: String.raw`C:\Windows` },
             { args: fixture.uvInstall("harlequin"), cwd: String.raw`C:\Windows` },
             { args: fixture.chromiumInstall, cwd: String.raw`C:\Windows` },
           ]
@@ -1609,10 +1610,10 @@ test("pi installation failure is still fatal", async () => {
   }
 });
 
-test("treats the Pi package as a normal npm entry when custom pi is not selected", async () => {
+test("treats the Pi package as a normal bun entry when custom pi is not selected", async () => {
   const fixture = windowsFixture(`dev:
-  - npm: "@earendil-works/pi-coding-agent"
-  - npm: next-tool
+  - bun: "@earendil-works/pi-coding-agent"
+  - bun: next-tool
 work: []
 personal: []`);
   try {
@@ -1620,8 +1621,8 @@ personal: []`);
     assert.deepEqual(commands, [
       fixture.elevationCheck,
       refreshPath,
-      piInstall,
-      [...npmInstall, "next-tool"],
+      [...bunInstall, "@earendil-works/pi-coding-agent"],
+      [...bunInstall, "next-tool"],
     ]);
     assert.equal(errors.length, 1);
     assert.match(errors[0]!, /command failed with exit code 1: .*pi-coding-agent/);
@@ -1652,7 +1653,7 @@ test("dev leaves WinGet links unchanged", async () => {
 
 test("excludes .local/bin and Scoop directories from PATH before and after refreshing installer PATH", async () => {
   const fixture = windowsFixture(
-    "dev: [{winget: Example.App}, {scoop: ripgrep}, {npm: example-tool}]\nwork: []\npersonal: []\n",
+    "dev: [{winget: Example.App}, {scoop: ripgrep}, {bun: example-tool}]\nwork: []\npersonal: []\n",
     (userProfile) => {
       const localBin = win32.join(userProfile, ".local", "bin");
       const quotedLocalBin = `"${win32.dirname(localBin).toUpperCase()}\\.\\BIN\\"`;
@@ -1693,7 +1694,7 @@ test("excludes .local/bin and Scoop directories from PATH before and after refre
       fixture.runningAppsQuery,
       fixture.userScoop("install", "ripgrep"),
       fixture.userScoop("update", "ripgrep"),
-      [...npmInstall, "example-tool"],
+      [...bunInstall, "example-tool"],
     ]);
     const expectedBeforeRefresh = `system;${localBin}-other;${scoopSibling}`;
     const expectedAfterRefresh = `machine;${scoopSibling};user`;
@@ -1811,7 +1812,7 @@ test.each([
 
 test("installs pinned WinGet entries first, then batches consecutive identical args", async () => {
   const fixture = windowsFixture(`dev:
-  - npm: cli-tool
+  - bun: cli-tool
   - winget: Test.First
   - winget: { id: Test.Pinned1, args: [--version, "1.2"] }
   - winget: { id: Test.Second, args: [] }
@@ -1838,34 +1839,34 @@ personal: []
       wingetInstall("Test.Third"),
       wingetInstall("Test.NoUpgrade", "--no-upgrade"),
       refreshPath,
-      [...npmInstall, "cli-tool"],
+      [...bunInstall, "cli-tool"],
     ]);
   } finally {
     fixture.dispose();
   }
 });
 
-test("runs npm and custom in cumulative config order and continues after nonfatal failures", async () => {
+test("runs bun and custom in cumulative config order and continues after nonfatal failures", async () => {
   const fixture = windowsFixture(`work:
-  - npm: cli-tool
+  - bun: cli-tool
   - winget: Test.WorkOnly
 dev:
-  - npm: "@example/cli@1.2.3"
+  - bun: "@example/cli@1.2.3"
   - winget: Test.DevOnly
 personal:
-  - npm: not-selected
+  - bun: not-selected
 `);
   try {
     fixture.packageExe("test", "test.exe");
-    const { commands, errors } = await fixture.run("work", "pinned-npm");
+    const { commands, errors } = await fixture.run("work", "pinned-bun");
     assert.deepEqual(commands, [
       fixture.elevationCheck,
       wingetInstall("Test.DevOnly Test.WorkOnly"),
       refreshPath,
-      pinnedNpmInstall,
-      [...npmInstall, "cli-tool"],
+      pinnedBunInstall,
+      [...bunInstall, "cli-tool"],
     ]);
-    assert.deepEqual(errors, [`command failed with exit code 1: ${pinnedNpmInstall.join(" ")}`]);
+    assert.deepEqual(errors, [`command failed with exit code 1: ${pinnedBunInstall.join(" ")}`]);
     assert.equal(existsSync(fixture.desktopShortcut), false);
   } finally {
     fixture.dispose();
@@ -1897,14 +1898,14 @@ personal: []
 
 test("uses the last value for a duplicate YAML key and installs no undeclared packages", async () => {
   const fixture = windowsFixture(`dev:
-  - npm: first
-    npm: last
+  - bun: first
+    bun: last
 work: [{ winget: Test.WorkOnly }]
 personal: []
 `);
   try {
     const { commands } = await fixture.run("dev");
-    assert.deepEqual(commands, [fixture.elevationCheck, refreshPath, [...npmInstall, "last"]]);
+    assert.deepEqual(commands, [fixture.elevationCheck, refreshPath, [...bunInstall, "last"]]);
   } finally {
     fixture.dispose();
   }
@@ -1974,7 +1975,7 @@ test.each([
 test.each([
   ["Test.Tool", /must be a map/],
   ["{}", /must have one key/],
-  ["{ winget: Test.Tool, npm: cli-tool }", /must have one key/],
+  ["{ winget: Test.Tool, bun: cli-tool }", /must have one key/],
   ["{ run: anything }", /unknown key: run/],
   ["{ github: { repo: example/tool, asset: '^tool\\.exe$' } }", /unknown key: github/],
   ["{ scoop: 123 }", /invalid Scoop app name/],
@@ -2004,22 +2005,22 @@ test.each([
   ["{ winget: { id: Test.Tool, args: [--version] } }", /invalid WinGet version/],
   ["{ winget: { id: Test.Tool, args: [--version, 1.2] } }", /invalid WinGet version/],
   ["{ winget: { id: Test.Tool, args: [--version, --silent] } }", /invalid WinGet version/],
-  ["{ npm: 1 }", /invalid npm package name/],
-  ["{ npm: '--force' }", /invalid npm package name/],
-  ["{ npm: 'cli & echo' }", /invalid npm package name/],
-  ["{ npm: 'cli%PATH%' }", /invalid npm package name/],
-  ["{ npm: '@scope/--force' }", /invalid npm package name/],
-  ["{ npm: 'cli@next' }", /invalid npm package name/],
-  ["{ npm: 'cli@^1.2.3' }", /invalid npm package name/],
-  ["{ npm: 'cli@1.2' }", /invalid npm package name/],
-  ["{ npm: 'cli@01.2.3' }", /invalid npm package name/],
-  ["{ npm: 'scope/cli' }", /invalid npm package name/],
-  ["{ npm: 'cli.tgz' }", /invalid npm package name/],
-  ["{ npm: 'cli.tgz@1.2.3' }", /invalid npm package name/],
-  ["{ npm: 'cli@file:./cli' }", /invalid npm package name/],
-  ["{ npm: 'cli@https://example.test/cli.tgz' }", /invalid npm package name/],
-  ["{ npm: 'cli@1.2.3&echo' }", /invalid npm package name/],
-  [`{ npm: ${JSON.stringify("@scope/cli@1.2.3\n")} }`, /invalid npm package name/],
+  ["{ bun: 1 }", /invalid bun package name/],
+  ["{ bun: '--force' }", /invalid bun package name/],
+  ["{ bun: 'cli & echo' }", /invalid bun package name/],
+  ["{ bun: 'cli%PATH%' }", /invalid bun package name/],
+  ["{ bun: '@scope/--force' }", /invalid bun package name/],
+  ["{ bun: 'cli@next' }", /invalid bun package name/],
+  ["{ bun: 'cli@^1.2.3' }", /invalid bun package name/],
+  ["{ bun: 'cli@1.2' }", /invalid bun package name/],
+  ["{ bun: 'cli@01.2.3' }", /invalid bun package name/],
+  ["{ bun: 'scope/cli' }", /invalid bun package name/],
+  ["{ bun: 'cli.tgz' }", /invalid bun package name/],
+  ["{ bun: 'cli.tgz@1.2.3' }", /invalid bun package name/],
+  ["{ bun: 'cli@file:./cli' }", /invalid bun package name/],
+  ["{ bun: 'cli@https://example.test/cli.tgz' }", /invalid bun package name/],
+  ["{ bun: 'cli@1.2.3&echo' }", /invalid bun package name/],
+  [`{ bun: ${JSON.stringify("@scope/cli@1.2.3\n")} }`, /invalid bun package name/],
   ["{ uv: 1 }", /invalid uv package spec/],
   ["{ uv: '' }", /invalid uv package spec/],
   ["{ uv: '--force' }", /invalid uv package spec/],
@@ -2031,7 +2032,7 @@ test.each([
   ["{ custom: stealthweb }", /unknown custom installer/],
   ["{ custom: constructor }", /unknown custom installer/],
 ])("rejects invalid entries before external operations: %s", async (entry, error) => {
-  const fixture = windowsFixture(`dev: [{ npm: valid }, ${entry}]\nwork: []\npersonal: []`);
+  const fixture = windowsFixture(`dev: [{ bun: valid }, ${entry}]\nwork: []\npersonal: []`);
   try {
     await assert.rejects(fixture.run("work"), error);
     assert.deepEqual(fixture.commands, []);
