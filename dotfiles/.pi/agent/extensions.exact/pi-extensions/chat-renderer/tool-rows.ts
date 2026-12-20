@@ -286,11 +286,12 @@ export function installToolRowFolding(
     }
 
     const last = run.at(-1)!;
-    const stepMarkers = stepMarkersFor(stepSizes);
+    const stepMarkers =
+      group && stepSizes.some((size) => size > 1) ? stepMarkersFor(stepSizes) : undefined;
     for (const [toolIndex, tool] of run.entries()) {
       const row = toolRowState(tool.component);
       let lines = tool.component.render(width);
-      if (group) {
+      if (stepMarkers) {
         const marker = stepMarkers[toolIndex]!;
         if (row.expanded) {
           const headerRow = headerRows.get(tool.component) ?? 0;

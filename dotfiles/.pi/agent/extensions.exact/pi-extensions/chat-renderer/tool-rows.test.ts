@@ -998,7 +998,7 @@ describe("consecutive tool groups", () => {
     chat.handleMouse(clickEvent(0));
     const open = plainLines(chat);
     assert.equal(open[0], " ▾ 1 step · 1 tool · Done");
-    assert.match(open[1]!, /^ {3}read /);
+    assert.match(open[1]!, /^ read /);
     assert.equal(open.length, 2);
     chat.handleMouse(clickEvent(1, 80, open.length));
     assert.deepEqual(plainLines(chat), [" ▸ 1 step · 1 tool · Done"]);
@@ -1030,6 +1030,32 @@ describe("consecutive tool groups", () => {
     assert.equal(plainLines(chat)[0], " ▾ 2 steps · 4 tools · Done");
     chat.handleMouse(clickEvent(0));
     assert.equal(plainLines(chat)[0], " ▸ 2 steps · 4 tools · Done");
+  });
+
+  it("reserves space for all step markers only when a step gains a second tool", () => {
+    const chat = transcript;
+    const read = createRow("read");
+    const grep = createRow("grep");
+    chat.addChild(read);
+    chat.addChild(
+      createAssistant([{ type: "toolCall", id: "step-2", name: "grep", arguments: {} }]),
+    );
+    chat.addChild(grep);
+    chat.render(80);
+    chat.handleMouse(clickEvent(0));
+    const opened = plainLines(chat);
+    assert.match(opened[1]!, /^ read /);
+    assert.match(opened[2]!, /^ grep /);
+
+    grep.updateResult(textResult("grep details"));
+    grep.setExpanded(true);
+    assert.deepEqual(plainLines(chat).slice(2), plainLines(grep));
+
+    chat.addChild(createRow("ls"));
+    const mixed = plainLines(chat);
+    assert.match(mixed[1]!, /^   read /);
+    assert.ok(mixed.some((line) => line.startsWith(" ┌ grep ")));
+    assert.match(mixed.at(-1)!, /^ └ ls /);
   });
 
   it("marks tool rows by step without adding rows or changing expanded details", () => {
