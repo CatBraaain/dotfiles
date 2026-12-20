@@ -52,7 +52,7 @@ dev:
   - cargo: tauri-driver
 
   # Standalone tools
-  - bun: vite-plus
+  - run: "curl -fsSL https://vite.plus | bash"
 
   # LLM-only CLI tools
   - brew: ast-grep

@@ -70,6 +70,7 @@ const customInstallers = new Map<string, CustomInstaller>([
   ["bun", { install: upgradeBun }],
   ["pi", { install: installPi, required: true }],
   ["playwright-chromium", { install: installPlaywrightChromium }],
+  ["vite-plus", { install: installVitePlus }],
   ["rustdesk", { install: installRustDesk }],
 ]);
 
@@ -680,6 +681,22 @@ function installPlaywrightChromium(): void {
     ...inheritedEnv,
     ...browserEnv,
   });
+}
+
+function installVitePlus(): void {
+  run(
+    [
+      gsudoExecutable(),
+      "-i",
+      "Medium",
+      "-d",
+      "powershell",
+      "-NoProfile",
+      "-Command",
+      "irm https://vite.plus/ps1 | iex",
+    ],
+    { cwd: cmdWorkingDirectory() },
+  );
 }
 
 function runUserScoopShim(name: string, args: readonly string[], env?: NodeJS.ProcessEnv): void {

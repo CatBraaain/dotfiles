@@ -43,7 +43,6 @@ const piBuild = [
 ];
 const bunInstall = [process.execPath, "add", "-g", "--silent"];
 const pinnedBunInstall = [...bunInstall, "@example/cli@1.2.3"];
-const vitePlusInstall = [...bunInstall, "vite-plus"];
 const prettierInstall = [...bunInstall, "prettier"];
 const markdownTableInstall = [...bunInstall, "prettier-markdown-table"];
 
@@ -76,6 +75,7 @@ type FailingCommand =
   | "pinned-bun"
   | "uv"
   | "chromium"
+  | "vite-plus"
   | "running-apps"
   | "checkver"
   | `unresolved:${string}`
@@ -130,6 +130,16 @@ function windowsFixture(
     "install",
     "chrome-for-testing",
     "--no-shell",
+  ];
+  const vitePlusInstall = [
+    gsudo,
+    "-i",
+    "Medium",
+    "-d",
+    "powershell",
+    "-NoProfile",
+    "-Command",
+    "irm https://vite.plus/ps1 | iex",
   ];
   const bucketDir = join(userProfile, "local bucket");
   const checkverScript = join(scoopAppCurrent("scoop"), "bin", "checkver.ps1");
@@ -357,6 +367,7 @@ function windowsFixture(
           (failingCommands.includes("pinned-bun") && args.at(-1) === pinnedBunInstall.at(-1)) ||
           (failingCommands.includes("uv") && args.includes(scoopShim("uv.exe"))) ||
           (failingCommands.includes("chromium") && args.includes(scoopShim("uvx.exe"))) ||
+          (failingCommands.includes("vite-plus") && args.at(-1) === vitePlusInstall.at(-1)) ||
           (failingCommands.includes("running-apps") && queriesRunningApps) ||
           (failingCommands.includes("checkver") && args.includes(checkverScript)) ||
           isFailingScoopInstall ||
@@ -462,6 +473,7 @@ function windowsFixture(
     uvInstall,
     stealthwebInstall,
     chromiumInstall,
+    vitePlusInstall,
     scoopCmd,
     scoopAppsWin32Dir,
     bucketDir,
@@ -516,7 +528,7 @@ test("dev runs winget installs, Scoop installs/updates, and bun/custom in order"
       piBuild,
       fixture.stealthwebInstall,
       fixture.chromiumInstall,
-      vitePlusInstall,
+      fixture.vitePlusInstall,
       prettierInstall,
       markdownTableInstall,
     ]);
@@ -1525,16 +1537,40 @@ personal: []
   }
 });
 
+test("reports a failed Vite+ install and continues to later packages", async () => {
+  const fixture = windowsFixture(`dev:
+  - custom: vite-plus
+  - bun: next-tool
+work: []
+personal: []
+`);
+  try {
+    const { commands, errors } = await fixture.run("dev", "vite-plus");
+    assert.deepEqual(commands, [
+      fixture.elevationCheck,
+      refreshPath,
+      fixture.vitePlusInstall,
+      [...bunInstall, "next-tool"],
+    ]);
+    assert.deepEqual(errors, [
+      `vite-plus install failed: command failed with exit code 1: ${fixture.vitePlusInstall.join(" ")}`,
+    ]);
+  } finally {
+    fixture.dispose();
+  }
+});
+
 test.each([
   [String.raw`\\wsl.localhost\Ubuntu\home\user\dotfiles`, true],
   [String.raw`C:\Users\user\dotfiles`, false],
 ])(
-  "sets a local working directory for bun, uv and Playwright only on a UNC path: %s",
+  "sets a local working directory for bun, uv, Playwright and Vite+ only on a UNC path: %s",
   async (cwd, expectOverride) => {
     const fixture = windowsFixture(`dev:
   - bun: "@example/cli@1.2.3"
   - uv: harlequin
   - custom: playwright-chromium
+  - custom: vite-plus
 work: []
 personal: []
 `);
@@ -1548,6 +1584,7 @@ personal: []
             { args: pinnedBunInstall, cwd: String.raw`C:\Windows` },
             { args: fixture.uvInstall("harlequin"), cwd: String.raw`C:\Windows` },
             { args: fixture.chromiumInstall, cwd: String.raw`C:\Windows` },
+            { args: fixture.vitePlusInstall, cwd: String.raw`C:\Windows` },
           ]
         : [];
       assert.deepEqual(workingDirectoryOverrides, expected);
@@ -1761,7 +1798,7 @@ test.each(["work", "personal"] as const)(
         piBuild,
         fixture.stealthwebInstall,
         fixture.chromiumInstall,
-        vitePlusInstall,
+        fixture.vitePlusInstall,
         prettierInstall,
         markdownTableInstall,
       ];

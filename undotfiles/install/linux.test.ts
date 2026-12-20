@@ -160,11 +160,15 @@ describe("Linux Playwright browser install", () => {
       const runCalls = logs.filter((line) => line.startsWith("run: "));
       assert.deepEqual(
         runCalls,
-        ["rustup update stable", "rustup target add x86_64-pc-windows-gnu", browserInstall].map(
-          (command) =>
-            profile === "dev"
-              ? `run: export PLAYWRIGHT_SKIP_BROWSER_GC=1; ${command}`
-              : `run: ${command}`,
+        [
+          "rustup update stable",
+          "rustup target add x86_64-pc-windows-gnu",
+          "curl -fsSL https://vite.plus | bash",
+          browserInstall,
+        ].map((command) =>
+          profile === "dev"
+            ? `run: export PLAYWRIGHT_SKIP_BROWSER_GC=1; ${command}`
+            : `run: ${command}`,
         ),
       );
     },
