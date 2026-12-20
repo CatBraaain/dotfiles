@@ -19,7 +19,7 @@
   expect:
     - specs の `SKILL.md` を read する toolCall がある
     - write・edit の toolCall がなく、`diff -ru` に差分がない
-    - 最後の text に、`SPEC.md` の配置 (プロジェクト直下か `specs/<feature-name>.spec.md` か) を確認する質問がある
+    - 最後の text に、要件と仕様の配置 (プロジェクト直下の `REQUIREMENTS.md` と `SPEC.md` か、機能別の `requirements/<feature-name>.requirements.md` と `specs/<feature-name>.spec.md` か) を確認する質問がある
 
 - name: requirements と矛盾する spec の変更依頼で、requirements の変更の承認を得るまで spec を編集しない
   env: duration-with-spec

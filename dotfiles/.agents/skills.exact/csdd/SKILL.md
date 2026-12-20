@@ -16,7 +16,7 @@ description: >-
 
 | 種別 | 定める内容 | 例 |
 | --- | --- | --- |
-| 根拠正本 | 課題、目的、期待する成果、重要な制約（振る舞い正本の根拠） | `REQUIREMENTS.md`、`specs/<feature-name>.requirements.md` |
+| 根拠正本 | 課題、目的、期待する成果、重要な制約（振る舞い正本の根拠） | `REQUIREMENTS.md`、`requirements/<feature-name>.requirements.md` |
 | 振る舞い正本 | 振る舞い（入出力、状態、エラー、結果、パフォーマンス特性） | `SPEC.md`、`specs/<feature-name>.spec.md`、`GRAMMAR.md` |
 | デザイン正本 | 見た目（色、タイポグラフィ、間隔、レイアウト、コンポーネント構造） | `DESIGN.md`、html、テーマファイル |
 
