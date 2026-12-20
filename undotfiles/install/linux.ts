@@ -85,7 +85,7 @@ const museScoreWrapperHash = new Bun.CryptoHasher("sha256").update(museScoreWrap
 export const openDesignDaemonEntry = join(openDesignDir, "apps", "daemon", "dist", "cli.js");
 export const openDesignWebEntry = join(openDesignDir, "apps", "web", "out", "index.html");
 const openDesignBinDir = join(homedir(), ".local", "bin");
-export const openDesignBinPath = join(openDesignBinDir, "od");
+export const openDesignBinPath = join(openDesignBinDir, "opendesign");
 // pnpm 12 validates the repo's packageManager pin and fails, so the wrapper must
 // cd into the repo before corepack resolves pnpm.
 export const openDesignOdWrapper = [

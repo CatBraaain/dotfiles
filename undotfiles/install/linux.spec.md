@@ -119,7 +119,7 @@ exec "/opt/musescore-4.7.6-x86_64/AppRun" "$@"
 
 - `~/mirrors/github.com/nexu-io/open-design`が`nexu-io/open-design`のcloneである。
 - リポジトリ内のdaemonとwebのbuild成果物（`apps/daemon/dist/cli.js`と`apps/web/out/index.html`）がある。
-- リポジトリにcdしてから`corepack pnpm exec od`を実行するwrapperが`~/.local/bin/od`にある。
+- リポジトリにcdしてから`corepack pnpm exec od`を実行するwrapperが`~/.local/bin/opendesign`にある。
 
 既存のcloneの更新は対象外とする。
 
