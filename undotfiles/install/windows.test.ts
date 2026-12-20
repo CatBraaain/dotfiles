@@ -136,7 +136,7 @@ function windowsFixture(
     "-i",
     "Medium",
     "-d",
-    "powershell",
+    "pwsh",
     "-NoProfile",
     "-Command",
     "irm https://vite.plus/ps1 | iex",
