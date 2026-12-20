@@ -1828,7 +1828,15 @@ test.each(["work", "personal"] as const)(
         "--jq",
         ".tagName",
       ]);
-      assert.equal(commands[installerCommands.length + 1]?.[0], "powershell");
+      assert.deepEqual(commands[installerCommands.length + 1], [
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        String.raw`Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', ` +
+          String.raw`'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' ` +
+          "-ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'RustDesk' " +
+          "| Select-Object -First 1 -ExpandProperty DisplayVersion",
+      ]);
       assert.equal(commands.length, installerCommands.length + 2);
       assert.equal(existsSync(fixture.desktopShortcut), false);
       assert.equal(realpathSync(replacedLink), realpathSync(nonDevExecutable));
