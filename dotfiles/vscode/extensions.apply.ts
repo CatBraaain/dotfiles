@@ -18,14 +18,11 @@ const commonExtensions = [
   "catbraaain.auto-fix-venv",
   "catbraaain.toggle-files-exclude",
   "christian-kohler.path-intellisense",
-  "davidkol.fastcompare",
   "donjayamanne.githistory",
   "eamodio.gitlens",
-  "emeraldwalk.runonsave",
   "formulahendry.code-runner",
   "golang.go",
   "grapecity.gc-excelviewer",
-  "gurumukhi.selected-lines-count",
   "ibm.output-colorizer",
   "ionutvmi.reg",
   "jinliming2.vscode-go-template",
@@ -48,7 +45,6 @@ const commonExtensions = [
   "svelte.svelte-vscode",
   "takumii.markdowntable",
   "tamasfe.even-better-toml",
-  "tombonnike.vscode-status-bar-format-toggle",
   "yzhang.markdown-all-in-one",
 ];
 
@@ -63,7 +59,8 @@ const marketplaceExtensionsByProfile: Record<MarketplaceProfile, readonly string
 
 const todoLspId = "todo-lsp.todo";
 const agentKitId = "agent-kit.agent-kit";
-const unbundledExtensions = ["vscode-svg-fit-preview", "vscode-html-viewer"] as const;
+const sharedUnbundledExtensions = ["vscode-svg-fit-preview", "vscode-html-viewer"] as const;
+const unbundledExtensions = [...sharedUnbundledExtensions, "vscode-editor-tools"] as const;
 type UnbundledExtension = (typeof unbundledExtensions)[number];
 const localExtensionIds = [
   todoLspId,
@@ -138,7 +135,8 @@ export async function applyExtensions(
     if (platform === "win32" && !isWsl && target.label === "windows") {
       await installWindowsAgentKit(target, run);
     }
-    for (const extension of unbundledExtensions) {
+    const extensions = profile === "windows-wsl" ? sharedUnbundledExtensions : unbundledExtensions;
+    for (const extension of extensions) {
       try {
         await installUnbundled(target, extension, run);
       } catch (error) {

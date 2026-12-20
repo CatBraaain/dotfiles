@@ -1,0 +1,51 @@
+{
+  "name": "vscode-editor-tools",
+  "displayName": "Editor Tools",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Count selected lines, toggle format on save, and compare files with the active editor.",
+  "publisher": "catbraaain",
+  "files": [
+    "extension.js"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "editorTools.compareWithActiveFile",
+        "title": "Compare with Active File"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "editorTools.compareWithActiveFile",
+          "when": "!explorerResourceIsFolder && isFileSystemResource && (activeEditor == workbench.editors.files.textFileEditor || activeEditor == workbench.editors.textResourceEditor)",
+          "group": "1_diff"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "editorTools.compareWithActiveFile",
+          "when": "isFileSystemResource || resourceScheme == untitled",
+          "group": "1_diff"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "editorTools.compareWithActiveFile",
+          "when": "false"
+        }
+      ]
+    }
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "engines": {
+    "vscode": "^1.138.0"
+  }
+}

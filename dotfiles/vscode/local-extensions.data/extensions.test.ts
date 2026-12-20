@@ -81,6 +81,7 @@ it("uses only the native Windows CLI to sync the Windows allowlist", async () =>
     "agent-kit.agent-kit@1.0.0",
     "catbraaain.vscode-svg-fit-preview@0.1.0",
     "catbraaain.vscode-html-viewer@0.1.0",
+    "catbraaain.vscode-editor-tools@0.0.1",
     "some.other@1.0.0",
   ].join("\r\n");
   await syncMarketplaceExtensions({ label: "windows", code }, "windows-wsl", async (argv) => {
@@ -223,6 +224,7 @@ it("syncs each WSL and Windows extension list with its own CLI and policy", asyn
     server,
     `vscode-svg-fit-preview:${server}`,
     `vscode-html-viewer:${server}`,
+    `vscode-editor-tools:${server}`,
   ]);
   assert.deepEqual(wslCalls[0], ["--list-extensions", "--show-versions"]);
   assert.deepEqual(wslCalls.at(-1), ["--uninstall-extension", "tomoki1207.pdf"]);
@@ -451,13 +453,13 @@ it("does not change Windows or WSL extensions if listing fails", async () => {
 describe("marketplace extension profiles", () => {
   const scenarios = [
     {
-      name: "40 standalone Windows extensions when no WSL distro is present",
+      name: "36 standalone Windows extensions when no WSL distro is present",
       platform: "win32" as const,
       isWsl: false,
       target: { label: "windows" as const, code: "code.cmd" },
       hasWslResult: false,
       listed: "ms-vscode-remote.remote-wsl@1.0.0\r\njnoortheen.nix-ide@1.0.0",
-      expectedCount: 40,
+      expectedCount: 36,
       expectedIncluded: ["eamodio.gitlens", "tomoki1207.pdf"],
       expectedExcluded: ["ms-vscode-remote.remote-wsl", "jnoortheen.nix-ide"],
       expectedUninstalled: ["jnoortheen.nix-ide", "ms-vscode-remote.remote-wsl"],
@@ -466,6 +468,7 @@ describe("marketplace extension profiles", () => {
         "agent-kit:code.cmd",
         "vscode-svg-fit-preview:code.cmd",
         "vscode-html-viewer:code.cmd",
+        "vscode-editor-tools:code.cmd",
       ],
     },
     {
@@ -487,13 +490,13 @@ describe("marketplace extension profiles", () => {
       ],
     },
     {
-      name: "41 extensions on native Linux including PDF and Nix IDE",
+      name: "37 extensions on native Linux including PDF and Nix IDE",
       platform: "linux" as const,
       isWsl: false,
       target: { label: "linux" as const, code: "/usr/bin/code" },
       hasWslResult: undefined,
       listed: "ms-vscode-remote.remote-wsl@1.0.0",
-      expectedCount: 41,
+      expectedCount: 37,
       expectedIncluded: ["eamodio.gitlens", "jnoortheen.nix-ide", "tomoki1207.pdf"],
       expectedExcluded: ["ms-vscode-remote.remote-wsl"],
       expectedUninstalled: ["ms-vscode-remote.remote-wsl"],
@@ -502,16 +505,17 @@ describe("marketplace extension profiles", () => {
         "local:/usr/bin/code",
         "vscode-svg-fit-preview:/usr/bin/code",
         "vscode-html-viewer:/usr/bin/code",
+        "vscode-editor-tools:/usr/bin/code",
       ],
     },
     {
-      name: "40 extensions on WSL excluding PDF and Remote WSL",
+      name: "36 extensions on WSL excluding PDF and Remote WSL",
       platform: "linux" as const,
       isWsl: true,
       target: { label: "wsl" as const, code: "/vscode-server/bin/code-server" },
       hasWslResult: undefined,
       listed: "tomoki1207.pdf@1.0.0",
-      expectedCount: 40,
+      expectedCount: 36,
       expectedIncluded: ["eamodio.gitlens", "jnoortheen.nix-ide"],
       expectedExcluded: ["tomoki1207.pdf", "ms-vscode-remote.remote-wsl"],
       expectedUninstalled: ["tomoki1207.pdf"],
@@ -520,6 +524,7 @@ describe("marketplace extension profiles", () => {
         "local:/vscode-server/bin/code-server",
         "vscode-svg-fit-preview:/vscode-server/bin/code-server",
         "vscode-html-viewer:/vscode-server/bin/code-server",
+        "vscode-editor-tools:/vscode-server/bin/code-server",
       ],
     },
   ];

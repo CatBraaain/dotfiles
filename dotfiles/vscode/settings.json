@@ -1,5 +1,5 @@
 {
-  // keep-sorted start block=yes case=no prefix_order="conditionalConfig.rules,"[,"emeraldwalk.runonsave,
+  // keep-sorted start block=yes case=no prefix_order="conditionalConfig.rules,"[,
   "conditionalConfig.rules": [
     {
       "name": "oxc",
@@ -124,15 +124,6 @@
   },
   "[xml]": {
     // "editor.defaultFormatter": "csharpier.csharpier-vscode"
-  },
-  "emeraldwalk.runonsave": {
-    "commands": [
-      {
-        // "match": "settings.json|windows.ps1",
-        "match": "windows.ps1",
-        "cmd": "keep-sorted ${file}"
-      }
-    ]
   },
   "accessibility.signals.terminalBell": {
     "sound": "on"
@@ -401,7 +392,6 @@
   },
   "files.insertFinalNewline": true,
   "files.trimTrailingWhitespace": true,
-  "formattingToggle.affects": ["editor.formatOnSave"],
   "git.addAICoAuthor": "off",
   "git.allowForcePush": true,
   "git.autofetch": true,
