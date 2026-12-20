@@ -72,7 +72,3 @@ uv-init() {
   uv init --bare
   uv venv
 }
-
-eza-tree() {
-  eza --git-ignore --group-directories-first --tree "$@"
-}

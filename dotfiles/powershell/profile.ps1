@@ -35,10 +35,6 @@ function bunr {
     bun run $args
 }
 
-function eza-tree {
-    eza --git-ignore --group-directories-first --tree $args
-}
-
 function prompt {
     $path = $PWD.Path
     $homePrefix = $HOME + [IO.Path]::DirectorySeparatorChar

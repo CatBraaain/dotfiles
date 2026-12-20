@@ -125,7 +125,6 @@ work:
   # General CLI tools
   - apt: btop
   - brew: awscli
-  - brew: eza
   - uv: harlequin
 
   # Apps and SDKs
