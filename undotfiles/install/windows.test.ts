@@ -308,6 +308,11 @@ function windowsFixture(
           if (command === "tar.exe" && args[3] === "-C" && args[4] && args[5]) {
             writeFileSync(join(args[4], args[5]), "extracted binary");
           }
+          if (command === scoopShim("gh.exe") && args[2] === "download") {
+            const directory = args.at(-1);
+            assert.ok(directory && args.at(-2) === "--dir");
+            writeFileSync(join(directory, "rustdesk-1.0.0-x86_64.msi"), "");
+          }
           commands.push(args);
         }
         if (options?.cwd !== undefined) workingDirectoryOverrides.push({ args, cwd: options.cwd });
@@ -330,13 +335,16 @@ function windowsFixture(
         const refreshesPath = command === "powershell" && args[3]?.startsWith("[Environment]");
         const queriesRunningApps = command === "powershell" && args[3]?.startsWith("Get-Process ");
         const queriesPrefix = command === "cmd" && args[2] === "npm" && args[3] === "prefix";
+        const queriesRustDesk = command === "powershell" && args[3]?.includes("'RustDesk'");
         const stdout = refreshesPath
           ? resolvedRefreshedPath
           : queriesRunningApps
             ? fixture.runningProcessPaths.join("\r\n")
             : queriesPrefix
               ? npmPrefix
-              : "1.0.0";
+              : queriesRustDesk
+                ? fixture.rustDeskVersion
+                : "1.0.0";
 
         const scoopArgs = scoopArgsOf(args);
         const isFailingScoopInstall =
@@ -494,6 +502,7 @@ function windowsFixture(
     runUnelevated,
     userProfile,
     runningProcessPaths: [] as string[],
+    rustDeskVersion: "1.0.0",
     wingetExitCode: 0,
     dispose: () => {
       rmSync(userProfile, { recursive: true, force: true });
@@ -1546,6 +1555,35 @@ personal: []
     fixture.dispose();
   }
 });
+
+for (const { installed, shouldInstall } of [
+  { installed: "1.0.0.29945558", shouldInstall: false },
+  { installed: "0.9.9.29945558", shouldInstall: true },
+  { installed: "1.0.0.1.2", shouldInstall: true },
+  { installed: "1.0.0.beta", shouldInstall: true },
+  { installed: "", shouldInstall: true },
+]) {
+  const action = shouldInstall ? "installs" : "skips";
+  test(`${action} RustDesk 1.0.0 with DisplayVersion '${installed}'`, async () => {
+    const fixture = windowsFixture("dev: [{ custom: rustdesk }]\nwork: []\npersonal: []");
+    try {
+      fixture.rustDeskVersion = installed;
+      const { commands, errors } = await fixture.run("dev");
+      assert.deepEqual(errors, []);
+      assert.ok(commands.some((args) => args[3]?.includes("'RustDesk'")));
+      assert.equal(
+        commands.some((args) => args[2] === "download"),
+        shouldInstall,
+      );
+      assert.equal(
+        commands.some(([command]) => command === "msiexec"),
+        shouldInstall,
+      );
+    } finally {
+      fixture.dispose();
+    }
+  });
+}
 
 test("reports a failed Vite+ install and continues to later packages", async () => {
   const fixture = windowsFixture(`dev:

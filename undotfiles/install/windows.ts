@@ -764,7 +764,9 @@ async function installRustDesk(): Promise<void> {
     "--jq",
     ".tagName",
   ]);
-  if (rustDeskRegistryVersion() === tag) return;
+  const installedVersion = rustDeskRegistryVersion();
+  const releaseWithoutBuild = installedVersion.match(/^(\d+\.\d+\.\d+)\.\d+$/)?.[1];
+  if (installedVersion === tag || releaseWithoutBuild === tag) return;
 
   const directory = await mkdtemp(join(tmpdir(), "bootstrap-rustdesk-"));
   try {
