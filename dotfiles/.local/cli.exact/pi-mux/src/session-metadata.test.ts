@@ -136,6 +136,57 @@ describe("metadata", () => {
     assert.match(result.stderr, /Invalid workspaces in custom entry bad/);
   });
 
+  it("selects the last valid display response in append order across chunk boundaries", () => {
+    const { file, read } = fixture();
+    const escaped = lines(response("last", firstTime, "日".repeat(100_000))).replace(
+      '"assistant"',
+      '"\\u0061ssistant"',
+    );
+    appendFileSync(
+      file,
+      lines(response("earlier", secondTime)) +
+        escaped +
+        lines(
+          response("blank", thirdTime, " \t"),
+          response("invalid id", thirdTime),
+          response("invalid-time", "invalid"),
+          {
+            ...response("tool", thirdTime),
+            message: { role: "assistant", content: [{ type: "toolCall" }] },
+          },
+        ) +
+        '{"role":"assistant"\n',
+    );
+    const target = read(["metadata", "--view-target", sessionId, file]);
+    assert.equal(target.responseId, "last");
+    assert.equal(read().updatedAt, firstTime);
+  });
+
+  it("resumes a display target at the newline before an unfinished response", () => {
+    const { file, read } = fixture();
+    const args = ["metadata", "--view-target", sessionId, file];
+    appendFileSync(file, lines(response("pending", firstTime, "x".repeat(300_000))).slice(0, -1));
+    assert.equal(read(args).responseId, null);
+    appendFileSync(file, "\n");
+    assert.equal(read(args).responseId, "pending");
+  });
+
+  it("revalidates the display target after replacement and rejects a mismatched session", () => {
+    const { file, header, read, run } = fixture();
+    const args = ["metadata", "--view-target", sessionId, file];
+    appendFileSync(file, lines(response("old", firstTime)));
+    const original = read(args);
+    writeFileSync(file + ".new", lines(header, response("new", secondTime)));
+    renameSync(file + ".new", file);
+    const replacement = read(args);
+    assert.notEqual(replacement.fileIdentity, original.fileIdentity);
+    assert.equal(replacement.responseId, "new");
+    writeFileSync(file, lines({ ...header, id: "other" }, response("other", thirdTime)));
+    const mismatch = run(args);
+    assert.equal(mismatch.status, 1);
+    assert.equal(mismatch.stdout, "");
+  });
+
   it("keeps a response appended after the view target unread even before receipt arrives", () => {
     const { file, read } = fixture();
     appendFileSync(file, lines(response("seen", secondTime)));

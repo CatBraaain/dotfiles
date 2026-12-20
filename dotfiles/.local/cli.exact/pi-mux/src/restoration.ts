@@ -11,7 +11,7 @@ import {
   SnapshotReadError,
   type RestoreState,
 } from "./restore-state";
-import { findSaved } from "./saved-sessions";
+import { createRestoreLookup } from "./saved-sessions";
 import { errorMessage, POLL_INTERVAL_MS, type Candidate } from "./session-model";
 
 const MAX_RESTORE_READY_WAITS = 2;
@@ -32,14 +32,15 @@ export async function planRestore(config: Config): Promise<RestorePlanEntry[]> {
   const candidates = uniqueCandidates(readSnapshot(config)?.sessions ?? []);
   using client = await findMux(config.socket);
   const inventory = await client?.call({ op: "inventory" });
+  const lookup = createRestoreLookup(config, "plan");
   const entries: RestorePlanEntry[] = [];
   for (const candidate of candidates)
-    entries.push(await planCandidate(config, candidate, inventory));
+    entries.push(await planCandidate(lookup, candidate, inventory));
   return entries;
 }
 
 async function planCandidate(
-  config: Config,
+  lookup: ReturnType<typeof createRestoreLookup>,
   candidate: Candidate,
   inventory?: Inventory,
 ): Promise<RestorePlanEntry> {
@@ -47,7 +48,7 @@ async function planCandidate(
   try {
     if (inventory?.sessions.some((session) => session.id === id && session.temporary))
       return { ...candidate, action: "remove", reason: "temporary session" };
-    const saved = await findSaved(config, id, "restore");
+    const saved = await lookup(id);
     if (!saved) return { ...candidate, action: "remove", reason: "saved conversation not found" };
     if (saved.cwd !== cwd)
       throw new Error(`Saved working directory differs from snapshot: ${saved.cwd}`);
@@ -92,12 +93,13 @@ export async function restoreSessions(
     if (error !== undefined) report(id, error);
     else await client.call({ op: "finishRestore", ids: [id] });
   }
+  const lookup = createRestoreLookup(config, candidates.length > 1 ? "restore" : "plan");
   for (const candidate of candidates) {
     const { id, cwd } = candidate;
     if (id === temporaryTarget) continue;
     if (pending.size >= MAX_RESTORE_READY_WAITS) await finishNext();
     const inventory = await client.call({ op: "inventory" });
-    const plan = await planCandidate(config, candidate, inventory);
+    const plan = await planCandidate(lookup, candidate, inventory);
     if (plan.action === "fail") {
       report(id, plan.reason);
       continue;

@@ -29,7 +29,7 @@ import {
 import { serverLifecycle } from "./server-lifecycle";
 import { listWorkspaces } from "./session-list";
 import { controlSession } from "./session-message";
-import { sessionMetadata, SessionMetadataCache } from "./session-metadata";
+import { readViewTarget, sessionMetadata } from "./session-metadata";
 import { errorMessage } from "./session-model";
 import { closeSession, unregisterWorkspace } from "./session-removal";
 import { startSession } from "./session-start";
@@ -92,17 +92,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     if (operation.kind === "metadata") {
       const { id, viewFile } = operation;
       if (viewFile !== undefined) {
-        const file = realpathSync(viewFile);
-        const history = await new SessionMetadataCache(id, `view:${file}`, "").read(
-          async () => file,
-        );
-        console.log(
-          JSON.stringify({
-            file,
-            fileIdentity: history.identity,
-            responseId: history.summary.response?.id ?? null,
-          }),
-        );
+        console.log(JSON.stringify(await readViewTarget(id, realpathSync(viewFile))));
       } else {
         const config = { agentDir: resolveAgentDirectory(), env: process.env };
         const history = await readSessionMetadata(config, id);

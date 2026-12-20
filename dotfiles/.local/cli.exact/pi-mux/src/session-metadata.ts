@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { readSessionHeader } from "./history-summary";
+import { HistoryChangedError, readSessionHeader, reverseLines } from "./history-summary";
 import { platform } from "./platform";
 
 const CACHE_VERSION = 1;
@@ -62,6 +62,15 @@ export function worktreePaths(summary: {
   const { worktrees } = summary;
   if (Array.isArray(worktrees)) return worktrees;
   throw new Error(`Invalid workspaces in custom entry ${worktrees.invalidEntry}`);
+}
+
+export async function readViewTarget(id: string, file: string) {
+  const history = await new SessionMetadataCache(id, viewScope(file), "").read(async () => file);
+  return { file, fileIdentity: history.identity, responseId: history.summary.response?.id ?? null };
+}
+
+function viewScope(file: string): string {
+  return `view:${file}`;
 }
 
 export class SessionMetadataCache {
@@ -138,6 +147,8 @@ export class SessionMetadataCache {
           revision(before) === revision(fstatSync(fd, { bigint: true }))
         )
           return checkpoint;
+      } catch (error) {
+        if (!(error instanceof HistoryChangedError)) throw error;
       } finally {
         closeSync(fd);
       }
@@ -168,10 +179,13 @@ export class SessionMetadataCache {
           view: null,
         };
     const start = canResume ? previous.offset : 0;
-    const offset = scanCompleteLines(fd, start, size, (line) => {
-      const entry = parseLine(line);
-      if (entry) applyEntry(summary, this.id, entry);
-    });
+    const offset =
+      !canResume && this.scope === viewScope(file)
+        ? scanViewTarget(fd, size, summary)
+        : scanCompleteLines(fd, start, size, (line) => {
+            const entry = parseLine(line);
+            if (entry) applyEntry(summary, this.id, entry);
+          });
     return {
       version: CACHE_VERSION,
       id: this.id,
@@ -316,6 +330,23 @@ function parseLine(line: Buffer): Record<string, unknown> | undefined {
   } catch {
     return undefined;
   }
+}
+
+function scanViewTarget(fd: number, size: number, summary: Summary): number {
+  const lines = reverseLines(fd, size, 0);
+  const unfinished = lines.next();
+  if (unfinished.done) return 0;
+  const offset = size - unfinished.value.length;
+  for (const line of lines) {
+    if (!line.includes('"assistant"') && !line.includes("\\u")) continue;
+    const entry = parseLine(line);
+    const response = entry && textResponse(entry);
+    if (response) {
+      summary.response = response;
+      break;
+    }
+  }
+  return offset;
 }
 
 function scanCompleteLines(

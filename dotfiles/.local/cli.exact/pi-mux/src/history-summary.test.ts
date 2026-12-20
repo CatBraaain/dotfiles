@@ -458,12 +458,34 @@ describe("history reverse line boundaries", () => {
       mtime: "2026-01-01T00:00:01.000Z",
     },
     {
+      name: "only the final character of the title entry type escaped",
+      contents: [
+        messageLine,
+        titleLine.replace("session_info", String.raw`session_inf\u006f`),
+        laterMessageLine,
+      ].join("\n"),
+      mtime: "2026-01-01T00:00:01.000Z",
+    },
+    {
       name: "an escaped title entry type and key split across the reverse chunk boundary",
       contents: (() => {
         const escapedTitleLine = titleLine
           .replace('"type"', String.raw`"typ\u0065"`)
           .replace("session_info", String.raw`session\u005Finf\u006F`);
         const splitAfter = escapedTitleLine.indexOf(String.raw`\u005F`) + 2;
+        const padding = chunkBytes - bytesBeforeTitle - splitAfter - 1;
+        return [messageLine, "x".repeat(padding), escapedTitleLine, laterMessageLine].join("\n");
+      })(),
+      mtime: "2026-01-01T00:00:01.000Z",
+    },
+    {
+      name: "a fully escaped title entry type split just after its opening quote",
+      contents: (() => {
+        const escapedTitleLine = titleLine.replace(
+          "session_info",
+          String.raw`\u0073\u0065\u0073\u0073\u0069\u006f\u006e\u005f\u0069\u006e\u0066\u006f`,
+        );
+        const splitAfter = escapedTitleLine.indexOf(String.raw`\u0073`);
         const padding = chunkBytes - bytesBeforeTitle - splitAfter - 1;
         return [messageLine, "x".repeat(padding), escapedTitleLine, laterMessageLine].join("\n");
       })(),
@@ -564,6 +586,20 @@ describe("history first user message fallback", () => {
         userMessage([]),
         userMessage("First usable title", "m2"),
         userMessage([{ type: "image", data: longContent }], "m3"),
+      ],
+      title: "First usable title",
+      btime: Date.parse(header.timestamp),
+      extraReadBudgetBytes: chunkBytes + 1024,
+    },
+    {
+      name: "does not reread a long tool result with ANSI escapes during title lookup",
+      entries: [
+        userMessage("First usable title"),
+        {
+          type: "message",
+          timestamp: header.timestamp,
+          message: { role: "toolResult", content: "tool_output: " + "\x1b[0m".repeat(128 * 1024) },
+        },
       ],
       title: "First usable title",
       btime: Date.parse(header.timestamp),

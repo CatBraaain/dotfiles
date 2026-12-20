@@ -37,10 +37,15 @@ const MAX_SESSION_INFO_TOKEN_BYTES = 2 + SESSION_INFO_TYPE.length * "\\u0000".le
 const USER_ROLE_BYTES = Buffer.from('"user"');
 const QUOTE_BYTE = '"'.charCodeAt(0);
 const UNDERSCORE_BYTE = "_".charCodeAt(0);
+const SESSION_INFO_ESCAPE_PREFIXES = [
+  Buffer.from("\\u005"),
+  Buffer.from("\\u006"),
+  Buffer.from("\\u007"),
+];
 const LOWERCASE_U_BYTE = "u".charCodeAt(0);
 const SUMMARY_MARKER_OVERLAP_BYTES =
   Math.max(
-    SESSION_INFO_TYPE_BYTES.length,
+    MAX_SESSION_INFO_TOKEN_BYTES,
     USER_ROLE_BYTES.length,
     ASCII_UNICODE_ESCAPE_PREFIX.length,
   ) - 1;
@@ -839,18 +844,18 @@ function truncateCodePoints(text: string, limit: number): string {
   return text.slice(0, end);
 }
 
-function containsSessionInfoMarker(bytes: Buffer): boolean {
-  return bytes.includes(UNDERSCORE_BYTE) && bytes.includes(SESSION_INFO_TYPE_BYTES);
-}
-
-function hasSessionInfoValue(line: Buffer): boolean {
-  if (containsSessionInfoMarker(line)) return true;
-  for (
-    let escape = line.indexOf(ASCII_UNICODE_ESCAPE_PREFIX);
-    escape >= 0;
-    escape = line.indexOf(ASCII_UNICODE_ESCAPE_PREFIX, escape + 1)
-  ) {
-    if (hasEscapedSessionInfoToken(line, escape)) return true;
+function hasSessionInfoValue(bytes: Buffer): boolean {
+  if (bytes.includes(UNDERSCORE_BYTE) && bytes.includes(SESSION_INFO_TYPE_BYTES)) return true;
+  if (!bytes.includes(LOWERCASE_U_BYTE) || !bytes.includes(ASCII_UNICODE_ESCAPE_PREFIX))
+    return false;
+  for (const prefix of SESSION_INFO_ESCAPE_PREFIXES) {
+    for (
+      let escape = bytes.indexOf(prefix);
+      escape >= 0;
+      escape = bytes.indexOf(prefix, escape + 1)
+    ) {
+      if (hasEscapedSessionInfoToken(bytes, escape)) return true;
+    }
   }
   return false;
 }
@@ -872,11 +877,7 @@ function hasEscapedSessionInfoToken(line: Buffer, escape: number): boolean {
 }
 
 function mayContainSummaryLine(bytes: Buffer, mtime: number | null): boolean {
-  return (
-    mtime === null ||
-    containsSessionInfoMarker(bytes) ||
-    bytes.includes(ASCII_UNICODE_ESCAPE_PREFIX)
-  );
+  return mtime === null || hasSessionInfoValue(bytes);
 }
 
 function* reverseSummaryLines(fd: number, size: number, scan: SummaryScan): Generator<Buffer> {
@@ -892,16 +893,10 @@ function* reverseSummaryLines(fd: number, size: number, scan: SummaryScan): Gene
     position -= length;
     const chunk = buffer.subarray(0, endWithOverlap - position);
     readSummaryBytes(fd, chunk, position);
-    const hasLowercaseU = chunk.includes(LOWERCASE_U_BYTE);
-    const hasAsciiEscape = hasLowercaseU && chunk.includes(ASCII_UNICODE_ESCAPE_PREFIX);
     scan.mayHaveUserMessage ||=
-      hasAsciiEscape || (hasLowercaseU && chunk.includes(USER_ROLE_BYTES));
-    if (
-      scan.mtime !== null &&
-      !pendingCandidate &&
-      !hasAsciiEscape &&
-      !containsSessionInfoMarker(chunk)
-    ) {
+      chunk.includes(LOWERCASE_U_BYTE) &&
+      (chunk.includes(ASCII_UNICODE_ESCAPE_PREFIX) || chunk.includes(USER_ROLE_BYTES));
+    if (!pendingCandidate && !mayContainSummaryLine(chunk, scan.mtime)) {
       lineEnd = undefined;
       continue;
     }
@@ -963,7 +958,7 @@ function* reverseSummaryLines(fd: number, size: number, scan: SummaryScan): Gene
   }
 }
 
-function* reverseLines(fd: number, size: number, start: number): Generator<Buffer> {
+export function* reverseLines(fd: number, size: number, start: number): Generator<Buffer, void> {
   let position = size;
   let parts: Buffer[] = [];
   while (position > start) {
@@ -991,11 +986,13 @@ function readSummaryLine(fd: number, start: number, end: number): Buffer {
   return line;
 }
 
+export class HistoryChangedError extends Error {}
+
 function readSummaryBytes(fd: number, buffer: Buffer, position: number): void {
   let filled = 0;
   while (filled < buffer.length) {
     const count = readSync(fd, buffer, filled, buffer.length - filled, position + filled);
-    if (count === 0) throw new Error("Session changed during summary lookup");
+    if (count === 0) throw new HistoryChangedError("Session changed during summary lookup");
     filled += count;
   }
 }

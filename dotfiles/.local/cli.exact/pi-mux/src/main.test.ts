@@ -1,5 +1,6 @@
-import { describe, it } from "bun:test";
+import { describe, it, spyOn } from "bun:test";
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -21,6 +22,7 @@ import { basename, dirname, join } from "node:path";
 import { canonicalSocketPath, withLock } from "./locks";
 import { parseOperation } from "./main";
 import { platform } from "./platform";
+import { planRestore } from "./restoration";
 import { SessionFixture, finish, waitFor } from "./test-support/session-fixture";
 import type { ListedWorkspace } from "./session-list";
 import { connectMux, findMux } from "./mux-client";
@@ -2019,6 +2021,43 @@ describe("restore --dry-run", () => {
     }
   }, 20_000);
 
+  it("reads each required layer once per plan and only falls back for missing IDs", async () => {
+    await using fixture = new SessionFixture();
+    const { agentDir, cwd } = fixture;
+    const first = conversationFile(agentDir, cwd, "first");
+    const second = conversationFile(agentDir, cwd, "second");
+    const archived = archiveConversation(conversationFile(agentDir, cwd, "archived"));
+    const duplicate = join(dirname(archived), "duplicate.jsonl");
+    writeFileSync(duplicate, readFileSync(first));
+    record(fixture, ["first", "second"]);
+    const open = spyOn(fs, "openSync");
+    function openedFiles() {
+      return open.mock.calls
+        .map(([path]) => String(path))
+        .filter((path) => path.endsWith(".jsonl"))
+        .sort();
+    }
+    try {
+      const normal = await planRestore(fixture.config);
+      assert.deepEqual(openedFiles(), [first, second].sort());
+      assert.deepEqual(normal, [
+        { id: "first", cwd, action: "start", file: first },
+        { id: "second", cwd, action: "start", file: second },
+      ]);
+      record(fixture, ["archived", "first", "missing"]);
+      open.mockClear();
+      const mixed = await planRestore(fixture.config);
+      assert.deepEqual(openedFiles(), [first, second, archived, duplicate].sort());
+      assert.deepEqual(mixed, [
+        { id: "archived", cwd, action: "start", file: archived },
+        normal[0],
+        { id: "missing", cwd, action: "remove", reason: "saved conversation not found" },
+      ]);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
   it("lists candidates in record order without duplicates", async () => {
     const fixture = new SessionFixture();
     try {
@@ -2962,6 +3001,58 @@ describe("restoration and startup races", () => {
     },
     integrationTimeoutMs,
   );
+
+  it(
+    "rechecks saved files changed while both readiness slots were occupied",
+    async () => {
+      await using fixture = new SessionFixture();
+      const { agentDir, cwd } = fixture;
+      conversationFile(agentDir, cwd, "first");
+      conversationFile(agentDir, cwd, "second");
+      const duplicate = conversationFile(agentDir, cwd, "duplicate");
+      const lost = conversationFile(agentDir, cwd, "lost");
+      const moved = conversationFile(agentDir, cwd, "moved");
+      const unrelated = conversationFile(agentDir, cwd, "other");
+      record(fixture, ["first", "second", "duplicate", "lost", "moved", "new"]);
+      const gates = ["hold-first", "hold-second"].map((name) => join(fixture.directory, name));
+      for (const gate of gates) writeFileSync(gate, "");
+      const child = fixture.start("restore");
+      await waitFor("two pending starts", async () => {
+        using client = await findMux(fixture.socket);
+        return (await client?.call({ op: "inventory" }))?.sessions.length === 2;
+      });
+      writeFileSync(unrelated, readFileSync(duplicate));
+      rmSync(lost);
+      const archived = archiveConversation(moved);
+      const created = conversationFile(agentDir, cwd, "new");
+      for (const gate of gates) rmSync(gate);
+      const result = await finish(child);
+      assert.equal(result.status, 2, result.stderr);
+      assert.match(result.stderr, /Ambiguous session ID: duplicate \(2 files\)/);
+      assert.match(result.stderr, /lost: saved conversation not found; removed/);
+      assert.equal((await fixture.session("moved")).metadata?.file, archived);
+      assert.equal((await fixture.session("new")).metadata?.file, created);
+      assert.deepEqual(candidates(fixture), ["duplicate", "first", "moved", "new", "second"]);
+      assert.deepEqual((await fixture.inventory()).restoring, [{ id: "duplicate", cwd }]);
+    },
+    integrationTimeoutMs,
+  );
+
+  it("keeps candidates when archive lookup fails without blocking normal saves", async () => {
+    await using fixture = new SessionFixture();
+    const { agentDir, cwd } = fixture;
+    const normal = conversationFile(agentDir, cwd, "normal");
+    const archived = archiveConversation(conversationFile(agentDir, cwd, "archived"));
+    writeFileSync(archived, "{}\n");
+    record(fixture, ["archived", "normal", "missing"]);
+    const result = fixture.run(["restore"]);
+    assert.equal(result.status, 2, result.stderr);
+    for (const id of ["archived", "missing"]) {
+      assert.ok(result.stderr.includes(`restore ${id}: Invalid session header: ${archived}`));
+    }
+    assert.equal((await fixture.session("normal")).metadata?.file, normal);
+    assert.deepEqual(candidates(fixture), ["archived", "missing", "normal"]);
+  });
 
   it("rejects conflicting workspace records without replacing them or launching any pi", async () => {
     await using fixture = new SessionFixture();

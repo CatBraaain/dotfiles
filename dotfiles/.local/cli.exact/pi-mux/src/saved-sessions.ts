@@ -267,8 +267,42 @@ export async function findSaved(
   id: string,
   purpose: "open" | "restore" = "open",
 ): Promise<Session | undefined> {
+  if (purpose === "restore") return createRestoreLookup(config, "plan")(id);
   const { layers } = await savedSessionLayers(config);
-  return findSavedInLayers(layers, id, purpose);
+  return findSavedInLayers(layers, id);
+}
+
+type RestoreHeaders = Map<string, { revision: string; id: string }>;
+
+export function createRestoreLookup(config: Config, mode: "plan" | "restore") {
+  const headers: RestoreHeaders | undefined = mode === "restore" ? new Map() : undefined;
+  const planned = new Map<boolean, Promise<Map<string, Session[]>>>();
+  let source: Promise<SavedSessionLayers> | undefined;
+  return async (id: string): Promise<Session | undefined> => {
+    if (mode === "restore" || !source) source = savedSessionLayers(config);
+    for (const { directories, archived } of (await source).layers) {
+      const index = planned.get(archived) ?? indexRestoreLayer(directories, id, headers);
+      if (mode === "plan") planned.set(archived, index);
+      const match = uniqueSavedSession(id, (await index).get(id) ?? []);
+      if (match) return match;
+    }
+  };
+}
+
+async function indexRestoreLayer(directories: string[], id: string, headers?: RestoreHeaders) {
+  const sessions = new Map<string, Session>();
+  for (const path of await layerFiles(directories)) {
+    const cached = headers?.get(path);
+    const revision = headers && metadataFileRevision(path);
+    if (cached && cached.id !== id && cached.revision === revision) continue;
+    const file = realpathSync(path);
+    if (sessions.has(file)) continue;
+    const header = readHeader(file);
+    if (!isSavedSessionHeader(header)) throw new Error(`Invalid session header: ${file}`);
+    if (revision) headers?.set(path, { revision, id: header.id });
+    if (!headers || header.id === id) sessions.set(file, { id: header.id, file, cwd: header.cwd });
+  }
+  return Map.groupBy(sessions.values(), (session) => session.id);
 }
 
 export async function confirmedMissingSessionIds(
@@ -377,18 +411,17 @@ async function readSessionMetadataOnce(config: SavedSessionConfig, id: string) {
     )
     .digest("hex");
   return new SessionMetadataCache(id, scope, directoryRevision).read(
-    async (unresolvedFiles) => (await findSavedInLayers(layers, id, "open", unresolvedFiles))?.file,
+    async (unresolvedFiles) => (await findSavedInLayers(layers, id, unresolvedFiles))?.file,
   );
 }
 
 async function findSavedInLayers(
   layers: SessionDirectoryLayer[],
   id: string,
-  purpose: "open" | "restore",
   unresolvedFiles?: UnresolvedFile[],
 ): Promise<Session | undefined> {
   for (const { directories } of layers) {
-    const listed = (await Promise.all(directories.map(sessionFiles))).flat();
+    const listed = await layerFiles(directories);
     const files = new Set(
       listed.flatMap((file) => {
         const canonical = unresolvedFiles
@@ -403,19 +436,26 @@ async function findSavedInLayers(
         ? ifPresent(() => readHeader(file, "verified"))
         : readHeader(file);
       if (!isSavedSessionHeader(header)) {
-        if (purpose === "restore" || header?.id === id)
-          throw new Error(`Invalid session header: ${file}`);
+        if (header?.id === id) throw new Error(`Invalid session header: ${file}`);
         if (revision !== undefined) unresolvedFiles?.push({ file, revision });
         return [];
       }
       if (header.id !== id) return [];
       return [{ id, file, cwd: header.cwd }];
     });
-    if (matches.length > 1)
-      throw new Error(`Ambiguous session ID: ${id} (${matches.length} files)`);
-    if (matches[0]) return matches[0];
+    const match = uniqueSavedSession(id, matches);
+    if (match) return match;
   }
   return undefined;
+}
+
+async function layerFiles(directories: string[]) {
+  return (await Promise.all(directories.map(sessionFiles))).flat();
+}
+
+function uniqueSavedSession(id: string, matches: Session[]) {
+  if (matches.length > 1) throw new Error(`Ambiguous session ID: ${id} (${matches.length} files)`);
+  return matches[0];
 }
 
 function isSavedSessionHeader(
