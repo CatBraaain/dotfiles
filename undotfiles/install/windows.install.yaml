@@ -51,7 +51,6 @@ work:
   - scoop: windirstat
   - scoop: context-menu-manager
   - scoop: runx
-  - scoop: wintasks
   - scoop: komac
   - scoop: autohotkey
   - custom: rustdesk

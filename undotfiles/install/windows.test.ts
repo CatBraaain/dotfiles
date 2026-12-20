@@ -21,7 +21,7 @@ import { installWindows } from "./windows";
 import { PI_LAUNCHER_NAME } from "./windows-pi";
 
 const wingetSourceId = "Microsoft.Winget.Source_8wekyb3d8bbwe";
-const customManifestApps = new Set(["runx", "wintasks", "flock"]);
+const customManifestApps = new Set(["runx", "flock"]);
 const refreshPath = [
   "powershell",
   "-NoProfile",
@@ -61,7 +61,6 @@ const workScoopApps = [
   "windirstat",
   "context-menu-manager",
   "runx",
-  "wintasks",
   "komac",
   "autohotkey",
 ];
@@ -936,7 +935,7 @@ test("installs custom Scoop apps from the resolved manifest without a redundant 
   const fixture = windowsFixture(`dev:
   - scoop: ripgrep
   - scoop: runx
-  - scoop: wintasks
+  - scoop: flock
   - scoop: autohotkey
 work: []
 personal: []
@@ -950,7 +949,7 @@ personal: []
       fixture.checkver,
       fixture.userScoop("install", "ripgrep"),
       fixture.userScoop("install", fixture.scoopTarget("runx")),
-      fixture.userScoop("install", fixture.scoopTarget("wintasks")),
+      fixture.userScoop("install", fixture.scoopTarget("flock")),
       fixture.userScoop("install", "autohotkey"),
       fixture.userScoop("update", "ripgrep", "autohotkey"),
     ]);
@@ -963,7 +962,6 @@ personal: []
 test("keeps current manifests untouched and only installs missing or updates outdated apps", async () => {
   const fixture = windowsFixture(`dev:
   - scoop: runx
-  - scoop: wintasks
   - scoop: flock
 work: []
 personal: []
@@ -972,20 +970,29 @@ personal: []
     fixture.seedScoopApp("runx");
     const first = await fixture.run("dev", "scoop-update:runx");
     assert.match(first.errors.join("\n"), /update runx/);
-    fixture.seedScoopApp("flock", fixture.latestVersion);
     const manifest = fixture.scoopTarget("flock");
     fs.utimesSync(manifest, 1000, 1000);
     fixture.commands.length = 0;
 
-    const { commands, logs, errors } = await fixture.run("dev");
-    assert.deepEqual(commands, [
+    const checks = [
       fixture.elevationCheck,
       refreshPath,
       fixture.runningAppsQuery,
       fixture.checkver,
-      fixture.userScoop("install", fixture.scoopTarget("wintasks")),
+    ];
+    const missing = await fixture.run("dev");
+    assert.deepEqual(missing.commands, [
+      ...checks,
+      fixture.userScoop("install", manifest),
       fixture.userScoop("update", "runx"),
     ]);
+    assert.deepEqual(missing.logs, []);
+    assert.deepEqual(missing.errors, []);
+
+    fixture.seedScoopApp("flock", fixture.latestVersion);
+    fixture.commands.length = 0;
+    const { commands, logs, errors } = await fixture.run("dev");
+    assert.deepEqual(commands, [...checks, fixture.userScoop("update", "runx")]);
     assert.equal(fs.statSync(manifest).mtimeMs, 1000000);
     assert.deepEqual(logs, []);
     assert.deepEqual(errors, []);
@@ -994,35 +1001,38 @@ personal: []
   }
 });
 
-test("isolates unreadable cached and installed manifests from other apps", async () => {
-  const fixture = windowsFixture(`dev:
+test.each(["cached", "installed"] as const)(
+  "isolates an unreadable %s manifest from other apps",
+  async (source) => {
+    const fixture = windowsFixture(`dev:
   - scoop: runx
-  - scoop: wintasks
   - scoop: flock
 work: []
 personal: []
 `);
-  try {
-    mkdirSync(fixture.scoopTarget("runx"), { recursive: true });
-    const current = fixture.seedScoopApp("wintasks");
-    const installed = join(current, "scoop-manifest.json");
-    rmSync(installed);
-    mkdirSync(installed);
-    const { commands, errors } = await fixture.run("dev");
-    assert.deepEqual(commands, [
-      fixture.elevationCheck,
-      refreshPath,
-      fixture.runningAppsQuery,
-      fixture.checkver,
-      fixture.userScoop("install", fixture.scoopTarget("flock")),
-    ]);
-    assert.equal(errors.length, 2);
-    assert.match(errors[0]!, /^Skipping runx: /);
-    assert.match(errors[1]!, /^Skipping wintasks: /);
-  } finally {
-    fixture.dispose();
-  }
-});
+    try {
+      if (source === "cached") {
+        mkdirSync(fixture.scoopTarget("runx"), { recursive: true });
+      } else {
+        const installed = join(fixture.seedScoopApp("runx"), "scoop-manifest.json");
+        rmSync(installed);
+        mkdirSync(installed);
+      }
+      const { commands, errors } = await fixture.run("dev");
+      assert.deepEqual(commands, [
+        fixture.elevationCheck,
+        refreshPath,
+        fixture.runningAppsQuery,
+        fixture.checkver,
+        fixture.userScoop("install", fixture.scoopTarget("flock")),
+      ]);
+      assert.equal(errors.length, 1);
+      assert.match(errors[0]!, /^Skipping runx: /);
+    } finally {
+      fixture.dispose();
+    }
+  },
+);
 
 test("resolves a newer release against the last saved version", async () => {
   const fixture = windowsFixture(`dev:
@@ -1092,7 +1102,7 @@ personal: []
 test("refreshes installed local apps and skips unresolved manifests without using stale files", async () => {
   const fixture = windowsFixture(`dev:
   - scoop: runx
-  - scoop: wintasks
+  - scoop: flock
   - scoop: ripgrep
 work: []
 personal: []
@@ -1100,10 +1110,10 @@ personal: []
   try {
     fixture.seedScoopApp("runx");
     mkdirSync(fixture.bucketDir);
-    for (const app of ["runx", "wintasks", "ripgrep"]) {
+    for (const app of ["runx", "flock", "ripgrep"]) {
       writeFileSync(join(fixture.bucketDir, `${app}.json`), "stale");
     }
-    const { commands, errors } = await fixture.run("dev", "unresolved:wintasks");
+    const { commands, errors } = await fixture.run("dev", "unresolved:flock");
     assert.deepEqual(commands, [
       fixture.elevationCheck,
       refreshPath,
@@ -1118,13 +1128,13 @@ personal: []
       url: "https://github.com/CatBraaain/runx/releases/download/v2.0.0/runx.exe",
       hash: "a".repeat(64),
     });
-    assert.equal(readFileSync(fixture.scoopTarget("wintasks"), "utf8"), "stale");
+    assert.equal(readFileSync(fixture.scoopTarget("flock"), "utf8"), "stale");
     assert.deepEqual(readdirSync(fixture.bucketDir).sort(), [
+      "flock.json",
       "ripgrep.json",
       "runx.json",
-      "wintasks.json",
     ]);
-    assert.deepEqual(errors, ["Skipping wintasks: checkver did not resolve the manifest"]);
+    assert.deepEqual(errors, ["Skipping flock: checkver did not resolve the manifest"]);
   } finally {
     fixture.dispose();
   }
