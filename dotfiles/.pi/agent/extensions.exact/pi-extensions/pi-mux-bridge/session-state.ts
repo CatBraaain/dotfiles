@@ -1,4 +1,3 @@
-import { setTimeout as delay } from "node:timers/promises";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -6,467 +5,208 @@ import type {
   SessionCompactEvent,
   SessionCompactFailedEvent,
 } from "@earendil-works/pi-coding-agent";
-import { isSubagentSession } from "../agents/session-path.ts";
 import { SEND_DELAY_STATUS_EVENT } from "../send-delay/status.ts";
-import { resolvePiMuxExecutable } from "./executable.ts";
+import { isRecord, type Notification } from "./ipc.ts";
+import type { Inbox } from "./messages.ts";
 import {
-  agentMessageOptionName,
-  followUpInbox,
-  settledMessageId,
-  settleRunMessages,
-} from "./messages.ts";
-import { resolveTmuxPaths, resolvedTmuxPaths } from "./shared.ts";
-import {
-  detectManagedPane,
-  launchToken,
-  publishState,
   SESSION_STATE_EVENT,
-  stateCommandArgs,
-  unsetStateOption,
-  type CommandRunner,
-  type ManagedPaneBinding,
   type SessionState,
   type SessionStateStatus,
 } from "./session-state-tmux.ts";
 
-const TMUX_COMMAND_TIMEOUT_MS = 1_000;
-const INITIAL_RECOVERY_RETRY_INTERVAL_MS = 1_000;
-const WINDOWS_MAX_RECOVERY_RETRY_INTERVAL_MS = 30_000;
 const SEND_DELAY_HOLD_MS = 5_000;
-const PUBLICATION_PROCESS_KEY = Symbol.for("pi.session-state.publication-process");
 const LAST_RUN_ENTRY_TYPE = "pi-mux-last-run";
+const MAX_APPEND_ATTEMPTS = 2;
 
-interface ExecutionBoundary {
-  settled: boolean;
-  promise: Promise<void>;
-}
+type Settlement = { atMs: number; aborted: boolean };
+type Snapshot = Extract<Notification, { kind: "state" }>;
 
-interface PublicationProcess {
-  queue: Promise<void>;
-  sendDelayQueue?: Promise<void>;
-  execution?: ExecutionBoundary;
-  controller?: AbortController;
-}
+export class SessionPublication {
+  private readonly pendingSettlements: Settlement[] = [];
+  private revision = 0;
+  private publishedRevision = 0;
+  private lastPublished?: Snapshot;
+  private retryState = false;
+  private deadline?: number | null;
+  private publishedDeadline?: number | null;
+  private retryDeadline = false;
+  private managed = false;
+  running = false;
+  compacting = false;
+  waitingForApproval = false;
 
-const shared = globalThis as typeof globalThis & {
-  [PUBLICATION_PROCESS_KEY]?: PublicationProcess;
-};
-const publicationProcess = (shared[PUBLICATION_PROCESS_KEY] ??= { queue: Promise.resolve() });
+  constructor(
+    private readonly pi: ExtensionAPI,
+    readonly sessionId: string,
+    public title: string | null,
+    readonly inbox: Inbox,
+    private readonly schedule: () => void,
+  ) {}
 
-export type { SessionState } from "./session-state-tmux.ts";
-
-interface SettledRun {
-  atMs: number;
-  aborted: boolean;
-}
-
-interface StateSnapshot {
-  state: SessionState;
-  title: string | null;
-  runRevision?: number;
-  settledMessageId?: string;
-}
-
-interface PublicationGeneration {
-  controller: AbortController;
-  initializationStarted: boolean;
-  binding?: ManagedPaneBinding;
-  isAgentRunActive: boolean;
-  isManualCompactionActive: boolean;
-  isWaitingForApproval: boolean;
-  runRevision: number;
-  settlementsBeforeBinding?: SettledRun[];
-  lastPublished?: StateSnapshot;
-  sendDelayDeadline?: number | null;
-  pending: number;
-  recoveryRetryIntervalMs: number;
-  title: string | null;
-  sessionId: string;
-  run: CommandRunner;
-  environment: Pick<NodeJS.ProcessEnv, "TMUX" | "TMUX_PANE">;
-}
-
-export function registerSessionState(pi: ExtensionAPI): (ctx: ExtensionContext) => void {
-  let generation: PublicationGeneration | undefined;
-  function currentGeneration(ctx: ExtensionContext): PublicationGeneration | undefined {
-    if (!generation || generation.controller.signal.aborted) return undefined;
-    return generation.sessionId === ctx.sessionManager.getSessionId() ? generation : undefined;
+  bind(): void {
+    this.managed = true;
+    for (const settlement of this.pendingSettlements) this.record(settlement);
+    this.pendingSettlements.length = 0;
+    this.changed();
   }
 
-  function enqueuePublication(task: () => Promise<void>): void {
-    publicationProcess.queue = publicationProcess.queue.then(task).catch(() => {});
+  settle(aborted: boolean): void {
+    const settlement = { atMs: Date.now(), aborted };
+    this.running = false;
+    this.inbox.settle();
+    if (this.managed) this.record(settlement);
+    else this.pendingSettlements.push(settlement);
+    this.changed();
   }
 
-  function publishSendDelay(gen: PublicationGeneration, deadlineMs: number | null): void {
-    const binding = gen.binding;
-    if (!binding) return;
-    publicationProcess.sendDelayQueue = (publicationProcess.sendDelayQueue ?? Promise.resolve())
-      .then(async () => {
-        if (
-          deadlineMs !== null &&
-          (gen.controller.signal.aborted ||
-            gen.sendDelayDeadline !== deadlineMs ||
-            deadlineMs <= Date.now())
-        )
-          return;
-        const args = stateCommandArgs(binding, gen.sessionId, [
-          "--send-delay",
-          JSON.stringify(deadlineMs),
-        ]);
-        await pi.exec(resolvePiMuxExecutable(), args, { timeout: TMUX_COMMAND_TIMEOUT_MS });
-      })
-      .catch(() => {});
-  }
-
-  function clearSendDelay(gen: PublicationGeneration): void {
-    gen.sendDelayDeadline = null;
-    publishSendDelay(gen, null);
-  }
-
-  function scheduleStatePublication(gen: PublicationGeneration): void {
-    announceSessionState(pi, gen);
-    if (
-      !gen.initializationStarted ||
-      gen.pending > 0 ||
-      sameSnapshot(gen.lastPublished, stateSnapshot(gen))
-    )
-      return;
-    const sessionId = gen.sessionId;
-    gen.pending++;
-    enqueuePublication(async () => {
+  private record(settlement: Settlement): void {
+    this.revision++;
+    for (let attempt = 1; attempt <= MAX_APPEND_ATTEMPTS; attempt++) {
       try {
-        let needsRetry = false;
-        while (!gen.controller.signal.aborted && gen.binding) {
-          if (!(await waitForPriorExecution(gen))) return;
-          const snapshot = stateSnapshot(gen);
-          if (!needsRetry && sameSnapshot(gen.lastPublished, snapshot)) return;
-          const outcome = await publishState(
-            gen.run,
-            gen.binding,
-            sessionId,
-            snapshot.state,
-            snapshot.title,
-            snapshot.settledMessageId,
-          );
-          if (gen.controller.signal.aborted) return;
-          needsRetry = outcome.status !== "published";
-          const recovery = await recoveryRetry(gen, needsRetry);
-          if (recovery === "aborted") return;
-          if (recovery === "retry") continue;
-          gen.lastPublished = snapshot;
-          if (gen.sendDelayDeadline != null && clearsSendDelay(snapshot.state)) clearSendDelay(gen);
-        }
-      } finally {
-        gen.pending--;
+        this.pi.appendEntry(LAST_RUN_ENTRY_TYPE, { sessionId: this.sessionId, ...settlement });
+        return;
+      } catch {
+        if (attempt === MAX_APPEND_ATTEMPTS) console.error("pi-mux: could not record the last run");
       }
-    });
+    }
   }
 
-  pi.events.on(SEND_DELAY_STATUS_EVENT, (event) => {
-    const gen = generation;
-    if (
-      !gen ||
-      gen.controller.signal.aborted ||
-      typeof event !== "object" ||
-      event === null ||
-      !("sessionId" in event) ||
-      event.sessionId !== gen.sessionId ||
-      !("deadlineMs" in event)
-    )
-      return;
-    const { deadlineMs } = event;
+  private phase(): SessionState {
+    if (this.waitingForApproval) return "waiting-approval";
+    if (this.compacting) return "compacting";
+    return this.running ? "running" : "waiting-user";
+  }
+
+  changed(): void {
+    this.pi.events.emit(SESSION_STATE_EVENT, {
+      sessionId: this.sessionId,
+      state: this.phase(),
+      managed: this.managed,
+    } satisfies SessionStateStatus);
+    this.schedule();
+  }
+
+  sendDelay(event: unknown): void {
+    if (!isRecord(event) || event.sessionId !== this.sessionId) return;
+    const { deadlineMs, outcome } = event;
     if (deadlineMs === null) {
-      const outcome = "outcome" in event ? event.outcome : undefined;
-      const publishedState = gen.lastPublished?.state;
-      if (outcome !== "send" || clearsSendDelay(publishedState)) clearSendDelay(gen);
-      return;
+      if (outcome === "send" && !clearsDelay(this.lastPublished?.state)) return;
+      this.deadline = null;
+    } else {
+      if (
+        typeof deadlineMs !== "number" ||
+        !Number.isSafeInteger(deadlineMs) ||
+        deadlineMs <= Date.now() ||
+        deadlineMs > Number.MAX_SAFE_INTEGER - SEND_DELAY_HOLD_MS
+      )
+        return;
+      this.deadline = deadlineMs + SEND_DELAY_HOLD_MS;
     }
+    this.schedule();
+  }
+
+  get needsDelayClear(): boolean {
+    return this.retryDeadline || this.deadline != null || this.publishedDeadline != null;
+  }
+
+  next(): { notification: Notification; commit(): void } | undefined {
+    const deadlineMs = this.deadline;
     if (
-      typeof deadlineMs !== "number" ||
-      !Number.isSafeInteger(deadlineMs) ||
-      deadlineMs <= Date.now() ||
-      deadlineMs > Number.MAX_SAFE_INTEGER - SEND_DELAY_HOLD_MS
+      deadlineMs !== undefined &&
+      (this.retryDeadline || deadlineMs !== this.publishedDeadline) &&
+      (deadlineMs === null || deadlineMs > Date.now())
+    ) {
+      this.retryDeadline = true;
+      return {
+        notification: { kind: "send-delay", deadlineMs },
+        commit: () => {
+          this.retryDeadline = false;
+          this.publishedDeadline = deadlineMs;
+        },
+      };
+    }
+    const state = this.phase();
+    const settledMessageId = state === "waiting-user" ? this.inbox.settledMessageId : undefined;
+    const revision = this.revision;
+    const hasSettlement = state === "waiting-user" && this.publishedRevision !== revision;
+    const previous = this.lastPublished;
+    if (
+      !this.retryState &&
+      !hasSettlement &&
+      previous?.state === state &&
+      previous.title === this.title &&
+      previous.settledMessageId === settledMessageId
     )
       return;
-    gen.sendDelayDeadline = deadlineMs + SEND_DELAY_HOLD_MS;
-    publishSendDelay(gen, gen.sendDelayDeadline);
-  });
-
-  pi.on("session_start", async (_event, ctx) => {
-    publicationProcess.controller?.abort();
-    if (generation?.sendDelayDeadline != null) publishSendDelay(generation, null);
-    generation = undefined;
-    if (isSubagentSession(ctx.sessionManager.getSessionDir())) return;
-    const sessionId = ctx.sessionManager.getSessionId();
-    const controller = new AbortController();
-    publicationProcess.controller = controller;
-    const environment = { TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
-    generation = {
-      controller,
-      initializationStarted: false,
-      isAgentRunActive: false,
-      isManualCompactionActive: false,
-      isWaitingForApproval: false,
-      pending: 0,
-      recoveryRetryIntervalMs: INITIAL_RECOVERY_RETRY_INTERVAL_MS,
-      sessionId,
-      title: ctx.sessionManager.getSessionName() ?? null,
-      runRevision: 0,
-      settlementsBeforeBinding: [],
-      run: makeProcessRunner(pi),
-      environment,
+    const notification: Snapshot = { kind: "state", state, title: this.title, settledMessageId };
+    this.retryState = true;
+    return {
+      notification,
+      commit: () => {
+        this.retryState = false;
+        this.lastPublished = notification;
+        if (state === "waiting-user") this.publishedRevision = revision;
+        if (this.deadline != null && this.deadline === deadlineMs && clearsDelay(state))
+          this.deadline = null;
+      },
     };
-    if (process.env.TMUX) await resolveTmuxPaths(pi);
-  });
+  }
+}
 
-  pi.on("resources_discover", (_event, ctx) => {
-    const gen = currentGeneration(ctx);
-    if (!gen || gen.initializationStarted) return;
-    gen.initializationStarted = true;
-    const socketPath = resolvedTmuxPaths(pi)?.socketPath;
-    if (!socketPath) {
-      gen.settlementsBeforeBinding = undefined;
-      return;
-    }
-    enqueuePublication(async () => {
-      while (!gen.controller.signal.aborted) {
-        if (!(await waitForPriorExecution(gen))) return;
-        const detection = await detectManagedPane(gen.run, socketPath, {
-          ...gen.environment,
-          PI_TMUX_LAUNCH_TOKEN: launchToken(),
-        });
-        if (gen.controller.signal.aborted) return;
-        const recovery = await recoveryRetry(gen, detection.status === "retry");
-        if (recovery === "aborted") return;
-        if (recovery === "retry") continue;
-        if (detection.status === "managed") {
-          gen.binding = detection.binding;
-          announceSessionState(pi, gen);
-          if (gen.sendDelayDeadline != null) publishSendDelay(gen, gen.sendDelayDeadline);
-          for (const settlement of gen.settlementsBeforeBinding ?? []) {
-            recordSettlement(pi, gen, settlement);
-          }
-        }
-        gen.settlementsBeforeBinding = undefined;
-        return;
-      }
-    });
-    scheduleStatePublication(gen);
-  });
+function clearsDelay(state?: SessionState): boolean {
+  return state === "running" || state === "waiting-approval";
+}
 
+export function registerSessionState(
+  pi: ExtensionAPI,
+  current: (ctx?: ExtensionContext) => SessionPublication | undefined,
+): void {
+  pi.events.on(SEND_DELAY_STATUS_EVENT, (event) => current()?.sendDelay(event));
   pi.on("session_info_changed", (event, ctx) => {
-    const gen = currentGeneration(ctx);
-    if (!gen) return;
-    gen.title = event.name ?? null;
-    scheduleStatePublication(gen);
+    const publication = current(ctx);
+    if (!publication) return;
+    publication.title = event.name ?? null;
+    publication.changed();
   });
-
   pi.on("before_agent_start", (event, ctx) => {
-    const gen = currentGeneration(ctx);
-    if (!gen || event.messageType !== "custom") return;
-    const optionName = agentMessageOptionName(event.message);
-    if (optionName === undefined) return;
-    const inbox = followUpInbox(gen.sessionId);
-    if (inbox.messages.get(optionName) === "queued") inbox.messages.set(optionName, "current-run");
+    if (event.messageType === "custom") current(ctx)?.inbox.include(event.message);
   });
-
+  pi.on("message_end", ({ message }, ctx) => {
+    if (message.role === "custom") current(ctx)?.inbox.include(message);
+  });
   pi.on("agent_start", (_event, ctx) => {
-    const gen = currentGeneration(ctx);
-    if (!gen) return;
-    gen.isAgentRunActive = true;
-    scheduleStatePublication(gen);
+    const publication = current(ctx);
+    if (!publication) return;
+    publication.running = true;
+    publication.changed();
   });
+  pi.on("agent_settled", (event, ctx) => current(ctx)?.settle(event.aborted));
 
   function onCompaction(
     event: SessionBeforeCompactEvent | SessionCompactEvent | SessionCompactFailedEvent,
     ctx: ExtensionContext,
   ): void {
     if (event.reason !== "manual") return;
-    const gen = currentGeneration(ctx);
-    if (!gen) return;
+    const publication = current(ctx);
+    if (!publication) return;
     const active = event.type === "session_before_compact";
-    if (gen.isManualCompactionActive === active) return;
-    gen.isManualCompactionActive = active;
-    scheduleStatePublication(gen);
+    if (publication.compacting === active) return;
+    publication.compacting = active;
+    publication.changed();
   }
   pi.on("session_before_compact", onCompaction);
   pi.on("session_compact", onCompaction);
   pi.on("session_compact_failed", onCompaction);
-
   pi.on("ui_prompt_start", (_event, ctx) => {
-    const gen = currentGeneration(ctx);
-    if (!gen) return;
-    gen.isWaitingForApproval = true;
-    scheduleStatePublication(gen);
+    const publication = current(ctx);
+    if (!publication) return;
+    publication.waitingForApproval = true;
+    publication.changed();
   });
   pi.on("ui_prompt_end", (_event, ctx) => {
-    const gen = currentGeneration(ctx);
-    if (!gen) return;
-    gen.isWaitingForApproval = false;
-    scheduleStatePublication(gen);
+    const publication = current(ctx);
+    if (!publication) return;
+    publication.waitingForApproval = false;
+    publication.changed();
   });
-  pi.on("message_end", ({ message }, ctx) => {
-    const gen = currentGeneration(ctx);
-    if (!gen || message.role !== "custom") return;
-    const optionName = agentMessageOptionName(message);
-    if (optionName === undefined) return;
-    const inbox = followUpInbox(gen.sessionId);
-    const tracked = inbox.messages.get(optionName);
-    if (tracked === "queued" || tracked === "current-run")
-      inbox.messages.set(optionName, "included");
-  });
-  pi.on("agent_settled", (event, ctx) => {
-    const gen = currentGeneration(ctx);
-    if (!gen) return;
-    settleRunMessages(followUpInbox(gen.sessionId));
-    const settlement = { atMs: Date.now(), aborted: event.aborted };
-    gen.isAgentRunActive = false;
-    if (gen.binding) recordSettlement(pi, gen, settlement);
-    else gen.settlementsBeforeBinding?.push(settlement);
-    scheduleStatePublication(gen);
-  });
-  pi.on("session_shutdown", async () => {
-    const gen = generation;
-    generation = undefined;
-    if (!gen) return;
-    gen.controller.abort();
-    if (gen.sendDelayDeadline != null) publishSendDelay(gen, null);
-    enqueuePublication(async () => {
-      if (!gen.binding) return;
-      if (publicationProcess.execution && !publicationProcess.execution.settled) return;
-      await unsetStateOption(gen.run, gen.binding, gen.sessionId);
-    });
-    await publicationProcess.queue;
-  });
-
-  return function onFollowUpProgress(ctx): void {
-    const gen = currentGeneration(ctx);
-    if (gen) scheduleStatePublication(gen);
-  };
-}
-
-function announceSessionState(pi: Pick<ExtensionAPI, "events">, gen: PublicationGeneration): void {
-  pi.events.emit(SESSION_STATE_EVENT, {
-    sessionId: gen.sessionId,
-    state: currentPhase(gen),
-    managed: gen.binding !== undefined,
-  } satisfies SessionStateStatus);
-}
-
-function clearsSendDelay(state: SessionState | undefined): boolean {
-  return state === "running" || state === "waiting-approval";
-}
-
-function currentPhase(gen: PublicationGeneration): SessionState {
-  if (gen.isWaitingForApproval) return "waiting-approval";
-  if (gen.isManualCompactionActive) return "compacting";
-  return gen.isAgentRunActive ? "running" : "waiting-user";
-}
-
-function stateSnapshot(gen: PublicationGeneration): StateSnapshot {
-  const state = currentPhase(gen);
-  return {
-    state,
-    title: gen.title,
-    runRevision: state === "waiting-user" ? gen.runRevision : undefined,
-    settledMessageId:
-      state === "waiting-user" ? settledMessageId(followUpInbox(gen.sessionId)) : undefined,
-  };
-}
-
-function sameSnapshot(published: StateSnapshot | undefined, snapshot: StateSnapshot): boolean {
-  return (
-    published?.state === snapshot.state &&
-    published.title === snapshot.title &&
-    published.runRevision === snapshot.runRevision &&
-    published.settledMessageId === snapshot.settledMessageId
-  );
-}
-
-function recordSettlement(
-  pi: ExtensionAPI,
-  generation: PublicationGeneration,
-  settlement: SettledRun,
-): void {
-  const { sessionId } = generation;
-  const maxAttempts = 2;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    try {
-      pi.appendEntry(LAST_RUN_ENTRY_TYPE, { sessionId, ...settlement });
-      generation.runRevision++;
-      return;
-    } catch {
-      continue;
-    }
-  }
-}
-
-async function recoveryRetry(
-  gen: PublicationGeneration,
-  autoRecovery: boolean,
-): Promise<"proceed" | "retry" | "aborted"> {
-  if (!autoRecovery) {
-    gen.recoveryRetryIntervalMs = INITIAL_RECOVERY_RETRY_INTERVAL_MS;
-    return "proceed";
-  }
-  if (!(await waitForPriorExecution(gen))) return "aborted";
-  const retryIntervalMs = gen.recoveryRetryIntervalMs;
-  if (process.platform === "win32") {
-    gen.recoveryRetryIntervalMs = Math.min(
-      retryIntervalMs * 2,
-      WINDOWS_MAX_RECOVERY_RETRY_INTERVAL_MS,
-    );
-  }
-  return (await waitToRetry(gen, retryIntervalMs)) ? "retry" : "aborted";
-}
-
-async function waitToRetry(gen: PublicationGeneration, milliseconds: number): Promise<boolean> {
-  try {
-    await delay(milliseconds, undefined, { signal: gen.controller.signal });
-    return true;
-  } catch (error) {
-    if (!gen.controller.signal.aborted) throw error;
-    return false;
-  }
-}
-
-async function waitForPriorExecution(gen: PublicationGeneration): Promise<boolean> {
-  const execution = publicationProcess.execution;
-  if (execution && !execution.settled) {
-    return executionSettledOrAborted(gen, execution.promise);
-  }
-  return !gen.controller.signal.aborted;
-}
-
-function executionSettledOrAborted(
-  gen: PublicationGeneration,
-  executionSettled: Promise<void>,
-): Promise<boolean> {
-  const signal = gen.controller.signal;
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise<boolean>((resolve) => {
-    function onAbort(): void {
-      resolve(false);
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-    executionSettled.then(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve(!signal.aborted);
-    });
-  });
-}
-
-function makeProcessRunner(pi: Pick<ExtensionAPI, "exec">): CommandRunner {
-  return async function run(file, args) {
-    const completion = Promise.withResolvers<void>();
-    const execution: ExecutionBoundary = { settled: false, promise: completion.promise };
-    publicationProcess.execution = execution;
-    try {
-      const executable = file === "pi-mux" ? resolvePiMuxExecutable() : file;
-      return await pi.exec(executable, args, { timeout: TMUX_COMMAND_TIMEOUT_MS });
-    } finally {
-      execution.settled = true;
-      completion.resolve();
-    }
-  };
 }

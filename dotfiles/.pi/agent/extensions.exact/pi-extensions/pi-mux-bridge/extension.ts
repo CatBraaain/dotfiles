@@ -5,950 +5,447 @@ import type {
   ExtensionContext,
   InteractiveMode,
 } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth } from "@earendil-works/pi-tui";
-import { quote } from "shell-quote";
-import { resolvePiMuxExecutable } from "./executable.ts";
-import {
-  acceptedMessageId,
-  followUpInbox,
-  markInboxDrained,
-  messageOptions,
-  partitionMessageOptions,
-  type AgentMessage,
-} from "./messages.ts";
+import { truncateToWidth, type TUI } from "@earendil-works/pi-tui";
+import { isSubagentSession } from "../agents/session-path.ts";
 import { registerLegacyDraftRecovery } from "./first-input-handoff.ts";
-import { recordDispatchTicket, recordViewReceipt, viewOptions } from "./session-metadata.ts";
-import { registerSessionState } from "./session-state.ts";
-import { stateCommandArgs, type ManagedPaneBinding } from "./session-state-tmux.ts";
 import {
-  inspectManagedPane,
-  launchToken,
-  resolvedTmuxPaths,
-  resolveTmuxPaths,
-  tmuxArgs,
-  type Execute,
-  type ManagedPaneIdentity,
-  type TmuxPaths,
-  type TmuxPathsSource,
-} from "./shared.ts";
+  BridgeConnection,
+  Failure,
+  launchFor,
+  UUID,
+  type Launch,
+  type Request,
+  type Server,
+} from "./ipc.ts";
+import { Inbox } from "./messages.ts";
+import { recordDispatchTicket, recordViewReceipt } from "./session-metadata.ts";
+import { registerSessionState, SessionPublication } from "./session-state.ts";
 
-const TMUX_TIMEOUT_MS = 1_000;
-const MESSAGE_POLL_INTERVAL_MS = 2_000;
-const MESSAGE_POLL_FAILURE_WIDGET = "pi-mux-poll-failure";
-const RELOAD_POLL_FAILURE = Symbol.for("pi-mux-bridge.reload-poll-failure");
-const TMUX_SUBCOMMAND_INDEX = 4;
-const PANE_MISSING_REASON =
-  /^(?:(?:tmux|psmux|ERROR):[ \t]*)?(?:(?:can't find pane|no such pane)(?::[^\r\n]*)?|no sessions)$/;
-const PANE_IDENTITY_MARKER = "pi-mux-rx:";
-const PANE_IDENTITY_FORMAT = `${PANE_IDENTITY_MARKER}#{pid},#{pane_id},#{pane_pid}`;
-const PANE_IDENTITY_LINE = /^pi-mux-rx:\d+,%\d+,\d+$/;
+const WIDGET = "pi-mux-bridge";
+const PROCESS = Symbol.for("pi-mux-bridge.process");
+const RETRY_MS = 1_000;
+const MAX_WINDOWS_RETRY_MS = 30_000;
+const MESSAGE_RECHECK_MS = 100;
 
-export function rejectSessionChange(
-  pi: TmuxPathsSource,
-  ctx: ExtensionContext,
-): { cancel: true } | undefined {
-  if (ctx.mode !== "tui" || !isDedicatedSocket(pi)) return;
-  ctx.ui.notify("Conversation ID is fixed. Use pi-mux new or pi-mux open <session-id>.", "error");
-  return { cancel: true };
-}
-
-let messageTimer: ReturnType<typeof setInterval> | undefined;
-let messageWatcherGeneration = 0;
-let messageIdentity: ManagedPaneIdentity | undefined;
-const injectedMessageNames = new Set<string>();
-const consumedViewOptions = new Set<string>();
-
-export function stopMessageWatcher(): void {
-  messageWatcherGeneration++;
-  if (messageTimer !== undefined) {
-    clearInterval(messageTimer);
-    messageTimer = undefined;
-  }
-  messageIdentity = undefined;
-  injectedMessageNames.clear();
-  consumedViewOptions.clear();
-}
-
-function startMessageWatcher(
-  pi: Pick<ExtensionAPI, "exec" | "sendMessage" | "appendEntry">,
-  ctx: ExtensionContext,
-  onFollowUpProgress: (ctx: ExtensionContext) => void,
-  onPollFailure: (line: string) => void,
-): void {
-  stopMessageWatcher();
-  if (ctx.mode !== "tui" || !isDedicatedSocket(pi)) return;
-  const generation = messageWatcherGeneration;
-  let polling = false;
-  messageTimer = setInterval(async () => {
-    if (polling || generation !== messageWatcherGeneration) return;
-    polling = true;
-    try {
-      await drainAgentMessages(pi, ctx, onFollowUpProgress);
-    } catch (error) {
-      if (generation !== messageWatcherGeneration) return;
-      if (error instanceof MessagePollCommandError && error.isPaneMissing) {
-        stopMessageWatcher();
-        return;
-      }
-      const diagnostic = error instanceof MessagePollError ? error.message : "message handling";
-      const timestamp = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
-      onPollFailure(`${timestamp} pi-mux last error: ${diagnostic}`);
-    } finally {
-      polling = false;
-    }
-  }, MESSAGE_POLL_INTERVAL_MS);
-}
-
-function showMessagePollFailure(ctx: ExtensionContext, line: string): void {
-  ctx.ui.setWidget(MESSAGE_POLL_FAILURE_WIDGET, (_tui, theme) => ({
-    render: (width) => [theme.fg("dim", truncateToWidth(line, width, "…"))],
-    invalidate() {},
-  }));
-}
-
-export async function drainAgentMessages(
-  pi: Pick<ExtensionAPI, "exec" | "sendMessage" | "appendEntry">,
-  ctx: ExtensionContext,
-  onFollowUpProgress?: (ctx: ExtensionContext) => void,
-): Promise<void> {
-  const generation = messageWatcherGeneration;
-  function isCurrentWatcher(): boolean {
-    return generation === messageWatcherGeneration;
-  }
-
-  const paths = resolvedTmuxPaths(pi);
-  if (!paths) return;
-  const execute = messageExecutor(pi, ctx);
-  let identity = messageIdentity;
-  if (!identity) {
-    identity = await inspectManagedPane(execute, paths);
-    if (!isCurrentWatcher()) return;
-    if (!identity) {
-      stopMessageWatcher();
-      return;
-    }
-    messageIdentity = identity;
-  }
-  const listing = await readMessageOptions(execute, paths, identity);
-  if (!isCurrentWatcher()) return;
-  if (listing === undefined) {
-    stopMessageWatcher();
-    return;
-  }
-  let firstOptionFailure: { error: unknown } | undefined;
-  for (const { name, encoded } of viewOptions(listing)) {
-    await handleOption(async () => {
-      if (!consumedViewOptions.has(name)) {
-        recordViewReceipt(pi, ctx.sessionManager, encoded);
-        if (!isCurrentWatcher()) return;
-        consumedViewOptions.add(name);
-      }
-      await unsetMessageOption(execute, paths, identity, name);
-      if (!isCurrentWatcher()) return;
-      consumedViewOptions.delete(name);
-    });
-    if (!isCurrentWatcher()) return;
-  }
-  const inbox = acceptedMessageId(listing)
-    ? followUpInbox(ctx.sessionManager.getSessionId())
-    : undefined;
-  const options = messageOptions(listing);
-  const { valid, invalid } = partitionMessageOptions(options);
-  for (const name of invalid) {
-    await handleOption(() => unsetMessageOption(execute, paths, identity, name));
-    if (!isCurrentWatcher()) return;
-  }
-  let hasDeferredMessage = false;
-  for (const { name, message } of valid) {
-    await handleOption(async () => {
-      if (!injectedMessageNames.has(name) && !inbox?.messages.has(name)) {
-        const isIdle = ctx.isIdle();
-        const signal = ctx.signal;
-        const hasLiveTurn = signal !== undefined && !signal.aborted;
-        if (!isIdle && !hasLiveTurn) {
-          hasDeferredMessage = true;
-          return;
-        }
-        inbox?.messages.set(name, isIdle ? "queued" : "current-run");
-        try {
-          deliverAgentMessage(pi, name, message);
-        } catch (error) {
-          inbox?.messages.delete(name);
-          throw error;
-        }
-        if (!isCurrentWatcher()) return;
-        injectedMessageNames.add(name);
-      }
-      await unsetMessageOption(execute, paths, identity, name);
-    });
-    if (!isCurrentWatcher()) return;
-    if (hasDeferredMessage) break;
-  }
-  if (inbox && !hasDeferredMessage) {
-    const current =
-      options.length > 0 ? await readMessageOptions(execute, paths, identity) : listing;
-    if (!isCurrentWatcher()) return;
-    if (current === undefined) {
-      stopMessageWatcher();
-      return;
-    }
-    if (markInboxDrained(inbox, current)) onFollowUpProgress?.(ctx);
-  }
-  if (firstOptionFailure) throw firstOptionFailure.error;
-
-  async function handleOption(handle: () => Promise<void>): Promise<void> {
-    try {
-      await handle();
-    } catch (error) {
-      if (error instanceof MessagePollCommandError && error.isPaneMissing) throw error;
-      firstOptionFailure ??= { error };
-    }
-  }
-}
-
-async function readMessageOptions(
-  execute: MessageExecute,
-  paths: TmuxPaths,
-  { pane, pid, serverPid }: ManagedPaneIdentity,
-): Promise<string | undefined> {
-  const identityQuery = `${quote(["display-message", "-p", "-t", pane])} "${PANE_IDENTITY_FORMAT}"`;
-  const optionQuery = quote(["show-options", "-p", "-t", pane]);
-  const commandList = [identityQuery, optionQuery, identityQuery].join(" ; ");
-  // psmux needs the literal condition to forward the list without a separate format request: https://github.com/psmux/psmux/blob/v3.4.0/src/main.rs#L4782-L4824
-  const wrapper = process.platform === "win32" ? ["if-shell", "1"] : ["if-shell", "-F", "1"];
-  const { stdout } = await execute(
-    "tmux",
-    tmuxArgs(paths, [...wrapper, commandList]),
-    undefined,
-    "show-options",
-  );
-  const [before = "", ...options] = stdout.trimEnd().split(/\r?\n/);
-  const after = options.pop();
-  const hasInitialIdentity = PANE_IDENTITY_LINE.test(before);
-  const missingReason = hasInitialIdentity && options.length === 0 ? after : before;
-  if (options.length === 0 && missingReason && PANE_MISSING_REASON.test(missingReason))
-    return undefined;
-  if (!hasInitialIdentity || !after || !PANE_IDENTITY_LINE.test(after)) {
-    throw new MessagePollError("tmux show-options: incomplete pane option listing");
-  }
-  const expected = `${PANE_IDENTITY_MARKER}${serverPid},${pane},${pid}`;
-  if (before !== expected || after !== expected) return undefined;
-  return options.join("\n");
-}
-
-function deliverAgentMessage(
-  pi: Pick<ExtensionAPI, "sendMessage">,
-  optionName: string,
-  message: AgentMessage,
-): void {
-  pi.sendMessage(
-    {
-      customType: "agent-message",
-      content: `Message from pi session ${message.from} at ${message.at}:\n${message.text}`,
-      display: true,
-      details: { from: message.from, at: message.at, optionName },
-    },
-    { deliverAs: "steer", triggerTurn: true },
-  );
-}
-
-async function unsetMessageOption(
-  execute: Execute,
-  paths: TmuxPaths,
-  identity: ManagedPaneIdentity,
-  name: string,
-): Promise<void> {
-  // psmux keeps the backslash before @ in unquoted option names: https://github.com/psmux/psmux/blob/v3.4.0/src/commands.rs#L883-L938
-  const option = quote([name]).replace(/^\\@/, "@");
-  await execute(
-    "tmux",
-    tmuxArgs(paths, [
-      "if-shell",
-      "-F",
-      "-t",
-      identity.pane,
-      `#{&&:#{==:#{pid},${identity.serverPid}},#{==:#{pane_pid},${identity.pid}}}`,
-      `${quote(["set-option", "-pu", "-t", identity.pane])} ${option}`,
-    ]),
-  );
-}
+type History = {
+  key: string;
+  server?: Server;
+  accepted: boolean;
+  observed: boolean;
+  drained: boolean;
+  inbox: Inbox;
+  diagnostic?: string;
+};
+type ProcessState = { current?: Session; history?: History; closing?: Promise<void> };
+const shared = globalThis as typeof globalThis & { [PROCESS]?: ProcessState };
+const runtime: ProcessState = (shared[PROCESS] ??= {});
 
 export default function fixedSessionExtension(pi: ExtensionAPI): void {
-  pi.on("session_before_switch", (_event, ctx) => rejectSessionChange(pi, ctx));
-  pi.on("session_before_fork", (_event, ctx) => rejectSessionChange(pi, ctx));
-  let hasReloaded = false;
-  let lastPollFailure: string | undefined;
-  pi.on("session_start", async (event, ctx) => {
-    hasReloaded ||= event?.reason === "reload";
-    if (ctx.mode !== "tui") return;
-    if (event?.reason === "reload") {
-      const previous: { sessionId: string; line: string } | undefined = Reflect.get(
-        globalThis,
-        RELOAD_POLL_FAILURE,
-      );
-      Reflect.deleteProperty(globalThis, RELOAD_POLL_FAILURE);
-      if (previous?.sessionId === ctx.sessionManager.getSessionId())
-        reportPollFailure(previous.line);
-    }
-    if (process.env.TMUX) {
-      const resolution = await resolveTmuxPaths(pi);
-      if ("paths" in resolution)
-        startMessageWatcher(pi, ctx, onFollowUpProgress, reportPollFailure);
-      else ctx.ui.notify(`pi-mux: this session is not managed: ${resolution.failure}`, "warning");
-    }
-    recordDispatchTicket(pi, ctx.sessionManager, process.env);
-
-    function reportPollFailure(line: string): void {
-      lastPollFailure = line;
-      showMessagePollFailure(ctx, line);
-    }
-  });
-  const reloadMode = captureInteractiveMode();
-  let reloadProof: ReloadProof | undefined;
-  let detachReloadPublisher: (() => void) | undefined;
-  let isShuttingDown = false;
-  let isDetachingForReload = false;
-  let startupPublication: Promise<void> | undefined;
-  const isCreate = process.env.PI_TMUX_STARTUP_MODE === "create";
-  const startupCommand = isCreate ? undefined : process.env.PI_TMUX_STARTUP_COMMAND;
-  const acceptRoute = isCreate ? "create" : "external";
-  pi.on("session_shutdown", async (event, ctx) => {
-    isShuttingDown = true;
-    isDetachingForReload = event?.reason === "reload";
-    stopMessageWatcher();
-    if (isDetachingForReload && lastPollFailure) {
-      Reflect.set(globalThis, RELOAD_POLL_FAILURE, {
-        sessionId: ctx.sessionManager.getSessionId(),
-        line: lastPollFailure,
-      });
-    }
-    reloadMode?.stop();
-    detachReloadPublisher?.();
-    if (!isDetachingForReload && reloadProof) finishReloadProof(reloadProof);
-    if (startupPublication) await startupPublication;
-    else if (isDetachingForReload && !hasReloaded && !startupCommand) await deferAcceptance(ctx);
-  });
-  const recoverDraft = startupCommand ? registerLegacyDraftRecovery(pi) : undefined;
-  let ready: { id: string; pane: string; serverPid: number; panePid: number } | undefined;
-  if (startupCommand) {
-    pi.registerCommand(startupCommand, {
-      handler: async (_args, ctx) => {
-        if (isDetachingForReload && !startupPublication) {
-          const request = startupRequestKey(startupCommand, launchToken());
-          if (request) Reflect.set(globalThis, DEFERRED_STARTUP, request);
-          return;
-        }
-        await startStartupPublication(ctx, "ready");
-      },
-    });
-    pi.on("session_shutdown", async (_event, ctx) => confirmReady(ctx));
-  }
-  pi.on("resources_discover", async (event, ctx) => {
-    if (isShuttingDown || ctx.mode !== "tui") return;
-    if (event?.reason === "reload") {
-      hasReloaded = true;
-      reloadMode?.stop();
-      const proof = currentReloadProof();
-      if (proof && matchesReloadContext(proof, ctx, pi)) {
-        reloadProof = proof;
-        startReloadPublisher();
-      } else if (proof) {
-        reloadDiagnostic(ctx, "the reloaded context does not match the observed launch");
-      }
-      const token = process.env.PI_TMUX_LAUNCH_TOKEN;
-      const request = startupCommand && token && startupRequestKey(startupCommand, token);
-      if (request && Reflect.get(globalThis, DEFERRED_STARTUP) === request) {
-        Reflect.deleteProperty(globalThis, DEFERRED_STARTUP);
-        await startStartupPublication(ctx, "ready");
-      } else if (!startupCommand && token) {
-        const acceptance: DeferredAcceptance | undefined = Reflect.get(
-          globalThis,
-          DEFERRED_ACCEPTANCE,
-        );
-        if (acceptance && acceptance.key === startupRequestKey(acceptRoute, token)) {
-          Reflect.deleteProperty(globalThis, DEFERRED_ACCEPTANCE);
-          await startStartupPublication(ctx, "accepted", acceptance);
-        }
-      }
-      return;
-    }
-    if (isCreate || (!startupCommand && isDedicatedSocket(pi)))
-      await startStartupPublication(ctx, "accepted");
-  });
-  const onFollowUpProgress = registerSessionState(pi);
-
-  async function deferAcceptance(ctx: ExtensionContext): Promise<void> {
-    if (ctx.mode !== "tui") return;
-    try {
-      if (!isDedicatedSocket(pi)) return;
-      const key = startupRequestKey(acceptRoute, launchToken());
-      if (!key) return;
-      const paths = dedicatedPaths(pi);
-      if (!paths) return;
-      const identity = await inspectManagedPane(backgroundExecutor(pi, ctx), paths);
-      const file = ctx.sessionManager.getSessionFile();
-      if (!identity || !file) return;
-      const acceptance: DeferredAcceptance = {
+  let session: Session | undefined;
+  const recoverDraft = registerLegacyDraftRecovery(pi);
+  pi.on("session_start", (event, ctx) => {
+    if (runtime.current) runtime.closing = runtime.current.stop();
+    session = undefined;
+    runtime.current = undefined;
+    if (ctx.mode !== "tui" || isSubagentSession(ctx.sessionManager.getSessionDir())) return;
+    const launch = launchFor(ctx.sessionManager.getSessionId());
+    if (!launch) return;
+    const file = ctx.sessionManager.getSessionFile();
+    if (!file) return;
+    const key = JSON.stringify([launch.socket, launch.token, launch.id, ctx.cwd, resolve(file)]);
+    if (runtime.history?.key !== key) {
+      if (event.reason === "reload" && runtime.history) return;
+      runtime.history = {
         key,
-        identity,
-        id: ctx.sessionManager.getSessionId(),
-        file: resolve(file),
-        cwd: ctx.cwd,
+        inbox: new Inbox(),
+        accepted: false,
+        observed: false,
+        drained: false,
       };
-      Reflect.set(globalThis, DEFERRED_ACCEPTANCE, acceptance);
-    } catch {
-      ctx.ui.notify("pi-mux: cannot verify the pane for deferred startup acceptance", "warning");
     }
-  }
-
-  async function currentReady(ctx: ExtensionContext): Promise<typeof ready> {
-    if (ctx.mode !== "tui") return;
-    if (ready) return ready;
-    const paths = resolvedTmuxPaths(pi);
-    if (!paths) return;
-    const execute = backgroundExecutor(pi, ctx);
-    const identity = await inspectManagedPane(execute, paths);
-    if (!identity) return;
-    const { pane, pid } = identity;
-    const published = await readStartupMetadata(execute, paths, pane);
-    if (!published) return;
-    const metadata = JSON.parse(Buffer.from(published, "base64").toString("utf8"));
-    const id = ctx.sessionManager.getSessionId();
-    const token = process.env.PI_TMUX_LAUNCH_TOKEN;
-    if (
-      !token ||
-      metadata?.id !== id ||
-      metadata.pid !== pid ||
-      metadata.token !== token ||
-      (metadata.processPid ?? pid) !== process.pid ||
-      metadata.startup !== "ready"
-    )
+    const history = runtime.history;
+    let screen: TUI | undefined;
+    ctx.ui.setWidget(WIDGET, (tui, theme) => {
+      screen = tui;
+      return {
+        render: (width) =>
+          history.diagnostic
+            ? [theme.fg("dim", truncateToWidth(history.diagnostic, width, "…"))]
+            : [],
+        invalidate() {},
+      };
+    });
+    if (screen?.mode !== "fullscreen") {
+      ctx.ui.setWidget(WIDGET, undefined);
       return;
-    ready = { id, pane, serverPid: identity.serverPid, panePid: pid };
-    return ready;
-  }
+    }
+    session = new Session(pi, ctx, launch, resolve(file), history, screen, recoverDraft);
+    runtime.current = session;
+    session.start(runtime.closing);
+  });
 
-  async function confirmReady(ctx: ExtensionContext): Promise<void> {
-    const identity = await currentReady(ctx);
-    if (!identity) return;
-    const paths = resolvedTmuxPaths(pi);
-    if (!paths) return;
-    const { id, pane, serverPid, panePid } = identity;
-    await backgroundExecutor(pi, ctx)(
-      "tmux",
-      tmuxArgs(paths, [
-        "if-shell",
-        "-F",
-        "-t",
-        pane,
-        `#{&&:#{==:#{pid},${serverPid}},#{==:#{pane_pid},${panePid}}}`,
-        quote(["set-option", "-gu", `@pi-mux-restoring-${id}`]),
-      ]),
+  function current(ctx?: ExtensionContext) {
+    if (!session?.active || (ctx && session.launch.id !== ctx.sessionManager.getSessionId()))
+      return;
+    return session;
+  }
+  async function rejectSessionChange(ctx: ExtensionContext) {
+    const owner = current(ctx);
+    if (!owner) return;
+    await owner.identified.promise;
+    if (owner !== current(ctx) || !owner.managed) return;
+    ctx.ui.notify("Conversation ID is fixed. Use pi-mux new or pi-mux open <session-id>.", "error");
+    return { cancel: true };
+  }
+  pi.on("session_before_switch", (_event, ctx) => rejectSessionChange(ctx));
+  pi.on("session_before_fork", (_event, ctx) => rejectSessionChange(ctx));
+  pi.on("resources_discover", (_event, ctx) => current(ctx)?.ready());
+  registerSessionState(pi, (ctx) => current(ctx)?.publication);
+  pi.on("session_shutdown", async (event) => {
+    if (!session || runtime.current !== session) return;
+    runtime.current = undefined;
+    if (event.reason !== "reload") runtime.history = undefined;
+    runtime.closing = session.stop();
+    await runtime.closing;
+  });
+}
+
+export function nextRetryMs(previous: number, platform = process.platform): number {
+  return platform === "win32" ? Math.min(previous * 2, MAX_WINDOWS_RETRY_MS) : RETRY_MS;
+}
+
+class Session {
+  readonly publication: SessionPublication;
+  readonly identified = Promise.withResolvers<void>();
+  private previous?: Promise<void>;
+  active = true;
+  managed = false;
+  private readonly create = process.env.PI_TMUX_STARTUP_MODE === "create";
+  private readonly cwd: string;
+  private connection?: BridgeConnection;
+  private connected = false;
+  private discovered = false;
+  private notifiedReady = false;
+  private publishing?: Promise<void>;
+  private retry?: NodeJS.Timeout;
+  private retryMs = RETRY_MS;
+  private pendingMessage?: unknown;
+  private replayedReceipt?: string;
+  private recheck?: NodeJS.Timeout;
+  private stopObserving?: () => void;
+
+  constructor(
+    private readonly pi: ExtensionAPI,
+    private readonly ctx: ExtensionContext,
+    readonly launch: Launch,
+    private readonly file: string,
+    private readonly history: History,
+    private readonly screen: TUI,
+    private readonly recoverDraft: (ctx: ExtensionContext) => void,
+  ) {
+    this.cwd = ctx.cwd;
+    this.publication = new SessionPublication(
+      pi,
+      launch.id,
+      ctx.sessionManager.getSessionName() ?? null,
+      history.inbox,
+      () => this.schedule(),
     );
   }
 
-  function startStartupPublication(
-    ctx: ExtensionContext,
-    startup: "accepted" | "ready",
-    acceptance?: DeferredAcceptance,
-  ): Promise<void> | undefined {
-    if (isShuttingDown || startupPublication || ctx.mode !== "tui") return;
-    startupPublication = publishStartup();
-    return startupPublication;
-
-    async function publishStartup(): Promise<void> {
-      if (startup === "ready" && hasReloaded && (await currentReady(ctx))) return;
-      await publish(ctx, startup, acceptance);
-      if (startup === "ready" && ready?.id === ctx.sessionManager.getSessionId())
-        recoverDraft?.(ctx);
+  start(closing?: Promise<void>): void {
+    if (!this.history.observed) {
+      this.stopObserving = observeInputWait(this.ctx, this.file, () => {
+        this.history.observed = true;
+        this.schedule();
+      });
     }
+    this.previous = closing;
+    if (closing) void closing.then(() => this.connect());
+    else this.connect();
   }
 
-  async function publish(
-    ctx: ExtensionContext,
-    startup: "accepted" | "ready",
-    acceptance?: DeferredAcceptance,
-  ): Promise<void> {
-    let publishingReady = false;
-    let verifyingAcceptance = acceptance !== undefined;
+  ready(): void {
+    this.discovered = true;
+    this.publication.changed();
+  }
+
+  async stop(): Promise<void> {
+    this.active = false;
+    this.identified.resolve();
+    this.stopObserving?.();
+    clearTimeout(this.retry);
+    clearTimeout(this.recheck);
+    const connection = this.connection;
+    if (!connection) return this.previous;
     try {
-      const paths = resolvedTmuxPaths(pi);
-      if (!paths) {
-        if (acceptance) return;
-        throw new Error("pi-mux did not provide the dedicated tmux paths");
+      await this.publishing;
+      if (!this.connected) return;
+      if (this.publication.needsDelayClear) {
+        await connection
+          .request({ op: "publish", notification: { kind: "send-delay", deadlineMs: null } })
+          .catch(() => undefined);
       }
-      const execute = backgroundExecutor(pi, ctx);
-      if (acceptance && (await readStartupMetadata(execute, paths, acceptance.identity.pane)))
-        return;
-      const identity = await inspectManagedPane(execute, paths);
-      const expectedId = process.env.PI_TMUX_SESSION_ID;
-      const id = ctx.sessionManager.getSessionId();
-      if (!identity || (expectedId !== undefined && id !== expectedId)) {
-        if (acceptance) return;
-        throw new Error("pi-mux session identity or pane does not match the requested session");
-      }
-      const { pane, pid, serverPid } = identity;
-      const file = ctx.sessionManager.getSessionFile();
-      if (!file) {
-        if (acceptance) return;
-        throw new Error("pi-mux requires a persistent session");
-      }
-      const sessionFile = resolve(file);
-      const cwd = ctx.cwd;
-      const existingToken = process.env.PI_TMUX_LAUNCH_TOKEN;
-      if (
-        acceptance &&
-        (!existingToken ||
-          startupRequestKey(acceptRoute, existingToken) !== acceptance.key ||
-          id !== acceptance.id ||
-          cwd !== acceptance.cwd ||
-          sessionFile !== acceptance.file ||
-          pane !== acceptance.identity.pane ||
-          pid !== acceptance.identity.pid ||
-          serverPid !== acceptance.identity.serverPid)
-      )
-        return;
-      verifyingAcceptance = false;
-      const token = launchToken();
-      if (!isShuttingDown && !hasReloaded) {
-        try {
-          reloadProof = prepareReloadProof(
-            reloadMode?.take(),
-            ctx,
-            sessionFile,
-            paths.socketPath,
-            identity,
-            token,
-          );
-        } catch (error) {
-          reloadDiagnostic(ctx, `cannot install the input wait observer: ${String(error)}`);
-        }
-      }
-      const metadata = Buffer.from(
-        JSON.stringify({
-          id,
-          file: sessionFile,
-          cwd,
-          pid,
-          startup,
-          token,
-          ...(process.env.PI_TMUX_STARTUP_MODE === "warm" ? { warm: true } : {}),
-          ...(pid === process.pid ? {} : { processPid: process.pid }),
-          ...(reloadProof ? { reloadReadiness: "pending" } : {}),
-        }),
-      ).toString("base64");
-      publishingReady = startup === "ready";
-      await execute(
-        "tmux",
-        tmuxArgs(paths, ["set-option", "-p", "-t", pane, "@pi-tmux-session", metadata]),
-      );
-      if (startup === "ready") {
-        ready = { id, pane, serverPid: identity.serverPid, panePid: identity.pid };
-      }
-      startReloadPublisher();
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      if (verifyingAcceptance) {
-        ctx.ui.notify(`pi-mux: cannot verify deferred startup acceptance: ${reason}`, "warning");
-        return;
-      }
-      if (publishingReady) {
-        try {
-          await confirmReady(ctx);
-          if (ready) {
-            startReloadPublisher();
-            ctx.ui.notify(
-              `pi-mux: readiness confirmed after publication error: ${reason}`,
-              "warning",
-            );
-            return;
-          }
-        } catch (verificationError) {
-          if (reloadProof) finishReloadProof(reloadProof);
-          const verificationReason =
-            verificationError instanceof Error
-              ? verificationError.message
-              : String(verificationError);
-          const warning = `Cannot confirm startup publication: ${reason}; ${verificationReason}`;
-          ctx.ui.notify(warning, "warning");
-          return;
-        }
-      }
-      if (reloadProof) finishReloadProof(reloadProof);
-      ctx.ui.notify(reason, "error");
-      process.exitCode = 1;
-      ctx.shutdown();
-    }
-  }
-
-  function startReloadPublisher(): void {
-    if (
-      !reloadProof ||
-      isShuttingDown ||
-      detachReloadPublisher ||
-      reloadProof.controller.signal.aborted
-    )
-      return;
-    detachReloadPublisher = attachReloadPublisher(reloadProof, pi);
-    void reloadProof.publish?.();
-  }
-}
-
-type ReloadProof = {
-  id: string;
-  file: string;
-  cwd: string;
-  source: ManagedPaneBinding;
-  observed: boolean;
-  publishing: boolean;
-  controller: AbortController;
-  stopWaiting: () => void;
-  publish?: () => Promise<void>;
-};
-
-type DeferredAcceptance = {
-  key: string;
-  identity: ManagedPaneIdentity;
-  id: string;
-  file: string;
-  cwd: string;
-};
-
-const DEFERRED_ACCEPTANCE = Symbol.for("pi-mux-bridge.deferred-acceptance");
-const DEFERRED_STARTUP = Symbol.for("pi-mux-bridge.deferred-startup");
-const RELOAD_PROOF = Symbol.for("pi-mux-bridge.reload-proof");
-const INITIAL_RELOAD_PUBLICATION_RETRY_DELAY_MS = 1_000;
-const MAX_RELOAD_PUBLICATION_RETRY_DELAY_MS = 30_000;
-const STARTUP_INPUT_DRAINED_ACK = "PI_MUX_STARTUP_INPUT_DRAINED";
-const SESSION_ID = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/i;
-const LAUNCH_TOKEN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-function startupRequestKey(command: string, token: string): string | undefined {
-  const { TMUX, TMUX_PANE, PI_TMUX_SESSION_ID } = process.env;
-  if (!TMUX || !TMUX_PANE) return;
-  return JSON.stringify([TMUX, TMUX_PANE, PI_TMUX_SESSION_ID, token, command]);
-}
-
-async function readStartupMetadata(
-  execute: Execute,
-  paths: TmuxPaths,
-  pane: string,
-): Promise<string> {
-  const result = await execute(
-    "tmux",
-    tmuxArgs(paths, ["display-message", "-p", "-t", pane, "#{@pi-tmux-session}"]),
-  );
-  return result.stdout.trim();
-}
-
-function dedicatedPaths(pi: TmuxPathsSource): TmuxPaths | undefined {
-  const paths = resolvedTmuxPaths(pi);
-  return paths && (process.env.TMUX ?? "").split(",")[0] === paths.socketPath ? paths : undefined;
-}
-
-function isDedicatedSocket(pi: TmuxPathsSource): boolean {
-  return dedicatedPaths(pi) !== undefined;
-}
-
-function currentReloadProof(): ReloadProof | undefined {
-  const prototype = sdk.InteractiveMode?.prototype;
-  return prototype && Reflect.get(prototype, RELOAD_PROOF);
-}
-
-function captureInteractiveMode() {
-  const prototype = sdk.InteractiveMode?.prototype;
-  if (!prototype || currentReloadProof()) return;
-  const run = prototype.run;
-  if (typeof run !== "function" || typeof prototype.getUserInput !== "function") return;
-  if (!process.env.TMUX) return;
-  let getMode: (() => InteractiveMode) | undefined;
-  if (!Reflect.set(prototype, "run", captureRun)) return;
-  return { stop, take };
-
-  function captureRun(this: InteractiveMode): Promise<void> {
-    stop();
-    getMode = () => this;
-    return run.call(this);
-  }
-
-  function stop(): void {
-    getMode = undefined;
-    if (prototype.run === captureRun) prototype.run = run;
-  }
-
-  function take(): InteractiveMode | undefined {
-    const mode = getMode?.();
-    stop();
-    return mode;
-  }
-}
-
-function matchesReloadContext(proof: ReloadProof, ctx: ExtensionContext, pi: TmuxPathsSource) {
-  const file = ctx.sessionManager.getSessionFile();
-  const socketPath = dedicatedPaths(pi)?.socketPath;
-  return (
-    socketPath !== undefined &&
-    !!file &&
-    proof.id === ctx.sessionManager.getSessionId() &&
-    proof.file === resolve(file) &&
-    proof.cwd === ctx.cwd &&
-    proof.source.socketPath === socketPath &&
-    proof.source.paneId === process.env.TMUX_PANE &&
-    proof.source.token === process.env.PI_TMUX_LAUNCH_TOKEN
-  );
-}
-
-function finishReloadProof(proof: ReloadProof): void {
-  proof.controller.abort();
-  delete proof.publish;
-  proof.stopWaiting();
-  if (currentReloadProof() === proof)
-    Reflect.deleteProperty(sdk.InteractiveMode.prototype, RELOAD_PROOF);
-}
-
-// Pi has no extension event after CLI prompts; observe the editor wait in run(): https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-function prepareReloadProof(
-  mode: InteractiveMode | undefined,
-  ctx: ExtensionContext,
-  file: string,
-  socketPath: string,
-  { pane, serverPid, pid }: ManagedPaneIdentity,
-  token: string,
-): ReloadProof | undefined {
-  if (!mode || !hasObservableEditorWait(mode)) {
-    reloadDiagnostic(ctx, `cannot verify the input wait in pi ${sdk.VERSION ?? "unknown"}`);
-    return;
-  }
-  const id = ctx.sessionManager.getSessionId();
-  if (
-    !SESSION_ID.test(id) ||
-    !LAUNCH_TOKEN.test(token) ||
-    !/^%\d+$/.test(pane) ||
-    !Number.isSafeInteger(serverPid) ||
-    serverPid <= 0 ||
-    !Number.isSafeInteger(pid) ||
-    pid <= 0 ||
-    mode["sessionManager"] !== ctx.sessionManager ||
-    Object.hasOwn(mode, "getUserInput") ||
-    currentReloadProof()
-  ) {
-    reloadDiagnostic(ctx, "cannot verify the launch identity");
-    return;
-  }
-
-  const getUserInput = mode.getUserInput;
-  const proof: ReloadProof = {
-    id,
-    file,
-    cwd: ctx.cwd,
-    source: { socketPath, serverPid, paneId: pane, pid: process.pid, token },
-    observed: false,
-    publishing: false,
-    controller: new AbortController(),
-    stopWaiting,
-  };
-  if (!Reflect.set(mode, "getUserInput", observeEditorWait)) {
-    reloadDiagnostic(ctx, "cannot install the input wait observer");
-    return;
-  }
-  if (!Reflect.set(sdk.InteractiveMode.prototype, RELOAD_PROOF, proof)) {
-    stopWaiting();
-    reloadDiagnostic(ctx, "cannot retain the input wait observer");
-    return;
-  }
-  return proof;
-
-  function stopWaiting(): void {
-    if (mode!.getUserInput === observeEditorWait) Reflect.deleteProperty(mode!, "getUserInput");
-  }
-
-  function observeEditorWait(this: InteractiveMode): Promise<string> {
-    if (this !== mode || proof.controller.signal.aborted) return getUserInput.call(this);
-    if (!hasObservableEditorWait(this)) {
-      finishReloadProof(proof);
-      reloadDiagnostic(ctx, `cannot verify the input queue in pi ${sdk.VERSION}`);
-      return getUserInput.call(this);
-    }
-    const manager = this["sessionManager"];
-    const file = manager.getSessionFile();
-    if (
-      manager.getSessionId() !== proof.id ||
-      !file ||
-      resolve(file) !== proof.file ||
-      manager.getCwd() !== proof.cwd
-    ) {
-      finishReloadProof(proof);
-      reloadDiagnostic(ctx, "input wait no longer matches the launch session");
-      return getUserInput.call(this);
-    }
-    const isQueueEmpty = this["pendingUserInputs"].length === 0;
-    const before = this["onInputCallback"];
-    const input = getUserInput.call(this);
-    const after = this["onInputCallback"];
-    if (isQueueEmpty && typeof after === "function" && after !== before) {
-      proof.observed = true;
-      stopWaiting();
-      void proof.publish?.();
-    }
-    return input;
-  }
-}
-
-function hasObservableEditorWait(mode: InteractiveMode): boolean {
-  return (
-    typeof mode.getUserInput === "function" &&
-    Array.isArray(mode["pendingUserInputs"]) &&
-    "onInputCallback" in mode
-  );
-}
-
-function attachReloadPublisher(proof: ReloadProof, pi: Pick<ExtensionAPI, "exec">): () => void {
-  const args = stateCommandArgs(proof.source, proof.id, ["--startup-input-drained"]);
-  const signal = proof.controller.signal;
-  let retryDelayMs = INITIAL_RELOAD_PUBLICATION_RETRY_DELAY_MS;
-  let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  proof.publish = publish;
-  return () => {
-    if (isAttached()) delete proof.publish;
-    if (retryTimer !== undefined) {
-      clearTimeout(retryTimer);
-      retryTimer = undefined;
-    }
-  };
-
-  function isAttached(): boolean {
-    return proof.publish === publish;
-  }
-
-  async function publish(): Promise<void> {
-    if (
-      !proof.observed ||
-      proof.publishing ||
-      retryTimer !== undefined ||
-      signal.aborted ||
-      !isAttached()
-    )
-      return;
-    proof.publishing = true;
-    try {
-      const wasPublished = await sendProof();
-      if (signal.aborted) return;
-      if (wasPublished) finishReloadProof(proof);
-      else if (isAttached()) {
-        retryTimer = setTimeout(retry, retryDelayMs);
-        retryDelayMs = Math.min(retryDelayMs * 2, MAX_RELOAD_PUBLICATION_RETRY_DELAY_MS);
-      }
-    } finally {
-      proof.publishing = false;
-      if (!isAttached() && !signal.aborted) void proof.publish?.();
-    }
-  }
-
-  async function sendProof(): Promise<boolean> {
-    try {
-      // Windows must finish transport cleanup; SDK cancellation kills the CLI: https://github.com/earendil-works/pi/blob/v1.4.0/packages/coding-agent/src/core/exec.ts
-      const options =
-        process.platform === "win32" ? undefined : { timeout: TMUX_TIMEOUT_MS, signal };
-      const result = await pi.exec(resolvePiMuxExecutable(), args, options);
-      return (
-        !result.killed &&
-        !("truncated" in result && result.truncated) &&
-        result.code === 0 &&
-        result.stdout.replace(/\r?\n$/, "") === STARTUP_INPUT_DRAINED_ACK
-      );
+      if (this.connected)
+        await connection.request({ op: "publish", notification: { kind: "clear" } });
     } catch {
-      return false;
+      return;
+    } finally {
+      connection.close();
     }
   }
 
-  function retry(): void {
-    retryTimer = undefined;
-    void publish();
-  }
-}
-
-function reloadDiagnostic(ctx: ExtensionContext, reason: string): void {
-  ctx.ui.notify(`pi-mux: reload readiness not published: ${reason}`, "warning");
-}
-
-function backgroundExecutor(pi: Pick<ExtensionAPI, "exec">, ctx: ExtensionContext): Execute {
-  return async function execute(command, args, options) {
-    const result = await pi.exec(command, args, {
-      cwd: ctx.cwd,
-      timeout: options?.timeout ?? TMUX_TIMEOUT_MS,
-    });
-    if (result.killed || ("truncated" in result && result.truncated === true) || result.code !== 0)
-      throw new Error(`pi-mux startup failed: ${result.stderr || result.stdout || result.code}`);
-    return result;
-  };
-}
-
-type MessageExecResult = Awaited<ReturnType<Execute>> & { truncated?: boolean };
-type MessageExecute = (
-  ...args: [...Parameters<Execute>, operationName?: string]
-) => Promise<MessageExecResult>;
-
-class MessagePollError extends Error {}
-
-class MessagePollCommandError extends MessagePollError {
-  readonly isPaneMissing: boolean;
-
-  constructor(
-    operation: string,
-    elapsedMs: number,
-    result?: MessageExecResult,
-    rejection?: unknown,
-  ) {
-    const truncated = result?.truncated === true;
-    const timeout =
-      !result || (result.killed && truncated) ? "unknown" : result.killed ? "yes" : "no";
-    const execCode =
-      result?.killed && result.code === 0 && result.truncated === undefined
-        ? "unknown"
-        : (result?.code ?? "unknown");
-    const truncation = result ? (truncated ? "yes" : "no") : "unknown";
-    const execStatus = `exec_code=${execCode}`;
-    const timeoutStatus = `timeout=${timeout}`;
-    const truncationStatus = `truncated=${truncation}`;
-    const status = truncated
-      ? [truncationStatus, execStatus, timeoutStatus]
-      : timeout === "yes"
-        ? [timeoutStatus, execStatus, truncationStatus]
-        : [execStatus, timeoutStatus, truncationStatus];
-    super(`tmux ${operation} ${status.join(" ")} elapsed=${elapsedMs}ms`);
-    const reason = result
-      ? result.stderr || result.stdout
-      : rejection instanceof Error
-        ? rejection.message
-        : String(rejection);
-    this.isPaneMissing = PANE_MISSING_REASON.test(reason.trim());
-  }
-}
-
-function messageExecutor(pi: Pick<ExtensionAPI, "exec">, ctx: ExtensionContext): MessageExecute {
-  return async function execute(command, args, options, operationName) {
-    const operation = operationName ?? args[TMUX_SUBCOMMAND_INDEX] ?? "unknown";
-    const startedMs = performance.now();
-    let result: MessageExecResult;
+  private connect(): void {
+    if (!this.active) return;
     try {
-      result = await pi.exec(command, args, {
-        cwd: ctx.cwd,
-        timeout: options?.timeout ?? TMUX_TIMEOUT_MS,
+      this.connection = new BridgeConnection(this.launch, this.history.server, {
+        bound: (server, acceptedMessageId) => {
+          if (!this.active) return;
+          this.connected = true;
+          this.history.server = server;
+          if (acceptedMessageId && acceptedMessageId === this.history.inbox.pendingReceipt) {
+            this.replayedReceipt = acceptedMessageId;
+            void this.acknowledge({ op: "consume", messageId: acceptedMessageId });
+          }
+          if (!this.managed) {
+            this.managed = true;
+            this.identified.resolve();
+            this.retryMs = RETRY_MS;
+            try {
+              recordDispatchTicket(this.pi, this.ctx.sessionManager, process.env);
+            } catch {
+              this.report("ticket", "record failed");
+            }
+            this.publication.bind();
+          } else this.schedule();
+        },
+        receive: (frame) => this.receive(frame),
+        disconnected: (reason) => this.disconnected(reason),
       });
     } catch (error) {
-      throw new MessagePollCommandError(
-        operation,
-        Math.round(performance.now() - startedMs),
-        undefined,
-        error,
-      );
+      this.disconnected(error instanceof Failure ? error : new Failure("disconnected"));
     }
-    if (result.killed || result.truncated === true || result.code !== 0)
-      throw new MessagePollCommandError(
-        operation,
-        Math.round(performance.now() - startedMs),
-        result,
-      );
-    return result;
-  };
+  }
+
+  private disconnected(reason: Failure): void {
+    this.connected = false;
+    this.connection = undefined;
+    this.pendingMessage = undefined;
+    this.replayedReceipt = undefined;
+    clearTimeout(this.recheck);
+    this.recheck = undefined;
+    if (!this.active) return;
+    if (reason.kind === "absent" || reason.kind === "mismatch") {
+      this.active = false;
+      this.identified.resolve();
+      this.stopObserving?.();
+      clearTimeout(this.retry);
+      return;
+    }
+    this.report("receive", reason.kind);
+    this.recover();
+  }
+
+  private recover(): void {
+    if (this.retry || !this.active) return;
+    this.retry = setTimeout(() => {
+      this.retry = undefined;
+      if (this.connected) this.schedule();
+      else this.connect();
+    }, this.retryMs);
+    this.retryMs = nextRetryMs(this.retryMs);
+  }
+
+  private schedule(): void {
+    const connection = this.connection;
+    if (!this.active || !this.connected || !connection) return;
+    this.deliver();
+    if (this.retry || this.publishing) return;
+    const publication = this.next();
+    if (!publication) return;
+    this.publishing = connection
+      .request(publication.request)
+      .then(
+        () => {
+          if (!this.active) return;
+          this.retryMs = RETRY_MS;
+          publication.commit();
+        },
+        () => {
+          if (this.connected) this.recover();
+        },
+      )
+      .finally(() => {
+        this.publishing = undefined;
+        this.schedule();
+      });
+  }
+
+  private next(): { request: Request; commit(): void } | undefined {
+    const accept = this.create && !this.history.accepted;
+    if (accept || (this.discovered && !this.notifiedReady)) {
+      return {
+        request: {
+          op: "metadata",
+          startup: accept ? "accepted" : "ready",
+          file: this.file,
+          cwd: this.cwd,
+          reloadReadiness: this.stopObserving || this.history.observed ? "pending" : undefined,
+        },
+        commit: () => {
+          if (accept) this.history.accepted = true;
+          else {
+            this.notifiedReady = true;
+            this.recoverDraft(this.ctx);
+          }
+        },
+      };
+    }
+    if (!this.discovered) return;
+    if (this.history.observed && !this.history.drained) {
+      return {
+        request: { op: "publish", notification: { kind: "startup-input-drained" } },
+        commit: () => {
+          this.history.drained = true;
+        },
+      };
+    }
+    const state = this.publication.next();
+    if (state)
+      return { request: { op: "publish", notification: state.notification }, commit: state.commit };
+  }
+
+  private receive(frame: Record<string, unknown>): void {
+    if (!this.active || this.ctx.sessionManager.getSessionId() !== this.launch.id) return;
+    const { event, viewId } = frame;
+    switch (event) {
+      case "paint":
+        this.screen.requestRender(true);
+        return;
+      case "quit":
+        this.ctx.shutdown();
+        return;
+      case "message":
+        if (this.pendingMessage !== undefined || !frame.message) throw new Failure("protocol");
+        this.pendingMessage = frame.message;
+        this.deliver();
+        return;
+      case "view":
+      case "cancelView": {
+        if (typeof viewId !== "string" || !UUID.test(viewId)) throw new Failure("protocol");
+        const views = this.history.inbox.views;
+        if (event === "cancelView") {
+          views.delete(viewId);
+          return;
+        }
+        let recorded = views.get(viewId);
+        if (recorded === undefined) {
+          try {
+            recorded = recordViewReceipt(this.pi, this.ctx.sessionManager, frame.receipt);
+          } catch {
+            this.report("view", "record failed");
+            recorded = false;
+          }
+          views.set(viewId, recorded);
+        }
+        void this.acknowledge({ op: "viewed", viewId, recorded });
+        return;
+      }
+      default:
+        throw new Failure("protocol");
+    }
+  }
+
+  private deliver(): void {
+    if (!this.discovered || this.pendingMessage === undefined || this.recheck) return;
+    if (this.publication.waitingForApproval && this.ctx.isIdle()) return;
+    try {
+      const receipt = this.history.inbox.deliver(this.pi, this.ctx, this.pendingMessage);
+      if (receipt) {
+        if (receipt.discarded) this.report("message", "invalid envelope");
+        this.pendingMessage = undefined;
+        if (receipt.messageId !== this.replayedReceipt) void this.acknowledge(receipt);
+        return;
+      }
+    } catch (error) {
+      if (error instanceof Failure) {
+        this.connection?.close(error);
+        return;
+      }
+      this.report("message", "injection failed");
+    }
+    this.recheck = setTimeout(() => {
+      this.recheck = undefined;
+      this.deliver();
+    }, MESSAGE_RECHECK_MS);
+  }
+
+  private async acknowledge(
+    receipt: Extract<Request, { op: "consume" | "viewed" }>,
+  ): Promise<void> {
+    const connection = this.connection;
+    if (!connection) return;
+    try {
+      await connection.request(receipt);
+    } catch (error) {
+      if (this.active && this.connection === connection)
+        connection.close(error instanceof Failure ? error : new Failure("disconnected"));
+      return;
+    }
+    if (!this.active || this.connection !== connection) return;
+    if (receipt.op === "viewed") this.history.inbox.views.delete(receipt.viewId);
+    else {
+      if (this.replayedReceipt === receipt.messageId) this.replayedReceipt = undefined;
+      this.history.inbox.confirm(receipt.messageId);
+      this.schedule();
+    }
+  }
+
+  private report(operation: string, failure: string): void {
+    const timestamp = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    this.history.diagnostic = `${timestamp} pi-mux last error: ${operation}: ${failure}`;
+    this.screen.requestRender();
+  }
+}
+
+// Pi exposes no event after CLI inputs finish: https://github.com/earendil-works/pi/blob/v1.8.0/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+function observeInputWait(ctx: ExtensionContext, file: string, observed: () => void) {
+  const prototype = sdk.InteractiveMode?.prototype;
+  const original = prototype?.getUserInput;
+  const manager = ctx.sessionManager;
+  const id = manager.getSessionId();
+  const cwd = ctx.cwd;
+  if (
+    !prototype ||
+    typeof original !== "function" ||
+    !Reflect.set(prototype, "getUserInput", getUserInput)
+  ) {
+    ctx.ui.notify("pi-mux: cannot observe initial input completion", "warning");
+    return;
+  }
+  return stop;
+
+  function stop() {
+    if (prototype.getUserInput === getUserInput) prototype.getUserInput = original;
+  }
+
+  function getUserInput(this: InteractiveMode): Promise<string> {
+    if (this["sessionManager"] !== manager) return original.call(this);
+    const pending = this["pendingUserInputs"];
+    const empty = Array.isArray(pending) && pending.length === 0;
+    const previous = this["onInputCallback"];
+    const input = original.call(this);
+    const callback = this["onInputCallback"];
+    if (!empty || typeof callback !== "function" || callback === previous) return input;
+    stop();
+    const currentFile = manager.getSessionFile();
+    if (
+      manager.getSessionId() === id &&
+      manager.getCwd() === cwd &&
+      currentFile &&
+      resolve(currentFile) === file
+    )
+      observed();
+    return input;
+  }
 }

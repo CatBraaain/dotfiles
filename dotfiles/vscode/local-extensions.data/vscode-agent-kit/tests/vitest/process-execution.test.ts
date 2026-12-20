@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PiMux } from "../../src/pi-mux";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -45,6 +45,10 @@ async function withPiMuxProcess(
   }
 }
 
+beforeEach(() => {
+  vi.stubEnv("PI_TMUX_SOCKET", "/fixture/server.sock");
+});
+
 afterEach(() => {
   vi.unstubAllEnvs();
   spawnMock.mockReset();
@@ -66,17 +70,16 @@ describe("external command environment", () => {
     });
   });
 
-  it("calls pi-mux with argv, cwd, and no inherited tmux context", async () => {
-    vi.stubEnv("TMUX", "/unrelated/socket,1,0");
-    vi.stubEnv("TMUX_PANE", "%9");
+  it("calls pi-mux with argv, cwd, and the configured server without changing the parent", async () => {
+    const parentEnv = { ...process.env };
     succeedWithStdout("Pi session A\nAttach with: pi-mux open A\n");
     expect(await new PiMux().newSession("/project with spaces")).toBe("A");
     expect(spawnMock).toHaveBeenCalledExactlyOnceWith("pi-mux", ["new", "--detached"], {
       cwd: "/project with spaces",
       timeout: 0,
-      env: expect.objectContaining({ TMUX: undefined, TMUX_PANE: undefined }),
+      env: expect.objectContaining({ PI_TMUX_SOCKET: "/fixture/server.sock" }),
     });
-    expect(process.env.TMUX).toBe("/unrelated/socket,1,0");
+    expect(process.env).toEqual(parentEnv);
   });
 
   it.each([
@@ -100,6 +103,20 @@ describe("external command environment", () => {
         timeout: 0,
         env: expect.objectContaining({ COLORTERM: expected, PI_TRUE_COLOR: "0" }),
       });
+      await new PiMux().openDetached({ sessionId: "A", cwd: "/project", temporary: true });
+      expect(spawnMock).toHaveBeenLastCalledWith(
+        "pi-mux",
+        ["open", "--temporary", "--detached", "A"],
+        {
+          cwd: "/project",
+          timeout: 0,
+          env: expect.objectContaining({
+            COLORTERM: expected,
+            PI_TRUE_COLOR: "0",
+            PI_TMUX_SOCKET: "/fixture/server.sock",
+          }),
+        },
+      );
       expect(process.env).toEqual(parentEnv);
     },
   );
@@ -110,7 +127,7 @@ describe("external command environment", () => {
     expect(spawnMock).toHaveBeenCalledExactlyOnceWith("pi-mux", ["list", "--active", "--json"], {
       cwd: undefined,
       timeout: 10_000,
-      env: expect.objectContaining({ TMUX: undefined, TMUX_PANE: undefined }),
+      env: expect.objectContaining({ PI_TMUX_SOCKET: "/fixture/server.sock" }),
     });
     succeedWithStdout("[]\n");
     expect(await new PiMux().current(123)).toBeUndefined();
@@ -120,7 +137,7 @@ describe("external command environment", () => {
       {
         cwd: undefined,
         timeout: 10_000,
-        env: expect.objectContaining({ TMUX: undefined, TMUX_PANE: undefined }),
+        env: expect.objectContaining({ PI_TMUX_SOCKET: "/fixture/server.sock" }),
       },
     );
     succeedWithStdout("");
@@ -128,7 +145,7 @@ describe("external command environment", () => {
     expect(spawnMock).toHaveBeenLastCalledWith("pi-mux", ["switch", "A"], {
       cwd: undefined,
       timeout: 10_000,
-      env: expect.objectContaining({ TMUX: undefined, TMUX_PANE: undefined }),
+      env: expect.objectContaining({ PI_TMUX_SOCKET: "/fixture/server.sock" }),
     });
   });
 
@@ -138,7 +155,7 @@ describe("external command environment", () => {
     expect(spawnMock).toHaveBeenCalledExactlyOnceWith("pi-mux", ["list", "--json"], {
       cwd: undefined,
       timeout: 180_000,
-      env: expect.objectContaining({ TMUX: undefined, TMUX_PANE: undefined }),
+      env: expect.objectContaining({ PI_TMUX_SOCKET: "/fixture/server.sock" }),
     });
   });
 
@@ -181,7 +198,7 @@ describe("external command environment", () => {
         expect(spawnMock).toHaveBeenCalledExactlyOnceWith("pi-mux", ["close", "custom-ID"], {
           cwd: undefined,
           timeout: 0,
-          env: expect.objectContaining({ TMUX: undefined, TMUX_PANE: undefined }),
+          env: expect.objectContaining({ PI_TMUX_SOCKET: "/fixture/server.sock" }),
         });
       },
     );
@@ -198,7 +215,7 @@ describe("external command environment", () => {
           {
             cwd: undefined,
             timeout: 0,
-            env: expect.objectContaining({ TMUX: undefined, TMUX_PANE: undefined }),
+            env: expect.objectContaining({ PI_TMUX_SOCKET: "/fixture/server.sock" }),
           },
         );
       },
@@ -217,7 +234,7 @@ describe("external command environment", () => {
     );
   });
 
-  it("reports an unavailable close CLI without invoking tmux", async () => {
+  it("reports an unavailable close CLI without invoking a fallback", async () => {
     await withPiMuxProcess("", async (cwd) => {
       vi.stubEnv("PATH", join(cwd, "missing"));
       await expect(new PiMux().closeSession("custom-ID")).rejects.toThrow(

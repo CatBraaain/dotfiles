@@ -30,7 +30,7 @@ agents, chat-renderer, custom-editor, downloads-guard, footer, model-sync, model
 
 ## リソースログ
 
-Windows と Linux で [`pi-mux` の専用管理下と確認できた](pi-mux-bridge/session-state.spec.md#管理paneの初期照合) 対話モード（`tui`）の pi のセッション開始を契機に、拡張が pi とその子孫のリソース使用量を自動で保存する。`subagent` の子 pi は子孫として採取し、別の採取を始めない。対象の実体がなくなったら採取を止める。表示用クライアントを切断しても pi が稼働していれば採取を継続する。会話ファイルの有無を開始条件にせず、拡張の再読み込みで同じ実体の採取を重複させない。`pi-mux` の変更や新しいインターフェースを必要としない。
+Windows と Linux で [`pi-mux` の管理下と確認できた](pi-mux-bridge/session-state.spec.md#起動元の初期照合) fullscreen の対話モード（`tui`）の pi のセッション開始を契機に、拡張が pi とその子孫のリソース使用量を自動で保存する。`subagent` の子 pi は子孫として採取し、別の採取を始めない。対象の実体がなくなったら採取を止める。表示用クライアントを切断しても pi が稼働していれば採取を継続する。会話ファイルの有無を開始条件にせず、拡張の再読み込みで同じ実体の採取を重複させない。`pi-mux` の変更や新しいインターフェースを必要としない。
 
 ### 採取と対応付け
 

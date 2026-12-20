@@ -7,3 +7,4 @@ Keys use the expanded (`.exact`-stripped) home-relative paths.
 | key | linux | windows | macos |
 | --- | --- | --- | --- |
 | extensions/pi-extensions/pi-mux-bridge |  |  | - |
+| extensions/pi-extensions/pi-mux-bridge/test-server.ts | - | - | - |

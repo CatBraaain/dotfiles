@@ -1,11 +1,11 @@
 import { createLogUpdate } from "log-update";
-import type { SessionState } from "./pane-state";
+import type { Phase } from "./mux-protocol";
 
 const WAIT_STATUS_REFRESH_MS = 5_000;
 
 export type BusyPi = {
   id: string;
-  state: Exclude<SessionState, "waiting-user"> | "blocked" | "startup" | "unpublished";
+  state: Exclude<Phase, "waiting-user"> | "blocked" | "startup" | "unpublished";
 };
 
 export type RestartReadiness = { busy: BusyPi[]; total: number };

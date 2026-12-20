@@ -1,310 +1,154 @@
 import { describe, it } from "bun:test";
 import assert from "node:assert/strict";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Displayed } from "./mux-protocol";
+import { SessionFixture, waitFor } from "./test-support/session-fixture";
 
-const scratch = "/tmp/work/dotfiles/pi-mux-early-attach";
-const cliPath = join(import.meta.dir, "main.ts");
-const tmuxBinary = process.platform === "linux" ? Bun.which("tmux") : null;
-const waitTimeoutMs = 5_000;
-const pollIntervalMs = 20;
-const testTimeoutMs = 30_000;
+const timeoutMs = 30_000;
+function displayed(fixture: SessionFixture, pid?: number): Displayed[] {
+  const filter = pid === undefined ? [] : ["--client-pid", String(pid)];
+  return JSON.parse(fixture.cli("list", "--displayed", "--json", ...filter));
+}
 
-const fixturePi = `#!${process.execPath}
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-
-const { FIXTURE_DIR, PI_CODING_AGENT_DIR, PI_TMUX_LAUNCH_TOKEN, PI_TMUX_SESSION_ID, TMUX_PANE } = process.env;
-const gate = join(FIXTURE_DIR, "finish-startup");
-writeFileSync(join(FIXTURE_DIR, "pane"), TMUX_PANE);
-while (!existsSync(gate)) await Bun.sleep(${pollIntervalMs});
-if (readFileSync(gate, "utf8") !== "ready") process.exit(42);
-
-const metadata = {
-  id: PI_TMUX_SESSION_ID,
-  cwd: process.cwd(),
-  file: join(PI_CODING_AGENT_DIR, "sessions", PI_TMUX_SESSION_ID + ".jsonl"),
-  pid: process.pid,
-  startup: "ready",
-  token: PI_TMUX_LAUNCH_TOKEN,
-};
-const result = Bun.spawnSync([
-  ${JSON.stringify(tmuxBinary)}, "-S", join(FIXTURE_DIR, "run/pi-tmux/server.sock"),
-  "set-option", "-p", "-t", TMUX_PANE, "@pi-tmux-session",
-  Buffer.from(JSON.stringify(metadata)).toString("base64"),
-]);
-if (!result.success) throw new Error(result.stderr.toString());
-setInterval(() => {}, 1_000);
-`;
-
-describe.skipIf(!tmuxBinary)("new from a Linux terminal", () => {
+describe("interactive attachment", () => {
   it(
-    "attaches to the new pane before ready and registers the workspace after ready",
+    "keeps typed input and the same client across early attachment and readiness",
     async () => {
-      const fixture = new EarlyAttachFixture();
-      try {
-        const cli = fixture.startNew();
-        const { pane, client } = await fixture.waitForEarlyClient(cli);
-        assert.equal(fixture.isWorkspaceRegistered(), false);
-
-        fixture.finishStartup("ready");
-        await waitFor("workspace registration after ready", () =>
-          fixture.isWorkspaceRegistered() ? true : undefined,
-        );
-        assert.equal(fixture.clientInPane(pane), client);
-        assert.equal(cli.exitCode, null);
-
-        fixture.tmux("detach-client", "-t", client);
-        const exitCode = await waitFor(
-          "pi-mux to exit after detach",
-          () => cli.exitCode ?? undefined,
-        );
-        assert.equal(exitCode, 0, fixture.output);
-      } finally {
-        await fixture.close();
-      }
+      await using fixture = new SessionFixture();
+      rmSync(fixture.snapshot);
+      const gate = join(fixture.directory, "hold");
+      writeFileSync(gate, "");
+      const { child, output } = fixture.attach("new");
+      await waitFor("the first paint", () =>
+        fixture.launches().some(({ id }) => output().includes(id + ":")),
+      );
+      const [launch] = fixture.launches();
+      assert.ok(launch, output());
+      assert.ok(launch.tty);
+      assert.equal((await fixture.session(launch.id)).metadata, undefined);
+      assert.deepEqual(JSON.parse(readFileSync(fixture.snapshot, "utf8")).workspaces, []);
+      assert.deepEqual(displayed(fixture), []);
+      child.terminal!.write("draft");
+      await waitFor("typed input", () => output().includes(launch.id + ":draft"));
+      rmSync(gate);
+      await waitFor("the registered client", () => displayed(fixture).length === 1);
+      const session = await fixture.session(launch.id);
+      assert.equal(session.metadata?.startup, "ready");
+      assert.equal(session.pid, launch.pid);
+      assert.deepEqual(JSON.parse(readFileSync(fixture.snapshot, "utf8")).workspaces, [
+        { cwd: fixture.cwd, sessions: [launch.id] },
+      ]);
+      assert.deepEqual(displayed(fixture, process.pid), [
+        {
+          clientPid: child.pid,
+          id: launch.id,
+          cwd: fixture.cwd,
+          file: session.metadata!.file,
+          target: session.instanceId,
+        },
+      ]);
+      assert.equal(child.exitCode, null);
+      child.terminal!.write("-after");
+      await waitFor("input continuity", () => output().includes(launch.id + ":draft-after"));
+      fixture.cli("close", launch.id);
+      assert.equal(await child.exited, 0, output());
+      assert.ok(output().includes("\x1b[?1049l"));
     },
-    testTimeoutMs,
+    timeoutMs,
   );
 
-  it.each(["running", "stopped"] as const)(
-    "reports startup failure in the original terminal and disconnects only the %s client",
-    async (clientState) => {
-      const fixture = new EarlyAttachFixture();
-      try {
-        const survivorPane = fixture.tmux(
-          "new-session",
-          "-d",
-          "-s",
-          "survivor",
-          "-P",
-          "-F",
-          "#{pane_id}",
-          "/bin/sleep",
-          "300",
-        );
-        const survivor = fixture.spawnTerminal([
-          tmuxBinary!,
-          "-S",
-          fixture.socket,
-          "attach-session",
-          "-t",
-          "survivor",
-        ]);
-        const survivorClient = await waitFor("the existing client's attachment", () =>
-          fixture.clientInPane(survivorPane),
-        );
-        const cli = fixture.startNew();
-        const { client } = await fixture.waitForEarlyClient(cli);
-        assert.notEqual(client, survivorClient);
-        if (clientState === "stopped") await fixture.stopClient(client);
-
-        fixture.finishStartup("fail");
-        const exitCode = await waitFor(
-          "pi-mux to exit after startup failure",
-          () => cli.exitCode ?? undefined,
-        );
-        assert.equal(exitCode, 1, fixture.output);
-        await waitFor("the terminal restoration check", () =>
-          fixture.output.includes("Terminal settings restored") ? true : undefined,
-        );
-        assert.match(
-          fixture.output,
-          /pi exited before startup[^\r\n]*\r?\nTerminal settings restored/,
-        );
-        assert.deepEqual(fixture.clients(), [{ client: survivorClient, pane: survivorPane }]);
-        assert.equal(survivor.exitCode, null);
-        assert.equal(fixture.isWorkspaceRegistered(), false);
-      } finally {
-        await fixture.close();
-      }
+  it(
+    "reports a failed early startup to its client and leaves the other client attached",
+    async () => {
+      await using fixture = new SessionFixture();
+      const survivor = fixture.attach("new");
+      await waitFor("the first attachment", () => displayed(fixture).length === 1);
+      const before = displayed(fixture);
+      const cwd = join(fixture.directory, "second");
+      mkdirSync(cwd);
+      writeFileSync(join(fixture.directory, "hold"), "");
+      const { child, output } = fixture.attach("new", "--cwd", cwd);
+      await waitFor("early attachment", () =>
+        fixture
+          .launches()
+          .some((launch) => launch.cwd === cwd && output().includes(launch.id + ":")),
+      );
+      writeFileSync(join(fixture.directory, "exit"), "");
+      assert.equal(await child.exited, 1, output());
+      assert.match(output(), /Pi exited or changed during startup/);
+      assert.ok(output().includes("\x1b[?1049l"));
+      assert.equal(survivor.child.exitCode, null);
+      assert.deepEqual(displayed(fixture), before);
     },
-    testTimeoutMs,
+    timeoutMs,
+  );
+
+  it(
+    "switches only the chosen client, keeps its display across reload and guards a displayed temporary session",
+    async () => {
+      await using fixture = new SessionFixture();
+      const id = "temporary";
+      const saved = join(fixture.directory, "saved");
+      mkdirSync(saved);
+      const file = join(saved, "temporary.jsonl");
+      fixture.env.PI_CODING_AGENT_SESSION_DIR = saved;
+      writeFileSync(
+        file,
+        JSON.stringify({
+          type: "session",
+          id,
+          cwd: fixture.cwd,
+          version: 1,
+          timestamp: new Date().toISOString(),
+        }) + "\n",
+      );
+      const first = fixture.attach("open", "--temporary", id);
+      await waitFor("the first attachment", () => displayed(fixture).length === 1);
+      const original = displayed(fixture);
+      const second = fixture.attach("open", "--temporary", id);
+      await waitFor("both attachments", () => displayed(fixture).length === 2);
+      const both = displayed(fixture);
+      assert.deepEqual(both, [original[0], { ...original[0], clientPid: second.child.pid }]);
+      assert.equal(
+        fixture.run(["list", "--displayed", "--json", "--client-pid", String(process.pid)]).status,
+        1,
+      );
+      assert.equal(fixture.run(["switch", id]).status, 1);
+      assert.equal(fixture.run(["switch", "unknown"]).status, 2);
+      assert.equal(fixture.run(["switch", id, "--client-pid", "2147483647"]).status, 3);
+      const failed = fixture.run(["new", "--client-pid", "2147483647"]);
+      assert.equal(failed.status, 1);
+      assert.equal(failed.stdout, "");
+      assert.deepEqual(displayed(fixture), both);
+      const warm = (await fixture.inventory()).sessions.find((session) => session.warm)!;
+      assert.ok(warm);
+      assert.equal(
+        fixture.cli("new", "--client-pid", String(second.child.pid)),
+        "Pi session " + warm.id + "\nAttach with: pi-mux open " + warm.id + "\n",
+      );
+      assert.deepEqual(displayed(fixture, first.child.pid), original);
+      assert.equal(displayed(fixture, second.child.pid)[0]!.id, warm.id);
+      assert.equal(fixture.cli("close", "--if-temporary", id), "");
+      assert.equal((await fixture.session(id)).temporary, true);
+      fixture.cli("switch", id, "--client-pid", String(second.child.pid));
+      assert.deepEqual(displayed(fixture), both);
+      const prior = await fixture.session(id);
+      fixture.cli("reload", id);
+      assert.notEqual((await fixture.session(id)).token, prior.token);
+      assert.equal((await fixture.session(id)).temporary, true);
+      assert.deepEqual(displayed(fixture), both);
+      fixture.cli("switch", warm.id, "--client-pid", String(second.child.pid));
+      fixture.cli("switch", warm.id, "--client-pid", String(first.child.pid));
+      fixture.cli("close", "--if-temporary", id);
+      assert.deepEqual(
+        (await fixture.inventory()).sessions.map((s) => s.id),
+        [warm.id],
+      );
+      assert.equal(displayed(fixture).length, 2);
+      fixture.cli("close", warm.id);
+      assert.deepEqual(await Promise.all([first.child.exited, second.child.exited]), [0, 0]);
+    },
+    timeoutMs,
   );
 });
-
-class EarlyAttachFixture {
-  readonly directory: string;
-  readonly socket: string;
-  private readonly workspace: string;
-  private readonly config: string;
-  private readonly env: Record<string, string>;
-  private readonly processes: Bun.Subprocess[] = [];
-  private stoppedClientPid?: number;
-  private terminalOutput = "";
-
-  get output(): string {
-    return this.terminalOutput;
-  }
-
-  constructor() {
-    mkdirSync(scratch, { recursive: true });
-    this.directory = mkdtempSync(join(scratch, "test-"));
-    this.socket = join(this.directory, "run/pi-tmux/server.sock");
-    this.workspace = join(this.directory, "workspace");
-    this.config = join(this.directory, "home/.config/tmux/pi.conf");
-    this.env = {
-      HOME: join(this.directory, "home"),
-      XDG_RUNTIME_DIR: join(this.directory, "run"),
-      PI_CODING_AGENT_DIR: join(this.directory, "agent"),
-      PATH: `${join(this.directory, "bin")}:${process.env.PATH ?? ""}`,
-      TERM: "xterm-256color",
-      FIXTURE_DIR: this.directory,
-    };
-    for (const directory of [
-      "bin",
-      "home/.config/tmux",
-      "run/pi-tmux",
-      "agent/extensions/pi-extensions",
-      "agent/sessions",
-      "workspace",
-    ])
-      mkdirSync(join(this.directory, directory), { recursive: true, mode: 0o700 });
-    writeFileSync(this.config, "set -g exit-empty off\nset -g detach-on-destroy off\n");
-    writeFileSync(join(this.directory, "agent/extensions/pi-extensions/index.ts"), "");
-    writeFileSync(join(this.directory, "bin/pi"), fixturePi, { mode: 0o700 });
-  }
-
-  startNew(): Bun.Subprocess {
-    return this.spawnTerminal(
-      [
-        "/bin/sh",
-        "-c",
-        `before=$(stty -g) || exit 70
-"$@"
-status=$?
-after=$(stty -g) || exit 70
-if [ "$before" != "$after" ]; then
-  printf 'Terminal settings changed\\n' >&2
-  exit 71
-fi
-printf 'Terminal settings restored\\n'
-exit "$status"`,
-        "pi-mux",
-        process.execPath,
-        cliPath,
-        "new",
-        "--cwd",
-        this.workspace,
-      ],
-      (data) => {
-        this.terminalOutput += Buffer.from(data).toString("utf8");
-      },
-    );
-  }
-
-  spawnTerminal(command: string[], onData?: (data: Uint8Array) => void): Bun.Subprocess {
-    const child = Bun.spawn(command, {
-      cwd: this.workspace,
-      env: this.env,
-      terminal: { cols: 80, rows: 24, data: (_terminal, data) => onData?.(data) },
-    });
-    this.processes.push(child);
-    return child;
-  }
-
-  async waitForEarlyClient(cli: Bun.Subprocess) {
-    const marker = join(this.directory, "pane");
-    const pane = await waitFor("fixture pi pane", () => {
-      assert.equal(cli.exitCode, null, this.output);
-      return existsSync(marker) ? readFileSync(marker, "utf8") || undefined : undefined;
-    });
-    const client = await waitFor(
-      `a client attached to ${pane} while the fixture withholds ready`,
-      () => {
-        assert.equal(cli.exitCode, null, this.output);
-        return this.clientInPane(pane);
-      },
-    );
-    return { pane, client };
-  }
-
-  finishStartup(outcome: "ready" | "fail"): void {
-    const pendingGate = join(this.directory, "finish-startup.tmp");
-    writeFileSync(pendingGate, outcome);
-    renameSync(pendingGate, join(this.directory, "finish-startup"));
-  }
-
-  isWorkspaceRegistered(): boolean {
-    const snapshot = join(this.directory, "agent/pi-tmux/pi-mux-restore.json");
-    if (!existsSync(snapshot)) return false;
-    const { workspaces } = JSON.parse(readFileSync(snapshot, "utf8")) as {
-      workspaces: { cwd: string }[];
-    };
-    return workspaces.some(({ cwd }) => cwd === this.workspace);
-  }
-
-  async stopClient(client: string): Promise<void> {
-    const pid = Number(this.tmux("display-message", "-p", "-c", client, "#{client_pid}"));
-    assert.ok(Number.isSafeInteger(pid) && pid > 0);
-    process.kill(pid, "SIGSTOP");
-    this.stoppedClientPid = pid;
-    await waitFor("the tmux client to stop", () =>
-      /^State:\s+T/m.test(readFileSync(`/proc/${pid}/status`, "utf8")) ? true : undefined,
-    );
-  }
-
-  clients() {
-    const clients = this.tmux("list-clients", "-F", "#{client_name}|#{pane_id}");
-    return clients
-      .split("\n")
-      .filter(Boolean)
-      .map((row) => {
-        const [client, pane] = row.split("|");
-        return { client, pane };
-      });
-  }
-
-  clientInPane(pane: string): string | undefined {
-    return this.clients().find((entry) => entry.pane === pane)?.client;
-  }
-
-  tmux(...args: string[]): string {
-    const result = this.runTmux(...args);
-    assert.equal(result.exitCode, 0, `${args[0]}: ${result.stderr.toString()}`);
-    return result.stdout.toString().trimEnd();
-  }
-
-  private runTmux(...args: string[]) {
-    return Bun.spawnSync([tmuxBinary!, "-S", this.socket, "-f", this.config, ...args], {
-      env: this.env,
-      timeout: waitTimeoutMs,
-    });
-  }
-
-  async close(): Promise<void> {
-    if (existsSync(this.socket)) {
-      const clients = this.runTmux("list-clients", "-F", "#{client_pid}");
-      if (
-        this.stoppedClientPid &&
-        clients.stdout.toString().split("\n").includes(String(this.stoppedClientPid))
-      )
-        process.kill(this.stoppedClientPid, "SIGCONT");
-      this.runTmux("kill-server");
-    }
-    for (const child of this.processes) {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-      await child.exited;
-      child.terminal?.close();
-    }
-    rmSync(this.directory, { recursive: true, force: true });
-  }
-}
-
-async function waitFor<T>(description: string, sample: () => T | undefined): Promise<T> {
-  const deadline = performance.now() + waitTimeoutMs;
-  while (performance.now() < deadline) {
-    const result = sample();
-    if (result !== undefined) return result;
-    await Bun.sleep(pollIntervalMs);
-  }
-  throw new Error(`Timed out waiting for ${description}`);
-}

@@ -2,23 +2,13 @@ import { createHash } from "node:crypto";
 import { readlinkSync, realpathSync } from "node:fs";
 import { createServer } from "node:net";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import type { TmuxConfig } from "./configuration";
+import type { Config } from "./configuration";
 import { platform } from "./platform";
 import { POLL_INTERVAL_MS, STARTUP_TIMEOUT_MS } from "./session-model";
-import { windowsManagement } from "./mux";
-import type { WindowsManagement } from "./windows/windows-management";
 
 export class LockBusyError extends Error {}
 
 export type ReleaseLock = () => Promise<void>;
-
-export function lockAddress(config: TmuxConfig, scope = ""): string {
-  const key = createHash("sha256")
-    .update(realpathSync(config.stateDirectory))
-    .update(scope)
-    .digest("hex");
-  return platform.lockAddress(key);
-}
 
 export async function tryAcquireLock(address: string): Promise<ReleaseLock | undefined> {
   const lock = createServer((socket) => socket.destroy());
@@ -49,7 +39,8 @@ export function canonicalSocketPath(path: string): string {
   try {
     link = readlinkSync(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === path) throw error;
+    const { code } = error as NodeJS.ErrnoException;
+    if (parent === path || (code !== "ENOENT" && code !== "EINVAL")) throw error;
     return join(canonicalSocketPath(parent), basename(path));
   }
   const physicalParent = canonicalSocketPath(parent);
@@ -62,19 +53,13 @@ export function canonicalSocketPath(path: string): string {
 }
 
 export async function withLock<T>(
-  config: TmuxConfig,
+  config: Config,
   action: () => Promise<T>,
   mode: "wait" | "try" = "wait",
 ): Promise<T> {
   const deadline = Date.now() + STARTUP_TIMEOUT_MS;
-  if (platform.windows) {
-    const statePath = canonicalSocketPath(config.stateDirectory).toLowerCase();
-    return await withLockKey(windowsManagement(config).lockResource, deadline, mode, () =>
-      withLockKey(statePath, deadline, mode, action),
-    );
-  }
-  const statePath = realpathSync(config.stateDirectory);
-  const socketPath = canonicalSocketPath(config.socket);
+  const statePath = lockPath(config.stateDirectory);
+  const socketPath = lockPath(config.socket);
   return await withLockKey(`socket:${socketPath}`, deadline, mode, () =>
     withLockKey(statePath, deadline, mode, action),
   );
@@ -104,7 +89,7 @@ export async function withLockKey<T>(
   throw new Error("Timed out waiting for another pi-mux operation");
 }
 
-export function windowsClaimLock(management: WindowsManagement) {
-  return <T>(action: () => Promise<T>) =>
-    withLockKey(management.claimLockResource, Date.now() + STARTUP_TIMEOUT_MS, "wait", action);
+export function lockPath(path: string): string {
+  const canonical = canonicalSocketPath(path);
+  return platform.windows ? canonical.toLowerCase() : canonical;
 }

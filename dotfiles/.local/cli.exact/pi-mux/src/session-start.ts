@@ -1,80 +1,77 @@
-import { statSync } from "node:fs";
-import { dirname } from "node:path";
+import { statSync, realpathSync } from "node:fs";
 import type { Operation } from "./cli-arguments";
-import { type Config, prepareDirectory, type TmuxConfig } from "./configuration";
-import { InitialRequestFiles } from "./initial-request-files";
-import { createNew, openSaved, resolveSaved, type SessionTarget } from "./launch-session";
-import { windowsClaimLock, withLock } from "./locks";
-import { promoteSession } from "./pane-inventory";
-import { platform } from "./platform";
-import { snapshotSessions, startAndRestore, type WindowsBootstrap } from "./restoration";
-import { registerWorkspaces, SnapshotReadError } from "./restore-state";
-import { configuredSessionRoot, rememberSessionRoot } from "./saved-sessions";
-import { errorMessage, type Pane } from "./session-model";
-import { windowsManagement } from "./mux";
-import { switchSession, switchWindowsNewClient } from "./tmux-clients";
-import { watchWindowsClientResize } from "./windows/windows-client-resize";
-import { attachWindowsEarlyClient } from "./windows/windows-early-attach";
+import { type Config, prepareDirectory } from "./configuration";
+import {
+  findSession,
+  newConversation,
+  piLaunch,
+  resolveOpen,
+  targetOf,
+  waitForSession,
+  type StartedSession,
+} from "./launch-session";
+import { withLock } from "./locks";
+import { attachMux, connectMux, startMux, type Attachment, type MuxClient } from "./mux-client";
+import type { MuxSession } from "./mux-protocol";
+import { restoreResult, restoreSessions, saveInventory } from "./restoration";
+import { SnapshotReadError } from "./restore-state";
+import { configuredSessionRoot, findExactSaved } from "./saved-sessions";
+import { errorMessage } from "./session-model";
 
-type SessionStartOperation = Extract<Operation, { kind: "new" | "open" | "restore" }>;
-
-const CLIENT_TERMINATION_GRACE_MS = 1_000;
-
-type EarlyAttachment = {
-  wait: () => Promise<number>;
-  disconnect: () => Promise<void>;
-};
+type SessionStartOperation = Extract<
+  Operation,
+  { kind: "new" | "open" | "restore" | "open-exact" }
+>;
 
 export async function startSession(
   config: Config,
   operation: SessionStartOperation,
 ): Promise<number> {
-  if (operation.kind === "new" && operation.cwd !== undefined) {
-    if (!statSync(operation.cwd).isDirectory())
-      throw new Error(`Workspace is not a directory: ${operation.cwd}`);
-    process.chdir(operation.cwd);
+  let attachment: Attachment | undefined;
+  async function attach(client: MuxClient, target: MuxSession) {
+    attachment = await attachMux(config.socket, client.generation, targetOf(target));
   }
-  const canAttachEarly =
-    (platform.windows || process.platform === "linux") &&
-    operation.kind === "new" &&
-    operation.request === undefined &&
-    !operation.detached &&
-    operation.clientPid === undefined &&
-    process.stdin.isTTY &&
-    process.stdout.isTTY;
-  let earlyAttachment: EarlyAttachment | undefined;
-  function attachOnLaunch(target: SessionTarget) {
-    if (platform.windows) {
-      earlyAttachment = attachWindowsEarlyClient(config, target.name, () =>
-        attachClient(config, target),
+  try {
+    const result = await withLock(
+      config,
+      async () => {
+        if (operation.kind === "restore") {
+          using client = await startMux(config.socket);
+          return await restoreResult(config, client);
+        }
+        if (operation.kind === "open-exact") {
+          using client = await connectMux(config.socket);
+          return await openExact(config, client, operation.id, operation.file);
+        }
+        const early =
+          operation.kind === "new" &&
+          operation.request === undefined &&
+          !operation.detached &&
+          operation.clientPid === undefined;
+        using client = await startMux(config.socket);
+        const target = await secureSession(config, client, operation, early ? attach : undefined);
+        if (
+          !operation.detached &&
+          !(operation.kind === "new" && operation.clientPid !== undefined) &&
+          !attachment
+        )
+          await attach(client, target);
+        return target;
+      },
+      operation.kind === "open-exact" ? "try" : "wait",
+    );
+    if (typeof result === "number") return result;
+    if (!attachment) {
+      console.log(
+        `Pi session ${result.id}\nAttach with: pi-mux open ${result.temporary ? "--temporary " : ""}${result.id}`,
       );
-      return;
+      return 0;
     }
-    const client = attachClient(config, target);
-    earlyAttachment = {
-      wait: () => client.exited,
-      disconnect: () => disconnectEarlyClient(client),
-    };
-  }
-
-  const result = await withLock(config, () =>
-    secureSession(config, operation, canAttachEarly ? attachOnLaunch : undefined),
-  ).catch(async (error: unknown) => {
-    try {
-      if (earlyAttachment) await earlyAttachment.disconnect();
-    } catch (cleanupError) {
-      throw new Error(`${errorMessage(error)}; ${errorMessage(cleanupError)}`);
-    }
+  } catch (error) {
+    await attachment?.disconnect();
     throw error;
-  });
-  if (typeof result === "number") return result;
-  const clientPid = operation.kind === "new" ? operation.clientPid : undefined;
-  if (operation.kind !== "restore" && (operation.detached || clientPid !== undefined)) {
-    printDetachedSession(config, result);
-    return 0;
   }
-  if (earlyAttachment) return await earlyAttachment.wait();
-  return await attachClient(config, result).exited;
+  return await attachment.wait();
 }
 
 export async function startDetachedSession(
@@ -85,124 +82,122 @@ export async function startDetachedSession(
     signal,
     canLaunch,
   }: { cwd: string; request: string; signal: AbortSignal; canLaunch: () => boolean },
-): Promise<Pane | undefined> {
+) {
   prepareDirectory(config.stateDirectory);
-  const operation: SessionStartOperation = { kind: "new", detached: true, cwd, request };
-  const callerCwd = process.cwd();
-  process.chdir(cwd);
-  try {
-    const outcome = await withLock(config, async () =>
-      isLaunchPermitted() ? secureSession(config, operation) : undefined,
-    );
-    return typeof outcome === "object" ? outcome : undefined;
-  } finally {
-    process.chdir(callerCwd);
-  }
-
-  function isLaunchPermitted(): boolean {
-    return !signal.aborted && canLaunch();
-  }
+  return await withLock(config, async () => {
+    if (signal.aborted || !canLaunch()) return;
+    using client = await startMux(config.socket);
+    const target = await secureSession(config, client, {
+      kind: "new",
+      cwd,
+      request,
+      detached: true,
+    });
+    return { ...target, generation: client.generation };
+  });
 }
 
 async function secureSession(
   config: Config,
-  operation: SessionStartOperation,
-  onCreated?: (target: SessionTarget) => void,
-): Promise<Pane | number> {
-  prepareDirectory(config.directory);
-  if (operation.kind === "new") {
-    if (platform.windows || process.platform === "linux") InitialRequestFiles.sweep(config);
-    const preferred = await configuredSessionRoot(config);
-    if (preferred) rememberSessionRoot(config, preferred);
-  }
+  client: MuxClient,
+  operation: Extract<Operation, { kind: "new" | "open" }>,
+  onCreated?: (client: MuxClient, target: MuxSession) => Promise<void>,
+): Promise<StartedSession> {
+  const inventory = await client.call({ op: "inventory" });
   let temporaryTarget: string | undefined;
-  let bootstrap: WindowsBootstrap = "start";
-  if (operation.kind === "open" && operation.temporary) {
-    const selected = await resolveSaved(config, operation.id);
-    if (!selected.running && !selected.managed) temporaryTarget = operation.id;
-    if (platform.windows) bootstrap = selected.windowsBasis ?? "fresh";
+  if (operation.kind === "open" && operation.temporary && !inventory.restored) {
+    const resolved = await resolveOpen(config, inventory, operation.id);
+    if (!resolved.running) temporaryTarget = operation.id;
   }
-  const { failures, basis } = await startAndRestore(
-    config,
-    operation.kind === "restore",
-    temporaryTarget,
-    bootstrap,
-  );
-  if (operation.kind === "restore") return failures > 0 ? 2 : 0;
-  const management = basis ? windowsManagement(config) : undefined;
-  const target =
-    operation.kind === "open"
-      ? await openSaved(config, operation.id, operation.temporary ? "temporary" : "normal", basis)
-      : await createNew(config, operation.request, {
-          windowsBasis: basis,
-          onCreated,
-          groupId: operation.groupId,
-          max: operation.max,
-        });
-  if (management && basis) await management.assertLive(basis);
-  if (operation.kind === "open") {
+  if (!inventory.restored) {
     try {
-      if (management && target.startup === "ready") {
-        if (!basis || !management.startupState(basis)?.restored)
-          throw new Error("Cannot verify the Windows pi-mux startup state");
-        if (management.startupState(basis)?.restoring.includes(target.id.toLowerCase()))
-          await management.clearRestoring(basis, target.id, windowsClaimLock(management));
-      }
-      if (!operation.temporary) await promoteSession(config, target.session, target.id);
-      await snapshotSessions(config, basis?.instance, "repair");
+      await restoreSessions(config, client, temporaryTarget);
     } catch (error) {
-      if (!(error instanceof SnapshotReadError))
-        throw new Error(`Cannot update open session ${operation.id}: ${errorMessage(error)}`);
+      if (!(error instanceof SnapshotReadError)) throw error;
     }
   }
+  const current = await client.call({ op: "inventory" });
+  let target: MuxSession;
+  if (operation.kind === "open") {
+    const { running, candidate } = await resolveOpen(config, current, operation.id);
+    target =
+      running ??
+      (await client.call({
+        op: "start",
+        launch: piLaunch(config, { ...candidate!, temporary: operation.temporary }),
+      }));
+  } else {
+    const cwd = realpathSync(operation.cwd ?? process.cwd());
+    await configuredSessionRoot(config, cwd);
+    const { request, max, groupId } = operation;
+    let warm =
+      request === undefined
+        ? current.sessions.find(
+            (s) =>
+              s.warm &&
+              !s.stopping &&
+              s.cwd === cwd &&
+              (!s.metadata || !statSync(s.metadata.file, { throwIfNoEntry: false })),
+          )
+        : undefined;
+    if (warm && !warm.metadata) {
+      const ready = await waitForSession(client, warm);
+      warm = statSync(ready.metadata.file, { throwIfNoEntry: false }) ? undefined : ready;
+    }
+    if (warm) target = warm;
+    else {
+      target = await client.call({
+        op: "start",
+        launch: piLaunch(config, {
+          ...newConversation(cwd),
+          request,
+          max,
+          groupId,
+          warm: request === undefined,
+        }),
+      });
+      if (onCreated) await onCreated(client, target);
+    }
+  }
+  const required = target.launchRequest ? "accepted" : "ready";
+  const started = await waitForSession(client, target, required);
+  if (operation.kind === "open" && !operation.temporary && started.temporary) {
+    await client.call({ op: "promote", target: targetOf(started) });
+    started.temporary = false;
+  }
+  await updateRecord(config, client, started);
+  if (operation.kind === "new" && operation.clientPid !== undefined)
+    await client.call({ op: "switch", target: targetOf(started), clientPid: operation.clientPid });
+  return started;
+}
+
+async function openExact(config: Config, client: MuxClient, id: string, file: string) {
+  const inventory = await client.call({ op: "inventory" });
+  if (!inventory.restored) throw new Error("Dedicated server has not completed startup restore");
+  if (inventory.restoring.some((candidate) => candidate.id === id))
+    throw new Error(`Cannot confirm the exact file of a restoring session: ${id}`);
+  const saved = await findExactSaved(config, id, file);
+  const running = findSession(inventory, id);
+  if (running && running.metadata?.startup !== "ready")
+    throw new Error(`Cannot confirm the exact file of a starting session: ${id}`);
+  const target = running ?? (await client.call({ op: "start", launch: piLaunch(config, saved) }));
+  const started = await waitForSession(client, target);
+  if (started.metadata.file !== saved.file || started.metadata.cwd !== saved.cwd)
+    throw new Error(`Running session does not match the expected file and cwd: ${id}`);
+  await findExactSaved(config, id, file);
+  await updateRecord(config, client, started);
+  return started;
+}
+
+async function updateRecord(config: Config, client: MuxClient, target: StartedSession) {
   try {
-    registerWorkspaces(config, [target.cwd]);
+    const inventory = await client.call({ op: "inventory" });
+    if (findSession(inventory, target.id)?.token !== target.token)
+      throw new Error("Pi exited or changed during startup");
+    saveInventory(config, inventory);
   } catch (error) {
-    if (!(error instanceof SnapshotReadError)) throw error;
+    if (!(error instanceof SnapshotReadError))
+      throw new Error(`Cannot update session ${target.id}: ${errorMessage(error)}`);
     console.error(`pi-mux: workspace registration deferred: ${errorMessage(error)}`);
   }
-  rememberSessionRoot(config, dirname(target.file));
-  if (management && basis) await management.assertLive(basis);
-  if (operation.kind === "new" && operation.clientPid !== undefined) {
-    if (platform.windows) {
-      if (!management || !basis) throw new Error("Missing Windows pi-mux management generation");
-      await switchWindowsNewClient(config, target, operation.clientPid, management, basis);
-    } else await switchSession(config, target.id, operation.clientPid);
-  }
-  return target;
-}
-
-export function printDetachedSession(config: TmuxConfig, target: Pane): void {
-  const attach = platform.quoteCommand(attachCommand(config, attachTarget(target)));
-  console.log(`Pi session ${target.id}\nAttach with: ${attach}`);
-}
-
-function attachClient(config: TmuxConfig, target: SessionTarget) {
-  const client = Bun.spawn(attachCommand(config, attachTarget(target)), {
-    env: config.env,
-    stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  if (platform.windows) void watchWindowsClientResize(config, target.name, client);
-  return client;
-}
-
-async function disconnectEarlyClient(client: ReturnType<typeof attachClient>): Promise<void> {
-  client.kill("SIGTERM");
-  client.kill("SIGCONT");
-  const deadline = setTimeout(() => client.kill("SIGKILL"), CLIENT_TERMINATION_GRACE_MS);
-  try {
-    await client.exited;
-  } finally {
-    clearTimeout(deadline);
-  }
-}
-
-function attachTarget(pane: SessionTarget): string {
-  return platform.windows ? `=${pane.name}` : pane.session;
-}
-
-function attachCommand(config: TmuxConfig, target: string): string[] {
-  return [config.tmux, "-S", config.socket, "attach-session", "-t", target];
 }

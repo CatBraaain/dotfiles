@@ -115,6 +115,14 @@ export class PiMux {
     return match[1];
   }
 
+  async openDetached({ sessionId, cwd, temporary }: PiSession): Promise<void> {
+    const args = ["open", ...(temporary ? ["--temporary"] : []), "--detached", sessionId];
+    const output = await this.command(args, cwd);
+    if (output.split(/\r?\n/, 1)[0] !== `Pi session ${sessionId}`) {
+      throw new Error(`Invalid pi-mux open response for ${sessionId}: ${output}`);
+    }
+  }
+
   async registerWorkspace(cwd: string): Promise<void> {
     await this.command(["workspace", "register", cwd]);
   }
@@ -434,8 +442,6 @@ async function executePiMux(executable: string, args: string[], cwd?: string): P
       env: {
         ...process.env,
         COLORTERM: process.env.COLORTERM ?? "truecolor",
-        TMUX: undefined,
-        TMUX_PANE: undefined,
       },
     });
     const stdoutChunks: Buffer[] = [];

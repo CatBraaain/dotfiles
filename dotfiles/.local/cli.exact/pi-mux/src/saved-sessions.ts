@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   type BigIntStats,
   closeSync,
@@ -8,13 +8,11 @@ import {
   lstatSync,
   openSync,
   realpathSync,
-  renameSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { type Config, expandPath, prepareDirectory, type TmuxConfig } from "./configuration";
+import { type Config, expandPath } from "./configuration";
 import { type HistorySummaryCache, readSessionHeader } from "./history-summary";
 import { readSnapshot } from "./restore-state";
 import {
@@ -48,7 +46,7 @@ type HistorySelection =
   | { scope: "list"; includeGroup: boolean }
   | { scope: "gc" };
 
-type SavedSessionConfig = Pick<TmuxConfig, "agentDir"> & {
+type SavedSessionConfig = Pick<Config, "agentDir"> & {
   env: NodeJS.ProcessEnv;
 };
 
@@ -59,7 +57,7 @@ function sessionGroupName(cwd: string): string {
 }
 
 export async function historySessions(
-  config: TmuxConfig,
+  config: Config,
   summaries: HistorySummaryCache,
   selection: HistorySelection,
 ): Promise<{
@@ -91,24 +89,21 @@ export async function historySessions(
   );
   const entries: HistoryEntry[] = [];
   const normalIds = new Set<string>();
-  for (const { file, archived } of listed.flatMap(({ files, archived }) =>
-    files.map((file) => ({ file, archived })),
-  )) {
-    const summary = summaries.resolveHistory(
-      file,
-      (header) => {
-        if (customRoot && !targetCwds.has(header.cwd)) return false;
-        const shadowedByNormalCopy = archived && normalIds.has(header.id);
-        return !shadowedByNormalCopy;
-      },
+  for (const { directory, files, archived } of listed) {
+    const history = await summaries.resolveDirectoryHistory(
+      files,
+      (header) =>
+        (!customRoot || targetCwds.has(header.cwd)) && !(archived && normalIds.has(header.id)),
       includeGroup,
     );
-    const entry = historyEntry(file, summary);
-    if (!entry) continue;
-    if (!archived) normalIds.add(entry.id);
-    entries.push(entry);
+    for (const [index, file] of files.entries()) {
+      const entry = historyEntry(file, history[index]);
+      if (!entry) continue;
+      if (!archived) normalIds.add(entry.id);
+      entries.push(entry);
+    }
+    summaries.recordDiscoveredFiles(directory, files);
   }
-  for (const { directory, files } of listed) summaries.recordDiscoveredFiles(directory, files);
   entries.sort(
     (a, b) =>
       (b.mtime ?? Number.NEGATIVE_INFINITY) - (a.mtime ?? Number.NEGATIVE_INFINITY) ||
@@ -191,11 +186,9 @@ function matchesDirectory(path: string, expected: BigIntStats): boolean {
 
 export async function configuredSessionRoot(
   config: SavedSessionConfig,
+  cwd = process.cwd(),
 ): Promise<string | undefined> {
-  const settingPaths = [
-    join(config.agentDir, "settings.json"),
-    join(process.cwd(), ".pi", "settings.json"),
-  ];
+  const settingPaths = [join(config.agentDir, "settings.json"), join(cwd, ".pi", "settings.json")];
   const settings = await Promise.all(
     settingPaths.map(async (path) => {
       if (!existsSync(path)) return undefined;
@@ -205,25 +198,11 @@ export async function configuredSessionRoot(
       const sessionDir = "sessionDir" in parsed ? parsed.sessionDir : undefined;
       if (sessionDir === undefined) return undefined;
       if (typeof sessionDir !== "string") throw new Error(`Invalid sessionDir in ${path}`);
-      return expandPath(sessionDir);
+      return expandPath(sessionDir, cwd);
     }),
   );
   const override = config.env.PI_CODING_AGENT_SESSION_DIR;
-  return override ? expandPath(override) : settings[1] || settings[0];
-}
-
-function registryDirectory(config: TmuxConfig): string {
-  return join(config.agentDir, "pi-tmux", "session-dirs");
-}
-
-export function rememberSessionRoot(config: Config, root: string): void {
-  prepareDirectory(dirname(registryDirectory(config)));
-  const directory = registryDirectory(config);
-  prepareDirectory(directory);
-  const key = createHash("sha256").update(root).digest("hex");
-  const temporary = join(directory, `${key}.${randomUUID()}.tmp`);
-  writeFileSync(temporary, JSON.stringify(root) + "\n", { mode: 0o600, flag: "wx" });
-  renameSync(temporary, join(directory, `${key}.json`));
+  return override ? expandPath(override, cwd) : settings[1] || settings[0];
 }
 
 type SessionDirectoryLayer = { directories: string[]; archived: boolean };
@@ -256,11 +235,7 @@ async function cwdGroupDirectories(config: SavedSessionConfig): Promise<string[]
     .map((entry) => join(root, entry.name));
 }
 
-export async function findExactSaved(
-  config: TmuxConfig,
-  id: string,
-  file: string,
-): Promise<Session> {
+export async function findExactSaved(config: Config, id: string, file: string): Promise<Session> {
   const customRoot = await configuredSessionRoot(config);
   const roots = await cwdGroupDirectories(config);
   if (customRoot && existsSync(customRoot)) roots.push(customRoot);
@@ -288,7 +263,7 @@ export async function findExactSaved(
 }
 
 export async function findSaved(
-  config: TmuxConfig,
+  config: Config,
   id: string,
   purpose: "open" | "restore" = "open",
 ): Promise<Session | undefined> {
@@ -297,7 +272,7 @@ export async function findSaved(
 }
 
 export async function confirmedMissingSessionIds(
-  config: TmuxConfig,
+  config: Config,
   sessions: Session[],
 ): Promise<Set<string>> {
   const absentFiles = sessions.filter(({ file }) => {

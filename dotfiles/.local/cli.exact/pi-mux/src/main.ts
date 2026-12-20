@@ -1,15 +1,9 @@
 import { realpathSync, statSync } from "node:fs";
 import { parseOperation } from "./cli-arguments";
-import {
-  configuration,
-  prepareDirectory,
-  resolveAgentDirectory,
-  tmuxConfiguration,
-} from "./configuration";
+import { configuration, prepareDirectory, resolveAgentDirectory } from "./configuration";
+import { inspect, resolveDispatchTarget } from "./dispatch-lifecycle";
 import { archiveStaleSessions } from "./gc";
 import { HistorySummaryCache } from "./history-summary";
-import { claimWslInitialRequest } from "./initial-request-wsl";
-import { inspectSession, launchDispatchedTicket, openExactSession } from "./launch-session";
 import {
   mergeSessionLists,
   renderActiveTable,
@@ -19,10 +13,11 @@ import {
   renderUnifiedTable,
 } from "./list-output";
 import { LockBusyError, withLock } from "./locks";
-import { platform } from "./platform";
-import { reloadPanes } from "./reload";
-import { claimLinuxReload } from "./reload-environment";
-import { planRestore, restorePlanJson, snapshotSessions } from "./restoration";
+import { connectMux, findMux } from "./mux-client";
+import { SERVER_COMMAND } from "./mux-protocol";
+import { runMuxServer } from "./mux-server";
+import { reloadSessions } from "./reload";
+import { planRestore, restorePlanJson, saveInventory, serverHooks } from "./restoration";
 import { registerWorkspaces } from "./restore-state";
 import { historySessions, readSessionMetadata } from "./saved-sessions";
 import {
@@ -33,31 +28,27 @@ import {
 } from "./scheduler-worker";
 import { serverLifecycle } from "./server-lifecycle";
 import { listWorkspaces } from "./session-list";
-import { sendSessionMessage, sendViewReceipt } from "./session-message";
+import { controlSession } from "./session-message";
 import { sessionMetadata, SessionMetadataCache } from "./session-metadata";
 import { errorMessage } from "./session-model";
 import { closeSession, unregisterWorkspace } from "./session-removal";
-import { printDetachedSession, startSession } from "./session-start";
-import { notifySendDelay, notifyStartupInputDrained, notifyState } from "./state-notification";
-import { windowsManagement } from "./mux";
-import {
-  createDispatchWorker,
-  readDispatchInventory,
-  readDispatchStatus,
-  resolveDispatchTarget,
-  stopDispatchWorkers,
-} from "./dispatch-lifecycle";
-import { displayedSessions, SwitchResolutionError, switchSession } from "./tmux-clients";
-import { claimWindowsLaunch, claimWindowsInitialRequest } from "./windows/windows-launch";
-import { claimWindowsReload } from "./windows/windows-reload";
+import { startSession } from "./session-start";
 import { getWorktreeSnapshot } from "./worktree-snapshot";
 
 export { parseOperation };
-export { firstInputDirectory } from "./pane-inventory";
-export type { StateSource } from "./pane-state";
+export { firstInputDirectory } from "./launch-session";
+export type { Source as StateSource } from "./mux-protocol";
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
   try {
+    if (argv[0] === SERVER_COMMAND && argv.length === 2) {
+      const config = configuration();
+      if (config.socket !== argv[1])
+        throw new Error("Dedicated server socket does not match configuration");
+      prepareDirectory(config.stateDirectory);
+      await runMuxServer(config.socket, serverHooks(config));
+      return 0;
+    }
     if (argv[0] === SCHEDULER_WORKER_COMMAND && argv.length === 2) {
       await runSchedulerWorker(configuration(), argv[1]!);
       return 0;
@@ -94,75 +85,6 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   pi-mux restart [--force]`);
       return 0;
     }
-    if (operation.kind === "inspect-paths") {
-      const { socket, tmuxConfig } = tmuxConfiguration();
-      console.log(JSON.stringify({ socket, config: tmuxConfig }));
-      return 0;
-    }
-    if (operation.kind === "inspect-dispatch-target") {
-      console.log(JSON.stringify(resolveDispatchTarget(tmuxConfiguration())));
-      return 0;
-    }
-    if (operation.kind === "inspect") {
-      try {
-        const result = await inspectSession(
-          { ...tmuxConfiguration(), noStart: true },
-          operation.id,
-        );
-        console.log(JSON.stringify(result));
-        return 0;
-      } catch (error) {
-        if (!(error instanceof LockBusyError)) throw error;
-        console.error(`pi-mux: Cannot inspect session ${operation.id}: ${errorMessage(error)}`);
-        return 75;
-      }
-    }
-    if (operation.kind === "inspect-management") {
-      if (!platform.windows) throw new Error("This management query requires Windows");
-      const config = { ...tmuxConfiguration(), noStart: true } as const;
-      if (operation.socket !== config.socket)
-        throw new Error("Ticket dispatch socket does not match pi-mux");
-      await withLock(config, async () => {
-        const management = windowsManagement(config);
-        const basis = await management.currentBasis();
-        if (!basis || !management.startupState(basis)?.restored)
-          throw new Error("The dedicated psmux management generation is not restored and running");
-        console.log(JSON.stringify({ state: "ready", generation: basis.instance }));
-      });
-      return 0;
-    }
-    if (
-      operation.kind === "inspect-dispatch-inventory" ||
-      operation.kind === "inspect-dispatch-status" ||
-      operation.kind === "inspect-create-dispatch-worker" ||
-      operation.kind === "inspect-stop-dispatch-worker"
-    ) {
-      const config = { ...tmuxConfiguration(), noStart: true } as const;
-      if (operation.socket !== config.socket)
-        throw new Error("Ticket dispatch socket does not match pi-mux");
-      prepareDirectory(config.stateDirectory);
-      await withLock(config, async () => {
-        if (operation.kind === "inspect-dispatch-inventory")
-          console.log(JSON.stringify(await readDispatchInventory(config)));
-        else if (operation.kind === "inspect-dispatch-status")
-          console.log(JSON.stringify({ dispatchers: await readDispatchStatus(config) }));
-        else if (operation.kind === "inspect-stop-dispatch-worker")
-          console.log(JSON.stringify({ stopped: await stopDispatchWorkers(config) }));
-        else await createDispatchWorker(config, operation);
-      });
-      return 0;
-    }
-    if (operation.kind === "claim-initial-request")
-      return platform.windows
-        ? await claimWindowsInitialRequest(operation.token)
-        : await claimWslInitialRequest(operation.token);
-    if (operation.kind === "claim-reload") return await claimLinuxReload(operation.token);
-    if (operation.kind === "windows-claim-launch") {
-      if (!platform.windows) throw new Error("This launch operation requires Windows");
-      return "reload" in operation
-        ? await claimWindowsReload(operation.token, operation.reload)
-        : await claimWindowsLaunch(operation.token, operation.command, operation.cwd);
-    }
     if (operation.kind === "worktree-snapshot") {
       console.log(JSON.stringify(getWorktreeSnapshot(operation.request)));
       return 0;
@@ -188,75 +110,36 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       }
       return 0;
     }
-    if (operation.kind === "record-view") {
-      await sendViewReceipt(
-        { ...tmuxConfiguration(), noStart: true },
-        operation.id,
-        operation.receipt,
-      );
+
+    if (operation.kind === "new" && operation.cwd !== undefined) {
+      if (!statSync(operation.cwd).isDirectory())
+        throw new Error(`Workspace is not a directory: ${operation.cwd}`);
+      process.chdir(operation.cwd);
+    }
+    const config = configuration();
+    if (operation.kind === "inspect-paths") {
+      console.log(JSON.stringify({ socket: config.socket }));
       return 0;
     }
-    if (operation.kind === "open-exact") {
-      if (!platform.windows && process.platform !== "linux")
-        throw new Error("Exact session reopen requires Linux or Windows");
-      const config = { ...configuration(), noStart: true } as const;
-      const target = await openExactSession(config, operation.id, operation.file);
-      await ensureScheduler(config);
-      printDetachedSession(config, target);
+    if (operation.kind === "inspect-dispatch-target") {
+      console.log(JSON.stringify(resolveDispatchTarget(config)));
       return 0;
     }
-    if (operation.kind === "inspect-dispatch-ticket") {
-      const result = await launchDispatchedTicket(
-        { ...tmuxConfiguration(), noStart: true },
-        operation,
-      );
-      console.log(JSON.stringify(result));
+    if (operation.kind === "inspect" || "socket" in operation) {
+      const result = await inspect(config, operation);
+      if (result !== undefined) console.log(JSON.stringify(result));
       return 0;
     }
-    if (operation.kind === "state") {
-      const config = tmuxConfiguration();
-      prepareDirectory(config.stateDirectory);
-      try {
-        return await notifyState(config, operation.id, operation.source, operation.notification);
-      } catch (error) {
-        console.error(`pi-mux: state ${operation.id}: ${errorMessage(error)}`);
-        return 1;
-      }
-    }
-    if (operation.kind === "send-delay") {
-      try {
-        await notifySendDelay({ ...tmuxConfiguration(), noStart: true }, operation);
-        return 0;
-      } catch (error) {
-        console.error(`pi-mux: state ${operation.id}: ${errorMessage(error)}`);
-        return 1;
-      }
-    }
-    if (operation.kind === "startup-input-drained") {
-      try {
-        await notifyStartupInputDrained(
-          { ...tmuxConfiguration(), noStart: true },
-          operation.id,
-          operation.source,
-        );
-        console.log("PI_MUX_STARTUP_INPUT_DRAINED");
-        return 0;
-      } catch (error) {
-        console.error(`pi-mux: state ${operation.id}: ${errorMessage(error)}`);
-        return 1;
-      }
-    }
-    if (operation.kind === "send") {
-      return await sendSessionMessage(
-        tmuxConfiguration(),
-        operation.id,
-        operation.text,
-        operation.waitSeconds,
-      );
-    }
+    if (
+      operation.kind === "record-view" ||
+      operation.kind === "state" ||
+      operation.kind === "switch" ||
+      operation.kind === "send"
+    )
+      return await controlSession(config, operation);
     if (operation.kind === "list" && operation.scope === "saved") {
       const summaries = new HistorySummaryCache();
-      const { entries } = await historySessions(tmuxConfiguration(), summaries, {
+      const { entries } = await historySessions(config, summaries, {
         scope: "history",
         cwd: operation.cwd,
       });
@@ -265,14 +148,15 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       return 0;
     }
     if (operation.kind === "list") {
-      const config = tmuxConfiguration();
       if (operation.scope === "displayed") {
-        const sessions = await displayedSessions({ ...config, noStart: true }, operation.clientPid);
+        using client = await findMux(config.socket);
+        const sessions =
+          (await client?.call({ op: "displayed", clientPid: operation.clientPid })) ?? [];
         console.log(
           operation.json
             ? JSON.stringify(sessions)
             : renderTable(
-                ["CLIENT PID", "WORKSPACE", "SESSION ID", "TMUX TARGET", "FILE"],
+                ["CLIENT PID", "WORKSPACE", "SESSION ID", "TARGET", "FILE"],
                 sessions.map(({ clientPid, cwd, id, target, file }) => [
                   String(clientPid),
                   cwd,
@@ -312,14 +196,13 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       return 0;
     }
     if (operation.kind === "restore-dry-run") {
-      const entries = await planRestore({ ...tmuxConfiguration(), noStart: true });
+      const entries = await planRestore(config);
       console.log(
         operation.json ? JSON.stringify(restorePlanJson(entries)) : renderRestorePlanTable(entries),
       );
       return 0;
     }
     if (operation.kind === "gc") {
-      const config = tmuxConfiguration();
       prepareDirectory(config.stateDirectory);
       const result = await withLock(config, () => archiveStaleSessions(config, operation.excludes));
       console.log(
@@ -329,18 +212,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       );
       return 0;
     }
-    if (operation.kind === "switch") {
-      try {
-        await switchSession(tmuxConfiguration(), operation.id, operation.clientPid);
-        return 0;
-      } catch (error) {
-        if (!(error instanceof SwitchResolutionError)) throw error;
-        console.error(`pi-mux: ${error.message}`);
-        return error.exitCode;
-      }
-    }
     if (operation.kind === "close") {
-      const config = tmuxConfiguration();
       prepareDirectory(config.stateDirectory);
       return await withLock(config, async () => {
         await closeSession(config, operation.id, operation.ifTemporary, operation.force);
@@ -348,7 +220,6 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       });
     }
     if (operation.kind === "workspace") {
-      const config = tmuxConfiguration();
       prepareDirectory(config.stateDirectory);
       return await withLock(config, async () => {
         if (operation.action === "register") {
@@ -359,34 +230,42 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         return 0;
       });
     }
-    const config = configuration();
-    const insideDedicatedServer = process.env.TMUX?.split(",")[0] === config.socket;
-    if ((operation.kind === "restart" || operation.kind === "reload") && insideDedicatedServer)
-      throw new Error("Run restart and reload from a terminal outside the dedicated tmux server");
-    if (operation.kind === "stop" && insideDedicatedServer)
-      throw new Error("Run stop from a terminal outside the dedicated tmux server");
-    if (operation.kind === "restart") config.piCommand();
+
+    if (
+      (operation.kind === "restart" || operation.kind === "stop" || operation.kind === "reload") &&
+      (process.env.PI_TMUX_LAUNCH_TOKEN ||
+        process.env.PI_TMUX_SESSION_ID ||
+        process.env.TICKET_DISPATCH_ROLE === "dispatcher")
+    )
+      throw new Error(`Run ${operation.kind} from a terminal outside the dedicated server`);
     prepareDirectory(config.stateDirectory);
     if (operation.kind === "stop")
       return await stopSchedulerThen(config, () => serverLifecycle(config, operation));
     if (operation.kind === "restart") {
+      config.piCommand();
       const exitCode = await serverLifecycle(config, operation);
       await ensureScheduler(config);
       return exitCode;
     }
-    if (operation.kind === "reload")
-      return await reloadPanes(config, operation.id, () => ensureScheduler(config));
+    if (operation.kind === "reload") return await reloadSessions(config, operation.id);
     if (operation.kind === "snapshot") {
       return await withLock(config, async () => {
-        await snapshotSessions(config, operation.generation);
+        using client = await connectMux(config.socket);
+        if (operation.generation === undefined || operation.generation === client.generation)
+          saveInventory(config, await client.call({ op: "inventory" }));
         return 0;
       });
+    }
+    if (operation.kind === "open-exact") {
+      const result = await startSession(config, operation);
+      await ensureScheduler(config);
+      return result;
     }
     await ensureScheduler(config);
     return await startSession(config, operation);
   } catch (error) {
-    console.error(`pi-mux: ${error instanceof Error ? error.message : String(error)}`);
-    return 1;
+    console.error(`pi-mux: ${errorMessage(error)}`);
+    return error instanceof LockBusyError && argv[0] === "inspect" ? 75 : 1;
   }
 }
 

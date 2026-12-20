@@ -1,4 +1,4 @@
-import { WAITING_SEND_STATE } from "./pane-state";
+import { WAITING_SEND_STATE } from "./session-list";
 import type { RestorePlanEntry } from "./restoration";
 import type { HistoryEntry, LiveFileLookup } from "./saved-sessions";
 import type { ListedSession, ListedWorkspace } from "./session-list";

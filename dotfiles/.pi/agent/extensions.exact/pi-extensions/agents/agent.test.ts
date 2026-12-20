@@ -57,8 +57,7 @@ function captureTool(
   return tools[0];
 }
 
-const CREATE_OUTPUT =
-  "Pi session fixture-id\nAttach with: tmux -S fixture.sock attach-session -t $7";
+const CREATE_OUTPUT = "Pi session fixture-id\nAttach with: pi-mux open fixture-id";
 
 function bashOutcome(exitCode = 0, output = CREATE_OUTPUT) {
   return {
@@ -1191,10 +1190,7 @@ describe("実行", () => {
     assert.equal(result.structuredContent.status, "created");
     assert.deepEqual(result.structuredContent, { status: "created" });
     assert.equal(result.content[0].text.includes("window"), false);
-    assert.ok(result.content[0].text.includes("Pi session fixture-id"));
-    assert.ok(
-      result.content[0].text.includes("Attach with: tmux -S fixture.sock attach-session -t $7"),
-    );
+    assert.ok(result.content[0].text.includes(CREATE_OUTPUT));
   });
 
   it("does not report created when pi-mux prints help instead of a session id", async () => {
@@ -1344,7 +1340,7 @@ describe("実行", () => {
   it("reports command errors without requiring a prestarted service", async () => {
     const tool = captureTool();
     const { ui } = approvalUi({ dialog: "once" });
-    const executeTool: ExecuteTool = async () => bashOutcome(94, "tmux failed");
+    const executeTool: ExecuteTool = async () => bashOutcome(94, "pi-mux failed");
     const result = await tool.execute(
       "t",
       request,
@@ -1409,28 +1405,30 @@ describe("実行", () => {
     assert.equal(result.content[0].text, "Session abc123 consumed the message.");
   });
 
-  it("reports an unconsumed send timeout as an error result", async () => {
+  for (const reason of ["Timed out waiting for message", "Pi exited before consuming message"]) {
+    it(`reports a failed send with --wait: ${reason}`, async () => {
+      const tool = captureTool();
+      const { ui } = approvalUi({ dialog: "once" });
+      const error = `pi-mux: send abc123: ${reason}: message-id`;
+      const executeTool: ExecuteTool = async () => bashOutcome(1, error);
+      const result = await tool.execute(
+        "t",
+        { ...sendRequest, wait: 5 },
+        undefined,
+        undefined,
+        mockContext(ui, executeTool),
+      );
+      assert.equal(result.isError, true);
+      assert.equal(result.structuredContent.status, "error");
+      assert.equal(result.content[0].text, `agent send failed:\n${error}`);
+    });
+  }
+
+  it("reports the pi-mux error if the pi executable is missing", async () => {
     const tool = captureTool();
     const { ui } = approvalUi({ dialog: "once" });
     const executeTool: ExecuteTool = async () =>
-      bashOutcome(1, "message not consumed: @pi-mux-msg-<uuid>");
-    const result = await tool.execute(
-      "t",
-      { ...sendRequest, wait: 5 },
-      undefined,
-      undefined,
-      mockContext(ui, executeTool),
-    );
-    assert.equal(result.isError, true);
-    assert.equal(result.structuredContent.status, "error");
-    assert.match(result.content[0].text, /agent send failed/);
-    assert.match(result.content[0].text, /not consumed/);
-  });
-
-  it("tmux コマンドの失敗をエラーとして返す", async () => {
-    const tool = captureTool();
-    const { ui } = approvalUi({ dialog: "once" });
-    const executeTool: ExecuteTool = async () => bashOutcome(1, "tmux: unknown command");
+      bashOutcome(1, "pi-mux: Executable not found on PATH: pi");
     const result = await tool.execute(
       "t",
       request,
@@ -1440,7 +1438,7 @@ describe("実行", () => {
     );
     assert.equal(result.isError, true);
     assert.match(result.content[0].text, /agent create failed/);
-    assert.match(result.content[0].text, /tmux: unknown command/);
+    assert.match(result.content[0].text, /pi-mux: Executable not found on PATH: pi/);
   });
 
   it("bash の拒否・失敗をエラーとして扱う", async () => {

@@ -254,7 +254,11 @@ function mockTerminal(
       created = true;
       return terminal;
     }
-    const next = { ...terminal, dispose: vi.fn(() => registry.onTerminalClosed(next as never)) };
+    const next = {
+      ...terminal,
+      exitStatus: undefined,
+      dispose: vi.fn(() => registry.onTerminalClosed(next as never)),
+    };
     return next;
   });
 }
@@ -3975,6 +3979,7 @@ describe("SessionWebviewProvider", () => {
       await webview.receive({ type: "openSession", sessionId: activeSessionId });
       if (!previousTemporary) await complete(Date.now() + 1);
       const original = live.get(activeSessionId);
+      Object.assign(fixture.terminal, { exitStatus: { code: 0 } });
       const createsBefore = vscodeMocks.createTerminal.mock.calls.length;
       vscodeMocks.createTerminal.mockImplementationOnce(() => {
         throw new Error("creation denied");
@@ -4009,8 +4014,9 @@ describe("SessionWebviewProvider", () => {
   );
 
   it("reports both reconnect and restoration failures through the existing error paths", async () => {
-    const { webview, registry } = await deactivateFixture();
+    const { webview, registry, terminal } = await deactivateFixture();
     await webview.receive({ type: "openSession", sessionId: activeSessionId });
+    Object.assign(terminal, { exitStatus: { code: 0 } });
     vscodeMocks.createTerminal.mockImplementationOnce(() => {
       throw new Error("creation denied");
     });
@@ -4044,6 +4050,7 @@ describe("SessionWebviewProvider", () => {
       await seedSavedSession(inactiveSessionId, other, { runtimes: fixture });
       await provider.refresh();
       await webview.receive({ type: "openSession", sessionId: activeSessionId });
+      Object.assign(fixture.terminal, { exitStatus: { code: 0 } });
       const snapshot = await mocks.list.getMockImplementation()!();
       const held = deferred<typeof snapshot>();
       const started = vi.fn();
@@ -4113,10 +4120,12 @@ describe("SessionWebviewProvider", () => {
     await webview.receive({ type: "openSession", sessionId: inactiveSessionId });
     expect(runtimes.temporary.has(inactiveSessionId)).toBe(true);
     await webview.receive({ type: "activateSession", sessionId: inactiveSessionId });
-    expect(vscodeMocks.createTerminal).toHaveBeenLastCalledWith(
-      expect.objectContaining({ shellArgs: ["open", inactiveSessionId] }),
-    );
-    expect(terminal.dispose).toHaveBeenCalledOnce();
+    expect(runtimes.mocks.openDetached).toHaveBeenCalledExactlyOnceWith({
+      sessionId: inactiveSessionId,
+      cwd: root,
+    });
+    expect(vscodeMocks.createTerminal).toHaveBeenCalledOnce();
+    expect(terminal.dispose).not.toHaveBeenCalled();
     expect(runtimes.temporary.has(inactiveSessionId)).toBe(false);
     expect(registry.displayedSessionId).toBe(inactiveSessionId);
     expect(runtimes.mocks.closeTemporarySession).not.toHaveBeenCalled();
@@ -4203,15 +4212,16 @@ describe("SessionWebviewProvider", () => {
   );
 
   it("keeps the target inactive and the previous Pi displayed when Activate fails", async () => {
-    const { runtimes, webview, registry } = await inactiveDisplayFixture();
+    const { runtimes, webview, registry, terminal } = await inactiveDisplayFixture();
     await webview.receive({ type: "openSession", sessionId: activeSessionId });
-    vscodeMocks.createTerminal.mockImplementationOnce(() => {
-      throw new Error("creation denied");
-    });
+    runtimes.mocks.openDetached.mockRejectedValueOnce(new Error("open denied"));
     await webview.receive({ type: "activateSession", sessionId: inactiveSessionId });
     expect(registry.displayedSessionId).toBe(activeSessionId);
-    const restored = await registry.displayForSession(activeSessionId);
-    expect(restored?.show).toHaveBeenLastCalledWith(true);
+    expect(await registry.displayForSession(activeSessionId)).toBe(terminal);
+    expect(terminal.dispose).not.toHaveBeenCalled();
+    expect(vscodeMocks.showErrorMessage).toHaveBeenCalledWith(
+      expect.stringContaining("open denied"),
+    );
     expect(runtimes.temporary.has(inactiveSessionId)).toBe(true);
     expect(runtimes.mocks.closeTemporarySession).not.toHaveBeenCalled();
     expect(
@@ -5066,8 +5076,11 @@ describe("SessionWebviewProvider", () => {
         activeSessionId,
         unknownSessionId,
       ]);
-      expect(mocks.open.mock.calls.map(([session]) => session.sessionId)).toEqual(
-        inactive ? [activeSessionId, unknownSessionId] : [activeSessionId],
+      expect(mocks.open.mock.calls.map(([session]) => session.sessionId)).toEqual([
+        activeSessionId,
+      ]);
+      expect(mocks.openDetached.mock.calls.map(([session]) => session.sessionId)).toEqual(
+        inactive ? [unknownSessionId] : [],
       );
       expect(shown).toEqual([activeSessionId, unknownSessionId]);
       expect(validateFile.mock.calls.map(([path]) => path)).toEqual([
@@ -5659,7 +5672,6 @@ describe("SessionWebviewProvider", () => {
   it("stops an inactive previous display when the shared display moves away", async () => {
     const { runtimes, webview } = await inactiveDisplayFixture();
 
-    // opening the inactive session keeps its tmux session alive while displayed
     await webview.receive({ type: "openSession", sessionId: inactiveSessionId });
     expect(runtimes.mocks.closeTemporarySession).not.toHaveBeenCalled();
     expect(runtimes.live.has(inactiveSessionId)).toBe(true);
@@ -5789,7 +5801,7 @@ describe("SessionWebviewProvider", () => {
       startNewSession: async () => {
         // a failed launch closed the old display tab before its attach failed
         registry.onTerminalClosed(terminal as never);
-        throw new Error("cannot attach to tmux session");
+        throw new Error("cannot attach to Pi session");
       },
     });
 

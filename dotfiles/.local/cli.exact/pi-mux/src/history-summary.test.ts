@@ -1,11 +1,16 @@
-import { describe, it, spyOn } from "bun:test";
+import { afterAll, describe, it, spyOn } from "bun:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
 import { HistorySummaryCache, readSessionLastRun } from "./history-summary";
 
-const temporaryRoot = "/tmp/work/dotfiles/pi-mux-summary-race-tests";
+const temporaryRoot = fs.mkdtempSync(join(tmpdir(), "pi-mux-summary-"));
+
+afterAll(() => {
+  fs.rmSync(temporaryRoot, { recursive: true, force: true });
+});
 
 function writeSummaryFixture(entries: unknown[]): { file: string; cacheHome: string } {
   const directory = join(temporaryRoot, randomUUID());
@@ -171,6 +176,7 @@ describe("history summary read consistency", () => {
       if (!replaced && args[0] === file) {
         const replacement = `${file}.replacement`;
         fs.writeFileSync(replacement, `${JSON.stringify(sessionInfo("After replacement"))}\n`);
+        if (process.platform === "win32") fs.renameSync(file, `${file}.old`);
         fs.renameSync(replacement, file);
         replaced = true;
       }

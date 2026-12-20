@@ -23,7 +23,7 @@ exports.activate = function activate(context) {
   recordDisplays();
   context.subscriptions.push(
     vscode.commands.registerCommand("fixture.openLegacyDisplay", function openLegacyDisplay() {
-      const { socketName, target, cwd } = JSON.parse(
+      const { id, cwd } = JSON.parse(
         fs.readFileSync(path.join(process.env.PI_REVIEW_BASE, "legacy-display.json"), "utf8"),
       );
       vscode.window
@@ -31,9 +31,9 @@ exports.activate = function activate(context) {
           name: "Pi",
           cwd: vscode.Uri.file(cwd),
           location: vscode.TerminalLocation.Editor,
-          shellPath: "tmux",
-          shellArgs: ["-S", socketName, "-f", "/dev/null", "attach-session", "-t", target],
-          env: { PI_SESSIONS_DISPLAY: "1", TMUX: null, TMUX_PANE: null },
+          shellPath: "pi-mux",
+          shellArgs: ["open", id],
+          env: { PI_SESSIONS_DISPLAY: "1" },
           isTransient: false,
         })
         .show();

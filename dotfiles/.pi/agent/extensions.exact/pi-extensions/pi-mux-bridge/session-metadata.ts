@@ -5,9 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 const TICKET_ENTRY = "pi-mux-ticket";
 const VIEW_ENTRY = "pi-mux-viewed";
 const TICKET_ID_PATTERN = /^[0-9]{8}-[0-9]{6}(?:[-._][A-Za-z0-9][A-Za-z0-9._-]*)?$/;
-const VIEW_OPTION_NAME = /^@pi-mux-view-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const RESPONSE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-const VIEW_RECEIPT_MAX_ENCODED_LENGTH = 16_384;
 
 type SessionManager = Pick<
   ExtensionContext["sessionManager"],
@@ -46,19 +44,16 @@ export function recordDispatchTicket(
   if (!alreadyRecorded) pi.appendEntry(TICKET_ENTRY, { sessionId, ticket: { project, id } });
 }
 
-export function viewOptions(output: string): { name: string; encoded: string }[] {
-  return output.split("\n").flatMap((line) => {
-    const [name, encoded] = line.split(" ", 2);
-    return name && encoded && VIEW_OPTION_NAME.test(name) ? [{ name, encoded }] : [];
-  });
-}
-
-export function recordViewReceipt(pi: EntryWriter, manager: SessionManager, encoded: string): void {
-  const receipt = parseReceipt(encoded);
+export function recordViewReceipt(
+  pi: EntryWriter,
+  manager: SessionManager,
+  input: unknown,
+): boolean {
+  const receipt = parseReceipt(input);
+  if (!receipt) return false;
   const sessionId = manager.getSessionId();
-  if (!receipt || receipt.sessionId !== sessionId || receipt.processPid !== process.pid) return;
   const file = manager.getSessionFile();
-  if (!file || canonicalPath(file) !== receipt.file) return;
+  if (!file || canonicalPath(file) !== receipt.file) return false;
   const { responseId, viewedAt } = receipt;
   if (
     responseId !== null &&
@@ -76,28 +71,18 @@ export function recordViewReceipt(pi: EntryWriter, manager: SessionManager, enco
           ),
       )
   )
-    return;
+    return false;
   const stat = lstatSync(receipt.file, { bigint: true, throwIfNoEntry: false });
   if (!stat?.isFile() || [stat.dev, stat.ino, stat.birthtimeNs].join(":") !== receipt.fileIdentity)
-    return;
+    return false;
   pi.appendEntry(VIEW_ENTRY, { sessionId, viewedAt, responseId });
+  return true;
 }
 
-function parseReceipt(encoded: string) {
-  if (encoded.length > VIEW_RECEIPT_MAX_ENCODED_LENGTH || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))
-    return;
-  let receipt: unknown;
-  try {
-    receipt = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
-  } catch {
-    return;
-  }
+function parseReceipt(receipt: unknown) {
   if (!isRecord(receipt)) return;
-  const { v, sessionId, processPid, file, fileIdentity, responseId, viewedAt } = receipt;
+  const { file, fileIdentity, responseId, viewedAt } = receipt;
   if (
-    v !== 1 ||
-    typeof sessionId !== "string" ||
-    typeof processPid !== "number" ||
     typeof file !== "string" ||
     !isAbsolute(file) ||
     file.includes("\0") ||
@@ -110,7 +95,7 @@ function parseReceipt(encoded: string) {
     return;
   const time = Date.parse(viewedAt);
   if (!Number.isFinite(time) || new Date(time).toISOString() !== viewedAt) return;
-  return { sessionId, processPid, file, fileIdentity, responseId, viewedAt };
+  return { file, fileIdentity, responseId, viewedAt };
 }
 
 function canonicalPath(file: string): string | undefined {

@@ -1,20 +1,8 @@
-import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, win32 } from "node:path";
-import { windowsChildPids } from "./windows/windows-process";
-
 export type PlatformApi = ReturnType<typeof platformFor>;
 
-function shLiteral(value: string): string {
-  return "'" + value.replaceAll("'", "'\\''") + "'";
-}
-
-function powerShellLiteral(value: string): string {
-  return "'" + value.replace(/['‘’‚‛]/g, "$&$&") + "'";
-}
-
-const ENVIRONMENT_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const windowsPowerShell = win32.join(
   process.env.SystemRoot || "C:\\Windows",
   "System32",
@@ -27,76 +15,9 @@ export function encodePowerShell(script: string): string {
   return Buffer.from(script, "utf16le").toString("base64");
 }
 
-const WINDOWS_ENVIRONMENT_KEY_PATTERN = /^[^=\0]+$/;
-const WINDOWS_ENVIRONMENT_TEXT_PREFIX = "=";
-const WINDOWS_SET_EMPTY_ENVIRONMENT_MEMBER =
-  '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)] ' +
-  "public static extern bool SetEnvironmentVariableW(string name, string value);";
-
-function sessionEnvironmentArgs(entries: [string, string][]): string[] {
-  return entries.flatMap(([name, value]) => ["-e", `${name}=${value}`]);
-}
-
-function restoreWindowsEnvironment(transportKey: string): string {
-  const prefixLength = WINDOWS_ENVIRONMENT_TEXT_PREFIX.length;
-  return [
-    `$encodedEnvironment = $env:${transportKey};`,
-    `$env:${transportKey} = $null;`,
-    "try {",
-    "  if (!$encodedEnvironment) { throw 'Missing transport' };",
-    "  $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encodedEnvironment));",
-    "  $entries = ConvertFrom-Json -InputObject $json -ErrorAction Stop;",
-    "  if (!$entries) { throw 'Empty transport' };",
-    "  foreach ($entry in $entries) {",
-    `    $name = $entry.name.Substring(${prefixLength});`,
-    "    if ($null -eq $entry.value) {",
-    "      [Environment]::SetEnvironmentVariable($name, [NullString]::Value); continue",
-    "    };",
-    `    $value = $entry.value.Substring(${prefixLength});`,
-    "    [Environment]::SetEnvironmentVariable($name, $value);",
-    "    if ($value.Length -eq 0 -and $null -eq [Environment]::GetEnvironmentVariable($name)) {",
-    "      if (!('PiMux.NativeEnvironment' -as [type])) {",
-    `        Add-Type -Name NativeEnvironment -Namespace PiMux -MemberDefinition ${powerShellLiteral(WINDOWS_SET_EMPTY_ENVIRONMENT_MEMBER)} -ErrorAction Stop`,
-    "      };",
-    "      if (![PiMux.NativeEnvironment]::SetEnvironmentVariableW($name, $value)) {",
-    "        throw 'Cannot set an empty environment variable'",
-    "      }",
-    "    }",
-    "  }",
-    "} catch { throw 'Cannot restore pi-mux session environment' }",
-  ].join(" ");
-}
-
-function windowsPaneCommand(
-  command: string[],
-  unsetEnvironment: string[],
-  transportKey?: string,
-): string {
-  const steps = unsetEnvironment
-    .filter((name) => ENVIRONMENT_KEY_PATTERN.test(name))
-    .map((name) => `$env:${name}=$null`);
-  if (transportKey) steps.push(restoreWindowsEnvironment(transportKey));
-  const invocation = ["&", ...command.map(powerShellLiteral)].join(" ");
-  if (steps.length === 0) return invocation;
-  return `& { ${[...steps, invocation].join("; ")} }`;
-}
-
-function needsWindowsEnvironmentTransport(name: string): boolean {
-  return WINDOWS_ENVIRONMENT_KEY_PATTERN.test(name) && !ENVIRONMENT_KEY_PATTERN.test(name);
-}
-
 export function platformFor(platformName: string) {
   const windows = platformName === "win32";
-  const readParentPid = (pid: number): number | undefined => {
-    try {
-      const status = readFileSync(`/proc/${pid}/status`, "utf8");
-      const ppid = /^PPid:\s+(\d+)$/m.exec(status);
-      return ppid ? Number(ppid[1]) : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-  const isAlive = (pid: number): boolean => {
+  function isAlive(pid: number): boolean {
     try {
       process.kill(pid, 0);
       return true;
@@ -104,22 +25,7 @@ export function platformFor(platformName: string) {
       if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
       throw error;
     }
-  };
-  const descendsFrom = (pid: number, ancestor: number): boolean => {
-    let current = pid;
-    while (current > 0) {
-      if (current === ancestor) return true;
-      let stat: string;
-      try {
-        stat = readFileSync(`/proc/${current}/stat`, "utf8");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-        throw error;
-      }
-      current = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-    }
-    return false;
-  };
+  }
   return {
     windows,
     runtimeStateRoot(env: NodeJS.ProcessEnv = process.env): string {
@@ -145,13 +51,6 @@ export function platformFor(platformName: string) {
       if (windows) return true;
       return stat.uid === process.getuid!() && (stat.mode & 0o077) === 0;
     },
-    async clientPidsFor(parentPid: number, clientPids: number[]): Promise<number[]> {
-      const children = clientPids.filter((pid) => pid !== parentPid);
-      const matches = windows
-        ? windowsChildPids(parentPid, children)
-        : children.filter((pid) => readParentPid(pid) === parentPid);
-      return clientPids.includes(parentPid) ? [parentPid, ...matches] : matches;
-    },
     processIsAlive(pid: number): boolean {
       return isAlive(pid);
     },
@@ -167,153 +66,6 @@ export function platformFor(platformName: string) {
     },
     processIsRunning(pid: number): boolean {
       return this.processIsAlive(pid) && !this.processHasExited(pid);
-    },
-    processAncestryAvailable: !windows,
-    processDescendsFrom(pid: number, ancestor: number): boolean {
-      if (windows) return false;
-      return descendsFrom(pid, ancestor);
-    },
-    processEnvironment(pid: number): string[] | undefined {
-      if (windows) return undefined;
-      return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
-    },
-    processWorkingDirectory(pid: number): string | undefined {
-      if (windows) return undefined;
-      return realpathSync(`/proc/${pid}/cwd`);
-    },
-    acceptsTmuxEnvironmentKey(key: string): boolean {
-      return !windows || ENVIRONMENT_KEY_PATTERN.test(key);
-    },
-    quoteCommand(tokens: string[]): string {
-      if (windows) return ["&", ...tokens.map(powerShellLiteral)].join(" ");
-      return tokens.map(shLiteral).join(" ");
-    },
-    paneCommand(
-      command: string[],
-      unsetEnvironment: string[],
-      desiredEnvironment: Record<string, string> = {},
-    ): string {
-      if (windows) {
-        const invocation = ["&", ...command.map(powerShellLiteral)].join(" ");
-        const removals = unsetEnvironment.map((key) =>
-          ENVIRONMENT_KEY_PATTERN.test(key)
-            ? `$env:${key}=$null`
-            : `[Environment]::SetEnvironmentVariable(${powerShellLiteral(key)}, $null)`,
-        );
-        const assignments = Object.entries(desiredEnvironment)
-          .filter(([key]) => !ENVIRONMENT_KEY_PATTERN.test(key))
-          .map(
-            ([key, value]) =>
-              `[Environment]::SetEnvironmentVariable(${powerShellLiteral(key)}, ${powerShellLiteral(value)})`,
-          );
-        const setup = [...removals, ...assignments];
-        return setup.length === 0 ? invocation : `& { ${[...setup, invocation].join("; ")} }`;
-      }
-      return ["/usr/bin/env", ...unsetEnvironment.flatMap((key) => ["-u", key]), ...command]
-        .map(shLiteral)
-        .join(" ");
-    },
-    newSessionLaunch(
-      command: string[],
-      environment: Record<string, string>,
-      unsetEnvironment: string[],
-    ) {
-      const entries = Object.entries(environment);
-      if (!windows) {
-        return {
-          environmentArgs: sessionEnvironmentArgs(entries),
-          paneCommand: this.paneCommand(command, unsetEnvironment),
-          transportKey: undefined,
-        };
-      }
-
-      // psmux new-session -e rejects valid Windows names like ProgramFiles(x86): https://github.com/marlocarlo/psmux/blob/7d7dd94ca919b6111774150fbbd18bba325fd0f1/src/util.rs#L954-L967
-      const environmentArgs = sessionEnvironmentArgs(
-        entries.filter(([name]) => ENVIRONMENT_KEY_PATTERN.test(name)),
-      );
-      const transported = [
-        ...unsetEnvironment
-          .filter(needsWindowsEnvironmentTransport)
-          .map((name) => ({ name: WINDOWS_ENVIRONMENT_TEXT_PREFIX + name, value: null })),
-        ...entries
-          .filter(([name]) => needsWindowsEnvironmentTransport(name))
-          .map(([name, value]) => ({
-            name: WINDOWS_ENVIRONMENT_TEXT_PREFIX + name,
-            value: WINDOWS_ENVIRONMENT_TEXT_PREFIX + value,
-          })),
-      ];
-
-      let transportKey: string | undefined;
-      if (transported.length > 0) {
-        transportKey = `PI_TMUX_ENV_${randomUUID().replaceAll("-", "")}`;
-        const encoded = Buffer.from(JSON.stringify(transported), "utf8").toString("base64");
-        environmentArgs.push("-e", `${transportKey}=${encoded}`);
-      }
-
-      return {
-        environmentArgs,
-        paneCommand: windowsPaneCommand(command, unsetEnvironment, transportKey),
-        transportKey,
-      };
-    },
-    tmuxPaneCommand(script: string): string[] {
-      if (!windows) return [script];
-      return [
-        windowsPowerShell,
-        "-NoProfile",
-        "-NonInteractive",
-        "-EncodedCommand",
-        encodePowerShell(`${script}; exit $LASTEXITCODE`),
-      ];
-    },
-    hookCommand(invocation: string[], environment: Record<string, string>): string {
-      if (windows) {
-        const assignments = Object.entries(environment)
-          .filter(([key]) => ENVIRONMENT_KEY_PATTERN.test(key))
-          .map(([key, value]) => `$env:${key}=${powerShellLiteral(value)}`);
-        return `& { ${[...assignments, ["&", ...invocation.map(powerShellLiteral)].join(" ")]
-          .filter(Boolean)
-          .join("; ")} }`;
-      }
-      const assignments = Object.entries(environment).map(([key, value]) => {
-        if (!ENVIRONMENT_KEY_PATTERN.test(key))
-          throw new Error(`Invalid hook environment key: ${key}`);
-        return `${key}=${shLiteral(value)}`;
-      });
-      return [...assignments, ...invocation.map(shLiteral)].join(" ");
-    },
-    dispatcherPaneCommand(
-      command: string[],
-      {
-        windowsEnvironment,
-        locked,
-      }: { windowsEnvironment: Record<string, string | undefined>; locked: boolean },
-    ): string[] {
-      if (windows) {
-        const setup = Object.entries(windowsEnvironment).map(([key, value]) =>
-          value ? `$env:${key}=${powerShellLiteral(value)}` : `$env:${key}=$null`,
-        );
-        const script = [
-          ...setup,
-          ["&", ...command.map(powerShellLiteral)].join(" "),
-          "exit $LASTEXITCODE",
-        ];
-        return [
-          windowsPowerShell,
-          "-NoProfile",
-          "-NonInteractive",
-          "-EncodedCommand",
-          encodePowerShell(script.join("; ")),
-        ];
-      }
-      const worker = `exec ${command.map(shLiteral).join(" ")}`;
-      if (!locked) return [worker];
-      const sessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
-      const setup =
-        sessionDir === undefined
-          ? "unset PI_CODING_AGENT_SESSION_DIR; "
-          : `export PI_CODING_AGENT_SESSION_DIR=${shLiteral(sessionDir)}; `;
-      return ["/bin/sh", "-c", `${setup}${worker}`];
     },
   };
 }

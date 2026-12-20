@@ -200,7 +200,7 @@ test(
         await expect.poll(() => host.sessionRuntime(key)).toBeDefined();
         const matches = host
           .piProcesses()
-          .filter((process) => process.target === host.sessionRuntime(key)?.target);
+          .filter((process) => process.id === host.sessions[key].id);
         expect(matches).toHaveLength(1);
         const pi = matches[0];
         const priorPid = firstPids.get(key);
@@ -216,22 +216,23 @@ test(
         const displayPid = host.snapshot().terminals.find((terminal) => terminal.owned)!.pid;
         await expect(terminalInput).toBeFocused();
         const runtime = host.sessionRuntime(key)!;
-        const startCommand = host
-          .tmux(["display-message", "-p", "-t", runtime.target, "#{pane_start_command}"])
-          .trim();
-        const encoded = host
-          .tmux(["display-message", "-p", "-t", runtime.target, "#{@pi-tmux-session}"])
-          .trim();
-        const metadata = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+        const metadata = host.displayClient()!;
         const sessionPath = metadata.file;
         expect(metadata).toMatchObject({
           id: host.sessions[key].id,
           file: host.sessions[key].session,
           cwd: runtime.cwd,
-          pid: runtime.pid,
-          startup: "ready",
         });
-        expect(startCommand).toContain(host.sessions[key].session);
+        expect(runtime.args).toContain(host.sessions[key].session);
+        await expect
+          .poll(
+            () =>
+              host
+                .listWorkspaces()
+                .flatMap(({ sessions }) => sessions)
+                .find(({ id }) => id === runtime.id)?.state,
+          )
+          .toBe("waiting-user");
         const sessionHeader = JSON.parse(readFileSync(sessionPath, "utf8").split("\n")[0]);
         expect(sessionHeader).toMatchObject({
           type: "session",
@@ -241,10 +242,7 @@ test(
         await testInfo.attach(`${key} saved session identity`, {
           body: JSON.stringify({
             ...runtime,
-            startCommand,
-            paneTitle: host
-              .tmux(["display-message", "-p", "-t", runtime.target, "#{pane_title}"])
-              .trim(),
+            metadata,
             nativeTitle: title,
             processArgs: readFileSync(`/proc/${runtime.pid}/cmdline`, "utf8")
               .split("\0")
@@ -258,7 +256,7 @@ test(
         await expect(terminalScreen).toContainText(host.sessions[key].cwd);
         await expect(terminalScreen).toContainText(`• Fixture ${key}`);
         if (index === selections.length - 2 || isLastSelection) {
-          const displayTarget = host.tmux(["list-clients", "-F", "#{session_name}"]).trim();
+          const displayTarget = host.displayClient()!;
           const frame = await host.sessionFrame();
           await expect(
             host.page
@@ -296,10 +294,10 @@ test(
             .toEqual([{ label: title, active: true }]);
           await expect(terminalScreen).toContainText(host.sessions[key].cwd);
           await expect(terminalScreen).toContainText(`• Fixture ${key}`);
-          expect(host.tmux(["list-clients", "-F", "#{session_name}"]).trim()).toBe(displayTarget);
-          expect(
-            host.piProcesses().filter((entry) => entry.target === displayTarget),
-          ).toMatchObject([{ pid: firstPids.get(key), cwd: host.sessions[key].cwd }]);
+          expect(host.displayClient()).toEqual(displayTarget);
+          expect(host.piProcesses().filter((entry) => entry.id === displayTarget.id)).toMatchObject(
+            [{ pid: firstPids.get(key), cwd: host.sessions[key].cwd }],
+          );
           const otherKey = key === "A" ? "B" : "A";
           await expect(
             frame
@@ -383,16 +381,11 @@ test(
         .piProcesses()
         .map((entry) => entry.pid)
         .sort((a, b) => a - b);
-      const runtime = host.piProcesses().find((entry) => entry.pid === firstPids.get("A"))!;
+      const display = host.displayClient();
       await host.restartExtensionHost();
       await host.selectSession("A");
       await host.expectNativeDisplay("A");
-      expect(
-        host.tmux(["show-options", "-A", "-v", "-t", runtime.target, "set-titles"]).trim(),
-      ).toBe("on");
-      expect(
-        host.tmux(["show-options", "-A", "-v", "-t", runtime.target, "set-titles-string"]).trim(),
-      ).toBe("#{pane_title}");
+      expect(host.displayClient()).toEqual(display);
       expect(
         host
           .piProcesses()
@@ -408,7 +401,7 @@ test(
           .sort((a, b) => a - b),
       ).toEqual(pids);
     });
-    await test.step("Replace a restored legacy fixed-name tab in the same cwd without restarting Pi", async () => {
+    await test.step("Reuse a restored fixed-name tab and reconnect with a native title after closing it", async () => {
       await host.selectSession("A");
       await host.expectNativeDisplay("A");
       const pids = host
@@ -429,6 +422,12 @@ test(
         .toEqual([{ pid: legacyDisplay.pid, name: "Pi" }]);
       const restored = host.snapshot();
 
+      await host.selectSession("B");
+      await expect.poll(() => host.displayClient()?.id).toBe(host.sessions.B.id);
+      expect(host.snapshot().terminals.find((terminal) => terminal.owned)?.pid).toBe(
+        legacyDisplay.pid,
+      );
+      await host.closePiDisplay();
       await host.selectSession("A");
       const title = await host.expectNativeDisplay("A");
       const migrated = host.snapshot();
@@ -462,7 +461,7 @@ test(
         .toBe(false);
       await host.selectSession("A");
       await host.expectNativeDisplay("A");
-      const restarted = host.piProcesses().filter((entry) => entry.target === runtime.target);
+      const restarted = host.piProcesses().filter((entry) => entry.id === runtime.id);
       expect(restarted).toHaveLength(1);
       expect(restarted[0].pid).not.toBe(firstPids.get("A"));
       expect(host.sessionRuntime("B")?.pid).toBe(firstPids.get("B"));
@@ -716,7 +715,7 @@ test.describe("First assistant response through a loopback fixture provider", ()
         displayPid = host.snapshot().terminals.find((terminal) => terminal.owned)!.pid;
         await expect.poll(() => mux.current(displayPid)).toMatchObject({ cwd: folder });
         session = (await mux.current(displayPid))!;
-        runtime = host.piProcesses().find((process) => process.target === session.target)!;
+        runtime = host.piProcesses().find((process) => process.id === session.id)!;
         expect(runtime).toMatchObject({ cwd: folder });
         expect(existsSync(session.file)).toBe(false);
         expect(Object.values(host.sessions).map(({ id }) => id)).not.toContain(session.id);
@@ -915,10 +914,8 @@ test(
           .describe("No selected rows while the new session is unsaved"),
       ).toHaveCount(0);
       const runtime = host.piProcesses().find((entry) => entry.cwd === folder)!;
-      const encoded = host
-        .tmux(["display-message", "-p", "-t", runtime.target, "#{@pi-tmux-session}"])
-        .trim();
-      const metadata = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
+      const metadata = host.displayClient()!;
+      expect(metadata.id).toBe(runtime.id);
       await expect
         .poll(() =>
           host
@@ -933,7 +930,7 @@ test(
       ).toHaveCount(0);
       const displayPid = host.snapshot().terminals.find((terminal) => terminal.owned)!.pid;
       const mux = new PiMux(async (_executable, args) => host.piMux(args));
-      const initialDisplay = { cwd: folder, id: metadata.id, target: runtime.target };
+      const initialDisplay = { cwd: folder, id: metadata.id, target: metadata.target };
 
       await test.step("Reuse the displayed empty Pi on the next request", async () => {
         await newSession.evaluate((button) => {
@@ -1292,7 +1289,8 @@ test(
     let sourceA = "";
     let sourceB = "";
     let sameCwdPid = 0;
-    await test.step("Start Pi runtimes in A's workspace and another workspace, plus an ordinary tmux session", async () => {
+    const ordinary = host.startShell(host.sessions.A.cwd);
+    await test.step("Start Pi runtimes in A's workspace and another workspace alongside an ordinary shell", async () => {
       await host.activateSession("A");
       await host.activateSession("B");
       await host.selectSession("B");
@@ -1319,7 +1317,7 @@ test(
         .toBeGreaterThanOrEqual(selectingAAtMs);
       sourceA = readFileSync(host.sessions.A.session, "utf8");
       sourceB = readFileSync(host.sessions.B.session, "utf8");
-      host.tmux(["new-session", "-d", "-s", "ordinary-fixture", "sleep", "120"]);
+      expect(existsSync(`/proc/${ordinary.pid}`)).toBe(true);
       execFileSync(join(host.directory, "bin/pi-mux"), ["snapshot"], { env: host.env });
       host.piMux(["restore"]);
       expect(aIsListed()).toBe(true);
@@ -1344,14 +1342,13 @@ test(
       await expect.poll(() => existsSync(`/proc/${initialA.pid}`)).toBe(false);
       host.piMux(["restore"]);
       expect(aIsListed()).toBe(false);
-      expect(host.piProcesses().some((entry) => entry.target === initialA.target)).toBe(false);
-      expect(
-        host.tmux(["list-sessions", "-F", "#{session_name}"]).trim().split("\n"),
-      ).not.toContain(initialA.target);
-      expect(host.tmux(["list-sessions", "-F", "#{session_name}"])).toContain("ordinary-fixture");
-      expect(host.piProcesses().find((entry) => entry.target === initialB.target)?.pid).toBe(
-        initialB.pid,
-      );
+      expect(host.sessionRuntime("A")).toBeUndefined();
+      expect(JSON.parse(host.piMux(["inspect", aId]))).toEqual({
+        state: "absent",
+        file: host.sessions.A.session,
+      });
+      expect(existsSync(`/proc/${ordinary.pid}`)).toBe(true);
+      expect(host.sessionRuntime("B")?.pid).toBe(initialB.pid);
       expect(host.sessionRuntime("Deleted")?.pid).toBe(sameCwdPid);
       await expect
         .poll(() => host.snapshot().terminals.filter((terminal) => terminal.owned))
@@ -1436,13 +1433,11 @@ test(
           .getByRole("textbox", { name: /^Terminal [0-9]+/ })
           .describe("Active Pi command input"),
       ).toBeFocused();
-      activeA = host.piProcesses().find((entry) => entry.target === initialA.target)!;
+      activeA = host.sessionRuntime("A")!;
       expect(activeA.pid).toBe(temporaryA.pid);
       expect(activeA.pid).not.toBe(initialA.pid);
       expect(existsSync(`/proc/${initialA.pid}`)).toBe(false);
-      expect(
-        host.tmux(["display-message", "-p", "-t", activeA.target, "#{pane_start_command}"]),
-      ).toContain(host.sessions.A.session);
+      expect(activeA.args).toContain(host.sessions.A.session);
       expect(readFileSync(host.sessions.A.session, "utf8").startsWith(sourceA)).toBe(true);
       expect(readFileSync(host.sessions.B.session, "utf8")).toBe(sourceB);
       expect(host.listWorkspaces().some(({ cwd }) => cwd === host.sessions.A.cwd)).toBe(true);
@@ -1461,16 +1456,11 @@ test(
     await test.step("Reopen the same conversation without starting Pi again while retaining saved history and B", async () => {
       await host.selectSession("A");
       await host.expectNativeDisplay("A");
-      const resumed = host.piProcesses().find((entry) => entry.target === initialA.target)!;
-      // the Activate already started this Pi: the selection must not start it again
+      const resumed = host.sessionRuntime("A")!;
       expect(resumed.pid).toBe(activeA.pid);
       expect(resumed.pid).not.toBe(initialA.pid);
-      expect(
-        host.tmux(["display-message", "-p", "-t", resumed.target, "#{pane_start_command}"]),
-      ).toContain(host.sessions.A.session);
-      expect(host.piProcesses().find((entry) => entry.target === initialB.target)?.pid).toBe(
-        initialB.pid,
-      );
+      expect(resumed.args).toContain(host.sessions.A.session);
+      expect(host.sessionRuntime("B")?.pid).toBe(initialB.pid);
       expect(readFileSync(host.sessions.A.session, "utf8").startsWith(sourceA)).toBe(true);
       expect(readFileSync(host.sessions.B.session, "utf8")).toBe(sourceB);
       for (const [cwd, before] of Object.entries(host.gitBefore))
@@ -1486,33 +1476,12 @@ test(
         contentType: "application/json",
       });
     });
-    await test.step("Deactivate background A while keeping B and a shell in the same tmux session", async () => {
+    await test.step("Deactivate background A while keeping B on the same server and both shells alive", async () => {
       await host.selectSession("B");
       await host.expectNativeDisplay("B");
-      const aPane = host.tmux(["display-message", "-p", "-t", activeA.target, "#{pane_id}"]).trim();
-      const bPane = host
-        .tmux(["display-message", "-p", "-t", initialB.target, "#{pane_id}"])
-        .trim();
-      host.tmux(["join-pane", "-d", "-h", "-s", aPane, "-t", bPane]);
-      const [shellPane, shellPid] = host
-        .tmux([
-          "split-window",
-          "-d",
-          "-h",
-          "-P",
-          "-F",
-          "#{pane_id}\t#{pane_pid}",
-          "-t",
-          bPane,
-          "/bin/bash",
-          "--noprofile",
-          "--norc",
-        ])
-        .trim()
-        .split("\t");
-      expect(host.piProcesses().find((entry) => entry.pid === activeA.pid)?.target).toBe(
-        initialB.target,
-      );
+      const shell = host.startShell(initialB.cwd);
+      expect(activeA.serverPid).toBe(initialB.serverPid);
+      const client = host.displayClient();
       const frame = await host.sessionFrame();
       const displayPid = host.snapshot().terminals.find((terminal) => terminal.owned)!.pid;
       await rowIn(frame, aId)
@@ -1532,11 +1501,9 @@ test(
       expect(host.piProcesses().some((entry) => entry.pid === initialB.pid)).toBe(true);
       await expect.poll(() => existsSync(`/proc/${activeA.pid}`)).toBe(false);
       expect(host.piProcesses().some((entry) => entry.pid === activeA.pid)).toBe(false);
-      expect(host.tmux(["list-panes", "-a", "-F", "#{pane_id}"]).trim().split("\n")).toContain(
-        shellPane,
-      );
-      expect(existsSync(`/proc/${shellPid}`)).toBe(true);
-      expect(host.tmux(["list-sessions", "-F", "#{session_name}"])).toContain("ordinary-fixture");
+      expect(host.displayClient()).toEqual(client);
+      expect(existsSync(`/proc/${shell.pid}`)).toBe(true);
+      expect(existsSync(`/proc/${ordinary.pid}`)).toBe(true);
     });
     await test.step("Close only the previous temporary A after a successful switch to normal B", async () => {
       await host.selectSession("A");
@@ -1624,7 +1591,7 @@ test(
       ).toHaveCount(4);
       registeredCwds = host.listWorkspaces().map(({ cwd }) => cwd);
     });
-    await test.step("Open four existing conversations in live panes", async () => {
+    await test.step("Open four existing conversations on the same server", async () => {
       for (const { key } of phases) {
         await host.activateSession(key);
         await host.expectNativeDisplay(key);
@@ -1750,29 +1717,9 @@ test(
       await expectPhase("A", phases[2]);
     });
 
-    const setSendDelay = (deadlineMs: number | null) => {
-      const runtime = host.sessionRuntime("A")!;
-      const format = "#{pid}\t#{pane_id}\t#{@pi-mux-launch}";
-      const [serverPid, pane, launch] = host
-        .tmux(["display-message", "-p", "-t", runtime.target, format])
-        .trim()
-        .split("\t");
-      const source = JSON.stringify({
-        socket: host.tmuxSocket,
-        serverPid: Number(serverPid),
-        pane,
-        pid: runtime.pid,
-        token: JSON.parse(launch).token,
-      });
-      host.piMux([
-        "state",
-        host.sessions.A.id,
-        "--send-delay",
-        JSON.stringify(deadlineMs),
-        "--source",
-        source,
-      ]);
-    };
+    function setSendDelay(deadlineMs: number | null) {
+      host.publishState("A", ["--send-delay", JSON.stringify(deadlineMs)]);
+    }
 
     await test.step("Read the completion before a send delay and show the spinner without Unread", async () => {
       showPhase("A", phases[2], true);

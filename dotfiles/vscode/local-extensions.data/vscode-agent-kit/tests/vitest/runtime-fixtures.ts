@@ -10,8 +10,6 @@ import type {
   PiSession,
 } from "../../src/pi-mux";
 
-/** CLI-shaped runtime fixture: one tmux client whose attachment the mocks move
- * between sessions through `current` and `switch`, mirroring pi-mux behavior. */
 export function fakeRuntimes() {
   const live = new Map<string, PiRuntime>();
   const phases = new Map<string, string | null>();
@@ -27,7 +25,7 @@ export function fakeRuntimes() {
     parentPid: undefined as number | undefined,
     attachedId: undefined as string | undefined,
   };
-  const open = vi.fn((session: PiSession) => {
+  function ensureSession(session: PiSession) {
     if (session.temporary) {
       if (!live.has(session.sessionId)) temporary.add(session.sessionId);
     } else temporary.delete(session.sessionId);
@@ -36,10 +34,17 @@ export function fakeRuntimes() {
       target: `pi-${session.sessionId}`,
     };
     live.set(session.sessionId, runtime);
+    return runtime;
+  }
+  const open = vi.fn((session: PiSession) => {
+    const runtime = ensureSession(session);
     client.attachedId = runtime.sessionId;
     return runtime;
   });
   const muxMocks = {
+    openDetached: vi.fn(async (session: PiSession) => {
+      ensureSession(session);
+    }),
     viewTarget: vi.fn(
       async (_sessionId: string, _file: string): Promise<PiMuxViewTarget | undefined> => undefined,
     ),

@@ -1255,7 +1255,7 @@ export async function dispatchOne(input: {
     if (result.state === "present") throw new Error(`ticket already running: ${project}/${id}`);
     if (result.state !== "launched") {
       const detail = result.state === "unknown" ? result.detail : `duplicate session: ${name}`;
-      throw new Error(`tmux new-session failed for ${name}: ${detail}`);
+      throw new Error(`pi-mux launch failed for ${name}: ${detail}`);
     }
   });
 }
@@ -1281,7 +1281,7 @@ export async function dispatchWorker(
     console.log(stamped);
   }
   function reportSessionFailure(name: string, detail: string): void {
-    const message = `tmux new-session failed for ${name}: ${detail}`;
+    const message = `pi-mux launch failed for ${name}: ${detail}`;
     console.error(message);
     log(message);
   }

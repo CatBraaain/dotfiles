@@ -15,11 +15,13 @@ import {
   writeFileSync,
   type BigIntStats,
 } from "node:fs";
+import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { SESSION_ID_PATTERN } from "./session-model";
 import { platform } from "./platform";
 
+const WINDOWS_HISTORY_BATCH_SIZE = 256;
 const SUMMARY_READ_CHUNK_BYTES = 256 * 1024;
 const SUMMARY_CACHE_VERSION = 6;
 const SESSION_HEADER_MAX_BYTES = 64 * 1024;
@@ -111,6 +113,62 @@ export class HistorySummaryCache {
       history: { acceptHeader },
       membership: includeGroup ? "from-header" : undefined,
     });
+  }
+
+  async resolveDirectoryHistory(
+    files: string[],
+    acceptHeader: (header: SavedSessionHeader) => boolean,
+    includeGroup: boolean,
+  ): Promise<(SavedSessionHistory | undefined)[]> {
+    if (!platform.windows)
+      return files.map((file) => this.resolveHistory(file, acceptHeader, includeGroup));
+    const results = [];
+    for (let start = 0; start < files.length; start += WINDOWS_HISTORY_BATCH_SIZE) {
+      const batch = files.slice(start, start + WINDOWS_HISTORY_BATCH_SIZE);
+      const resolved = await Promise.all(
+        batch.map((file) => this.resolveWindowsHistory(file, acceptHeader, includeGroup)),
+      );
+      results.push(...resolved);
+    }
+    return results;
+  }
+
+  private async resolveWindowsHistory(
+    file: string,
+    acceptHeader: (header: SavedSessionHeader) => boolean,
+    includeGroup: boolean,
+  ): Promise<SavedSessionHistory | undefined> {
+    const group = this.loadGroup(dirname(file));
+    const entry = mergeCacheUpdate(group?.entries[file], group?.updates.get(file));
+    if (isValidCachedSummary(entry)) {
+      try {
+        await using handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
+        const current = await handle.stat({ bigint: true });
+        if (!current.isFile()) return undefined;
+        const { header, title, btime, mtime, fingerprint } = entry;
+        const membership =
+          includeGroup && "membership" in entry ? cachedMembership(entry.membership) : undefined;
+        if (
+          fileFingerprint(current) === fingerprint &&
+          (!includeGroup ||
+            membershipStatus(membership, current, header.id, fingerprint) === "current") &&
+          sameFingerprint(current, await stat(file, { bigint: true }))
+        ) {
+          if (!acceptHeader(header)) return undefined;
+          return {
+            header,
+            title,
+            btime,
+            mtime,
+            size: Number(current.size),
+            ...(membership?.groupId ? { groupId: membership.groupId } : {}),
+          };
+        }
+      } catch {
+        return undefined;
+      }
+    }
+    return this.resolveHistory(file, acceptHeader, includeGroup);
   }
 
   resolveDirectHistory(
@@ -218,7 +276,7 @@ export class HistorySummaryCache {
         ? (cached ?? readSavedSessionSummary(fd, size, header))
         : undefined;
       const previous = id && isJsonObject(entry) ? cachedMembership(entry.membership) : undefined;
-      const membership = id ? readMembership(fd, before, id, previous) : undefined;
+      const membership = id ? readMembership(fd, before, id, fingerprint, previous) : undefined;
       const resolved = {
         title: summary?.title ?? null,
         btime: summary?.btime ?? null,
@@ -226,7 +284,11 @@ export class HistorySummaryCache {
         header: summary?.header ?? null,
         size,
       };
-      let stable = sameFingerprint(before, fstatSync(fd, { bigint: true }));
+      const cacheHit =
+        !direct &&
+        cached !== undefined &&
+        (!id || (membership !== undefined && membership === previous));
+      let stable = cacheHit || sameFingerprint(before, fstatSync(fd, { bigint: true }));
       if (stable) {
         const currentName = direct
           ? directHistoryName(file, verifyParent)
@@ -343,22 +405,40 @@ function membershipBoundary(fd: number, offset: number): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function membershipIdentity(stat: BigIntStats): string {
+  return [stat.dev, stat.ino, stat.birthtimeNs].join(":");
+}
+
+function membershipStatus(
+  previous: Membership | undefined,
+  stat: BigIntStats,
+  sessionId: string,
+  stamp: string,
+): "unrelated" | "changed" | "current" {
+  if (
+    stat.ino === 0n ||
+    previous?.sessionId !== sessionId ||
+    previous.identity !== membershipIdentity(stat)
+  )
+    return "unrelated";
+  return previous.stamp === stamp && previous.size === Number(stat.size) ? "current" : "changed";
+}
+
 function readMembership(
   fd: number,
   stat: BigIntStats,
   sessionId: string,
+  stamp: string,
   previous?: Membership,
 ): Membership | undefined {
   const size = Number(stat.size);
   if (!Number.isSafeInteger(size)) return;
-  const identity = [stat.dev, stat.ino, stat.birthtimeNs].join(":");
-  const stamp = fileFingerprint(stat);
-  const sameFile =
-    stat.ino !== 0n && previous?.sessionId === sessionId && previous.identity === identity;
-  if (sameFile && previous.stamp === stamp && size === previous.size) return previous;
+  const status = membershipStatus(previous, stat, sessionId, stamp);
+  if (status === "current") return previous;
   try {
     const appended =
-      sameFile &&
+      status === "changed" &&
+      previous &&
       size > previous.size &&
       membershipBoundary(fd, previous.size) === previous.boundary;
     const checkpoint = appended ? previous : undefined;
@@ -366,7 +446,14 @@ function readMembership(
       checkpoint?.resumeOffset === null
         ? { groupId: checkpoint.groupId, resumeOffset: null }
         : scanMembership(fd, size, sessionId, checkpoint?.resumeOffset ?? 0);
-    return { sessionId, ...match, stamp, identity, size, boundary: membershipBoundary(fd, size) };
+    return {
+      sessionId,
+      ...match,
+      stamp,
+      identity: membershipIdentity(stat),
+      size,
+      boundary: membershipBoundary(fd, size),
+    };
   } catch {
     return undefined;
   }

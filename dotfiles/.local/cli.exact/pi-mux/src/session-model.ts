@@ -1,26 +1,6 @@
 export type Candidate = { id: string; cwd: string };
 
-export type ManagedSession = Candidate & { session: string; temporary: boolean };
-
 export type Session = { id: string; cwd: string; file: string };
-
-export type Pane = Session & {
-  pane: string;
-  session: string;
-  name: string;
-  active: boolean;
-  pid: number;
-  panePid: number;
-  startup?: "accepted" | "ready";
-  reloadReadiness?: "pending" | "drained";
-  launchRequest?: true;
-  warm: boolean;
-  metadata: string;
-  reloadedAt?: number;
-  sendDelayDeadlineMs?: number;
-};
-
-export type StopTarget = Pick<Pane, "pane" | "pid" | "panePid">;
 
 export const SESSION_ID_PATTERN = /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/i;
 

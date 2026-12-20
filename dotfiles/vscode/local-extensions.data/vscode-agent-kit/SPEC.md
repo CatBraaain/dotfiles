@@ -4,7 +4,7 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 
 ## 用語
 
-- セッション: Pi での会話を識別・再開する単位。tmux の管理単位は「tmux セッション」と区別する。
+- セッション: Pi での会話を識別・再開する単位。
 - 会話: セッション内のやりとりの内容。
 - セッションファイル: Pi が会話を保存する JSONL ファイル。場所と形式は Pi のドキュメント（[sessions](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/docs/sessions.md) / [session format](https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/docs/session-format.md)）に従う。
 - セッション ID: 稼働セッションでは `pi-mux list --active --json`、保存済み会話ではセッションファイルのヘッダーが持つ ID。既定は UUID で、Pi の SDK や `--session-id` によるカスタム ID もある（Pi のドキュメントに従う）。ファイル名は `<timestamp>_<session-id>.jsonl` で、ファイル名の末尾セグメントと一致する。
@@ -14,7 +14,7 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 - 実行フェーズ: agent ターン実行中（`running`）・手動圧縮中（`compacting`）・承認待ち（`waiting-approval`）・user のターン待ち（`waiting-user`）の区別。取得元と表示は「実行フェーズの表示」節に従う。
 - 登録済みワークスペース: `pi-mux list --active --json` が返す workspace の `cwd`。セッションが0件でもグループとして表示する。
 - 追加済みワークスペース: Session List に追加された cwd。「workspace 登録と永続情報」に従って保持する。
-- pi-mux: Pi を専用 tmux 内で起動・再接続する CLI。専用 tmux の管理と設定適用、セッション ID の採番と固定、保存済みセッションの再開を担う。拡張は pi-mux を通じて Pi を起動・再開し、pi-mux の稼働一覧（`pi-mux list --active --json`）で稼働中のセッションを確認する。仕様は dotfiles リポジトリの `pi-mux` SPEC に従う。
+- [pi-mux](../../../.local/cli.exact/pi-mux/SPEC.md#実行環境と責務境界): 専用サーバーで fullscreen モードの Pi と端末ごとの接続を管理する CLI。セッション ID の採番と固定、起動・再開を担う。表示用 Terminal で接続中の pi-mux をクライアントと呼ぶ。
 - 本体リポジトリ: worktree でないリポジトリ本体。`pi-mux list --active --json` に載る workspace であり、worktree の検出起点になる。
 - worktree: `git worktree` で作った作業用 worktree。追加・削除と表示名は「workspaceFolders 同期」に従う。
 - フォルダ0: ワークスペースの最初のフォルダ。`~/.agents/workspace` と同じ実体なら Agent Kit 用のウィンドウとみなし、フォルダ0は同期対象から除く。
@@ -69,11 +69,11 @@ Pi（pi-coding-agent）のセッションを VS Code のサイドバーで一覧
 
 ## データソース
 
-拡張機能は `pi-mux list --active --json` の応答（以下 list）を、workspace 登録、稼働中の Pi（`sessions`・`empty`）、一時状態、実行フェーズ、リロード状態、未読判定に使う稼働情報の正とする。応答は `[{cwd,sessions:[{id,file,state,title,publishPending?:{attemptAt:number}|null,lastRun?:{atMs:number,aborted:boolean},temporary?:true,groupId?:string,reloadStatus?:"waiting-reload"|"reloading",reloadedAt?:number}],empty:[{id,file,temporary?:true,reloadStatus?:"waiting-reload"|"reloading"}]}]` の JSON 配列であり、`cwd` と `file` は絶対パス、`state` と `title` は文字列または null である。
+拡張機能は `pi-mux list --active --json` の応答(以下 list)を、workspace 登録、稼働中の Pi(`sessions`・`empty`)、一時状態、実行フェーズ、リロード状態、未読判定に使う稼働情報の正とする。応答は `[{cwd,sessions:[{id,file,state,title,publishPending?:{attemptAt:number}|null,lastRun?:{atMs:number,aborted:boolean},temporary?:true,groupId?:string,reloadStatus?:"waiting-reload"|"reloading",reloadedAt?:number}],empty:[{id,file,state?:"waiting-send",temporary?:true,reloadStatus?:"waiting-reload"|"reloading"}]}]` の JSON 配列であり、`cwd` と `file` は絶対パス、`state` と `title` は文字列または null である。
 
 同じチームに属する行は `sessions[].groupId` で識別する。稼働行には list の値を、保存履歴だけの行には統合一覧の値を使う。省略は単独のセッションを表す。指定値が会話 ID 形式の文字列でなければ不正応答として扱う。
 
-`publishPending` は実行フェーズ公開の未完了を示す pi-mux の中継値であり、`{attemptAt}`（最後の公開試行の Unix epoch ミリ秒）または null を取る。省略と null は遅延なしとして扱い、`attemptAt` が正の整数でないオブジェクトやその他の値は不正応答として扱う。値の利用は「実行フェーズの表示」に従う。`lastRun` は最後の確定終了の時刻（正の安全な整数、Unix epoch ミリ秒）と中断の有無（真偽値）を表す。省略・型不正は確定終了記録なしとして扱う。`temporary` は一時 Pi にだけ `true` で存在し、省略は通常 Pi を表す。`false` やその他の値は不正応答として扱う。
+`publishPending` は、一時 Pi の昇格または復元記録の修復に未完了の試行があるときに `{attemptAt}`、それ以外は `null` を取る。`attemptAt` はその試行時刻（Unix epoch ミリ秒）を表す。省略と null は遅延なしとして扱い、`attemptAt` が正の整数でないオブジェクトやその他の値は不正応答として扱う。値の利用は「実行フェーズの表示」に従う。`lastRun` は最後の確定終了の時刻（正の安全な整数、Unix epoch ミリ秒）と中断の有無（真偽値）を表す。省略・型不正は確定終了記録なしとして扱う。`temporary` は一時 Pi にだけ `true` で存在し、省略は通常 Pi を表す。`false` やその他の値は不正応答として扱う。
 
 [pi-mux の稼働一覧](../../../.local/cli.exact/pi-mux/SPEC.md#稼働一覧)の `reloadStatus` は `waiting-reload` と `reloading` の2値を有効とし、省略やその他の値はリロード状態なしとして扱う。`sessions` の `reloadedAt` は同じ稼働一覧が返すリロード成功時刻。省略や型不正は成功時刻なしとして扱う。
 
@@ -433,15 +433,15 @@ Pi の停止は、対象の完全なセッション ID を渡す pi-mux の公�
 
 | 停止の目的・条件 | 公開操作と結果 |
 | --- | --- |
-| 明示的な Deactivate | `pi-mux close <セッション ID>` を呼ぶ。対象 Pi が停止済み、list に不在、または専用 server が不在でも呼び、server を起動せず残った復元候補を除く |
-| 別会話選択または New Session で正常に開いた後、直前の表示先が一時 Pi | `pi-mux close --if-temporary <セッション ID>` を呼ぶ。pi-mux が停止時の一時状態を判定する。list の取得後に通常 Pi へ昇格している場合も、停止も復元候補除去もせず成功する |
+| 明示的な Deactivate | `pi-mux close <セッション ID>` を呼ぶ。対象 Pi が停止済み、list に不在、または専用サーバーが不在でも呼び、成功時はサーバーを起動せず残った復元候補を除く |
+| 別会話選択または New Session で正常に開いた後、直前の表示先が一時 Pi | `pi-mux close --if-temporary <セッション ID>` を呼ぶ。pi-mux が停止開始時に判定し、一時 Pi で、かつその会話を表示先とする接続がない場合だけ終了して復元候補から除く。別端末で表示中の一時 Pi や通常 Pi へ昇格した対象は、状態も復元候補も変えずに成功する |
 
 | close の結果 | 拡張機能の処理 |
 | --- | --- |
-| 終了コード0（stdout・stderr は空） | 停止成功として後続処理へ進む |
-| CLI が利用できない、または非0終了 | 対象と失敗内容を示すエラーを表示する。直接 tmux を終了する代替処理・自動再試行・Pi の自動再起動を行わない。非0終了は Pi の生存を意味せず、停止後の復元候補除去に失敗した可能性もある |
+| 終了コード0（stdout・stderr は空） | 条件付き close で Pi を保持した場合も含め、操作成功として後続処理へ進む |
+| CLI が利用できない、または非0終了 | 対象と失敗内容を示すエラーを表示する。自動再試行・強制停止・Pi の自動再起動を行わない。非0終了は Pi の生存を意味せず、停止後の復元候補除去に失敗した可能性もある |
 
-close は保存済み会話・workspace 登録を保持する。同居する別 Pi・pane とシェル、最後の Pi を止めた後の専用 server も保持する。表示先の扱いは、それぞれの操作の規則に従う。
+[close](../../../.local/cli.exact/pi-mux/SPEC.md#close) で Pi が終了すると、その Pi を表示していた接続は閉じる。他の Pi とその接続、端末・シェル、保存済み会話、workspace 登録、専用サーバーは保持する。表示先の扱いは、それぞれの操作の規則に従う。
 
 ### Activate と Deactivate
 
@@ -451,10 +451,10 @@ close は保存済み会話・workspace 登録を保持する。同居する別 
 | Deactivate 対象の保持中 Pi が無い | 同じ通常 close 操作を呼ぶ | 残った復元候補も除き、保存済みのセッションを Inactive にできる |
 | Deactivate または Activate の対象が一覧で確認済みのセッション ID でない | エラーメッセージを表示し、操作しない | Pi・表示先・一覧は変わらない |
 | close に失敗する | エラーメッセージを表示し、表示先の解除へ進まない | 拡張が保持する表示先を保つ。稼働状態と一覧の表示区分は、次の list の応答に従う |
-| Inactive の行の `Activate` を実行 | `pi-mux open <セッション ID>` を呼び、同じセッションへ接続する。既存 Pi・表示用 Terminal の有無によらず、この通常 open を実行する | 実行開始を待たず通常保持へ移る。既存 Pi は重複起動せず、共有 Terminal にその Pi TUI を前面表示してキーボードフォーカスを移す。正常に開いた後に選択表示を移し、一覧を再読込する |
-| Activate の Terminal 作成前の処理・Terminal 作成・既存 Terminal の切替に失敗する | 「セッション選択と Terminal」のエラー・表示復旧の規則に従う | 先行して表示区分を変えず、従前の表示先と Pi を保持する。表示区分は list の応答に従う |
+| Inactive の行の `Activate` を実行 | 既存 Pi の有無や現在の表示先によらず、「セッション選択と Terminal」の通常 open を実行する | 実行開始を待たず通常保持へ移る。既存 Pi は重複起動せず、共有 Terminal にその Pi TUI を前面表示してキーボードフォーカスを移す。正常に開いた後に選択表示を移し、一覧を再読込する |
+| Activate の Terminal 作成前の処理・Terminal 作成・既存 Terminal の切替に失敗する | 「セッション選択と Terminal」のエラー・表示復旧の規則に従う | 拡張が保持する表示先を変えず、従前の Pi を停止しない。表示区分は list の応答に従う |
 
-終了対象は拡張が確認済みのセッションから決める。別セッションの Pi と通常の tmux 環境は維持する。Activate と Deactivate はどちらもセッションファイルを変更・削除・移動しない。同一 VS Code ウィンドウの行選択は「セッション選択と Terminal」の規則に従う。省略されなかった行選択・新規起動・Activate・Deactivate の Pi 操作は受け付けた順に処理する。Deactivate による Pi の停止後、別セッションの表示は後続の一覧再読込の完了を待たない。
+終了対象は拡張が確認済みのセッションから決める。Activate と Deactivate はどちらもセッションファイルを変更・削除・移動しない。同一 VS Code ウィンドウの行選択は「セッション選択と Terminal」の規則に従う。省略されなかった行選択・新規起動・Activate・Deactivate の Pi 操作は受け付けた順に処理する。Deactivate による Pi の停止後、別セッションの表示は後続の一覧再読込の完了を待たない。
 
 `Deactivate` と `Activate` の待機表示は、セッション行ごとに次の規則で切り替える。見た目は `DESIGN.md` に従う。
 
@@ -494,6 +494,8 @@ Storybook のカタログで、VS Code API と実セッションファイルを�
 カタログ上でグループ見出しのモード切替、表示中セッションの行の選択表示、`Deactivate`、`Activate`、グループ見出しの `New session`、`New workspace` のフォーム操作、登録済みグループ見出しのコンテキストメニューからの `Unregister workspace` をサンプルデータに対して実行できる。グループ見出しの New session はそのグループのサンプルデータへ Active の行を追加し、New workspace は入力した cwd をサンプルデータへ登録し、Unregister workspace はサンプルデータから登録を外す（Terminal は起動しない）。カタログの操作は実セッションファイル、pi-mux の管理情報、VS Code Terminal に影響しない。静的出力は拡張機能を起動せずにスクリーンショットを撮影できる。
 
 ### Reload All Pi Sessions アクション
+
+行の `Reload Pi Session` と `Reload All Pi Sessions` は、[reload](../../../.local/cli.exact/pi-mux/SPEC.md#reload) で Pi と拡張の更新を反映する。専用サーバーと各端末の接続を維持し、表示中の会話は同じ Terminal で新しい Pi の画面に切り替わる。専用サーバー自体を更新する [restart](../../../.local/cli.exact/pi-mux/SPEC.md#restart) とは異なる。
 
 `Reload All Pi Sessions` は Sessions 本体の「Ticket Dispatch アクション」のボタンの右隣からのみ選べる。選ぶと確認を挟まずに引数なしの `pi-mux reload` を開始する。選択直後に、対象の Pi は入力待ちになったものから順次リロードする旨を通知する。待機中も一覧の自動更新と操作を続けられる。失敗した場合は理由を通知する。
 
@@ -572,10 +574,10 @@ Sessions の再表示時にはすぐに、表示中は約3秒間隔で同じ状�
 | 無効な開始先 | 絶対パスでない、存在しない、またはディレクトリでない開始先は対象を含むエラーを表示し、Pi・表示用 Terminal・workspace 登録・現在の表示先を変えない |
 | Terminal の即表示 | cwd の検証が済んだ要求を受けた時点で、既存の共有 Terminal があれば Editor Area で直ちに前面表示する。先行要求の接続が未完了でも、その完了や受付順の到来を待たずに再表示する。共有 Terminal が無い場合も、セッションの作成・接続先セッション ID の確定・一覧の取得・接続の確認を待たずに、表示用 Terminal を作成して前面表示し、キーボードフォーカスを移す |
 | 接続先の確定・切替 | Terminal の前面表示と分離し、受け付けた順に処理する。前面表示だけでは接続先・選択表示を変えない。表示用 Terminal の作り直しや閉鎖中の扱いは「セッション選択と Terminal」に従う |
-| 起動・接続 | pi-mux が開始先の cwd に再利用できる空会話があれば同じ会話 ID・Pi を返し、なければ新しく起動する。共有 Terminal が無い場合、表示用 Terminal が `pi-mux new --cwd <開始先の cwd>` を実行して接続し、拡張は「セッション選択と Terminal」の表示中セッションの確認で接続先のセッション ID を確定する。表示用 Terminal の起動 cwd は「セッション選択と Terminal」に従い、開始先の cwd に依存しない。共有 Terminal がある場合、拡張が `pi-mux new --detached` を実行し、確定したセッションを既存の共有 Terminal に表示してキーボードフォーカスを移す。表示先が異なる場合は `pi-mux switch` で切り替える |
+| 起動・接続 | pi-mux が開始先の cwd に再利用できる空会話があれば同じ会話 ID・Pi を返し、なければ新しく起動する。共有 Terminal が無い場合、表示用 Terminal が `pi-mux new --cwd <開始先の cwd>` を実行して接続し、拡張は「セッション選択と Terminal」の表示中セッションの確認で接続先のセッション ID を確定する。表示用 Terminal の起動 cwd は「セッション選択と Terminal」に従い、開始先の cwd に依存しない。共有 Terminal がある場合、拡張が開始先の cwd で `pi-mux new --detached` を実行し、返されたセッション ID を「セッション選択と Terminal」の規則で同じ Terminal に表示してキーボードフォーカスを移す |
 | 正常に開いた後 | Webview を再読込する。所属と行の表示は「データソース」に従う。接続した Pi が表示先になり、選択表示は「セッション行の選択表示」に従う。直前の表示先の一時 Pi は「セッション選択と Terminal」の切替後停止に従う |
 | 接続した Pi との対応 | 接続先のセッション ID をその Pi へ対応づける。以後そのセッションの選択では、生存している同じ Pi へ接続する |
-| 起動・接続の失敗 | 対象の cwd と失敗内容を示すエラーを表示し、先行して一覧の表示区分を変えない。Terminal 作成前の失敗・Terminal 作成失敗・既存 Terminal の切替失敗と表示復旧は「セッション選択と Terminal」に従い、再利用した Terminal では従前の表示先を保つ。新規 Terminal 内の接続と失敗処理も同節に従う |
+| 起動・接続の失敗 | 対象の cwd と失敗内容を示すエラーを表示し、先行して一覧の表示区分を変えない。Terminal 作成前の失敗・Terminal 作成失敗・既存 Terminal の切替失敗と表示復旧は「セッション選択と Terminal」に従い、再利用した Terminal では拡張が保持する表示先を変えない。新規 Terminal 内の接続と失敗処理も同節に従う |
 
 `New session` の待機表示は、ワークスペースの cwd ごとに次の規則で切り替える。見た目は `DESIGN.md` に従う。
 
@@ -676,21 +678,29 @@ SCM の表示選択は複数選択モードのときだけ、同じウィンド�
 
 拡張が閉鎖を開始したタブは再利用しない。セッションを開くために新しい表示用 Terminal が必要なら、旧タブの閉鎖通知を待たずに作成して前面表示する。旧タブの閉鎖通知で、新しい表示先やキーボードフォーカスは変えない。
 
-Terminal のタイトルは、Pi TUI が通知するタイトルをそのまま表示する。拡張は通知されたタイトルを変更せず、独自のタイトルを付けない。`terminal.integrated.tabs.title` 設定が通知タイトルを採用しない環境（既定の `${process}` など）では、代わりにプロセス名 `tmux` が表示される。表示用 Terminal の起動 cwd は利用者のホームディレクトリとし、セッションの cwd に依存しない。タブの cwd 補助ラベルは起動 cwd のみを示し、セッションの切り替えで変化しない。
+表示用 Terminal では、接続・切替後も表示先の Pi TUI が通知するタイトルをそのまま使う。拡張は独自のタイトルを付けない。`terminal.integrated.tabs.title` が通知タイトルを採用しない場合は VS Code の設定に従い、`${process}` なら表示用 Terminal のプロセス名を表示する。表示用 Terminal の起動 cwd は利用者のホームディレクトリとし、セッションの cwd に依存しない。タブの cwd 補助ラベルは起動 cwd のみを示し、セッションの切り替えで変化しない。
 
-Pi は pi-mux が管理する専用 tmux 内でセッションごとに保持し、表示用 Terminal の開閉と稼働を切り離す。実行環境には、切替先の不在とクライアントの未接続を終了コードで区別し、`list --active --json`・`history` を返す `list --json`・`list --displayed --json --client-pid <pid>` に対応する版の `pi-mux` が必要である。tmux 側の一覧は表示せず、セッションの選択は拡張の一覧から行う。pi-mux の専用環境は利用者の通常の tmux 環境と分離し、拡張は利用者の他のターミナル・tmux セッション・設定を変更しない。
+同じ会話を複数の端末で表示できる。切替はそのウィンドウの共有 Terminal とクライアント接続を再利用し、切替元・切替先を表示する他の端末の表示先を変えない。タブを閉じても他の接続や Pi の処理は続く。
 
-表示用 Terminal は、セッションの選択または Activate では `pi-mux open` を、新規セッションでは `pi-mux new --cwd <セッションの cwd>` を起動する設定で作成し、作成後すぐに前面表示を要求する。選択または Activate では、拡張はプロセス ID の取得や接続確認を待たず、作成・表示要求をもって正常に開いたものとして表示先・選択表示・既読化を更新する。新規セッションでは、表示先・選択表示は接続先セッション ID の確定後に更新する。Terminal 内の tmux への接続とその失敗処理は pi-mux CLI が担う。
+表示用 Terminal は、セッションの選択または Activate では `pi-mux open` を、新規セッションでは `pi-mux new --cwd <セッションの cwd>` を起動する設定で作成し、作成後すぐに前面表示を要求する。選択または Activate では、拡張はプロセス ID の取得や接続確認を待たず、作成・表示要求をもって正常に開いたものとして表示先・選択表示・既読化を更新する。新規セッションでは、表示先・選択表示は接続先セッション ID の確定後に更新する。Terminal 内の接続とその失敗処理は pi-mux CLI が担う。
 
-表示中セッションの確認は、新規・既存の Terminal ともに `pi-mux list --displayed --json --client-pid <表示用 Terminal のプロセス ID>` を使う。1件あれば表示先として扱い、空配列なら結果がまだ確認できない状態として待機を続ける。既存 Terminal の表示切替は `pi-mux switch <セッション ID> --client-pid <同じ PID>` を使う。いずれも tmux は直接操作しない。
+表示中セッションの確認には、新規・既存ともに [pi-mux の表示一覧](../../../.local/cli.exact/pi-mux/SPEC.md#表示中の会話一覧) `pi-mux list --displayed --json --client-pid <pid>` を使う。`<pid>` は VS Code が返した表示用 Terminal のプロセス ID とし、[switch](../../../.local/cli.exact/pi-mux/SPEC.md#switch) にも同じ値を渡す。クライアント自身または直接の親との照合は pi-mux に任せる。応答の `clientPid` はクライアント自身の PID であり、指定値と異なる場合がある。PID を取得できなければ確認・切替に失敗し、PID 指定を外して別の端末を操作しない。
 
-保存済み会話の選択または Activate では、切替や作成の前に履歴上の閲覧対象を取得する。前面表示を要求し、同じクライアントに対象の会話が表示されたと確認した場合だけ、その閲覧対象を pi-mux に通知する。この通知処理は、一覧の既読化や Terminal の前面表示を待たせない。取得・確認・通知に失敗しても一覧の既読判定は変わらない。
+| 条件・操作 | 表示先の確認と切替 |
+| --- | --- |
+| 新規 Terminal で `New session` を実行 | 表示一覧に1件あり、`cwd` が開始先と同じ実体なら、その `id` を採用する。空配列なら接続を待って再照会し、別の cwd なら失敗とする |
+| 切替前の表示一覧に1件あり、`id` が目的のセッション ID と完全一致する | `switch` を呼ばず表示確認成功とする |
+| 切替前の表示一覧が空配列、または1件で別の ID を表示中 | `pi-mux switch <セッション ID> --client-pid <pid>` を実行する |
+| `switch` が終了コード0を返す | 同じ PID で表示一覧を再照会し、1件だけ返った `id` が目的の ID と完全一致すれば表示確認成功とする。空配列や別の ID なら照会だけを繰り返し、`switch` は再実行しない |
+| `switch` が終了コード2（対象 Pi 不在）を返す | 切替を打ち切る。セッション選択の場合はサイドバーの一覧を更新し、「データソース」に従って All の表示を更新する |
+| `switch` が終了コード3（クライアント未接続）を返す | 稼働一覧（`pi-mux list --active --json`）は再取得せず、一定間隔を置いて同じ PID で表示一覧を再照会する。目的の ID を確認できれば成功とし、空配列または1件で別の ID なら同じ PID とセッション ID で切替を再試行する |
+| 表示一覧が複数件・不正応答、PID の照合失敗、`switch` の終了コード1（結果不明を含む）、その他の CLI エラー | 再試行せず失敗とする |
 
-切替コマンドが対象 Pi の不在を返したときは切替を打ち切る。セッション選択でこの失敗が起きた場合はサイドバーの一覧を更新し、「データソース」の規則に従って All の表示を更新する。対象 Pi が見つかり、接続クライアントがまだ見つからない場合は、追加の一覧取得をせず切替を一定間隔で再試行する。その他のエラーは再試行せず切替を終える。切替コマンドが成功した後は、同じ PID での一覧取得で切替先の ID を確認するだけで、切替は再実行しない。既存 Terminal の PID を取得してから60秒が経過し、切替先の ID を確認できなければ失敗として終える。
+既存 Terminal では表示確認に成功して前面表示を要求した時点で正常に開いたとし、表示先・選択表示・既読化を更新する。PID 取得から60秒以内に目的の ID を確認できなければ失敗とする。確認中に Terminal が終了した場合も打ち切る。閉鎖した Terminal や取り消された要求の結果で表示先を更新しない。
 
-専用 tmux のステータスバー・prefix・タイトル転送・修飾キーの報告形式・マウス割り当ては、pi-mux が管理する設定であり、拡張はそれを変更しない。pi-mux の専用 tmux は、Pi が修飾キー付きキー（Shift+Enter など）を区別できるよう報告形式を設定し、Ctrl+左ドラッグによる floating pane 作成だけを無効にする。
+保存済み会話の選択または Activate では、切替や作成の前に[履歴上の閲覧対象](../../../.local/cli.exact/pi-mux/SPEC.md#metadata)を取得する。前面表示を要求し、同じ Terminal の表示一覧で対象のセッション ID とファイルの実体がともに一致した場合だけ、その閲覧対象を pi-mux に通知する。この通知処理は、一覧の既読化や Terminal の前面表示を待たせない。取得・確認・通知に失敗しても一覧の既読判定は変わらない。
 
-VS Code の Terminal は修飾キー付き Enter を報告しないため、tmux を介した Pi では Shift+Enter が通常の Enter と区別できない。そこでこの拡張機能は、Terminal へフォーカスがあるときの `Shift+Enter` を `sendSequence` で CSI-u 形式（`ESC [ 13 ; 2 u`）の送信に束ねる。pi-mux の専用 tmux はこのシーケンスを `S-Enter` キーイベントとして受け、同じ CSI-u シーケンスで pane へ転送する。tmux を介さない環境でも、Pi TUI は CSI-u シーケンスを Shift+Enter として認識する。
+Terminal にフォーカスがあるときの `Shift+Enter` は、VS Code の `sendSequence` で CSI-u 形式（`ESC [ 13 ; 2 u`）を送る。表示用 Terminal では [pi-mux の端末入力](../../../.local/cli.exact/pi-mux/SPEC.md#端末への入出力)を通じて表示先の Pi TUI が通常の Enter と区別できる。
 
 Terminal にキーボードフォーカスがある間は、`Ctrl+Up` / `Ctrl+Down` を Terminal 入力として渡す。`Alt+Up` / `Alt+Down`、`Ctrl+Shift+Up` / `Ctrl+Shift+Down` は、Agent Kit の表示用 Terminal にキーボードフォーカスがある間だけ Terminal 入力として Pi TUI に渡し、それ以外では VS Code の既存のキー割り当てに従う。
 
@@ -699,18 +709,15 @@ Terminal にキーボードフォーカスがある間は、`Ctrl+Up` / `Ctrl+Do
 | 一覧で確認済みのセッション ID でない対象を選択する | 対象のセッション ID を含むエラーメッセージを表示し、Pi・表示先・一覧を保持する |
 | セッションファイルが存在しない | 選択先が pi-mux の稼働一覧にあるなら、その Pi へ表示を切り替える（ファイルの再作成はしない）。稼働一覧にもない場合、エラーメッセージを表示し、Pi の起動や現在の表示先の切替を行わない |
 | cwd が絶対パスでない、存在しない、またはディレクトリでない | 対象を含むエラーメッセージを表示し、Pi・表示先・workspace 登録を変えない |
-| Inactive セッションを通常選択する | `pi-mux open --temporary <セッション ID>` で一時再開・接続する。通常 Pi が既にあれば通常状態を維持し、一時状態へ降格させない |
-| Active セッションを選択する | 通常の `pi-mux open <セッション ID>` による再開・接続を使う |
-| 選択したセッションの Pi が生存している | Pi を起動し直さず、共有 Terminal をその Pi へ切り替えて表示する。一時 Pi の再選択は一時 open または表示再接続として扱い、通常 open による昇格を起こさない |
-| 選択したセッションの保持中 Pi が無い、または終了済み | 上記の表示区分に対応する open で、pi-mux が保存済みセッションを元の cwd で再開し、表示用 Terminal がその Pi へ接続する。表示用 Terminal が無い場合は作って実行する |
-| 表示用 Terminal が開いている状態でセッションを選択し、その Pi が生存している | 現在の表示用 Terminal で選択先の Pi TUI を表示する。拡張が付けた固定名 `Pi` が残っている場合は、旧表示タブの閉鎖を開始し、表示用 Terminal だけを作り直して、同じ Pi へ接続する |
-| 表示用 Terminal が開いている状態で、選択先の保持中 Pi が無い | 旧表示タブの閉鎖を開始し、表示用 Terminal を作り直して選択先の Pi へ接続する。保持中の Pi とセッションとの対応は維持する |
+| 表示用 Terminal が無い、またはプロセスが終了済み | 終了済みのタブは閉鎖を開始し、新しい Terminal で [open](../../../.local/cli.exact/pi-mux/SPEC.md#open) を実行する。Inactive の行選択は `pi-mux open --temporary <セッション ID>`、Active の行選択と Activate は通常の `pi-mux open <セッション ID>` とする。生存している同じ Pi へ接続し、不在なら元の cwd で保存済みセッションを再開する |
+| 既存 Terminal で稼働中の Pi の行を選択する | 同じ Terminal で表示先の確認と切替だけを行う。一時 Pi の再選択でも通常保持へ昇格させない |
+| 表示用 Terminal が稼働中で、停止中の会話を選択するか、任意の Inactive 行で Activate を実行する | 新しい Terminal の場合と同じ区分の open に `--detached` を付け、表示を変えずに対象を確保する。成功して返された ID が要求した ID と一致した場合だけ、同じ Terminal で表示先の確認と切替へ進む。`--temporary` で通常 Pi を降格させない |
 | 表示用 Terminal のタブを閉じる | 表示用の接続だけを閉じ、保持中の Pi とセッションとの対応を維持する |
 | 表示タブが閉じた状態でセッションを再選択する | Editor Area に表示用 Terminal を1個作り、生存している同じ Pi へ再接続する |
 | Pi が終了する | 自動で再起動せず、保存履歴で All に残る会話は、次回選択時に再開する |
-| Terminal 作成前の処理、または既存 Terminal の切替に失敗する | 対象と失敗内容を示すエラーを表示する。同じセッションの Pi を重複起動せず、先行して一覧の表示区分を変えない。従前の表示先と Pi を保持する |
+| Terminal 作成前の処理・作成、既存 Terminal での会話の確保・表示確認・切替に失敗する | 対象と失敗内容を示すエラーを表示する。拡張が保持する表示先と既読状態を変えず、表示区分は list に従う。結果が不明でも別の Terminal への切替や Pi の再起動・停止を行わない |
 
-表示用 Terminal の作り直しで、旧タブの閉鎖開始後に新しい Terminal の作成に失敗した場合は、閉鎖通知の受信前後を問わず、次の規則で表示を復旧する。復旧の試行は1回とし、生存中の同じ Pi への表示接続だけを作り直す。Pi の再起動や一時状態から通常状態への昇格は行わない。復旧用 Terminal にも新規 Terminal の即表示の規則を適用する。
+表示用 Terminal のプロセスが終了済みで、旧タブの閉鎖開始後に代わりの Terminal の作成に失敗した場合は、閉鎖通知の受信前後を問わず、次の規則で表示を復旧する。復旧の試行は1回とし、生存中の同じ Pi への表示接続だけを作り直す。Pi の再起動や一時状態から通常状態への昇格は行わない。復旧用 Terminal にも新規 Terminal の即表示の規則を適用する。
 
 | 条件・状態 | 動作 |
 | --- | --- |
@@ -731,11 +738,11 @@ pi-mux による再開は既存のセッションファイルへの追記とし�
 | 切替後の条件付き close に失敗する | 対象と失敗内容を示すエラーを表示する | 新しい表示先への切替は成立したまま保つ |
 | 表示用 Terminal のタブを閉じる | 表示接続を閉じる | この操作だけを理由に Pi を停止しない |
 
-切替後の停止判定は list の一時属性に従う。表示先 ID の保持は、同じ拡張 host 内で既に確定した表示先を対象とする。再読み込み時に汎用的な表示先 ID の復元は行わない。
+拡張は list の `temporary` で切替後に条件付き close を呼ぶかどうかを決める。停止の最終判定は「Pi の停止」に従って pi-mux に任せ、拡張はこの判定のために表示一覧を追加取得しない。表示先 ID の保持は、同じ拡張 host 内で既に確定した表示先を対象とする。再読み込み時に汎用的な表示先 ID の復元は行わない。
 
 ### Pi の起動環境
 
-拡張が `pi-mux new --detached` を直接起動するときは、子プロセスへ渡す環境を次の規則で補完する。
+拡張が `pi-mux new --detached` または `pi-mux open` の `--detached` 指定で Pi を確保するときは、子プロセスへ渡す環境を次の規則で補完する。
 
 | 条件 | 子プロセスへ渡す環境 |
 | --- | --- |
@@ -771,7 +778,7 @@ e2e テストが拡張機能の読み込み先として使う固定バージョ�
 ## 設計上の制約
 
 - Pi がセッションとエージェントの source of truth である。拡張機能は Pi を再実装せず、Pi セッション形式の独自変換も行わない
-- Pi の保持先は pi-mux が管理する専用 tmux である。拡張は専用 tmux への socket 接続や tmux コマンドを直接使わず、表示の切替と表示中セッションの確認は pi-mux CLI（`switch` / `list --displayed`）、Pi の停止は公開操作 `pi-mux close` を使う。pi-mux の設定・管理対象を変更しない
+- Linux・Windows ともに、拡張は pi-mux が公開する CLI だけを通じて専用サーバーと連携する。サーバーへ直接接続せず、pi-mux の設定や利用者の通常の tmux 環境を変更しない
 - workspace 登録と復元候補の共有は pi-mux の公開 CLI を通じて行う。拡張機能による永続情報の扱いは「workspace 登録と永続情報」に従う
 - Agent Kit 用のウィンドウの `workspaceFolders` 同期は `pi-mux list --active --json` と `git worktree list` を正とする。同期は folder 1 以降の管理フォルダに限る
 - セッションファイルは read-only として扱い、セッションの作成・更新は Pi CLI に行わせる

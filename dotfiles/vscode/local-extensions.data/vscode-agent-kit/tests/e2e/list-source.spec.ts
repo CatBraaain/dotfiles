@@ -16,27 +16,21 @@ test(
         await expect(frame.locator(`.group-header[title="${cwd}"]`)).toBeVisible();
       expect(host.piProcesses()).toHaveLength(0);
     });
-    await test.step("Apply a public title independently of null state and observe automatic list updates", async () => {
+    await test.step("Apply a public title and observe automatic list updates with and without a phase", async () => {
       await host.activateSession("A");
-      const saved = host.sessionRuntime("A")!;
-      host.tmux([
-        "set-option",
-        "-p",
-        "-t",
-        saved.target,
-        "@pi_session_state",
-        JSON.stringify({
-          version: 1,
-          sessionId: host.sessions.A.id,
-          state: null,
-          title: "Published running title",
-        }),
-      ]);
+      host.setSessionPhase("A", "waiting-user", undefined, "Published running title");
       const frame = await host.sessionFrame();
       const row = frame
         .locator(`[data-session="${host.sessions.A.id}"]`)
         .describe("Published running title row");
       await expect(row.locator(".session-name")).toHaveText("Published running title");
+      host.setSessionPhase("A", null);
+      await expect(row.locator(".session-name")).toHaveText("Fixture A");
+      const listed = host
+        .listWorkspaces()
+        .flatMap(({ sessions }) => sessions)
+        .find(({ id }) => id === host.sessions.A.id);
+      expect(listed).toMatchObject({ state: null, title: "Fixture A" });
       expect(host.listWorkspaces().map(({ cwd }) => cwd)).toEqual(registeredCwds);
     });
     await test.step("Register a workspace while Sessions is hidden", async () => {

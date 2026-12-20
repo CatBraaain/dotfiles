@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import type { TmuxConfig } from "./configuration";
+import type { Config } from "./configuration";
 import { platform } from "./platform";
 import { type Candidate, errorMessage, SESSION_ID_PATTERN } from "./session-model";
 
@@ -31,13 +31,13 @@ export function uniqueCandidates(candidates: Candidate[]): Candidate[] {
   return [...byId.values()];
 }
 
-function snapshotPath(config: TmuxConfig): string {
+function snapshotPath(config: Config): string {
   return join(config.stateDirectory, "pi-mux-restore.json");
 }
 
 export class SnapshotReadError extends Error {}
 
-export function readSnapshot(config: TmuxConfig): RestoreState | undefined {
+export function readSnapshot(config: Config): RestoreState | undefined {
   const path = snapshotPath(config);
   let raw: unknown;
   try {
@@ -51,6 +51,7 @@ export function readSnapshot(config: TmuxConfig): RestoreState | undefined {
     !state ||
     state.version !== 1 ||
     typeof state.generation !== "string" ||
+    /[\0\r\n]/.test(state.generation) ||
     !Array.isArray(state.workspaces)
   )
     throw new SnapshotReadError(`Invalid snapshot: ${path}`);
@@ -59,6 +60,7 @@ export function readSnapshot(config: TmuxConfig): RestoreState | undefined {
       !workspace ||
       typeof workspace.cwd !== "string" ||
       !isAbsolute(workspace.cwd) ||
+      workspace.cwd.includes("\0") ||
       !Array.isArray(workspace.sessions)
     )
       throw new SnapshotReadError(`Invalid snapshot workspace: ${path}`);
@@ -85,7 +87,7 @@ export function readSnapshot(config: TmuxConfig): RestoreState | undefined {
   };
 }
 
-export function writeSnapshot(config: TmuxConfig, state: RestoreState): void {
+export function writeSnapshot(config: Config, state: RestoreState): void {
   const workspaces = new Map<string, Workspace>(
     state.cwds.map((cwd) => [cwd, { cwd, sessions: [] }]),
   );
@@ -120,7 +122,7 @@ export function writeSnapshot(config: TmuxConfig, state: RestoreState): void {
   }
 }
 
-export function registerWorkspaces(config: TmuxConfig, cwds: string[]): void {
+export function registerWorkspaces(config: Config, cwds: string[]): void {
   const previous = readSnapshot(config);
   const registered = [...new Set([...(previous?.cwds ?? []), ...cwds])];
   if (registered.length === previous?.cwds.length) return;

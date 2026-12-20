@@ -1,8 +1,8 @@
 import { expect, test } from "playwright/test";
 import type { ElectronApplication, TestInfo } from "playwright/test";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { provideVSCodeFixture, VSCodeFixture } from "./vscode";
 
@@ -145,7 +145,7 @@ for (const failure of ["trace", "application"] as const) {
           },
         } as unknown as ElectronApplication,
       });
-      await test.step("Fail one shutdown operation and retain the tmux cleanup", async () => {
+      await test.step("Fail one shutdown operation and retain the pi-mux cleanup", async () => {
         await expect(host.close(testInfo.outputPath("injected-trace.zip"))).rejects.toThrow(
           "Injected",
         );
@@ -252,7 +252,7 @@ test("fixture cleanup rejects a delayed real startup without stopping another fi
       writeFileSync(release, "release");
       await complete;
       expect(child.exitCode).not.toBe(0);
-      expect(stderr).toContain("Fixture tmux environment is closed");
+      expect(stderr).toContain("Fixture pi-mux environment is closed");
       expect(existsSync(`/proc/${child.pid}`)).toBe(false);
       await recordOwner(host, ownedPids, testInfo);
       await recordOwner(other, otherPids, testInfo);
@@ -264,7 +264,7 @@ test("fixture cleanup rejects a delayed real startup without stopping another fi
     try {
       writeFileSync(release, "release");
       await complete;
-      if (existsSync(join(host.directory, "bin/tmux")))
+      if (existsSync(join(host.directory, "bin/pi-mux")))
         ownedPids.push(...host.piProcesses().map(({ pid }) => pid));
     } finally {
       try {
@@ -288,25 +288,23 @@ test("fixture cleanup waits for a native server creation already inside the star
   let releaser: Promise<unknown> | undefined;
   try {
     host.prepare();
-    ownedPids = startOwnedPi(host);
-    const { realTmux } = JSON.parse(
+    const { binary } = JSON.parse(
       readFileSync(join(host.directory, "pi-mux-fixture.json"), "utf8"),
-    ) as { realTmux: string };
-    const delayed = join(host.directory, "delayed-tmux");
+    ) as { binary: string };
+    const delayed = join(host.directory, "delayed-pi-mux");
     writeFileSync(
       delayed,
       `#!/bin/sh
-if [ "$1" != -N ]; then
-  touch '${ready}'
-  while [ ! -e '${release}' ]; do sleep 0.02; done
-fi
-exec '${realTmux}' "$@"
+touch '${ready}'
+while [ ! -e '${release}' ]; do sleep 0.02; done
+exec '${binary}' "$@"
 `,
     );
     chmodSync(delayed, 0o700);
-    const wrapper = join(host.directory, "bin/tmux");
-    writeFileSync(wrapper, readFileSync(wrapper, "utf8").replaceAll(realTmux, delayed));
-    const child = spawn(wrapper, ["-S", host.tmuxSocket, "-f", "/dev/null", "start-server"], {
+    const wrapper = join(host.directory, "bin/pi-mux");
+    writeFileSync(wrapper, readFileSync(wrapper, "utf8").replaceAll(binary, delayed));
+    const child = spawn(wrapper, ["new", "--detached"], {
+      cwd: host.sessions.A.cwd,
       env: host.env,
       timeout: 15_000,
     });
@@ -335,6 +333,8 @@ exec '${realTmux}' "$@"
       await Promise.all([startup, releaser]);
       expect(child.exitCode).toBe(0);
       expect(releaseChild.exitCode).toBe(0);
+      ownedPids = readdirSync(join(host.directory, "runtime/pi")).map(Number);
+      expect(ownedPids).toHaveLength(1);
       expect(existsSync(`/proc/${child.pid}`)).toBe(false);
       expect(existsSync(`/proc/${releaseChild.pid}`)).toBe(false);
       await recordOwner(host, ownedPids, testInfo);
@@ -362,10 +362,8 @@ function startOwnedPi(host: VSCodeFixture): number[] {
 }
 
 async function expectOwnedStopped(host: VSCodeFixture, pids: number[]): Promise<void> {
-  const server = spawnSync("tmux", ["-N", "-S", host.tmuxSocket, "has-session"]);
-  expect(server.error).toBeUndefined();
-  expect(server.status, `Owned tmux server at ${host.tmuxSocket}`).not.toBe(0);
-  expect(existsSync(host.tmuxSocket)).toBe(false);
+  expect(existsSync(host.muxSocket)).toBe(false);
+  await expect.poll(() => host.piProcesses()).toEqual([]);
   await expect.poll(() => pids.filter((pid) => existsSync(`/proc/${pid}`))).toEqual([]);
 }
 
@@ -380,7 +378,7 @@ async function safetyCleanup(
 
 async function recordOwner(host: VSCodeFixture, pids: number[], testInfo: TestInfo): Promise<void> {
   await testInfo.attach("cleanup ownership", {
-    body: JSON.stringify({ directory: host.directory, socket: host.tmuxSocket, pids }, null, 2),
+    body: JSON.stringify({ directory: host.directory, socket: host.muxSocket, pids }, null, 2),
     contentType: "application/json",
   });
 }

@@ -1,14 +1,7 @@
 import { isAbsolute, resolve } from "node:path";
-import {
-  isSendDelayDeadline,
-  isSessionState,
-  parseSource,
-  type StateNotification,
-  type StateSource,
-} from "./pane-state";
+import type { Phase, Source, Notification } from "./mux-protocol";
 import { isViewReceipt, type ViewReceipt } from "./session-metadata";
 import { errorMessage, isRecord, SESSION_ID_PATTERN, UUID } from "./session-model";
-import { isWindowsProcessIdentity, type WindowsProcessIdentity } from "./windows/windows-process";
 import { parseWorktreeSnapshotRequest, type WorktreeSnapshotRequest } from "./worktree-snapshot";
 
 type ListOperation =
@@ -39,17 +32,11 @@ export type Operation =
   | { kind: "inspect-management"; socket: string }
   | { kind: "inspect-dispatch-inventory"; socket: string }
   | DispatchWorkerOperation
-  | { kind: "claim-initial-request"; token: string }
-  | { kind: "claim-reload"; token: string }
-  | { kind: "windows-claim-launch"; token: string; command: string[]; cwd: string }
-  | { kind: "windows-claim-launch"; token: string; reload: WindowsReloadRoute }
   | { kind: "metadata"; id: string; viewFile?: string }
   | { kind: "worktree-snapshot"; request: WorktreeSnapshotRequest }
   | { kind: "record-view"; id: string; receipt: ViewReceipt }
   | DispatchTicketOperation
-  | { kind: "state"; id: string; source: StateSource; notification: StateNotification }
-  | { kind: "send-delay"; id: string; source: StateSource; deadlineMs: number | null }
-  | { kind: "startup-input-drained"; id: string; source: StateSource }
+  | { kind: "state"; id: string; source: Source; notification: Notification }
   | { kind: "send"; id: string; waitSeconds: number | undefined; text: string }
   | { kind: "close"; id: string; ifTemporary: boolean; force: boolean }
   | ListOperation
@@ -96,8 +83,6 @@ export const DISPATCH_TICKET_ID_MAX_LENGTH = 252;
 
 const MESSAGE_TEXT_MAX_CODE_POINTS = 2800;
 
-export const VIEW_RECEIPT_MAX_ENCODED_LENGTH = 16_384;
-
 export function parseOperation(argv: string[]): Operation {
   if (argv.length === 1 && (argv[0] === "-h" || argv[0] === "--help")) return { kind: "help" };
   if (argv.length === 0) return { kind: "new", detached: false, clientPid: undefined };
@@ -119,11 +104,7 @@ export function parseOperation(argv: string[]): Operation {
         index++;
         continue;
       }
-      if (
-        argv[index] === "--client-pid" &&
-        clientPid === undefined &&
-        /^[1-9]\d*$/.test(argv[index + 1] ?? "")
-      ) {
+      if (argv[index] === "--client-pid" && clientPid === undefined && validPid(argv[index + 1])) {
         clientPid = Number(argv[index + 1]);
         index += 2;
         continue;
@@ -186,7 +167,7 @@ export function parseOperation(argv: string[]): Operation {
     if (id && SESSION_ID_PATTERN.test(id) && textParts.length > 0) {
       const text = textParts.join(" ");
       if (text.trim() && !text.includes("\0")) {
-        const length = [...text].length;
+        const length = Array.from(text).length;
         if (length > MESSAGE_TEXT_MAX_CODE_POINTS)
           throw new Error(
             `Message text is ${length} code points; the limit is ${MESSAGE_TEXT_MAX_CODE_POINTS}`,
@@ -257,39 +238,6 @@ export function parseOperation(argv: string[]): Operation {
         socket: argv[2]!,
       };
   }
-  if (
-    argv[0] === "claim-initial-request" &&
-    argv.length === 2 &&
-    argv[1]?.length === 36 &&
-    UUID.test(argv[1])
-  )
-    return { kind: "claim-initial-request", token: argv[1] };
-  if (
-    argv[0] === "claim-reload" &&
-    argv.length === 2 &&
-    argv[1]?.length === 36 &&
-    UUID.test(argv[1])
-  )
-    return { kind: "claim-reload", token: argv[1] };
-  if (argv[0] === "windows-claim-launch" && argv[1]?.length === 36 && UUID.test(argv[1])) {
-    const token = argv[1];
-    if (argv.length === 3) {
-      const route: unknown = JSON.parse(Buffer.from(argv[2]!, "base64").toString("utf8"));
-      return { kind: "windows-claim-launch", token, reload: parseWindowsReloadRoute(route) };
-    }
-    if (argv.length !== 4) throw new Error("Invalid Windows pi launch arguments");
-    const command: unknown = JSON.parse(Buffer.from(argv[2]!, "base64").toString("utf8"));
-    if (
-      !Array.isArray(command) ||
-      !isAbsolute(command[0] ?? "") ||
-      !command.every((arg) => typeof arg === "string" && !arg.includes("\0"))
-    )
-      throw new Error("Invalid Windows pi launch command");
-    const destination: unknown = JSON.parse(Buffer.from(argv[3]!, "base64").toString("utf8"));
-    if (typeof destination !== "string" || !isAbsolute(destination) || destination.includes("\0"))
-      throw new Error("Invalid Windows pi launch directory");
-    return { kind: "windows-claim-launch", token, command, cwd: destination };
-  }
   if (argv[0] === "worktree") {
     const [, action, encoded] = argv;
     if (argv.length !== 3 || action !== "snapshot" || encoded === undefined)
@@ -349,8 +297,7 @@ export function parseOperation(argv: string[]): Operation {
     if (
       id &&
       SESSION_ID_PATTERN.test(id) &&
-      ((argv.length === 2 && pid === undefined) ||
-        (argv.length === 4 && pid !== undefined && /^[1-9]\d*$/.test(pid)))
+      ((argv.length === 2 && pid === undefined) || (argv.length === 4 && validPid(pid)))
     )
       return { kind: "switch", id, clientPid: pid === undefined ? undefined : Number(pid) };
   }
@@ -377,6 +324,10 @@ export function parseOperation(argv: string[]): Operation {
   );
 }
 
+function validPid(text: string | undefined): boolean {
+  return text !== undefined && /^[1-9]\d*$/.test(text) && Number.isSafeInteger(Number(text));
+}
+
 function parseListOperation(args: string[]): ListOperation | undefined {
   let scope: ListOperation["scope"] = "all";
   let cwd: string | undefined;
@@ -399,7 +350,7 @@ function parseListOperation(args: string[]): ListOperation | undefined {
       cwd = value;
     } else if (flag === "--client-pid" && clientPid === undefined) {
       const value = args[++index];
-      if (!value || !/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) return;
+      if (!validPid(value)) return;
       clientPid = Number(value);
     } else {
       return;
@@ -445,57 +396,86 @@ function parseStateOperation(argv: string[]): Operation {
   try {
     if (!id || !SESSION_ID_PATTERN.test(id)) throw new Error("Invalid complete conversation ID");
     const state = argv[2];
-    if (state === "--startup-input-drained") {
-      const [, , , key, value] = argv;
-      if (argv.length !== 5 || key !== "--source" || value === undefined)
-        throw new Error("Startup input notification requires only source");
-      return { kind: "startup-input-drained", id, source: parseSource(JSON.parse(value)) };
-    }
-    if (state === "--send-delay") {
-      const [, , , deadline, key, value] = argv;
-      if (argv.length !== 6 || deadline === undefined || key !== "--source" || value === undefined)
-        throw new Error("Send delay notification requires a deadline or null and source");
-      const deadlineMs: unknown = JSON.parse(deadline);
-      if (deadlineMs !== null && !isSendDelayDeadline(deadlineMs))
+    if (state === "--startup-input-drained" || state === "--send-delay") {
+      const delay = state === "--send-delay";
+      const index = delay ? 4 : 3;
+      if (argv.length !== index + 2 || argv[index] !== "--source")
+        throw new Error("Missing or unexpected notification argument");
+      const source = parseSource(JSON.parse(argv[index + 1]!));
+      if (!delay)
+        return { kind: "state", id, source, notification: { kind: "startup-input-drained" } };
+      const deadlineMs: unknown = JSON.parse(argv[3]!);
+      if (
+        deadlineMs !== null &&
+        (typeof deadlineMs !== "number" || !Number.isSafeInteger(deadlineMs) || deadlineMs <= 0)
+      )
         throw new Error("Invalid send delay deadline");
-      return { kind: "send-delay", id, source: parseSource(JSON.parse(value)), deadlineMs };
+      return { kind: "state", id, source, notification: { kind: "send-delay", deadlineMs } };
     }
     const clear = state === "--clear";
-    if (!clear && !isSessionState(state)) throw new Error("Invalid state");
+    if (!clear && !isPhase(state)) throw new Error("Invalid state");
     const options = new Map<string, unknown>();
-    for (let index = 3; index < argv.length; index += 2) {
-      const key = argv[index]!;
-      const value = argv[index + 1];
+    for (let i = 3; i < argv.length; i += 2) {
+      const key = argv[i];
+      const value = argv[i + 1];
       if ((key !== "--source" && key !== "--title") || options.has(key) || value === undefined)
         throw new Error("Missing, duplicate, or unexpected state argument");
       options.set(key, JSON.parse(value));
     }
-    const hasRequiredOptions =
-      options.has("--source") && (clear ? options.size === 1 : options.has("--title"));
-    if (!hasRequiredOptions)
+    if (!options.has("--source") || options.has("--title") === clear)
       throw new Error("State requires source and title; clear requires only source");
-    const rawSource = options.get("--source");
-    const source = parseSource(rawSource);
-    if (clear) return { kind: "state", id, source, notification: { clear: true } };
-
+    const raw = options.get("--source");
+    const source = parseSource(raw, state === "waiting-user");
+    if (clear) return { kind: "state", id, source, notification: { kind: "clear" } };
     const title = options.get("--title");
     if (title !== null && typeof title !== "string") throw new Error("Invalid title");
-    const settledMessageId =
-      state === "waiting-user" && isRecord(rawSource) ? rawSource.settledMessageId : undefined;
-    if (settledMessageId !== undefined) {
-      if (typeof settledMessageId !== "string" || !UUID.test(settledMessageId))
-        throw new Error("Invalid settled message ID");
-      return {
-        kind: "state",
-        id,
-        source,
-        notification: { clear: false, state, title, settledMessageId },
-      };
-    }
-    return { kind: "state", id, source, notification: { clear: false, state, title } };
+    const settledMessageId = isRecord(raw) ? raw.settledMessageId : undefined;
+    if (
+      settledMessageId !== undefined &&
+      (typeof settledMessageId !== "string" || !UUID.test(settledMessageId))
+    )
+      throw new Error("Invalid settled message ID");
+    return {
+      kind: "state",
+      id,
+      source,
+      notification: { kind: "state", state, title, settledMessageId },
+    };
   } catch (error) {
     throw new Error(`state ${id ?? "<missing>"}: ${errorMessage(error)}`);
   }
+}
+
+function isPhase(state: unknown): state is Phase {
+  return (
+    state === "running" ||
+    state === "compacting" ||
+    state === "waiting-approval" ||
+    state === "waiting-user"
+  );
+}
+
+function parseSource(raw: unknown, allowSettlement = false): Source {
+  if (
+    !isRecord(raw) ||
+    typeof raw.socket !== "string" ||
+    !isAbsolute(raw.socket) ||
+    raw.socket.includes("\0") ||
+    !Number.isSafeInteger(raw.serverPid) ||
+    Number(raw.serverPid) <= 0 ||
+    !Number.isSafeInteger(raw.pid) ||
+    Number(raw.pid) <= 0 ||
+    typeof raw.token !== "string" ||
+    !UUID.test(raw.token) ||
+    (!allowSettlement && raw.settledMessageId !== undefined)
+  )
+    throw new Error("Invalid source");
+  return {
+    socket: raw.socket,
+    serverPid: Number(raw.serverPid),
+    pid: Number(raw.pid),
+    token: raw.token,
+  };
 }
 
 function parseCreateDispatchWorker(args: string[]): DispatchWorkerOperation {
@@ -512,10 +492,10 @@ function parseCreateDispatchWorker(args: string[]): DispatchWorkerOperation {
     !isAbsolute(socket) ||
     socket.includes("\0") ||
     generation === undefined ||
-    !(generation === "" || /^[0-9a-f]{16}$/.test(generation) || /^\d+:\d+$/.test(generation)) ||
+    /[\0\r\n]/.test(generation) ||
     project === undefined ||
     [".", ".."].includes(project) ||
-    /[\\/\0\t\r\n]/.test(project) ||
+    /[\\/\0]/.test(project) ||
     name !== `ticket_dispatch_${project ? Buffer.from(project).toString("hex") : "all"}` ||
     !token ||
     !UUID.test(token) ||
@@ -544,45 +524,6 @@ function parseCreateDispatchWorker(args: string[]): DispatchWorkerOperation {
   };
 }
 
-export type WindowsReloadRoute = {
-  name: string;
-  identity: string;
-  instance: string;
-  pane: string;
-  session: string;
-  id: string;
-  cwd: string;
-  launchToken: string;
-  launcher: WindowsProcessIdentity;
-};
-
-function parseWindowsReloadRoute(route: unknown): WindowsReloadRoute {
-  if (
-    !isRecord(route) ||
-    typeof route.name !== "string" ||
-    !/^[A-Za-z0-9_-]+$/.test(route.name) ||
-    typeof route.identity !== "string" ||
-    !/^[1-9]\d*:[1-9]\d*$/.test(route.identity) ||
-    typeof route.instance !== "string" ||
-    !/^[0-9a-f]{16}$/.test(route.instance) ||
-    typeof route.pane !== "string" ||
-    !/^%\d+$/.test(route.pane) ||
-    typeof route.session !== "string" ||
-    !/^\$\d+$/.test(route.session) ||
-    typeof route.id !== "string" ||
-    !SESSION_ID_PATTERN.test(route.id) ||
-    typeof route.cwd !== "string" ||
-    !isAbsolute(route.cwd) ||
-    route.cwd.includes("\0") ||
-    typeof route.launchToken !== "string" ||
-    route.launchToken.length !== 36 ||
-    !UUID.test(route.launchToken) ||
-    !isWindowsProcessIdentity(route.launcher)
-  )
-    throw new Error("Invalid Windows reload launch route");
-  return route as WindowsReloadRoute;
-}
-
 function parseDispatchTicketOperation(
   flag: "--dispatch-ticket" | "--dispatch-open-ticket",
   args: string[],
@@ -607,7 +548,7 @@ function parseDispatchTicketOperation(
   const nameId = ticketId.replaceAll(".", "_");
   const projectHex = Buffer.from(project, "utf8").toString("hex");
   if (sessionName !== `handle_${nameId}` && sessionName !== `handle_${projectHex}_${nameId}`)
-    throw new Error("Invalid ticket tmux session name");
+    throw new Error("Invalid ticket session name");
   if (!cwd || !isAbsolute(cwd) || cwd.includes("\0"))
     throw new Error("Ticket workspace must be an absolute path");
   if (!prompt || prompt.includes("\0")) throw new Error("Invalid ticket dispatch prompt");

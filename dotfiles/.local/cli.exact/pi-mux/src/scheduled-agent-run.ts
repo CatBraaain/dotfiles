@@ -2,9 +2,11 @@ import { statSync } from "node:fs";
 import type { ScheduledAgentRun } from "./scheduled-agents";
 import type { Config } from "./configuration";
 import { readSessionLastRun } from "./history-summary";
-import { livePanes } from "./pane-inventory";
-import { isRecord, type Pane } from "./session-model";
+import { findMux } from "./mux-client";
+import type { StartedSession } from "./launch-session";
 import { startDetachedSession } from "./session-start";
+
+type ScheduledSession = StartedSession & { generation: string };
 
 const OBSERVATION_INTERVAL_MS = 1_000;
 
@@ -34,7 +36,7 @@ async function launchScheduledSession(
   job: ScheduledAgentRun,
   signal: AbortSignal,
   canLaunch: () => boolean,
-): Promise<Pane | undefined> {
+): Promise<ScheduledSession | undefined> {
   if (!hasWorkspaceDirectory(job.cwd))
     throw new Error("The scheduled agent workspace is missing, inaccessible, or not a directory");
   try {
@@ -59,7 +61,7 @@ function hasWorkspaceDirectory(cwd: string): boolean {
 
 async function holdExecutionFrame(
   config: Config,
-  target: Pane,
+  target: ScheduledSession,
   launchedAtMs: number,
   signal: AbortSignal,
 ): Promise<void> {
@@ -78,15 +80,14 @@ async function holdExecutionFrame(
 
 async function waitForInitialRequestOutcome(
   config: Config,
-  target: Pane,
+  target: ScheduledSession,
   launchedAtMs: number,
   signal: AbortSignal,
 ): Promise<InitialRequestOutcome> {
-  const launchToken = metadataToken(target.metadata);
   while (!signal.aborted) {
     let outcome: InitialRequestOutcome;
     try {
-      outcome = await observeInitialRequest(config, target, launchToken, launchedAtMs);
+      outcome = await observeInitialRequest(config, target, launchedAtMs);
     } catch {
       outcome = "unfinished";
     }
@@ -99,24 +100,24 @@ async function waitForInitialRequestOutcome(
 
 async function observeInitialRequest(
   config: Config,
-  target: Pane,
-  launchToken: string | undefined,
+  target: ScheduledSession,
   launchedAtMs: number,
 ): Promise<InitialRequestOutcome> {
-  const pane = (await livePanes(config, "list")).find((candidate) => candidate.id === target.id);
-  const isSameEntity = pane !== undefined && metadataToken(pane.metadata) === launchToken;
-  const lastRun = readSessionLastRun(target.file, target.id);
+  using client = await findMux(config.socket);
+  const current =
+    client?.generation === target.generation
+      ? (await client.call({ op: "inventory" })).sessions.find(
+          (s) => s.id === target.id && s.token === target.token,
+        )
+      : undefined;
+  const lastRun = readSessionLastRun(target.metadata.file, target.id);
   if (lastRun !== undefined && lastRun.atMs >= launchedAtMs) {
     return lastRun.aborted ? "aborted" : "settled";
   }
-  if (!isSameEntity) return "entity ended";
-  if (pane.reloadReadiness === "drained") return "input drained";
+  if (!current) return "entity ended";
+  if (current.metadata?.reloadReadiness === "drained" && current.state === "waiting-user")
+    return "input drained";
   return "unfinished";
-}
-
-function metadataToken(encoded: string): string | undefined {
-  const metadata: unknown = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
-  return isRecord(metadata) && typeof metadata.token === "string" ? metadata.token : undefined;
 }
 
 function sleepUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {

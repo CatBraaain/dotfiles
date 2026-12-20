@@ -172,8 +172,8 @@ describe("dispatch inventory", () => {
         );
         const log = result.stdout;
         assert.doesNotMatch(log, new RegExp(`launched ${project}/${firstId} `));
-        assert.match(log, /tmux new-session failed.*probe: launch reply unavailable/);
-        assert.match(result.stderr, /tmux new-session failed.*probe: launch reply unavailable/);
+        assert.match(log, /pi-mux launch failed.*probe: launch reply unavailable/);
+        assert.match(result.stderr, /pi-mux launch failed.*probe: launch reply unavailable/);
         assert.match(log, /cannot verify dispatch inventory: probe: inventory unavailable/);
         assert.match(log, /cannot verify dispatch inventory: Malformed or duplicate/);
         assert.deepEqual(readFileSync(join(home, "attempts"), "utf8").trimEnd().split("\n"), [
@@ -751,7 +751,6 @@ await assert.rejects(startDispatcher({
 `;
     const result = Bun.spawnSync([process.execPath, "-e", script], {
       env: {
-        ...process.env,
         HOME: home,
         PI_TMUX_SOCKET: socket,
         PATH: `${home}:${process.env.PATH}`,
@@ -1089,7 +1088,6 @@ try {
 `;
     const result = Bun.spawnSync([process.execPath, "-e", script], {
       env: {
-        ...process.env,
         HOME: home,
         PI_TMUX_SOCKET: socket,
         PATH: `${home}:${process.env.PATH}`,
@@ -1177,7 +1175,6 @@ esac
   const worker = Bun.spawn([process.execPath, CLI, "__ticket_dispatch_worker", "", "--max", "1"], {
     cwd: home,
     env: {
-      ...process.env,
       HOME: home,
       PATH: `${home}:${process.env.PATH}`,
       TICKET_TEST_TICK_MS: "1",
@@ -1215,9 +1212,7 @@ function fixture() {
   const store = join(home, ".agents", "tickets", basename(home));
   mkdirSync(store, { recursive: true });
   mkdirSync(dirname(socket), { recursive: true, mode: 0o700 });
-  const config = join(home, ".config", "tmux");
-  mkdirSync(config, { recursive: true });
-  writeFileSync(join(config, "pi.conf"), "set -g exit-empty off\n");
+  writeFileSync(join(home, "uvx"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   writeFileSync(
     join(home, "pi-mux"),
     `#!/bin/sh\nexec ${Bun.$.escape(process.execPath)} ${Bun.$.escape(MUX)} "$@"\n`,
@@ -1239,7 +1234,6 @@ function invoke(
   const result = Bun.spawnSync([...command, "dispatch", ...args], {
     cwd: home,
     env: {
-      ...process.env,
       HOME: home,
       PI_TMUX_SOCKET: socket,
       XDG_RUNTIME_DIR: dirname(dirname(socket)),
@@ -1266,12 +1260,19 @@ function stopDispatcher(home: string, socket: string) {
   assert.equal(JSON.parse(status.stdout).running, false);
 }
 
+function mux(home: string, socket: string, ...args: string[]) {
+  const result = Bun.spawnSync([process.execPath, MUX, ...args], {
+    cwd: home,
+    env: { HOME: home, PATH: home, PI_TMUX_SOCKET: socket },
+    timeout: 10000,
+  });
+  assert.equal(result.exitCode, 0, result.stderr.toString());
+  return result.stdout.toString();
+}
+
 afterEach(() => {
   for (const { home, socket } of fixtures.splice(0)) {
-    Bun.spawnSync(["tmux", "-S", socket, "kill-server"], {
-      stdout: "ignore",
-      stderr: "ignore",
-    });
+    if (existsSync(socket)) mux(home, socket, "stop", "--force");
     rmSync(home, { recursive: true, force: true });
   }
 });
@@ -1318,23 +1319,14 @@ describe("dispatch execution", () => {
       symlinkSync(dirname(socket), parentLink);
       function resolveTarget(path: string) {
         const result = Bun.spawnSync([process.execPath, MUX, "inspect", "--dispatch-target"], {
-          env: { ...process.env, HOME: home, PI_TMUX_SOCKET: path },
+          env: { HOME: home, PI_TMUX_SOCKET: path },
         });
         assert.equal(result.exitCode, 0, result.stderr.toString());
         return JSON.parse(result.stdout.toString());
       }
       function startServer() {
-        const server = Bun.spawnSync([
-          "tmux",
-          "-S",
-          socket,
-          "-f",
-          "/dev/null",
-          "new-session",
-          "-d",
-          "sleep 60",
-        ]);
-        assert.equal(server.exitCode, 0, server.stderr.toString());
+        mux(home, socket, "restore");
+        assert.ok(existsSync(socket));
       }
       const events: string[] = [];
       const others: Promise<unknown>[] = [];
@@ -1352,10 +1344,8 @@ describe("dispatch execution", () => {
         await withDispatcherLock(separate, async () => events.push("separate"));
         startServer();
         observe(alias);
-        const stopped = Bun.spawnSync(["tmux", "-S", socket, "kill-server"]);
-        assert.equal(stopped.exitCode, 0, stopped.stderr.toString());
-        const serverAfterStop = Bun.spawnSync(["tmux", "-S", socket, "list-sessions"]);
-        assert.notEqual(serverAfterStop.exitCode, 0, serverAfterStop.stdout.toString());
+        mux(home, socket, "stop", "--force");
+        assert.equal(existsSync(socket), false);
         observe(directLink);
         startServer();
         observe(socket);
@@ -1378,7 +1368,6 @@ describe("dispatch execution", () => {
         : [process.execPath, CLI];
       function childEnv(path: string) {
         return {
-          ...process.env,
           HOME: home,
           PI_TMUX_SOCKET: path,
           PATH: `${home}:${process.env.PATH}`,
@@ -1668,13 +1657,11 @@ describe("dispatch CLI", () => {
     () => {
       const { home, socket } = fixture();
       writeFileSync(
-        join(home, "tmux"),
+        join(home, "pi-mux"),
         `#!/bin/sh
-while [ "$1" != "\${1#-}" ]; do case "$1" in -N) shift;; *) shift 2;; esac; done
-case "$1" in
-  list-sessions) printf '$1\\t1700000000\\tticket_dispatch_616c706861\\n' ;;
-  display-message) printf '%s ticket_dispatch_616c706861\\n' "$4" ;;
-  show-environment) printf 'socket read denied\\n' >&2; exit 1 ;;
+case "$2" in
+  --dispatch-target) echo '${JSON.stringify(stubTarget(socket))}' ;;
+  --dispatch-status|--stop-dispatch-worker) echo 'socket read denied' >&2; exit 1 ;;
   *) exit 77 ;;
 esac
 `,
@@ -1691,34 +1678,15 @@ esac
   );
 
   it.skipIf(process.platform === "win32")(
-    "aborts a conditional stop when tmux server identity changes",
+    "aborts a conditional stop when pi-mux server identity changes",
     () => {
       const { home, socket } = fixture();
       writeFileSync(
-        join(home, "tmux"),
+        join(home, "pi-mux"),
         `#!/bin/sh
-while [ "$1" != "\${1#-}" ]; do case "$1" in -N) shift;; *) shift 2;; esac; done
-case "$1" in
-  list-sessions) printf '$1\\t1700000000\\tticket_dispatch_616c706861\\n' ;;
-  display-message)
-    [ "$2" = -p ] && [ "$3" = -t ] && [ "$4" = '$1' ] || exit 77
-    case "$5" in
-      '#{pid}:#{start_time}') printf '31:123\\n' ;;
-      *) printf '$1 ticket_dispatch_616c706861\\n' ;;
-    esac ;;
-  show-environment)
-    case "$4" in
-      TICKET_DISPATCH_ROLE) printf 'TICKET_DISPATCH_ROLE=dispatcher\\n' ;;
-      TICKET_DISPATCH_PROJECT) printf 'TICKET_DISPATCH_PROJECT=alpha\\n' ;;
-      TICKET_DISPATCH_WORKER_TOKEN) printf 'unknown variable: TICKET_DISPATCH_WORKER_TOKEN\\n' >&2; exit 1 ;;
-      *) exit 77 ;;
-    esac ;;
-  list-panes) printf '0\\n' ;;
-  if-shell)
-    [ "$2" = -F ] && [ "$3" = -t ] && [ "$4" = '$1' ] || exit 77
-    [ "$5" = '#{==:#{pid}:#{start_time},31:123}' ] || exit 77
-    [ "$6" = "kill-session -t '\\$1'" ] || exit 77
-    printf 'Dispatcher server changed\\n' ;;
+case "$2" in
+  --dispatch-target) echo '${JSON.stringify(stubTarget(socket))}' ;;
+  --stop-dispatch-worker) echo 'dispatcher server changed before stopping' >&2; exit 1 ;;
   *) exit 77 ;;
 esac
 `,
@@ -1789,7 +1757,7 @@ esac
     },
   );
 
-  it("prints dispatch help without a ticket store or tmux", () => {
+  it("prints dispatch help without a ticket store or pi-mux", () => {
     const { home, socket } = fixture();
     rmSync(join(home, ".agents", "tickets"), { recursive: true });
 
@@ -1842,7 +1810,7 @@ esac
   });
 
   it.each(["", ".", "..", "../outside", "/tmp/target", "nested/target", "nested\\target"])(
-    "rejects invalid project filter %j before accessing directories or starting tmux",
+    "rejects invalid project filter %j before accessing directories or starting pi-mux",
     (project) => {
       const { home, socket } = fixture();
       for (const flag of ["--include", "--exclude"]) {
@@ -1855,12 +1823,26 @@ esac
     },
   );
 
-  it("returns code 1 when tmux cannot create the detached dispatcher session", () => {
-    const { home } = fixture();
-    rmSync(join(home, ".config", "tmux", "pi.conf"));
+  it("returns code 1 when pi-mux cannot create the detached dispatcher session", () => {
+    const { home, socket } = fixture();
+    writeFileSync(
+      join(home, "pi-mux"),
+      `#!/bin/sh
+case "$2" in
+  --dispatch-target) echo '${JSON.stringify(stubTarget(socket))}' ;;
+  --dispatch-inventory) echo '{"generation":"server","sessions":[]}' ;;
+  --stop-dispatch-worker) echo '{"stopped":[]}' ;;
+  --create-dispatch-worker) [ "$4" = server ] || exit 77; echo 'worker creation failed' >&2; exit 1 ;;
+  *) exit 77 ;;
+esac
+`,
+    );
     const result = invoke(home, []);
     assert.equal(result.code, 1);
-    assert.match(result.stderr, /^I\/O error: dispatcher start failed for ticket_dispatch_/);
+    assert.match(
+      result.stderr,
+      /^I\/O error: dispatcher start failed for ticket_dispatch_all: worker creation failed/,
+    );
     assert.equal(result.stdout, "");
   });
 
@@ -1904,23 +1886,10 @@ esac
         const name = dispatchDiagnosticLogName(stubTarget(socket));
         symlinkSync(outside, join(root, name));
       }
-      const server = Bun.spawnSync([
-        "tmux",
-        "-S",
-        socket,
-        "-f",
-        "/dev/null",
-        "new-session",
-        "-d",
-        "-s",
-        "anchor",
-        "sleep 60",
-      ]);
-      assert.equal(server.exitCode, 0, new TextDecoder().decode(server.stderr));
+      mux(home, socket, "restore");
       const worker = Bun.spawn([process.execPath, CLI, "__ticket_dispatch_worker", ""], {
         cwd: home,
         env: {
-          ...process.env,
           HOME: home,
           PI_TMUX_SOCKET: socket,
           PATH: `${home}:${process.env.PATH}`,
@@ -2058,7 +2027,6 @@ await startDispatcher({
         {
           cwd: home,
           env: {
-            ...process.env,
             HOME: home,
             PI_TMUX_SOCKET: socket,
             PATH: `${home}:${process.env.PATH}`,
@@ -2101,7 +2069,7 @@ describe("dispatch diagnostic log", () => {
     const linux = { socket: "/isolated/a.sock", lockRoot: null, lockKey: "ab".repeat(32) };
     const windows = {
       socket: "C:/isolated/a.sock",
-      lockRoot: "C:\\Users\\user\\psmux",
+      lockRoot: "C:\\isolated",
       lockKey: Buffer.from("user 名前空間".toLowerCase()).toString("hex"),
     };
     for (const target of [linux, windows]) {
@@ -2118,7 +2086,7 @@ describe("dispatch diagnostic log", () => {
       dispatchDiagnosticLogName(linux),
     );
     assert.notEqual(
-      dispatchDiagnosticLogName({ ...windows, lockRoot: "C:\\Users\\other\\psmux" }),
+      dispatchDiagnosticLogName({ ...windows, lockRoot: "C:\\other" }),
       dispatchDiagnosticLogName(windows),
     );
   });
@@ -2311,10 +2279,10 @@ describe("dispatch diagnostic log", () => {
       const stderr = result.stderr;
       const STAMP = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] /;
       const name = sessionName("handle_", `${project}/${id}`, true);
-      const failure = `tmux new-session failed for ${name}: pi-mux exited with status 3`;
+      const failure = `pi-mux launch failed for ${name}: pi-mux exited with status 3`;
       const stdoutMessages = result.stdout.split("\n").map((line) => line.replace(STAMP, ""));
       assert.deepEqual(
-        stdoutMessages.filter((line) => line.includes("tmux new-session failed")),
+        stdoutMessages.filter((line) => line.includes("pi-mux launch failed")),
         [failure, failure],
       );
       assert.deepEqual(stderr.trimEnd().split("\n"), [failure, failure]);

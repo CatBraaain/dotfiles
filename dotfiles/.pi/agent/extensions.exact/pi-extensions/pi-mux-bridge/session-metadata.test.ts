@@ -42,19 +42,8 @@ function dispatchEntry(owner: string): Entry {
   return { type: "custom", customType: "pi-mux-ticket", data: { sessionId: owner } } as Entry;
 }
 
-function encodeReceipt(overrides: Record<string, unknown> = {}) {
-  return Buffer.from(
-    JSON.stringify({
-      v: 1,
-      sessionId,
-      processPid: process.pid,
-      file,
-      fileIdentity,
-      viewedAt,
-      responseId: "seen",
-      ...overrides,
-    }),
-  ).toString("base64");
+function receipt(overrides: Record<string, unknown> = {}) {
+  return { file, fileIdentity, viewedAt, responseId: "seen", ...overrides };
 }
 
 describe("dispatch ticket metadata", () => {
@@ -91,7 +80,7 @@ describe("persisted view receipts", () => {
       assistantResponse("seen"),
       assistantResponse("new"),
     ]);
-    recordViewReceipt(pi, manager, encodeReceipt());
+    recordViewReceipt(pi, manager, receipt());
     assert.deepEqual(recorded, [
       { customType: "pi-mux-viewed", data: { sessionId, viewedAt, responseId: "seen" } },
     ]);
@@ -99,26 +88,25 @@ describe("persisted view receipts", () => {
 
   it("records a view made before the initial response without acknowledging it", () => {
     const { pi, manager, recorded } = history([assistantResponse("new")]);
-    recordViewReceipt(pi, manager, encodeReceipt({ responseId: null }));
+    recordViewReceipt(pi, manager, receipt({ responseId: null }));
     assert.deepEqual(recorded, [
       { customType: "pi-mux-viewed", data: { sessionId, viewedAt, responseId: null } },
     ]);
   });
 
-  it("ignores malformed receipts, another process or session, and responses outside the branch", () => {
+  it("ignores malformed receipts, and responses outside the branch", () => {
     const { pi, manager, recorded } = history(
       [assistantResponse("seen")],
       [assistantResponse("alternate")],
     );
     for (const overrides of [
       { viewedAt: "invalid" },
-      { processPid: process.pid + 1 },
-      { sessionId: "other" },
+      { responseId: "bad/id" },
       { responseId: "alternate" },
       { file: "/another-session.jsonl" },
       { fileIdentity: "1:1:1" },
     ])
-      recordViewReceipt(pi, manager, encodeReceipt(overrides));
+      assert.equal(recordViewReceipt(pi, manager, receipt(overrides)), false);
     assert.deepEqual(recorded, []);
   });
 });

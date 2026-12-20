@@ -3,18 +3,19 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { activeSessionIds, selectArchiveTargets } from "./gc";
 import type { ListedWorkspace } from "./session-list";
 
 const source = join(import.meta.dir, "main.ts");
-const testRoot = "/tmp/work/dotfiles/pi-mux-gc";
+const testRoot = tmpdir();
 const KEEP_COUNT = 50;
 const newestActivityMs = Date.parse("2026-01-01T00:00:00.000Z");
 
 type SavedSession = { id: string; file: string };
 
-type Pane = { id: string; cwd: string; file: string };
+type RunningSession = { id: string; cwd: string; file: string };
 
 class GcFixture {
   readonly directory: string;
@@ -33,7 +34,8 @@ class GcFixture {
     this.otherCwd = join(this.directory, "other-workspace");
     this.restoreState = join(this.agentDir, "pi-tmux", "pi-mux-restore.json");
     this.env = {
-      PATH: `${join(this.directory, "bin")}:${process.env.PATH ?? ""}`,
+      PATH: process.env.PATH ?? "",
+      PI_TMUX_SOCKET: join(this.directory, "mux.sock"),
       HOME: join(this.directory, "home"),
       XDG_RUNTIME_DIR: join(this.directory, "runtime"),
       XDG_CACHE_HOME: join(this.directory, "cache"),
@@ -50,7 +52,7 @@ class GcFixture {
     ])
       mkdirSync(join(this.directory, directory), { recursive: true, mode: 0o700 });
     this.writeRestoreState([]);
-    this.writeTmuxMock();
+    this.preloads.push("--preload", join(import.meta.dir, "test-support", "inventory.mjs"));
   }
 
   writeRestoreState(sessions: readonly string[]): void {
@@ -101,8 +103,8 @@ class GcFixture {
     );
   }
 
-  writePanes(panes: Pane[]): void {
-    writeFileSync(join(this.directory, "panes.json"), JSON.stringify(panes));
+  writeSessionsInInventory(sessions: RunningSession[]): void {
+    this.env.TEST_SESSIONS = JSON.stringify(sessions);
   }
 
   removeBeforeRename(sourceFile: string, pathToRemove: string): void {
@@ -132,51 +134,6 @@ spyOn(fs, "renameSync").mockImplementation((from, to) => {
 
   cleanup(): void {
     rmSync(this.directory, { recursive: true, force: true });
-  }
-
-  private writeTmuxMock(): void {
-    writeFileSync(
-      join(this.directory, "bin", "tmux"),
-      `#!${process.execPath}
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-const directory = ${JSON.stringify(this.directory)};
-const args = process.argv.slice(6);
-switch (args[0]) {
-  case "list-panes":
-    if (process.env.TEST_LIST_PANES_ERROR) {
-      console.error(process.env.TEST_LIST_PANES_ERROR);
-      process.exitCode = 1;
-      break;
-    }
-    if (process.env.TEST_CUSTOM_SESSION_DIR)
-      writeFileSync(directory + "/agent/settings.json", JSON.stringify({ sessionDir: process.env.TEST_CUSTOM_SESSION_DIR }));
-    if (!existsSync(directory + "/panes.json")) break;
-    for (const pane of JSON.parse(readFileSync(directory + "/panes.json", "utf8")))
-      console.log(["%1", "$1", "pi-test", Buffer.from(JSON.stringify({ id: pane.id, cwd: pane.cwd, file: pane.file, pid: process.pid, startup: "ready" })).toString("base64"), process.pid, "0"].join("\\t"));
-    break;
-  case "-C": {
-    let sequence = 1;
-    for (let index = 1; index < args.length; index += 5) {
-      console.log("%begin 1 " + sequence + " 0\\n%end 1 " + sequence++ + " 0");
-      const command = args[index + 3];
-      const tokens = (command.match(/"(?:\\\\.|[^"\\\\])*"/g) ?? []).map((token) => JSON.parse(token.replaceAll("\\\\$", "$")));
-      console.log("%begin 1 " + sequence + " 0");
-      const isTemporaryQuery = tokens[0] === "show-environment" && tokens.at(-1) === "PI_TMUX_TEMPORARY";
-      if (isTemporaryQuery) console.log("unknown variable: PI_TMUX_TEMPORARY");
-      else if (tokens[0] !== "show-options") throw new Error("Unexpected mock batch command: " + command);
-      console.log((isTemporaryQuery ? "%error" : "%end") + " 1 " + sequence++ + " 0");
-      if (isTemporaryQuery) process.exitCode = 1;
-    }
-    console.log("%exit");
-    break;
-  }
-  default:
-    console.error("Unexpected mock tmux command: " + args.join(" "));
-    process.exitCode = 99;
-}
-`,
-      { mode: 0o700 },
-    );
   }
 }
 
@@ -322,38 +279,35 @@ describe("activeSessionIds", () => {
 });
 
 describe("gc", () => {
-  it.skipIf(process.platform === "win32")(
-    "moves the sessions beyond the 50 kept in each cwd group to archive/",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        const kept = fixture.writeSessions(fixture.cwd, KEEP_COUNT);
-        const archived = fixture.writeSessions(fixture.cwd, 2, KEEP_COUNT);
-        const otherKept = fixture.writeSessions(fixture.otherCwd, KEEP_COUNT, 100);
-        const otherArchived = fixture.writeSessions(fixture.otherCwd, 1, 100 + KEEP_COUNT);
-        const restoreBefore = readFileSync(fixture.restoreState, "utf8");
+  it("moves the sessions beyond the 50 kept in each cwd group to archive/", () => {
+    const fixture = new GcFixture();
+    try {
+      const kept = fixture.writeSessions(fixture.cwd, KEEP_COUNT);
+      const archived = fixture.writeSessions(fixture.cwd, 2, KEEP_COUNT);
+      const otherKept = fixture.writeSessions(fixture.otherCwd, KEEP_COUNT, 100);
+      const otherArchived = fixture.writeSessions(fixture.otherCwd, 1, 100 + KEEP_COUNT);
+      const restoreBefore = readFileSync(fixture.restoreState, "utf8");
 
-        const result = fixture.run(["--json"]);
+      const result = fixture.run(["--json"]);
 
-        assert.equal(result.status, 0, result.stderr);
-        assert.equal(result.stderr, "");
-        assert.ok(result.stdout.endsWith("\n"));
-        assert.deepEqual(JSON.parse(result.stdout), {
-          moved: moves([...archived, ...otherArchived]),
-          failed: [],
-        });
-        assert.deepEqual(storedCopies([...kept, ...otherKept, ...archived, ...otherArchived]), {
-          original: [...kept, ...otherKept],
-          archived: [...archived, ...otherArchived],
-        });
-        assert.equal(readFileSync(fixture.restoreState, "utf8"), restoreBefore);
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stderr, "");
+      assert.ok(result.stdout.endsWith("\n"));
+      assert.deepEqual(JSON.parse(result.stdout), {
+        moved: moves([...archived, ...otherArchived]),
+        failed: [],
+      });
+      assert.deepEqual(storedCopies([...kept, ...otherKept, ...archived, ...otherArchived]), {
+        original: [...kept, ...otherKept],
+        archived: [...archived, ...otherArchived],
+      });
+      assert.equal(readFileSync(fixture.restoreState, "utf8"), restoreBefore);
+    } finally {
+      fixture.cleanup();
+    }
+  });
 
-  it.skipIf(process.platform === "win32")("keeps the sessions given with --exclude", () => {
+  it("keeps the sessions given with --exclude", () => {
     const fixture = new GcFixture();
     try {
       const kept = fixture.writeSessions(fixture.cwd, KEEP_COUNT);
@@ -373,13 +327,13 @@ describe("gc", () => {
     }
   });
 
-  it.skipIf(process.platform === "win32")("keeps sessions whose pi is running", () => {
+  it("keeps sessions whose pi is running", () => {
     const fixture = new GcFixture();
     try {
       const kept = fixture.writeSessions(fixture.cwd, KEEP_COUNT);
       const running = fixture.writeSession(fixture.cwd, KEEP_COUNT);
       const archived = fixture.writeSession(fixture.cwd, KEEP_COUNT + 1);
-      fixture.writePanes([{ id: running.id, cwd: fixture.cwd, file: running.file }]);
+      fixture.writeSessionsInInventory([{ id: running.id, cwd: fixture.cwd, file: running.file }]);
 
       const result = fixture.run(["--json"]);
 
@@ -394,160 +348,140 @@ describe("gc", () => {
     }
   });
 
-  it.skipIf(process.platform === "win32")(
-    "keeps sessions held by the restore record beyond the 50 kept",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        const kept = fixture.writeSessions(fixture.cwd, KEEP_COUNT);
-        const held = fixture.writeSession(fixture.cwd, KEEP_COUNT);
-        const archived = fixture.writeSession(fixture.cwd, KEEP_COUNT + 1);
-        fixture.writeRestoreState([held.id]);
+  it("keeps sessions held by the restore record beyond the 50 kept", () => {
+    const fixture = new GcFixture();
+    try {
+      const kept = fixture.writeSessions(fixture.cwd, KEEP_COUNT);
+      const held = fixture.writeSession(fixture.cwd, KEEP_COUNT);
+      const archived = fixture.writeSession(fixture.cwd, KEEP_COUNT + 1);
+      fixture.writeRestoreState([held.id]);
 
-        const result = fixture.run(["--json"]);
+      const result = fixture.run(["--json"]);
 
-        assert.equal(result.status, 0, result.stderr);
-        assert.deepEqual(JSON.parse(result.stdout), { moved: moves([archived]), failed: [] });
-        assert.deepEqual(storedCopies([...kept, held, archived]), {
-          original: [...kept, held],
-          archived: [archived],
-        });
-      } finally {
-        fixture.cleanup();
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), { moved: moves([archived]), failed: [] });
+      assert.deepEqual(storedCopies([...kept, held, archived]), {
+        original: [...kept, held],
+        archived: [archived],
+      });
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("keeps sessions whose ID appears in a running pi that has not saved a file", () => {
+    const fixture = new GcFixture();
+    try {
+      const kept = fixture.writeSessions(fixture.cwd, KEEP_COUNT);
+      const running = fixture.writeSession(fixture.cwd, KEEP_COUNT);
+      const archived = fixture.writeSession(fixture.cwd, KEEP_COUNT + 1);
+      fixture.writeSessionsInInventory([
+        { id: running.id, cwd: fixture.cwd, file: join(fixture.directory, "unsaved.jsonl") },
+      ]);
+
+      const result = fixture.run(["--json"]);
+
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), { moved: moves([archived]), failed: [] });
+      assert.deepEqual(storedCopies([...kept, running, archived]), {
+        original: [...kept, running],
+        archived: [archived],
+      });
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("reports archive name conflicts in target order and continues moving other sessions", () => {
+    const fixture = new GcFixture();
+    try {
+      fixture.writeSessions(fixture.cwd, KEEP_COUNT);
+      const blocked = fixture.writeSession(fixture.cwd, KEEP_COUNT);
+      const archived = fixture.writeSession(fixture.cwd, KEEP_COUNT + 1);
+      const alsoBlocked = fixture.writeSession(fixture.cwd, KEEP_COUNT + 2);
+      const failed = [blocked, alsoBlocked].map(({ file }) => ({
+        file,
+        error: `archive/ already has a file with the same name: ${archivedPath(file)}`,
+      }));
+      mkdirSync(dirname(archivedPath(blocked.file)), { recursive: true });
+      for (const { file } of failed)
+        writeFileSync(archivedPath(file), "existing archive content\n");
+
+      const result = fixture.run(["--json"]);
+
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), { moved: moves([archived]), failed });
+      assert.equal(
+        result.stderr,
+        failed.map(({ file, error }) => `pi-mux: gc: cannot archive ${file}: ${error}\n`).join(""),
+      );
+      for (const { file } of failed) {
+        assert.equal(readFileSync(archivedPath(file), "utf8"), "existing archive content\n");
+        assert.ok(existsSync(file), file);
       }
-    },
-  );
+      assert.deepEqual(storedCopies([archived]), { original: [], archived: [archived] });
+    } finally {
+      fixture.cleanup();
+    }
+  });
 
-  it.skipIf(process.platform === "win32")(
-    "keeps sessions whose ID appears in a running pi that has not saved a file",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        const kept = fixture.writeSessions(fixture.cwd, KEEP_COUNT);
-        const running = fixture.writeSession(fixture.cwd, KEEP_COUNT);
-        const archived = fixture.writeSession(fixture.cwd, KEEP_COUNT + 1);
-        fixture.writePanes([
-          { id: running.id, cwd: fixture.cwd, file: join(fixture.directory, "unsaved.jsonl") },
-        ]);
+  it("silently skips a source that disappears before rename", () => {
+    const fixture = new GcFixture();
+    try {
+      fixture.writeSessions(fixture.cwd, KEEP_COUNT);
+      const vanished = fixture.writeSession(fixture.cwd, KEEP_COUNT);
+      fixture.removeBeforeRename(vanished.file, vanished.file);
 
-        const result = fixture.run(["--json"]);
+      const result = fixture.run(["--json"]);
 
-        assert.equal(result.status, 0, result.stderr);
-        assert.deepEqual(JSON.parse(result.stdout), { moved: moves([archived]), failed: [] });
-        assert.deepEqual(storedCopies([...kept, running, archived]), {
-          original: [...kept, running],
-          archived: [archived],
-        });
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(storedCopies([vanished]), { original: [], archived: [] });
+      assert.deepEqual(JSON.parse(result.stdout), { moved: [], failed: [] });
+      assert.equal(result.stderr, "");
+    } finally {
+      fixture.cleanup();
+    }
+  });
 
-  it.skipIf(process.platform === "win32")(
-    "reports archive name conflicts in target order and continues moving other sessions",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        fixture.writeSessions(fixture.cwd, KEEP_COUNT);
-        const blocked = fixture.writeSession(fixture.cwd, KEEP_COUNT);
-        const archived = fixture.writeSession(fixture.cwd, KEEP_COUNT + 1);
-        const alsoBlocked = fixture.writeSession(fixture.cwd, KEEP_COUNT + 2);
-        const failed = [blocked, alsoBlocked].map(({ file }) => ({
-          file,
-          error: `archive/ already has a file with the same name: ${archivedPath(file)}`,
-        }));
-        mkdirSync(dirname(archivedPath(blocked.file)), { recursive: true });
-        for (const { file } of failed)
-          writeFileSync(archivedPath(file), "existing archive content\n");
+  it("reports a missing destination directory when the source still exists", () => {
+    const fixture = new GcFixture();
+    try {
+      fixture.writeSessions(fixture.cwd, KEEP_COUNT);
+      const { file } = fixture.writeSession(fixture.cwd, KEEP_COUNT);
+      fixture.removeBeforeRename(file, dirname(archivedPath(file)));
 
-        const result = fixture.run(["--json"]);
+      const result = fixture.run(["--json"]);
 
-        assert.equal(result.status, 0, result.stderr);
-        assert.deepEqual(JSON.parse(result.stdout), { moved: moves([archived]), failed });
-        assert.equal(
-          result.stderr,
-          failed
-            .map(({ file, error }) => `pi-mux: gc: cannot archive ${file}: ${error}\n`)
-            .join(""),
-        );
-        for (const { file } of failed) {
-          assert.equal(readFileSync(archivedPath(file), "utf8"), "existing archive content\n");
-          assert.ok(existsSync(file), file);
-        }
-        assert.deepEqual(storedCopies([archived]), { original: [], archived: [archived] });
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(existsSync(file));
+      const { moved, failed } = JSON.parse(result.stdout);
+      assert.deepEqual(moved, []);
+      assert.equal(failed.length, 1);
+      assert.equal(failed[0].file, file);
+      assert.match(failed[0].error, /ENOENT/);
+      assert.equal(result.stderr, `pi-mux: gc: cannot archive ${file}: ${failed[0].error}\n`);
+    } finally {
+      fixture.cleanup();
+    }
+  });
 
-  it.skipIf(process.platform === "win32")(
-    "silently skips a source that disappears before rename",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        fixture.writeSessions(fixture.cwd, KEEP_COUNT);
-        const vanished = fixture.writeSession(fixture.cwd, KEEP_COUNT);
-        fixture.removeBeforeRename(vanished.file, vanished.file);
+  it("prints the number of archived sessions without --json", () => {
+    const fixture = new GcFixture();
+    try {
+      fixture.writeSessions(fixture.cwd, KEEP_COUNT);
+      fixture.writeSessions(fixture.cwd, 2, KEEP_COUNT);
 
-        const result = fixture.run(["--json"]);
+      const result = fixture.run([]);
 
-        assert.equal(result.status, 0, result.stderr);
-        assert.deepEqual(storedCopies([vanished]), { original: [], archived: [] });
-        assert.deepEqual(JSON.parse(result.stdout), { moved: [], failed: [] });
-        assert.equal(result.stderr, "");
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, "archived 2 sessions to archive/\n");
+      assert.equal(result.stderr, "");
+    } finally {
+      fixture.cleanup();
+    }
+  });
 
-  it.skipIf(process.platform === "win32")(
-    "reports a missing destination directory when the source still exists",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        fixture.writeSessions(fixture.cwd, KEEP_COUNT);
-        const { file } = fixture.writeSession(fixture.cwd, KEEP_COUNT);
-        fixture.removeBeforeRename(file, dirname(archivedPath(file)));
-
-        const result = fixture.run(["--json"]);
-
-        assert.equal(result.status, 0, result.stderr);
-        assert.ok(existsSync(file));
-        const { moved, failed } = JSON.parse(result.stdout);
-        assert.deepEqual(moved, []);
-        assert.equal(failed.length, 1);
-        assert.equal(failed[0].file, file);
-        assert.match(failed[0].error, /ENOENT/);
-        assert.equal(result.stderr, `pi-mux: gc: cannot archive ${file}: ${failed[0].error}\n`);
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
-
-  it.skipIf(process.platform === "win32")(
-    "prints the number of archived sessions without --json",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        fixture.writeSessions(fixture.cwd, KEEP_COUNT);
-        fixture.writeSessions(fixture.cwd, 2, KEEP_COUNT);
-
-        const result = fixture.run([]);
-
-        assert.equal(result.status, 0, result.stderr);
-        assert.equal(result.stdout, "archived 2 sessions to archive/\n");
-        assert.equal(result.stderr, "");
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
-
-  it.skipIf(process.platform === "win32")("prints zero when there is nothing to archive", () => {
+  it("prints zero when there is nothing to archive", () => {
     const fixture = new GcFixture();
     try {
       const kept = fixture.writeSessions(fixture.cwd, KEEP_COUNT);
@@ -563,162 +497,140 @@ describe("gc", () => {
     }
   });
 
-  it.skipIf(process.platform === "win32")(
-    "moves nothing when the session directory is customized",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        const kept = fixture.writeSessions(fixture.cwd, KEEP_COUNT);
-        const stale = fixture.writeSessions(fixture.cwd, 2, KEEP_COUNT);
+  it("moves nothing when the session directory is customized", () => {
+    const fixture = new GcFixture();
+    try {
+      const kept = fixture.writeSessions(fixture.cwd, KEEP_COUNT);
+      const stale = fixture.writeSessions(fixture.cwd, 2, KEEP_COUNT);
 
-        const result = fixture.run(["--json"], {
-          PI_CODING_AGENT_SESSION_DIR: join(fixture.directory, "custom-sessions"),
-        });
+      const result = fixture.run(["--json"], {
+        PI_CODING_AGENT_SESSION_DIR: join(fixture.directory, "custom-sessions"),
+      });
 
-        assert.equal(result.status, 0, result.stderr);
-        assert.equal(result.stdout, '{"moved":[],"failed":[]}\n');
-        assert.deepEqual(storedCopies([...kept, ...stale]), {
-          original: [...kept, ...stale],
-          archived: [],
-        });
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, '{"moved":[],"failed":[]}\n');
+      assert.deepEqual(storedCopies([...kept, ...stale]), {
+        original: [...kept, ...stale],
+        archived: [],
+      });
+    } finally {
+      fixture.cleanup();
+    }
+  });
 
-  it.skipIf(process.platform === "win32")(
-    "moves nothing if settings select a custom root during the pane query",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        const sessions = fixture.writeSessions(fixture.cwd, KEEP_COUNT + 1);
-        const customRoot = fixture.groupDirectory(fixture.cwd);
-        const result = fixture.run(["--json"], { TEST_CUSTOM_SESSION_DIR: customRoot });
+  it("moves nothing if settings select a custom root during the inventory query", () => {
+    const fixture = new GcFixture();
+    try {
+      const sessions = fixture.writeSessions(fixture.cwd, KEEP_COUNT + 1);
+      const customRoot = fixture.groupDirectory(fixture.cwd);
+      const result = fixture.run(["--json"], { TEST_CUSTOM_SESSION_DIR: customRoot });
 
-        assert.equal(result.status, 0, result.stderr);
-        assert.deepEqual(
-          JSON.parse(readFileSync(join(fixture.agentDir, "settings.json"), "utf8")),
-          { sessionDir: customRoot },
-        );
-        assert.deepEqual(JSON.parse(result.stdout), { moved: [], failed: [] });
-        assert.deepEqual(storedCopies(sessions), { original: sessions, archived: [] });
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(readFileSync(join(fixture.agentDir, "settings.json"), "utf8")), {
+        sessionDir: customRoot,
+      });
+      assert.deepEqual(JSON.parse(result.stdout), { moved: [], failed: [] });
+      assert.deepEqual(storedCopies(sessions), { original: sessions, archived: [] });
+    } finally {
+      fixture.cleanup();
+    }
+  });
 
-  it.skipIf(process.platform === "win32")(
-    "reports zero moves if settings select a regular file during the pane query",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        const sessions = fixture.writeSessions(fixture.cwd, KEEP_COUNT + 1);
-        const customRoot = join(fixture.directory, "not-a-directory");
-        writeFileSync(customRoot, "");
+  it("reports zero moves if settings select a regular file during the inventory query", () => {
+    const fixture = new GcFixture();
+    try {
+      const sessions = fixture.writeSessions(fixture.cwd, KEEP_COUNT + 1);
+      const customRoot = join(fixture.directory, "not-a-directory");
+      writeFileSync(customRoot, "");
 
-        const result = fixture.run(["--json"], { TEST_CUSTOM_SESSION_DIR: customRoot });
+      const result = fixture.run(["--json"], { TEST_CUSTOM_SESSION_DIR: customRoot });
 
-        assert.equal(result.status, 0, result.stderr);
-        assert.equal(result.stdout, '{"moved":[],"failed":[]}\n');
-        assert.deepEqual(storedCopies(sessions), { original: sessions, archived: [] });
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, '{"moved":[],"failed":[]}\n');
+      assert.deepEqual(storedCopies(sessions), { original: sessions, archived: [] });
+    } finally {
+      fixture.cleanup();
+    }
+  });
 
-  it.skipIf(process.platform === "win32")(
-    "fails without moving sessions or printing results when the pane query fails",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        const sessions = fixture.writeSessions(fixture.cwd, KEEP_COUNT + 1);
-        const result = fixture.run(["--json"], {
-          TEST_LIST_PANES_ERROR: "mock pane query failure",
-        });
+  it("fails without moving sessions or printing results when the inventory query fails", () => {
+    const fixture = new GcFixture();
+    try {
+      const sessions = fixture.writeSessions(fixture.cwd, KEEP_COUNT + 1);
+      const result = fixture.run(["--json"], {
+        TEST_INVENTORY_ERROR: "mock inventory query failure",
+      });
 
-        assert.equal(result.status, 1, result.stderr);
-        assert.match(result.stderr, /mock pane query failure/);
-        assert.equal(result.stdout, "");
-        assert.deepEqual(storedCopies(sessions), { original: sessions, archived: [] });
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /mock inventory query failure/);
+      assert.equal(result.stdout, "");
+      assert.deepEqual(storedCopies(sessions), { original: sessions, archived: [] });
+    } finally {
+      fixture.cleanup();
+    }
+  });
 
-  it.skipIf(process.platform === "win32")(
-    "fails without moving sessions when the restore record is invalid",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        const sessions = fixture.writeSessions(fixture.cwd, KEEP_COUNT + 1);
-        writeFileSync(fixture.restoreState, "not json");
+  it("fails without moving sessions when the restore record is invalid", () => {
+    const fixture = new GcFixture();
+    try {
+      const sessions = fixture.writeSessions(fixture.cwd, KEEP_COUNT + 1);
+      writeFileSync(fixture.restoreState, "not json");
 
-        const result = fixture.run(["--json"]);
+      const result = fixture.run(["--json"]);
 
-        assert.equal(result.status, 1, result.stderr);
-        assert.match(result.stderr, /Cannot read snapshot/);
-        assert.equal(result.stdout, "");
-        assert.deepEqual(storedCopies(sessions), { original: sessions, archived: [] });
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /Cannot read snapshot/);
+      assert.equal(result.stdout, "");
+      assert.deepEqual(storedCopies(sessions), { original: sessions, archived: [] });
+    } finally {
+      fixture.cleanup();
+    }
+  });
 
-  it.skipIf(process.platform === "win32")(
-    "fails without moving sessions or printing results when a registered group cannot be listed",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        const sessions = fixture.writeSessions(fixture.cwd, KEEP_COUNT + 1);
-        const unreadableGroup = fixture.groupDirectory(fixture.otherCwd);
-        writeFileSync(unreadableGroup, "not a directory");
-        const result = fixture.run(["--json"]);
+  it("fails without moving sessions or printing results when a registered group cannot be listed", () => {
+    const fixture = new GcFixture();
+    try {
+      const sessions = fixture.writeSessions(fixture.cwd, KEEP_COUNT + 1);
+      const unreadableGroup = fixture.groupDirectory(fixture.otherCwd);
+      writeFileSync(unreadableGroup, "not a directory");
+      const result = fixture.run(["--json"]);
 
-        assert.equal(result.status, 1, result.stderr);
-        assert.match(result.stderr, /ENOTDIR/);
-        assert.equal(result.stdout, "");
-        assert.deepEqual(storedCopies(sessions), { original: sessions, archived: [] });
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /ENOTDIR/);
+      assert.equal(result.stdout, "");
+      assert.deepEqual(storedCopies(sessions), { original: sessions, archived: [] });
+    } finally {
+      fixture.cleanup();
+    }
+  });
 
-  it.skipIf(process.platform === "win32")(
-    "protects the session of a running pi without registering its workspace",
-    () => {
-      const fixture = new GcFixture();
-      try {
-        fixture.writeSessions(fixture.cwd, KEEP_COUNT);
-        const running = fixture.writeSession(fixture.cwd, KEEP_COUNT);
-        const archived = fixture.writeSession(fixture.cwd, KEEP_COUNT + 1);
-        const unregistered = join(fixture.directory, "unregistered-workspace");
-        fixture.writePanes([
-          {
-            id: running.id,
-            cwd: unregistered,
-            file: join(unregistered, "unsaved.jsonl"),
-          },
-        ]);
-        const restoreBefore = readFileSync(fixture.restoreState, "utf8");
+  it("protects the session of a running pi without registering its workspace", () => {
+    const fixture = new GcFixture();
+    try {
+      fixture.writeSessions(fixture.cwd, KEEP_COUNT);
+      const running = fixture.writeSession(fixture.cwd, KEEP_COUNT);
+      const archived = fixture.writeSession(fixture.cwd, KEEP_COUNT + 1);
+      const unregistered = join(fixture.directory, "unregistered-workspace");
+      fixture.writeSessionsInInventory([
+        {
+          id: running.id,
+          cwd: unregistered,
+          file: join(unregistered, "unsaved.jsonl"),
+        },
+      ]);
+      const restoreBefore = readFileSync(fixture.restoreState, "utf8");
 
-        const result = fixture.run(["--json"]);
+      const result = fixture.run(["--json"]);
 
-        assert.equal(result.status, 0, result.stderr);
-        assert.deepEqual(JSON.parse(result.stdout), { moved: moves([archived]), failed: [] });
-        assert.deepEqual(storedCopies([running, archived]), {
-          original: [running],
-          archived: [archived],
-        });
-        assert.equal(readFileSync(fixture.restoreState, "utf8"), restoreBefore);
-      } finally {
-        fixture.cleanup();
-      }
-    },
-  );
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), { moved: moves([archived]), failed: [] });
+      assert.deepEqual(storedCopies([running, archived]), {
+        original: [running],
+        archived: [archived],
+      });
+      assert.equal(readFileSync(fixture.restoreState, "utf8"), restoreBefore);
+    } finally {
+      fixture.cleanup();
+    }
+  });
 });

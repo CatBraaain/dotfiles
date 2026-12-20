@@ -7,6 +7,25 @@ const liveSession = { id: "A", file: "/saved/A.jsonl", state: "running", title: 
 const emptySession = { id: "empty", file: "/saved/empty.jsonl" };
 
 describe("PiMux", () => {
+  it.each([
+    { temporary: true as const, args: ["open", "--temporary", "--detached", "A"] },
+    { temporary: undefined, args: ["open", "--detached", "A"] },
+  ])("opens a session without attaching: $args", async ({ temporary, args }) => {
+    const execute = vi.fn().mockResolvedValue("Pi session A\r\nAttach with: pi-mux open A\r\n");
+    await new PiMux(execute).openDetached({ sessionId: "A", cwd: "/project", temporary });
+    expect(execute).toHaveBeenCalledExactlyOnceWith("pi-mux", args, "/project");
+  });
+
+  it.each(["", "Pi session AB\n", "Pi session a\n", "A\n"])(
+    "rejects an unexpected detached session: %j",
+    async (output) => {
+      const mux = new PiMux(vi.fn().mockResolvedValue(output));
+      await expect(mux.openDetached({ sessionId: "A", cwd: "/project" })).rejects.toThrow(
+        "Invalid pi-mux open response",
+      );
+    },
+  );
+
   it("reads worktrees by complete session ID without using a live session file", async () => {
     const metadata = { id: "chosen-id", worktrees: ["/repo/owned", "/repo/other"] };
     const execute = vi.fn().mockResolvedValue(JSON.stringify(metadata));
@@ -463,7 +482,7 @@ describe("PiMux", () => {
     });
 
     it.each([
-      Object.assign(new Error("tmux query failed"), { exitCode: 1 }),
+      Object.assign(new Error("server query failed"), { exitCode: 1 }),
       Object.assign(new Error("spawn pi-mux ENOENT"), { code: "ENOENT" }),
     ])("propagates a CLI failure: %s", async (failure) => {
       const execute = vi.fn().mockRejectedValue(failure);

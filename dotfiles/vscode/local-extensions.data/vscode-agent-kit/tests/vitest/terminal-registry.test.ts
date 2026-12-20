@@ -304,9 +304,11 @@ describe("TerminalRegistry", () => {
     const first = await registry.open({ ...session("A"), temporary: true });
     expect(temporary.has("A")).toBe(true);
     const next = await registry.open(session("A"), "activate");
-    expect(next.terminal).not.toBe(first.terminal);
-    expect(first.terminal.dispose).toHaveBeenCalledOnce();
-    expect(displays.create).toHaveBeenLastCalledWith(session("A"));
+    expect(next.terminal).toBe(first.terminal);
+    expect(first.terminal.dispose).not.toHaveBeenCalled();
+    expect(displays.create).toHaveBeenCalledOnce();
+    expect(mocks.openDetached).toHaveBeenCalledExactlyOnceWith(session("A"));
+    expect(mocks.switch).not.toHaveBeenCalled();
     expect(temporary.has("A")).toBe(false);
     expect(live.get("A")).toBe(original);
     expect(mocks.closeSession).not.toHaveBeenCalled();
@@ -314,13 +316,14 @@ describe("TerminalRegistry", () => {
   });
 
   it("reselects a temporary Pi without promoting or restarting it", async () => {
-    const { registry, displays, temporary, live } = setup();
+    const { registry, displays, temporary, live, mocks } = setup();
     temporary.add("A");
     const original = live.get("A");
     const request = { ...session("A"), temporary: true as const };
     const first = await registry.open(request);
     expect((await registry.open(request)).terminal).toBe(first.terminal);
     expect(displays.create).toHaveBeenCalledExactlyOnceWith(request);
+    expect(mocks.openDetached).not.toHaveBeenCalled();
     expect(temporary.has("A")).toBe(true);
     expect(live.get("A")).toBe(original);
   });
@@ -344,23 +347,39 @@ describe("TerminalRegistry", () => {
     expect([...live.values()]).toEqual(original);
   });
 
-  it("recreates the display when the selected Pi is not running", async () => {
-    const { registry, displays, live, mocks } = setup();
+  it("opens a stopped Pi temporarily and switches the existing display", async () => {
+    const { registry, displays, live, temporary, mocks } = setup();
     const first = await registry.open(session("A"));
     live.delete("B");
-    const next = await registry.open(session("B"));
-    expect(first.terminal.dispose).toHaveBeenCalledOnce();
-    expect(next.terminal).not.toBe(first.terminal);
-    expect(displays.create.mock.calls.map(([request]) => request.sessionId)).toEqual(["A", "B"]);
-    expect(mocks.switch).not.toHaveBeenCalled();
-    expect(live.has("B")).toBe(true);
+    const request = { ...session("B"), temporary: true as const };
+    const next = await registry.open(request);
+    expect(first.terminal.dispose).not.toHaveBeenCalled();
+    expect(next.terminal).toBe(first.terminal);
+    expect(displays.create).toHaveBeenCalledOnce();
+    expect(mocks.openDetached).toHaveBeenCalledExactlyOnceWith(request);
+    expect(mocks.switch).toHaveBeenCalledExactlyOnceWith("B", 123);
+    expect(temporary.has("B")).toBe(true);
     expect(live.has("A")).toBe(true);
+  });
+
+  it("keeps the original display when detached open fails", async () => {
+    const { registry, displays, mocks } = setup();
+    const { terminal } = await registry.open(session("A"));
+    const dispose = vi.spyOn(terminal, "dispose");
+    mocks.openDetached.mockRejectedValueOnce(new Error("open failed"));
+    await expect(registry.open(session("B"), "activate")).rejects.toThrow("open failed");
+    expect(mocks.current).not.toHaveBeenCalled();
+    expect(mocks.switch).not.toHaveBeenCalled();
+    expect(dispose).not.toHaveBeenCalled();
+    expect(displays.create).toHaveBeenCalledOnce();
+    expect(registry.displayedSessionId).toBe("A");
   });
 
   it("presents the replacement without waiting for the old terminal's close event", async () => {
     const { registry, displays, live } = setup();
     const { terminal } = await registry.open(session("A"));
     live.delete("B");
+    Object.assign(terminal, { exitStatus: { code: 0 } });
     const disposeOld = vi.spyOn(terminal, "dispose").mockImplementation(() => {});
     const showOld = vi.spyOn(terminal, "show");
     const present = registry.preparePresentation("focus");
@@ -428,36 +447,22 @@ describe("TerminalRegistry", () => {
     expect(displays.create).toHaveBeenCalledOnce();
   });
 
-  it("replaces a legacy fixed Pi title but preserves custom titles", async () => {
-    const existing = displayTerminal();
-    Object.defineProperties(existing, {
-      creationOptions: { value: { name: "Pi", cwd: { fsPath: "/project" } } },
-      name: { value: "Pi" },
-    });
-    const { registry, displays } = setup(existing);
-    await registry.open(session("A"));
-    expect(existing.dispose).toHaveBeenCalledOnce();
-    expect(displays.create).toHaveBeenCalledOnce();
-  });
-
   it.each([
+    { creationName: "Pi", currentName: "Pi" },
     { creationName: undefined, currentName: "Pi" },
     { creationName: "Pi", currentName: "My terminal" },
     { creationName: "My terminal", currentName: "My terminal" },
-  ])(
-    "does not treat a custom title as the legacy fixed title: %j",
-    async ({ creationName, currentName }) => {
-      const existing = displayTerminal();
-      Object.defineProperties(existing, {
-        creationOptions: { value: { name: creationName, cwd: "/project" } },
-        name: { value: currentName },
-      });
-      const { registry, displays } = setup(existing);
-      expect((await registry.open(session("A"))).terminal).toBe(existing);
-      expect(displays.create).not.toHaveBeenCalled();
-      expect(existing.dispose).not.toHaveBeenCalled();
-    },
-  );
+  ])("reuses a live display regardless of its title: %j", async ({ creationName, currentName }) => {
+    const existing = displayTerminal();
+    Object.defineProperties(existing, {
+      creationOptions: { value: { name: creationName, cwd: "/project" } },
+      name: { value: currentName },
+    });
+    const { registry, displays } = setup(existing);
+    expect((await registry.open(session("A"))).terminal).toBe(existing);
+    expect(displays.create).not.toHaveBeenCalled();
+    expect(existing.dispose).not.toHaveBeenCalled();
+  });
 
   it.each(["list", "switch"] as const)(
     "preserves display and selection when %s fails before switching",
@@ -483,7 +488,7 @@ describe("TerminalRegistry", () => {
     expect(mocks.switch).toHaveBeenCalledExactlyOnceWith("A", 123);
   });
 
-  it("switches a direct child tmux client of the pi-mux Terminal process", async () => {
+  it("switches a pi-mux client by its parent Terminal PID", async () => {
     const { registry, client, displays, mocks } = setup();
     Object.assign(client, { pid: 456, parentPid: 123 });
     await registry.open(session("A"));
@@ -718,6 +723,7 @@ describe("TerminalRegistry", () => {
         ...session("A"),
         ...(previousTemporary ? { temporary: true as const } : {}),
       });
+      Object.assign(first.terminal, { exitStatus: { code: 0 } });
       const original = live.get("A");
       live.delete("B");
       const disposeOld = vi.spyOn(first.terminal, "dispose").mockImplementation(() => {});
@@ -759,7 +765,8 @@ describe("TerminalRegistry", () => {
 
   it("keeps the next selection's focus request when an earlier display is restored", async () => {
     const { registry, displays, live } = setup();
-    await registry.open(session("A"));
+    const previous = await registry.open(session("A"));
+    Object.assign(previous.terminal, { exitStatus: { code: 0 } });
     live.delete("B");
     const presentNext = registry.preparePresentation("focus");
     displays.create.mockImplementationOnce(() => {
@@ -778,7 +785,8 @@ describe("TerminalRegistry", () => {
 
   it("does not restart a previous Pi that exited before restoration", async () => {
     const { registry, displays, live } = setup();
-    await registry.open(session("A"));
+    const previous = await registry.open(session("A"));
+    Object.assign(previous.terminal, { exitStatus: { code: 0 } });
     displays.create.mockImplementationOnce(() => {
       live.delete("A");
       throw new Error("creation failed");
@@ -793,7 +801,8 @@ describe("TerminalRegistry", () => {
     "reports the original and restoration errors when %s fails",
     async (failure) => {
       const { registry, displays, mocks } = setup();
-      await registry.open(session("A"));
+      const previous = await registry.open(session("A"));
+      Object.assign(previous.terminal, { exitStatus: { code: 0 } });
       displays.create.mockImplementationOnce(() => {
         if (failure === "list") mocks.list.mockRejectedValueOnce(new Error("recovery denied"));
         throw new Error("creation failed");
@@ -813,7 +822,8 @@ describe("TerminalRegistry", () => {
 
   it("uses the current temporary attribute when restoring an existing Pi", async () => {
     const { registry, displays, temporary } = setup();
-    await registry.open(session("A"));
+    const previous = await registry.open(session("A"));
+    Object.assign(previous.terminal, { exitStatus: { code: 0 } });
     displays.create.mockImplementationOnce(() => {
       temporary.add("A");
       throw new Error("creation failed");
@@ -827,7 +837,8 @@ describe("TerminalRegistry", () => {
 
   it("restores an unsaved empty Pi without waiting for the new process ID", async () => {
     const { registry, displays, emptyIds, live } = setup();
-    await registry.open(session("A"));
+    const previous = await registry.open(session("A"));
+    Object.assign(previous.terminal, { exitStatus: { code: 0 } });
     emptyIds.add("A");
     const terminal = displayTerminal();
     const processId = vi.fn(() => new Promise<number>(() => {}));
@@ -848,7 +859,8 @@ describe("TerminalRegistry", () => {
     "does not restore after %s cancellation while checking Pi",
     async (cancellation) => {
       const { registry, displays, mocks } = setup();
-      await registry.open(session("A"));
+      const previous = await registry.open(session("A"));
+      Object.assign(previous.terminal, { exitStatus: { code: 0 } });
       const controller = new AbortController();
       const snapshot = await mocks.list.getMockImplementation()!();
       let release!: () => void;
@@ -877,7 +889,8 @@ describe("TerminalRegistry", () => {
 
   it("remembers workspace cancellation received before a replacement fails", async () => {
     const { registry, displays } = setup();
-    await registry.open(session("A"));
+    const previous = await registry.open(session("A"));
+    Object.assign(previous.terminal, { exitStatus: { code: 0 } });
     displays.create.mockImplementationOnce(() => {
       throw new Error("creation failed");
     });
@@ -895,7 +908,8 @@ describe("TerminalRegistry", () => {
     async (cancellation) => {
       const { registry, displays } = setup();
       const create = displays.create.getMockImplementation()!;
-      await registry.open(session("A"));
+      const previous = await registry.open(session("A"));
+      Object.assign(previous.terminal, { exitStatus: { code: 0 } });
       const controller = new AbortController();
       let recovered!: vscode.Terminal;
       displays.create.mockImplementationOnce(() => {
@@ -972,7 +986,7 @@ describe("TerminalRegistry", () => {
     expect(registry.displayedSessionId).toBeUndefined();
   });
 
-  it("keeps another selected display even when both Pi share a tmux session", async () => {
+  it("keeps another selected display even when both Pi have the same display target", async () => {
     const { registry, live } = setup();
     live.set("B", { ...session("B"), target: "pi-A" });
     const { terminal } = await registry.open(session("B"));
@@ -1054,7 +1068,7 @@ describe("TerminalRegistry", () => {
     },
   );
 
-  it("preserves a restored display showing another Pi in the same tmux session", async () => {
+  it("preserves a restored display showing another Pi with the same display target", async () => {
     const existing = displayTerminal();
     const { registry, live, client, mocks } = setup(existing);
     live.set("B", { ...session("B"), target: "pi-A" });
@@ -1196,7 +1210,7 @@ describe("editorTerminals", () => {
       location: 1,
       shellPath: "pi-mux",
       shellArgs: ["open", "A"],
-      env: { PI_SESSIONS_DISPLAY: "1", TMUX: null, TMUX_PANE: null },
+      env: { PI_SESSIONS_DISPLAY: "1" },
       isTransient: true,
     });
     expect(windowMock.createTerminal.mock.calls[0][0]).not.toHaveProperty("name");
@@ -1210,7 +1224,7 @@ describe("editorTerminals", () => {
       location: 1,
       shellPath: "pi-mux",
       shellArgs: ["new", "--cwd", "/project with 'quotes'; && spaces"],
-      env: { PI_SESSIONS_DISPLAY: "1", TMUX: null, TMUX_PANE: null },
+      env: { PI_SESSIONS_DISPLAY: "1" },
       isTransient: true,
     });
   });

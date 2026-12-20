@@ -3,10 +3,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, lstatSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { cliInvocation, type Config, prepareDirectory } from "./configuration";
-import { canonicalSocketPath, tryAcquireLock, withLock, withLockKey } from "./locks";
-import { windowsManagement } from "./mux";
+import { dirname, join } from "node:path";
+import { cliInvocation, type Config } from "./configuration";
+import { canonicalSocketPath, lockPath, tryAcquireLock, withLock, withLockKey } from "./locks";
+import { prepareMuxDirectory } from "./mux-endpoint";
 import { platform } from "./platform";
 import { runScheduledAgent } from "./scheduled-agent-run";
 import { runScheduledAgents } from "./scheduled-agents";
@@ -29,7 +29,7 @@ export async function ensureScheduler(config: Config): Promise<void> {
     const control = schedulerControl(config);
     await withLockKey(control.resource, Date.now() + WORKER_START_TIMEOUT_MS, "wait", async () => {
       if (await workerIsPresent(control)) return;
-      prepareDirectory(config.directory);
+      prepareMuxDirectory(config.socket);
       await spawnScheduler(config, control);
     });
   } catch (error) {
@@ -91,16 +91,15 @@ export async function runSchedulerWorker(config: Config, token: string): Promise
 }
 
 function schedulerControl(config: Config): SchedulerControl {
-  const management = platform.windows
-    ? windowsManagement(config).lockResource
-    : canonicalSocketPath(config.socket);
+  const management = lockPath(config.socket);
+  const directory = dirname(canonicalSocketPath(config.socket));
   const resource = JSON.stringify(["scheduler", management]);
   const key = createHash("sha256").update(resource).digest("hex");
   return {
     resource,
     workerAddress: platform.lockAddress(`scheduler-${key}`),
-    tokenFile: join(config.directory, `scheduler-${key}.token`),
-    logFile: join(config.directory, `scheduler-${key}.log`),
+    tokenFile: join(directory, `scheduler-${key}.token`),
+    logFile: join(directory, `scheduler-${key}.log`),
   };
 }
 
@@ -147,8 +146,8 @@ async function spawnScheduler(config: Config, control: SchedulerControl): Promis
       const child = spawn(command!, [...args, SCHEDULER_WORKER_COMMAND, token], {
         detached: true,
         windowsHide: true,
-        cwd: config.directory,
-        env: config.env,
+        cwd: dirname(control.tokenFile),
+        env: { ...config.env, PI_TMUX_SOCKET: config.socket, PI_CODING_AGENT_DIR: config.agentDir },
         stdio: ["ignore", "ignore", log],
       });
       child.once("error", (error) => {

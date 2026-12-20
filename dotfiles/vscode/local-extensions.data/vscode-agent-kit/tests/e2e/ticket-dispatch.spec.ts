@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, test } from "../support/vscode";
 
-test.use({ withTicketCli: true });
+test.use({ withTicketCli: true, fixedResponse: true });
 
 test(
   "Controls the single ticket dispatcher from the Sessions body",
@@ -15,29 +15,33 @@ test(
     const store = join(home, ".agents/tickets/alpha");
     mkdirSync(store, { recursive: true });
     mkdirSync(join(home, ".agents/tickets/beta"), { recursive: true });
-    mkdirSync(join(home, "projects/alpha"), { recursive: true });
-    writeFileSync(join(store, "existing.md"), "---\nstatus: open\n---\n# Existing\n");
-    mkdirSync(dirname(host.tmuxSocket), { recursive: true });
-    host.tmux([
-      "new-session",
-      "-d",
-      "-s",
-      "handle_existing",
-      "-e",
-      "TICKET_DISPATCH_PROJECT=alpha",
-      "-e",
-      "TICKET_DISPATCH_ROLE=pi",
-      "-e",
-      "TICKET_DISPATCH_ID=existing",
-      "sleep 600",
-    ]);
-    const listTmuxSessions = () =>
-      host.tmux(["list-sessions", "-F", "#{session_name}"]).trim().split("\n");
-    const ticketDispatch = (...args: string[]) =>
-      execFileSync(ticket, ["dispatch", ...args], { cwd: home, env: host.env, encoding: "utf8" });
-    const status = () => JSON.parse(ticketDispatch("status", "--json"));
-    const dispatcherId = () =>
-      host.tmux(["display-message", "-p", "-t", "ticket_dispatch_all", "#{session_id}"]).trim();
+    const cwd = join(home, "projects/alpha");
+    mkdirSync(cwd, { recursive: true });
+    const ticketId = "20261022-120000";
+    writeFileSync(join(store, `${ticketId}.md`), "---\nstatus: open\n---\n# Existing\n");
+    function ticketDispatch(...args: string[]) {
+      return execFileSync(ticket, ["dispatch", ...args], {
+        cwd: home,
+        env: host.env,
+        encoding: "utf8",
+      });
+    }
+    function status() {
+      return JSON.parse(ticketDispatch("status", "--json"));
+    }
+    function dispatchers() {
+      return JSON.parse(host.piMux(["inspect", "--dispatch-status", host.muxSocket])).dispatchers;
+    }
+    function dispatcherId() {
+      return readFileSync(join(host.directory, "worker-id"), "utf8");
+    }
+    function ticketProcesses() {
+      return host.piProcesses().filter((pi) => pi.cwd === cwd);
+    }
+    ticketDispatch("one", "--project", "alpha", ticketId);
+    await expect.poll(ticketProcesses).toHaveLength(1);
+    const runningTicket = ticketProcesses()[0];
+    expect(ticketDispatch("status")).toContain(`alpha/${ticketId}`);
 
     const frame = await host.sessionFrame();
     const start = frame
@@ -73,6 +77,9 @@ test(
       `#!/bin/sh
 case "$1:$2" in
   inspect:--create-dispatch-worker|inspect:--stop-dispatch-worker)
+    if [ "$2" = "--create-dispatch-worker" ]; then
+      printf '%s' "$7" > "${host.directory}/worker-id"
+    fi
     pause="$0.$2.pause"
     if [ -f "$pause" ]; then
       : > "$pause.waiting"
@@ -135,15 +142,16 @@ exec "$0.real" "$@"
       await expect(stop).toBeEnabled();
       await expect(startError).toHaveCount(0);
       expect(await stop.evaluate(color)).toBe(await reload.evaluate(color));
-      await expect.poll(listTmuxSessions).toContain("ticket_dispatch_all");
+      await expect.poll(dispatchers).toMatchObject([{ name: "ticket_dispatch_all", live: true }]);
       await capture("Dispatch running", "dispatch-running.png");
     });
 
     await test.step("Stop with the keyboard without stopping an active ticket", async () => {
       await stop.press("Enter");
       await expect(start).toBeEnabled();
-      expect(listTmuxSessions()).not.toContain("ticket_dispatch_all");
-      expect(listTmuxSessions()).toContain("handle_existing");
+      expect(dispatchers()).toEqual([]);
+      expect(ticketProcesses()).toEqual([runningTicket]);
+      expect(ticketDispatch("status")).toContain(`alpha/${ticketId}`);
     });
 
     await test.step("Open and close settings with right-click without starting dispatch", async () => {
@@ -170,7 +178,7 @@ exec "$0.real" "$@"
         "locked",
       );
       const original = dispatcherId();
-      expect(original).toMatch(/^\$\d+$/);
+      expect(original).toMatch(/^[a-f0-9-]{36}$/);
       await expect(stop).toBeEnabled();
       expect(dispatcherId()).toBe(original);
       await stop.click({ button: "right" });
@@ -186,7 +194,8 @@ exec "$0.real" "$@"
         statuses: ["locked"],
       });
       expect(dispatcherId()).not.toBe(original);
-      expect(listTmuxSessions()).toContain("handle_existing");
+      expect(ticketProcesses()).toEqual([runningTicket]);
+      expect(ticketDispatch("status")).toContain(`alpha/${ticketId}`);
       await expect(stop).toBeEnabled();
       await expect(startError).toHaveCount(0);
       await concurrent.press("Escape");
@@ -224,7 +233,7 @@ exec "$0.real" "$@"
         await expect(
           host.page.getByRole("dialog", { name: /Fixture status unavailable/ }),
         ).toBeVisible();
-        expect(listTmuxSessions()).not.toContain("ticket_dispatch_all");
+        expect(dispatchers()).toEqual([]);
       } finally {
         renameSync(savedTicket, ticket);
       }

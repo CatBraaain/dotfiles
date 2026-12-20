@@ -18,15 +18,30 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { SessionFixture } from "./test-support/session-fixture";
+import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const source = join(import.meta.dir, "main.ts");
 const bunExecutable = process.execPath;
-const temporaryRoot = "/tmp/work/dotfiles/speed-up-pi-mux-history-tests";
+const temporaryRoot = tmpdir();
 const cacheDirectoryName = "history-titles";
 const cacheFileMode = 0o600;
 const cacheDirectoryMode = 0o700;
+const fileSymlinks = process.platform !== "win32" || canCreateFileSymlink();
+
+function canCreateFileSymlink(): boolean {
+  const link = join(temporaryRoot, randomUUID());
+  try {
+    symlinkSync(import.meta.path, link, "file");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EPERM") return false;
+    throw error;
+  }
+  unlinkSync(link);
+  return true;
+}
 
 function groupEntry(sessionId: string, groupId: unknown) {
   return { type: "custom", customType: "agents.group", data: { sessionId, groupId } };
@@ -40,6 +55,17 @@ type Header = {
   timestamp: string;
 };
 
+const trackOpenFiles = `
+const paths = new Map();
+const openFile = fs.openSync;
+spyOn(fs,"openSync").mockImplementation((...args)=>{
+  const fd=Reflect.apply(openFile,fs,args);
+  paths.set(fd,fs.realpathSync(args[0]));
+  return fd;
+});
+function fileFor(fd) { return paths.get(fd); }
+`;
+
 class HistoryCacheFixture {
   readonly directory: string;
   readonly agentDir: string;
@@ -51,16 +77,17 @@ class HistoryCacheFixture {
   readonly env: Record<string, string>;
   readonly preloads: string[] = [];
 
-  constructor() {
+  constructor(private readonly mux?: SessionFixture) {
     mkdirSync(temporaryRoot, { recursive: true });
-    this.directory = join(temporaryRoot, randomUUID());
+    this.directory = mux?.directory ?? join(temporaryRoot, randomUUID());
     this.agentDir = join(this.directory, "agent");
     this.cwd = join(this.directory, "workspace");
     this.otherCwd = join(this.directory, "other-workspace");
     this.sessionsDirectory = join(this.agentDir, "sessions");
     this.cacheDirectory = join(this.directory, "cache", "pi-mux", cacheDirectoryName);
     this.restoreState = join(this.agentDir, "pi-tmux", "pi-mux-restore.json");
-    this.env = {
+    this.env = mux?.env ?? {
+      PI_TMUX_SOCKET: join(this.directory, "mux.sock"),
       PATH: process.env.PATH ?? "",
       HOME: join(this.directory, "home"),
       XDG_RUNTIME_DIR: join(this.directory, "runtime"),
@@ -144,118 +171,9 @@ class HistoryCacheFixture {
     return this.run(["list", "--all", "--cwd", cwd, "--json"]);
   }
 
-  mockTmux(id: string, file: string, running = false): void {
-    const bin = join(this.directory, "bin");
-    mkdirSync(bin);
-    this.env.PATH = `${bin}:${this.env.PATH}`;
-    mkdirSync(join(this.agentDir, "extensions", "pi-extensions"), { recursive: true });
-    writeFileSync(join(this.agentDir, "extensions", "pi-extensions", "index.ts"), "");
-    mkdirSync(join(this.env.HOME!, ".config", "tmux"), { recursive: true });
-    writeFileSync(join(this.env.HOME!, ".config", "tmux", "pi.conf"), "");
-    writeFileSync(join(bin, "pi"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
-    const pane = { id, cwd: this.cwd, file, pid: process.pid, startup: "ready" };
-    const runningFile = join(this.directory, "mock-running.json");
-    if (running) writeFileSync(runningFile, JSON.stringify(pane));
-    writeFileSync(
-      join(bin, "tmux"),
-      `#!${bunExecutable}
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-const hasConfigFile = ["-f", "-uf"].includes(process.argv[4]);
-const args = process.argv.slice(hasConfigFile ? 6 : 4);
-const directory = ${JSON.stringify(this.directory)};
-const runningFile = ${JSON.stringify(runningFile)};
-let pane = ${JSON.stringify(pane)};
-if (existsSync(runningFile)) pane = JSON.parse(readFileSync(runningFile, "utf8"));
-function showOption(option) {
-  if (option === "@pi-mux-generation" || option === "@pi-mux-restored") console.log("test-generation");
-  if (option === "@pi_session_state" && existsSync(directory + "/published.json")) console.log(readFileSync(directory + "/published.json", "utf8"));
-}
-switch (args[0]) {
-  case "-C":
-    for (let index = 1, sequence = 1; index < args.length; index += 5) {
-      console.log("%begin 1 " + sequence + " 0\\n%end 1 " + sequence++ + " 0");
-      const command = args[index + 3];
-      const tokens = (command.match(/"(?:\\\\.|[^"\\\\])*"/g) ?? []).map((token) => JSON.parse(token.replaceAll("\\\\$", "$")));
-      console.log("%begin 1 " + sequence + " 0");
-      const missing = tokens.at(-1) === "PI_TMUX_TEMPORARY";
-      if (tokens[0] === "display-message") console.log(pane.cwd);
-      else if (missing) console.log("unknown variable: PI_TMUX_TEMPORARY");
-      else if (tokens.at(-1) === "PI_TMUX_SESSION_ID") console.log("PI_TMUX_SESSION_ID=" + pane.id);
-      else if (tokens[0] === "show-options") showOption(tokens.at(-1));
-      else throw new Error("Unexpected mock batch command: " + command);
-      console.log((missing ? "%error" : "%end") + " 1 " + sequence++ + " 0");
-      if (missing) process.exitCode = 1;
-    }
-    console.log("%exit");
-    break;
-  case "list-panes":
-    if (existsSync(runningFile)) console.log(["%1", "$1", "pi-test", Buffer.from(JSON.stringify(pane)).toString("base64"), pane.pid, "0"].join("\\t"));
-    break;
-  case "list-sessions":
-    if (existsSync(runningFile)) console.log("$1");
-    break;
-  case "show-environment":
-    if (args.at(-1) === "PI_TMUX_TEMPORARY") {
-      console.error("unknown variable: PI_TMUX_TEMPORARY");
-      process.exitCode = 1;
-    } else if (args.at(-1) === "PI_TMUX_SESSION_ID") console.log("PI_TMUX_SESSION_ID=" + pane.id);
-    break;
-  case "display-message":
-    console.log(pane.cwd);
-    break;
-  case "show-options":
-    showOption(args.at(-1));
-    break;
-  case "new-session": {
-    const environment = new Map();
-    for (let index = 0; index < args.length - 1; index++)
-      if (args[index] === "-e") {
-        const assignment = args[index + 1];
-        environment.set(assignment.slice(0, assignment.indexOf("=")), assignment.slice(assignment.indexOf("=") + 1));
-      }
-    pane.id = environment.get("PI_TMUX_SESSION_ID");
-    pane.cwd = args[args.indexOf("-c") + 1];
-    const paneCommand = args.at(-1);
-    const paneTokens = [];
-    let current = null;
-    for (let index = 0; index < paneCommand.length; index++) {
-      if (paneCommand[index] !== "'") {
-        if (current !== null) current += paneCommand[index];
-        continue;
-      }
-      if (current === null) current = "";
-      else if (paneCommand.slice(index, index + 4) === "'\\''") {
-        current += "'";
-        index += 3;
-      } else {
-        paneTokens.push(current);
-        current = null;
-      }
-    }
-    const selected = paneTokens.indexOf("--session");
-    if (selected >= 0) pane.file = paneTokens[selected + 1];
-    writeFileSync(runningFile, JSON.stringify(pane));
-    appendFileSync(directory + "/launch.log", [...args.slice(0, -1), ...paneTokens].map((token) => JSON.stringify(token)).join(" ") + "\\n");
-    console.log(["$1", "%1", pane.pid].join("\\t"));
-    break;
-  }
-  case "source-file":
-    break;
-  case "has-session":
-    process.exitCode = existsSync(runningFile) ? 0 : 1;
-    break;
-  case "start-server":
-  case "set-option":
-  case "set-environment":
-  case "attach-session":
-    break;
-  default:
-    console.error("Unexpected mock tmux command: " + args.join(" "));
-    process.exitCode = 99;
-}
-`,
-      { mode: 0o700 },
-    );
+  mockSession(id: string, file: string) {
+    this.env.TEST_SESSIONS = JSON.stringify([{ id, file, cwd: this.cwd }]);
+    this.preloads.push("--preload", join(import.meta.dir, "test-support", "inventory.mjs"));
   }
 
   traceReads({
@@ -271,19 +189,20 @@ switch (args[0]) {
       preload,
       `import { spyOn } from "bun:test";
 import * as fs from "node:fs";
+${trackOpenFiles}
 import * as promises from "node:fs/promises";
 const trace = ${JSON.stringify(trace)};
 const originalRead = fs.readSync;
 spyOn(fs, "readSync").mockImplementation((...args) => {
-  const file = fs.readlinkSync("/proc/self/fd/" + args[0]);
+  const file = fileFor(args[0]);
   if (file.endsWith(".jsonl")) fs.appendFileSync(trace, JSON.stringify({ file, length: args[3], offset: args[4] }) + "\\n");
   return Reflect.apply(originalRead, fs, args);
 });
 const readCache = fs.readFileSync;
 spyOn(fs, "readFileSync").mockImplementation((...args) => {
   if (typeof args[0] === "number") {
-    const file = fs.readlinkSync("/proc/self/fd/" + args[0]);
-    if (file.startsWith(${JSON.stringify(this.cacheDirectory + "/")}))
+    const file = fileFor(args[0]);
+    if (file.startsWith(${JSON.stringify(this.cacheDirectory + sep)}))
       fs.appendFileSync(${JSON.stringify(cacheTrace)}, JSON.stringify(file) + "\\n");
   }
   return Reflect.apply(readCache, fs, args);
@@ -292,7 +211,7 @@ const originalReaddir = promises.readdir;
 spyOn(promises, "readdir").mockImplementation((...args) => {
   const directory = String(args[0]);
   if (${forbidHistory} && directory.startsWith(${JSON.stringify(this.sessionsDirectory)})) throw new Error("History inspection forbidden");
-  if (${forbidArchive} && directory.endsWith("/archive")) throw new Error("Archive inspection forbidden");
+  if (${forbidArchive} && directory.endsWith(${JSON.stringify(sep + "archive")})) throw new Error("Archive inspection forbidden");
   return Reflect.apply(originalReaddir, promises, args);
 });
 `,
@@ -363,7 +282,7 @@ spyOn(promises, "readdir").mockImplementation((...args) => {
   }
 
   cleanup(): void {
-    rmSync(this.directory, { recursive: true, force: true });
+    if (!this.mux) rmSync(this.directory, { recursive: true, force: true });
   }
 }
 
@@ -582,33 +501,77 @@ describe("history cache", () => {
     }
   });
 
-  it("does not return cached headers when the original becomes unreadable", () => {
-    const fixture = new HistoryCacheFixture();
-    let file: string | undefined;
-    try {
-      assert.notEqual(process.getuid!(), 0);
-      const id = randomUUID();
-      file = fixture.writeSession(fixture.cwd, id, [
-        fixture.header(id),
-        fixture.userMessage(),
-        fixture.sessionInfo("Private"),
-      ]);
-      assert.equal(fixture.history().status, 0);
-      chmodSync(file, 0);
-      const unreadable = fixture.history();
-      assert.equal(unreadable.status, 0, unreadable.stderr);
-      assert.deepEqual(JSON.parse(unreadable.stdout), []);
-      chmodSync(file, 0o600);
-      const restored = fixture.history();
-      assert.equal(restored.status, 0, restored.stderr);
-      assert.deepEqual(JSON.parse(restored.stdout), [
-        fixture.expected(file, id, fixture.cwd, "Private"),
-      ]);
-    } finally {
-      if (file) chmodSync(file, 0o600);
-      fixture.cleanup();
-    }
-  });
+  it.skipIf(process.platform === "win32")(
+    "does not return cached headers when the original becomes unreadable",
+    () => {
+      const fixture = new HistoryCacheFixture();
+      let file: string | undefined;
+      try {
+        assert.notEqual(process.getuid!(), 0);
+        const id = randomUUID();
+        file = fixture.writeSession(fixture.cwd, id, [
+          fixture.header(id),
+          fixture.userMessage(),
+          fixture.sessionInfo("Private"),
+        ]);
+        assert.equal(fixture.history().status, 0);
+        chmodSync(file, 0);
+        const unreadable = fixture.history();
+        assert.equal(unreadable.status, 0, unreadable.stderr);
+        assert.deepEqual(JSON.parse(unreadable.stdout), []);
+        chmodSync(file, 0o600);
+        const restored = fixture.history();
+        assert.equal(restored.status, 0, restored.stderr);
+        assert.deepEqual(JSON.parse(restored.stdout), [
+          fixture.expected(file, id, fixture.cwd, "Private"),
+        ]);
+      } finally {
+        if (file) chmodSync(file, 0o600);
+        fixture.cleanup();
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== "win32")(
+    "checks read access and file identity during parallel cache hits",
+    () => {
+      const fixture = new HistoryCacheFixture();
+      try {
+        const denied = fixture.writeSession(fixture.cwd, "denied", [fixture.header("denied")]);
+        const replaced = fixture.writeSession(fixture.cwd, "old", [fixture.header("old")]);
+        const warm = fixture.history();
+        assert.equal(warm.status, 0, warm.stderr);
+        assert.equal(JSON.parse(warm.stdout).length, 2);
+        const preload = join(fixture.directory, "verify-cached-files.ts");
+        writeFileSync(
+          preload,
+          `import { spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
+const open = fs.open;
+spyOn(fs, "open").mockImplementation(async (...args) => {
+  if (args[0] === ${JSON.stringify(denied)}) throw Object.assign(new Error("denied"), {code: "EACCES"});
+  const handle = await Reflect.apply(open, fs, args);
+  if (args[0] === ${JSON.stringify(replaced)}) {
+    const path = args[0];
+    await fs.rename(path, path + ".old");
+    await fs.writeFile(path, ${JSON.stringify(JSON.stringify(fixture.header("new")) + "\n")});
+  }
+  return handle;
+});
+`,
+        );
+        fixture.preloads.push("--preload", preload);
+        const result = fixture.history();
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(
+          JSON.parse(result.stdout).map((row: { id: string }) => row.id),
+          ["new"],
+        );
+      } finally {
+        fixture.cleanup();
+      }
+    },
+  );
 
   it("rejects invalid source headers after caching a valid header", () => {
     const fixture = new HistoryCacheFixture();
@@ -672,11 +635,12 @@ describe("history cache", () => {
           preload,
           `import { spyOn } from "bun:test";
 import * as fs from "node:fs";
+${trackOpenFiles}
 const original = fs.readFileSync;
 let changed = false;
 spyOn(fs, "readFileSync").mockImplementation((...args) => {
   const result = Reflect.apply(original, fs, args);
-  if (!changed && typeof args[0] === "number" && fs.readlinkSync("/proc/self/fd/" + args[0]) === ${JSON.stringify(cacheFile)}) {
+  if (!changed && typeof args[0] === "number" && fileFor(args[0]) === ${JSON.stringify(cacheFile)}) {
     changed = true;
     const file = ${JSON.stringify(file)};
     const mutation = ${JSON.stringify(mutation)};
@@ -727,11 +691,12 @@ spyOn(fs, "readFileSync").mockImplementation((...args) => {
         preload,
         `import { spyOn } from "bun:test";
 import * as fs from "node:fs";
+${trackOpenFiles}
 const original = fs.readSync;
 let changed = false;
 spyOn(fs, "readSync").mockImplementation((...args) => {
   const count = Reflect.apply(original, fs, args);
-  if (!changed && fs.readlinkSync("/proc/self/fd/" + args[0]) === ${JSON.stringify(file)}) {
+  if (!changed && fileFor(args[0]) === ${JSON.stringify(file)}) {
     changed = true;
     fs.appendFileSync(${JSON.stringify(file)}, ${JSON.stringify(JSON.stringify(fixture.sessionInfo("After")) + "\n")});
   }
@@ -767,10 +732,11 @@ spyOn(fs, "readSync").mockImplementation((...args) => {
         preload,
         `import { spyOn } from "bun:test";
 import * as fs from "node:fs";
+${trackOpenFiles}
 const original = fs.readSync;
 spyOn(fs, "readSync").mockImplementation((...args) => {
   const count = Reflect.apply(original, fs, args);
-  if (fs.readlinkSync("/proc/self/fd/" + args[0]) === ${JSON.stringify(file)})
+  if (fileFor(args[0]) === ${JSON.stringify(file)})
     fs.appendFileSync(${JSON.stringify(file)}, ${JSON.stringify(JSON.stringify(fixture.sessionInfo("Later")) + "\n")});
   return count;
 });
@@ -816,11 +782,12 @@ spyOn(fs, "readSync").mockImplementation((...args) => {
         preload,
         `import { spyOn } from "bun:test";
 import * as fs from "node:fs";
+${trackOpenFiles}
 const original = fs.readFileSync;
 let changed = false;
 spyOn(fs, "readFileSync").mockImplementation((...args) => {
   const result = Reflect.apply(original, fs, args);
-  if (!changed && typeof args[0] === "number" && fs.readlinkSync("/proc/self/fd/" + args[0]) === ${JSON.stringify(cacheFile)}) {
+  if (!changed && typeof args[0] === "number" && fileFor(args[0]) === ${JSON.stringify(cacheFile)}) {
     changed = true;
     fs.writeFileSync(${JSON.stringify(file)}, ${JSON.stringify(replacement)});
   }
@@ -849,32 +816,35 @@ spyOn(fs, "readFileSync").mockImplementation((...args) => {
     }
   });
 
-  it("ignores non-private cache files without trusting their headers or titles", () => {
-    const fixture = new HistoryCacheFixture();
-    try {
-      const id = randomUUID();
-      const file = fixture.writeSession(fixture.cwd, id, [
-        fixture.header(id),
-        fixture.userMessage(),
-        fixture.sessionInfo("Original"),
-      ]);
-      const cold = fixture.history();
-      assert.equal(cold.status, 0, cold.stderr);
-      const cacheFile = fixture.cacheFileFor(file);
-      assert.ok(cacheFile);
-      const group = JSON.parse(readFileSync(cacheFile, "utf8"));
-      group.entries[file].title = "Untrusted";
-      group.entries[file].header.id = "untrusted";
-      writeFileSync(cacheFile, JSON.stringify(group));
-      chmodSync(cacheFile, 0o644);
-      const result = fixture.history();
-      assert.equal(result.status, 0, result.stderr);
-      assert.equal(result.stdout, cold.stdout);
-      assert.equal(statSync(cacheFile).mode & 0o777, cacheFileMode);
-    } finally {
-      fixture.cleanup();
-    }
-  });
+  it.skipIf(process.platform === "win32")(
+    "ignores non-private cache files without trusting their headers or titles",
+    () => {
+      const fixture = new HistoryCacheFixture();
+      try {
+        const id = randomUUID();
+        const file = fixture.writeSession(fixture.cwd, id, [
+          fixture.header(id),
+          fixture.userMessage(),
+          fixture.sessionInfo("Original"),
+        ]);
+        const cold = fixture.history();
+        assert.equal(cold.status, 0, cold.stderr);
+        const cacheFile = fixture.cacheFileFor(file);
+        assert.ok(cacheFile);
+        const group = JSON.parse(readFileSync(cacheFile, "utf8"));
+        group.entries[file].title = "Untrusted";
+        group.entries[file].header.id = "untrusted";
+        writeFileSync(cacheFile, JSON.stringify(group));
+        chmodSync(cacheFile, 0o644);
+        const result = fixture.history();
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stdout, cold.stdout);
+        assert.equal(statSync(cacheFile).mode & 0o777, cacheFileMode);
+      } finally {
+        fixture.cleanup();
+      }
+    },
+  );
 
   it("creates a private group cache and preserves identical warm output without rewriting it", () => {
     const fixture = new HistoryCacheFixture();
@@ -906,8 +876,10 @@ spyOn(fs, "readFileSync").mockImplementation((...args) => {
       assert.equal(cache.title, "Cached title");
       assert.equal(cache.mtime, Date.parse("2026-01-01T00:00:00.000Z"));
       assert.equal(typeof cache.fingerprint, "string");
-      assert.equal(statSync(fixture.cacheDirectory).mode & 0o777, cacheDirectoryMode);
-      assert.equal(statSync(cacheFile).mode & 0o777, cacheFileMode);
+      if (process.platform !== "win32")
+        assert.equal(statSync(fixture.cacheDirectory).mode & 0o777, cacheDirectoryMode);
+      if (process.platform !== "win32")
+        assert.equal(statSync(cacheFile).mode & 0o777, cacheFileMode);
       const cacheMtime = statSync(cacheFile).mtimeMs;
       const warm = fixture.history();
       assert.equal(warm.error, undefined);
@@ -1398,7 +1370,7 @@ spyOn(fs, "readFileSync").mockImplementation((...args) => {
     }
   }, 20_000);
 
-  it("returns correct history when the cache path is blocked, unsafe, or a symlink", () => {
+  it("returns correct history when the cache path is blocked or unsafe", () => {
     const fixture = new HistoryCacheFixture();
     try {
       const id = randomUUID();
@@ -1421,6 +1393,7 @@ spyOn(fs, "readFileSync").mockImplementation((...args) => {
       ]);
       assert.equal(readFileSync(file, "utf8"), sourceBefore);
       assert.equal(readFileSync(fixture.restoreState, "utf8"), restoreStateBefore);
+      if (process.platform === "win32") return;
       rmSync(join(fixture.directory, "cache", "pi-mux", cacheDirectoryName));
       mkdirSync(fixture.cacheDirectory, { recursive: true, mode: 0o700 });
       chmodSync(fixture.cacheDirectory, 0o777);
@@ -1430,24 +1403,41 @@ spyOn(fs, "readFileSync").mockImplementation((...args) => {
         fixture.expected(file, id, fixture.cwd, "Still available"),
       ]);
       chmodSync(fixture.cacheDirectory, 0o700);
-      const baseline = fixture.history();
-      assert.equal(baseline.status, 0, baseline.stderr);
-      const target = join(fixture.directory, "cache-target.json");
-      writeFileSync(target, "{}\n");
-      const cacheFile = fixture.cacheFileFor(file);
-      assert.ok(cacheFile);
-      unlinkSync(cacheFile);
-      symlinkSync(target, cacheFile);
-      const linked = fixture.history();
-      assert.equal(linked.status, 0, linked.stderr);
-      assert.deepEqual(JSON.parse(linked.stdout), [
-        fixture.expected(file, id, fixture.cwd, "Still available"),
-      ]);
-      assert.equal(readFileSync(target, "utf8"), "{}\n");
     } finally {
       fixture.cleanup();
     }
   });
+
+  it.skipIf(!fileSymlinks)(
+    "returns correct history without writing through a cache symlink",
+    () => {
+      const fixture = new HistoryCacheFixture();
+      try {
+        const id = randomUUID();
+        const file = fixture.writeSession(fixture.cwd, id, [
+          fixture.header(id),
+          fixture.userMessage(),
+          fixture.sessionInfo("Still available"),
+        ]);
+        const baseline = fixture.history();
+        assert.equal(baseline.status, 0, baseline.stderr);
+        const target = join(fixture.directory, "cache-target.json");
+        writeFileSync(target, "{}\n");
+        const cacheFile = fixture.cacheFileFor(file);
+        assert.ok(cacheFile);
+        unlinkSync(cacheFile);
+        symlinkSync(target, cacheFile);
+        const linked = fixture.history();
+        assert.equal(linked.status, 0, linked.stderr);
+        assert.deepEqual(JSON.parse(linked.stdout), [
+          fixture.expected(file, id, fixture.cwd, "Still available"),
+        ]);
+        assert.equal(readFileSync(target, "utf8"), "{}\n");
+      } finally {
+        fixture.cleanup();
+      }
+    },
+  );
 
   it("keeps headers and metadata current and returns consistent output across concurrent CLI processes", async () => {
     const fixture = new HistoryCacheFixture();
@@ -1491,8 +1481,9 @@ spyOn(fs, "readFileSync").mockImplementation((...args) => {
 
 describe("standard session lookup", () => {
   for (const operation of ["open", "restore"] as const) {
-    it(`${operation} resolves the normal header ID without inspecting archive`, () => {
-      const fixture = new HistoryCacheFixture();
+    it(`${operation} resolves the normal header ID without inspecting archive`, async () => {
+      await using mux = new SessionFixture();
+      const fixture = new HistoryCacheFixture(mux);
       try {
         const id = randomUUID();
         const original = fixture.writeSession(fixture.cwd, id, [
@@ -1504,7 +1495,6 @@ describe("standard session lookup", () => {
         fixture.writeSession(fixture.cwd, id, [fixture.header(id), fixture.userMessage()], {
           file: join(dirname(file), "archive", `${id}.jsonl`),
         });
-        fixture.mockTmux(id, file);
         fixture.traceReads({ forbidArchive: true });
         if (operation === "restore")
           writeFileSync(
@@ -1515,11 +1505,12 @@ describe("standard session lookup", () => {
               workspaces: [{ cwd: fixture.cwd, sessions: [id] }],
             }),
           );
-        const result = fixture.run(operation === "open" ? ["open", id] : ["restore"]);
+        const result = fixture.run(operation === "open" ? ["open", "--detached", id] : ["restore"]);
         assert.equal(result.error, undefined);
         assert.equal(result.status, 0, result.stderr);
-        const launch = readFileSync(join(fixture.directory, "launch.log"), "utf8");
-        assert.ok(launch.includes(`"--session" ${JSON.stringify(file)}`));
+        const [launch] = mux.launches();
+        assert.ok(launch);
+        assert.deepEqual(launch.args.slice(-2), ["--session", file]);
         const reads = fixture.reads();
         assert.ok(reads.length > 0);
         for (const read of reads) assert.deepEqual(read, { file, length: 1024, offset: 0 });
@@ -1528,8 +1519,9 @@ describe("standard session lookup", () => {
       }
     });
 
-    it(`${operation} resolves an archive-only header ID across cwd groups`, () => {
-      const fixture = new HistoryCacheFixture();
+    it(`${operation} resolves an archive-only header ID across cwd groups`, async () => {
+      await using mux = new SessionFixture();
+      const fixture = new HistoryCacheFixture(mux);
       try {
         const id = randomUUID();
         fixture.writeSession(fixture.cwd, randomUUID(), [
@@ -1549,7 +1541,6 @@ describe("standard session lookup", () => {
             file,
           },
         );
-        fixture.mockTmux(id, file);
         if (operation === "restore")
           writeFileSync(
             join(fixture.agentDir, "pi-tmux", "pi-mux-restore.json"),
@@ -1559,89 +1550,88 @@ describe("standard session lookup", () => {
               workspaces: [{ cwd: fixture.otherCwd, sessions: [id] }],
             }),
           );
-        const result = fixture.run(operation === "open" ? ["open", id] : ["restore"]);
+        const result = fixture.run(operation === "open" ? ["open", "--detached", id] : ["restore"]);
         assert.equal(result.error, undefined);
         assert.equal(result.status, 0, result.stderr);
-        const launch = readFileSync(join(fixture.directory, "launch.log"), "utf8");
-        assert.ok(launch.includes(`"--session" ${JSON.stringify(file)}`));
-        assert.ok(launch.includes(`"-c" ${JSON.stringify(fixture.otherCwd)}`));
+        const [launch] = mux.launches();
+        assert.ok(launch);
+        assert.deepEqual(launch.args.slice(-2), ["--session", file]);
+        assert.equal(launch.cwd, fixture.otherCwd);
       } finally {
         fixture.cleanup();
       }
     });
   }
 
-  it("opens a header longer than the initial read without requiring a timestamp", () => {
-    const fixture = new HistoryCacheFixture();
+  it("opens a header longer than the initial read without requiring a timestamp", async () => {
+    await using mux = new SessionFixture();
+    const fixture = new HistoryCacheFixture(mux);
     try {
       const id = randomUUID();
       const header = { type: "session", padding: "é".repeat(1024), id, cwd: fixture.cwd };
       const file = fixture.writeSession(fixture.cwd, id, [header, fixture.userMessage()]);
-      fixture.mockTmux(id, file);
-      const result = fixture.run(["open", id]);
+      const result = fixture.run(["open", "--detached", id]);
       assert.equal(result.status, 0, result.stderr);
-      const launch = readFileSync(join(fixture.directory, "launch.log"), "utf8");
-      assert.ok(launch.includes(`"--session" ${JSON.stringify(file)}`));
+      const [launch] = mux.launches();
+      assert.ok(launch);
+      assert.deepEqual(launch.args.slice(-2), ["--session", file]);
     } finally {
       fixture.cleanup();
     }
   });
 
-  it("inspects archive after normal storage has no header ID match", () => {
-    const fixture = new HistoryCacheFixture();
+  it("inspects archive after normal storage has no header ID match", async () => {
+    await using mux = new SessionFixture();
+    const fixture = new HistoryCacheFixture(mux);
     try {
       const id = randomUUID();
-      const file = fixture.writeSession(fixture.cwd, id, [
+      fixture.writeSession(fixture.cwd, id, [
         fixture.header("different-id"),
         fixture.userMessage(),
       ]);
-      fixture.mockTmux(id, file);
       fixture.traceReads({ forbidArchive: true });
-      const result = fixture.run(["open", "--temporary", id]);
+      const result = fixture.run(["open", "--detached", "--temporary", id]);
       assert.equal(result.status, 1);
       assert.ok(result.stderr.includes("Archive inspection forbidden"));
-      assert.equal(existsSync(join(fixture.directory, "launch.log")), false);
+      assert.deepEqual(mux.launches(), []);
     } finally {
       fixture.cleanup();
     }
   });
 
-  it("reports normal ambiguity without inspecting archive or launching pi", () => {
-    const fixture = new HistoryCacheFixture();
+  it("reports normal ambiguity without inspecting archive or launching pi", async () => {
+    await using mux = new SessionFixture();
+    const fixture = new HistoryCacheFixture(mux);
     try {
       const id = randomUUID();
-      const file = fixture.writeSession(fixture.cwd, id, [
-        fixture.header(id),
-        fixture.userMessage(),
-      ]);
+      fixture.writeSession(fixture.cwd, id, [fixture.header(id), fixture.userMessage()]);
       fixture.writeSession(fixture.otherCwd, id, [
         fixture.header(id, fixture.otherCwd),
         fixture.userMessage(),
       ]);
-      fixture.mockTmux(id, file);
       fixture.traceReads({ forbidArchive: true });
-      const result = fixture.run(["open", "--temporary", id]);
+      const result = fixture.run(["open", "--detached", "--temporary", id]);
       assert.equal(result.status, 1);
       assert.ok(result.stderr.includes(`Ambiguous session ID: ${id} (2 files)`));
-      assert.equal(existsSync(join(fixture.directory, "launch.log")), false);
+      assert.deepEqual(mux.launches(), []);
     } finally {
       fixture.cleanup();
     }
   });
 
-  it("reports archive ambiguity when normal storage has no matching ID", () => {
-    const fixture = new HistoryCacheFixture();
+  it("reports archive ambiguity when normal storage has no matching ID", async () => {
+    await using mux = new SessionFixture();
+    const fixture = new HistoryCacheFixture(mux);
     try {
       const id = randomUUID();
       for (const cwd of [fixture.cwd, fixture.otherCwd])
         fixture.writeSession(cwd, id, [fixture.header(id, cwd), fixture.userMessage()], {
           file: join(dirname(fixture.sessionFile(cwd, id)), "archive", `${id}.jsonl`),
         });
-      fixture.mockTmux(id, fixture.sessionFile(fixture.cwd, id));
-      const result = fixture.run(["open", "--temporary", id]);
+      const result = fixture.run(["open", "--detached", "--temporary", id]);
       assert.equal(result.status, 1);
       assert.ok(result.stderr.includes(`Ambiguous session ID: ${id} (2 files)`));
-      assert.equal(existsSync(join(fixture.directory, "launch.log")), false);
+      assert.deepEqual(mux.launches(), []);
     } finally {
       fixture.cleanup();
     }
@@ -1697,7 +1687,7 @@ describe("standard session lookup", () => {
         fixture.header(unreadableId),
         fixture.userMessage(),
       ]);
-      chmodSync(unreadable, 0o000);
+
       const deletedId = randomUUID();
       const deleted = fixture.writeSession(fixture.cwd, deletedId, [
         fixture.header(deletedId),
@@ -1711,6 +1701,7 @@ import * as fs from "node:fs";
 const deleted = ${JSON.stringify(deleted)};
 const original = fs.openSync;
 spyOn(fs, "openSync").mockImplementation((...args) => {
+  if (args[0] === ${JSON.stringify(unreadable)}) throw Object.assign(new Error("unreadable"), {code:"EACCES"});
   if (args[0] === deleted) throw Object.assign(new Error("deleted after listing"), { code: "ENOENT" });
   return Reflect.apply(original, fs, args);
 });
@@ -1731,8 +1722,9 @@ spyOn(fs, "openSync").mockImplementation((...args) => {
     }
   });
 
-  it("excludes recorded, loose, and nested files from saved lookup", () => {
-    const fixture = new HistoryCacheFixture();
+  it("excludes recorded, loose, and nested files from saved lookup", async () => {
+    await using mux = new SessionFixture();
+    const fixture = new HistoryCacheFixture(mux);
     try {
       const group = dirname(fixture.sessionFile(fixture.cwd, "unused"));
       const recorded = join(fixture.directory, "recorded");
@@ -1755,16 +1747,15 @@ spyOn(fs, "openSync").mockImplementation((...args) => {
         });
         return id;
       });
-      fixture.mockTmux(excludedIds[0]!, join(recorded, `${excludedIds[0]}.jsonl`));
       const history = fixture.history();
       assert.equal(history.status, 0, history.stderr);
       assert.deepEqual(JSON.parse(history.stdout), []);
       for (const id of excludedIds) {
-        const result = fixture.run(["open", "--temporary", id]);
+        const result = fixture.run(["open", "--detached", "--temporary", id]);
         assert.equal(result.status, 1, id);
         assert.ok(result.stderr.includes(`Session not found (use the complete ID): ${id}`));
       }
-      assert.equal(existsSync(join(fixture.directory, "launch.log")), false);
+      assert.deepEqual(mux.launches(), []);
     } finally {
       fixture.cleanup();
     }
@@ -1814,7 +1805,6 @@ spyOn(fs, "openSync").mockImplementation((...args) => {
         fixture.expected(other, otherId, fixture.otherCwd, null),
       ]);
 
-      fixture.mockTmux(mineId, mine);
       const unified = fixture.run(["list", "--json"]);
       assert.equal(unified.status, 0, unified.stderr);
       assert.deepEqual(
@@ -1841,8 +1831,9 @@ spyOn(fs, "openSync").mockImplementation((...args) => {
     }
   });
 
-  it("opens a flat custom-root session file", () => {
-    const fixture = new HistoryCacheFixture();
+  it("opens a flat custom-root session file", async () => {
+    await using mux = new SessionFixture();
+    const fixture = new HistoryCacheFixture(mux);
     try {
       const custom = join(fixture.directory, "custom-sessions");
       fixture.env.PI_CODING_AGENT_SESSION_DIR = custom;
@@ -1860,11 +1851,11 @@ spyOn(fs, "openSync").mockImplementation((...args) => {
         fixture.header(defaultId),
         fixture.userMessage(),
       ]);
-      fixture.mockTmux(id, file);
-      const result = fixture.run(["open", "--temporary", id]);
+      const result = fixture.run(["open", "--detached", "--temporary", id]);
       assert.equal(result.status, 0, result.stderr);
-      const launch = readFileSync(join(fixture.directory, "launch.log"), "utf8");
-      assert.ok(launch.includes(`"--session" ${JSON.stringify(file)}`));
+      const [launch] = mux.launches();
+      assert.ok(launch);
+      assert.deepEqual(launch.args.slice(-2), ["--session", file]);
     } finally {
       fixture.cleanup();
     }
@@ -1962,7 +1953,6 @@ spyOn(fs, "openSync").mockImplementation((...args) => {
       const fixture = new HistoryCacheFixture();
       try {
         writeFileSync(join(fixture.agentDir, "settings.json"), settings);
-        fixture.mockTmux(randomUUID(), join(fixture.directory, "inactive.jsonl"));
         for (const args of [
           ["list", "--all", "--cwd", fixture.cwd, "--json"],
           ["list", "--json"],
@@ -1978,22 +1968,19 @@ spyOn(fs, "openSync").mockImplementation((...args) => {
     });
   }
 
-  it("keeps custom new-session environment and directory recording", () => {
-    const fixture = new HistoryCacheFixture();
+  it("passes the custom session directory to a new session", async () => {
+    await using mux = new SessionFixture();
+    const fixture = new HistoryCacheFixture(mux);
     try {
       const custom = join(fixture.directory, "custom-new-sessions");
       fixture.env.PI_CODING_AGENT_SESSION_DIR = custom;
-      fixture.mockTmux(randomUUID(), join(custom, "new.jsonl"));
       const result = fixture.run(["new", "--detached"]);
       assert.equal(result.error, undefined);
       assert.equal(result.status, 0, result.stderr);
-      const launch = readFileSync(join(fixture.directory, "launch.log"), "utf8");
-      assert.ok(launch.includes(JSON.stringify(`PI_CODING_AGENT_SESSION_DIR=${custom}`)));
-      assert.ok(launch.includes('"--session-id"'));
-      const recorded = readdirSync(join(fixture.agentDir, "pi-tmux", "session-dirs")).map((name) =>
-        JSON.parse(readFileSync(join(fixture.agentDir, "pi-tmux", "session-dirs", name), "utf8")),
-      );
-      assert.ok(recorded.includes(custom));
+      const [launch] = mux.launches();
+      assert.ok(launch);
+      assert.equal(launch.env.PI_CODING_AGENT_SESSION_DIR, custom);
+      assert.deepEqual(launch.args.slice(-2), ["--session-id", launch.id]);
     } finally {
       fixture.cleanup();
     }
@@ -2012,7 +1999,7 @@ describe("default list archive scope", () => {
         [fixture.header(id, fixture.otherCwd), fixture.sessionInfo("Archived title")],
         { file: join(archive, "active.jsonl") },
       );
-      fixture.mockTmux(id, file, true);
+      fixture.mockSession(id, file);
       writeFileSync(
         join(fixture.directory, "published.json"),
         JSON.stringify({ version: 1, sessionId: id, title: "Published title" }),
@@ -2063,7 +2050,7 @@ describe("default list archive scope", () => {
         fixture.header(id, fixture.otherCwd),
         fixture.userMessage(),
       ]);
-      fixture.mockTmux(id, live, true);
+      fixture.mockSession(id, live);
       writeFileSync(
         join(fixture.directory, "published.json"),
         JSON.stringify({ version: 1, sessionId: id, title: "Published title" }),
@@ -2119,7 +2106,7 @@ describe("default list archive scope", () => {
         [fixture.header(inactiveId), fixture.userMessage()],
         { file: join(archive, "inactive.jsonl") },
       );
-      fixture.mockTmux(id, active, true);
+      fixture.mockSession(id, active);
       for (const args of [
         ["list", "--all", "--json"],
         ["list", "--all", "--json"],
@@ -2178,51 +2165,52 @@ describe("default list archive scope", () => {
   });
 
   for (const alias of ["agent directory", "published parent"] as const) {
-    it.skipIf(process.platform === "win32")(
-      `resolves archive metadata across a symlinked ${alias}`,
-      () => {
-        const fixture = new HistoryCacheFixture();
-        try {
-          const id = randomUUID();
-          const archive = join(dirname(fixture.sessionFile(fixture.cwd, id)), "archive");
-          const original = fixture.writeSession(
-            fixture.cwd,
-            id,
-            [fixture.header(id), fixture.userMessage(), fixture.sessionInfo("Archived")],
-            { file: join(archive, "active.jsonl") },
-          );
-          const aliasPath = join(fixture.directory, "linked");
-          symlinkSync(alias === "agent directory" ? fixture.agentDir : archive, aliasPath);
-          if (alias === "agent directory") fixture.env.PI_CODING_AGENT_DIR = aliasPath;
-          const published =
-            alias === "agent directory" ? realpathSync(original) : join(aliasPath, "active.jsonl");
-          fixture.mockTmux(id, published, true);
-          fixture.traceReads({ forbidArchive: true });
+    it(`resolves archive metadata across a symlinked ${alias}`, () => {
+      const fixture = new HistoryCacheFixture();
+      try {
+        const id = randomUUID();
+        const archive = join(dirname(fixture.sessionFile(fixture.cwd, id)), "archive");
+        const original = fixture.writeSession(
+          fixture.cwd,
+          id,
+          [fixture.header(id), fixture.userMessage(), fixture.sessionInfo("Archived")],
+          { file: join(archive, "active.jsonl") },
+        );
+        const aliasPath = join(fixture.directory, "linked");
+        symlinkSync(
+          alias === "agent directory" ? fixture.agentDir : archive,
+          aliasPath,
+          process.platform === "win32" ? "junction" : "dir",
+        );
+        if (alias === "agent directory") fixture.env.PI_CODING_AGENT_DIR = aliasPath;
+        const published =
+          alias === "agent directory" ? realpathSync(original) : join(aliasPath, "active.jsonl");
+        fixture.mockSession(id, published);
+        fixture.traceReads({ forbidArchive: true });
 
-          const listed = fixture.run(["list", "--json"]);
-          assert.equal(listed.status, 0, listed.stderr);
-          const { cwd, ...metadata } = fixture.expected(published, id, fixture.cwd, "Archived");
-          assert.deepEqual(JSON.parse(listed.stdout), [
-            {
-              cwd,
-              sessions: [
-                {
-                  ...metadata,
-                  active: true,
-                  saved: true,
-                  state: null,
-                  publishPending: null,
-                  history: { cwd, title: metadata.title, source: "live-archive" },
-                },
-              ],
-            },
-            { cwd: fixture.otherCwd, sessions: [] },
-          ]);
-        } finally {
-          fixture.cleanup();
-        }
-      },
-    );
+        const listed = fixture.run(["list", "--json"]);
+        assert.equal(listed.status, 0, listed.stderr);
+        const { cwd, ...metadata } = fixture.expected(published, id, fixture.cwd, "Archived");
+        assert.deepEqual(JSON.parse(listed.stdout), [
+          {
+            cwd,
+            sessions: [
+              {
+                ...metadata,
+                active: true,
+                saved: true,
+                state: null,
+                publishPending: null,
+                history: { cwd, title: metadata.title, source: "live-archive" },
+              },
+            ],
+          },
+          { cwd: fixture.otherCwd, sessions: [] },
+        ]);
+      } finally {
+        fixture.cleanup();
+      }
+    });
   }
 
   for (const phase of ["opened descriptor", "final descriptor", "final parent"] as const) {
@@ -2237,7 +2225,7 @@ describe("default list archive scope", () => {
           [fixture.header(id), fixture.userMessage()],
           { file: join(archive, "active.jsonl") },
         );
-        fixture.mockTmux(id, file, true);
+        fixture.mockSession(id, file);
         writeFileSync(
           join(fixture.directory, "published.json"),
           JSON.stringify({ version: 1, sessionId: id, title: "Published" }),
@@ -2255,7 +2243,7 @@ const archive = ${JSON.stringify(archive)};
 const phase = ${JSON.stringify(phase)};
 let descriptor;
 let observations = 0;
-const open = fs.openSync;
+const open = fs.openSync.getMockImplementation();
 spyOn(fs, "openSync").mockImplementation((...args) => {
   const fd = Reflect.apply(open, fs, args);
   if (args[0] === file) {
@@ -2322,73 +2310,76 @@ function mismatch(stat) {
     "symlinked",
     "relocated",
   ] as const) {
-    it(`retains the active row without history metadata when its archive path is ${kind}`, () => {
-      const fixture = new HistoryCacheFixture();
-      try {
-        const id = randomUUID();
-        const archive = join(dirname(fixture.sessionFile(fixture.cwd, id)), "archive");
-        const outside = join(fixture.directory, "archive", "pane.jsonl");
-        const file = kind === "out-of-scope" ? outside : join(archive, "pane.jsonl");
-        const original =
-          kind === "symlinked"
-            ? outside
-            : kind === "relocated"
-              ? join(archive, "moved.jsonl")
-              : file;
-        const headerId = kind === "mismatched" ? randomUUID() : id;
-        const header = fixture.header(
-          headerId,
-          kind === "invalid-header" ? "relative" : fixture.cwd,
-        );
-        fixture.writeSession(
-          fixture.cwd,
-          headerId,
-          [header, fixture.userMessage(), groupEntry(headerId, "active-only")],
-          {
-            file: original,
-          },
-        );
-        if (kind === "symlinked") {
-          mkdirSync(archive, { recursive: true });
-          symlinkSync(original, file);
-          writeFileSync(
-            join(fixture.directory, "published.json"),
-            JSON.stringify({ version: 1, sessionId: id, title: "Published title" }),
+    it.skipIf(!fileSymlinks && kind === "symlinked")(
+      `retains the active row without history metadata when its archive path is ${kind}`,
+      () => {
+        const fixture = new HistoryCacheFixture();
+        try {
+          const id = randomUUID();
+          const archive = join(dirname(fixture.sessionFile(fixture.cwd, id)), "archive");
+          const outside = join(fixture.directory, "archive", "pane.jsonl");
+          const file = kind === "out-of-scope" ? outside : join(archive, "pane.jsonl");
+          const original =
+            kind === "symlinked"
+              ? outside
+              : kind === "relocated"
+                ? join(archive, "moved.jsonl")
+                : file;
+          const headerId = kind === "mismatched" ? randomUUID() : id;
+          const header = fixture.header(
+            headerId,
+            kind === "invalid-header" ? "relative" : fixture.cwd,
           );
-        }
-        fixture.mockTmux(id, file, true);
-        fixture.traceReads({ forbidArchive: true });
+          fixture.writeSession(
+            fixture.cwd,
+            headerId,
+            [header, fixture.userMessage(), groupEntry(headerId, "active-only")],
+            {
+              file: original,
+            },
+          );
+          if (kind === "symlinked") {
+            mkdirSync(archive, { recursive: true });
+            symlinkSync(original, file);
+            writeFileSync(
+              join(fixture.directory, "published.json"),
+              JSON.stringify({ version: 1, sessionId: id, title: "Published title" }),
+            );
+          }
+          fixture.mockSession(id, file);
+          fixture.traceReads({ forbidArchive: true });
 
-        const listed = fixture.run(["list", "--json"]);
-        assert.equal(listed.status, 0, listed.stderr);
-        assert.deepEqual(JSON.parse(listed.stdout), [
-          {
-            cwd: fixture.cwd,
-            sessions: [
-              {
-                id,
-                file,
-                active: true,
-                saved: kind !== "relocated",
-                ...(kind === "out-of-scope" || kind === "invalid-header"
-                  ? { groupId: "active-only" }
-                  : {}),
-                state: null,
-                title: kind === "symlinked" ? "Published title" : null,
-                publishPending: null,
-                btime: null,
-                mtime: null,
-                size: null,
-              },
-            ],
-          },
-          { cwd: fixture.otherCwd, sessions: [] },
-        ]);
-        if (kind === "symlinked") assert.deepEqual(fixture.reads(), []);
-      } finally {
-        fixture.cleanup();
-      }
-    });
+          const listed = fixture.run(["list", "--json"]);
+          assert.equal(listed.status, 0, listed.stderr);
+          assert.deepEqual(JSON.parse(listed.stdout), [
+            {
+              cwd: fixture.cwd,
+              sessions: [
+                {
+                  id,
+                  file,
+                  active: true,
+                  saved: kind !== "relocated",
+                  ...(kind === "out-of-scope" || kind === "invalid-header"
+                    ? { groupId: "active-only" }
+                    : {}),
+                  state: null,
+                  title: kind === "symlinked" ? "Published title" : null,
+                  publishPending: null,
+                  btime: null,
+                  mtime: null,
+                  size: null,
+                },
+              ],
+            },
+            { cwd: fixture.otherCwd, sessions: [] },
+          ]);
+          if (kind === "symlinked") assert.deepEqual(fixture.reads(), []);
+        } finally {
+          fixture.cleanup();
+        }
+      },
+    );
   }
 });
 
@@ -2406,7 +2397,7 @@ describe("shared active list and history cache", () => {
           fixture.userMessage(),
           fixture.sessionInfo("Shared title"),
         ]);
-        fixture.mockTmux(id, file, true);
+        fixture.mockSession(id, file);
         fixture.traceReads();
         const first = fixture.run(isHistoryFirst ? historyArgs : activeArgs);
         assert.equal(first.status, 0, first.stderr);
@@ -2451,7 +2442,7 @@ describe("shared active list and history cache", () => {
         [fixture.header(archiveId), fixture.sessionInfo("Archive")],
         { file: join(dirname(active), "archive", "archived.jsonl") },
       );
-      fixture.mockTmux(activeId, active, true);
+      fixture.mockSession(activeId, active);
       const cold = fixture.run(["list", "--json"]);
       assert.equal(cold.status, 0, cold.stderr);
       const activeGroup = fixture.cacheFileFor(active);
@@ -2506,7 +2497,7 @@ describe("shared active list and history cache", () => {
         fixture.header(otherId, fixture.otherCwd),
         fixture.userMessage(),
       ]);
-      fixture.mockTmux(id, file, true);
+      fixture.mockSession(id, file);
       fixture.traceReads({ forbidHistory: true });
       writeFileSync(
         join(fixture.directory, "published.json"),
@@ -2597,7 +2588,7 @@ describe("shared active list and history cache", () => {
           fixture.userMessage(),
           fixture.sessionInfo("Initial"),
         ]);
-        fixture.mockTmux(id, file, true);
+        fixture.mockSession(id, file);
         assert.equal(fixture.history().status, 0);
         for (const title of ["Updated", "  ", "After clear", null]) {
           if (title === null) writeFileSync(file, JSON.stringify(fixture.header(id)) + "\n");
@@ -2640,7 +2631,7 @@ describe("shared active list and history cache", () => {
       ]);
       const fixedTime = new Date("2026-01-01T00:00:00.000Z");
       utimesSync(file, fixedTime, fixedTime);
-      fixture.mockTmux(id, file, true);
+      fixture.mockSession(id, file);
       assert.equal(fixture.history().status, 0);
       const before = statSync(file, { bigint: true });
       fixture.writeSession(fixture.cwd, id, [
@@ -2684,7 +2675,7 @@ describe("shared active list and history cache", () => {
         fixture.header(invalidId),
         fixture.sessionInfo("Invalid cache entry"),
       ]);
-      fixture.mockTmux(id, active, true);
+      fixture.mockSession(id, active);
       const cold = fixture.history();
       assert.equal(cold.status, 0, cold.stderr);
       const cacheFile = fixture.cacheFileFor(active);
@@ -2729,7 +2720,7 @@ describe("shared active list and history cache", () => {
         fixture.userMessage(),
         fixture.sessionInfo("Available title"),
       ]);
-      fixture.mockTmux(id, file, true);
+      fixture.mockSession(id, file);
       assert.equal(fixture.history().status, 0);
       const cacheFile = fixture.cacheFileFor(file);
       assert.ok(cacheFile);

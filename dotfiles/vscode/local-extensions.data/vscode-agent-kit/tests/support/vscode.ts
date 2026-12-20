@@ -6,9 +6,9 @@ import type {
   PlaywrightWorkerArgs,
   TestInfo,
 } from "playwright/test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
-  chmodSync,
+  appendFileSync,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -16,16 +16,15 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
-  rmSync,
   statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { PiMuxLastRun, PiMuxWorkspace } from "../../src/pi-mux";
+import type { PiMuxCurrentSession, PiMuxLastRun, PiMuxWorkspace } from "../../src/pi-mux";
 import {
   FIXTURE_MODEL,
   FIXTURE_PROVIDER,
@@ -34,9 +33,8 @@ import {
 } from "./fixed-response-provider";
 
 const root = resolve(__dirname, "../..");
-const dotfiles = process.env.PI_REVIEW_DOTFILES ?? join(homedir(), "projects/dotfiles/dotfiles");
+const dotfiles = process.env.PI_REVIEW_DOTFILES ?? resolve(root, "../../..");
 const realPi = execFileSync("which", ["pi"], { encoding: "utf8" }).trim();
-const realTmux = execFileSync("which", ["tmux"], { encoding: "utf8" }).trim();
 let compiledPiMux: string | undefined;
 const executablePath =
   process.env.PI_REVIEW_VSCODE ??
@@ -88,12 +86,12 @@ export interface Snapshot {
 
 export class VSCodeFixture {
   readonly directory = fixtureDirectory();
-  readonly tmuxSocket = join(this.directory, "runtime/pi-tmux/server.sock");
-  private readonly tmuxLock = join(this.directory, "runtime/tmux.lock");
+  readonly muxSocket = join(this.directory, "runtime/mux/server.sock");
+  private readonly startupLock = join(this.directory, "runtime/startup.lock");
   private readonly closedFile = join(this.directory, "runtime/closed");
   readonly env: Record<string, string> = {
     PATH: `${join(this.directory, "bin")}:${process.env.PATH ?? ""}`,
-    NODE_PATH: join(homedir(), ".pi/agent/node_modules"),
+    NODE_PATH: join(this.directory, "agent/node_modules"),
     HOME: join(this.directory, "home"),
     USER: "fixture",
     LANG: "C.UTF-8",
@@ -109,7 +107,7 @@ export class VSCodeFixture {
     PI_OFFLINE: "1",
     PI_SKIP_VERSION_CHECK: "1",
     PI_REVIEW_BASE: this.directory,
-    TICKET_TEST_TMUX_SOCKET: this.tmuxSocket,
+    PI_TMUX_SOCKET: this.muxSocket,
     GIT_CONFIG_NOSYSTEM: "1",
   };
   readonly sessions: Record<string, SessionFixture> = {};
@@ -119,6 +117,7 @@ export class VSCodeFixture {
   responseProvider?: FixedResponseProvider;
   app!: ElectronApplication;
   page!: Page;
+  private readonly shells = new Set<ReturnType<typeof spawn>>();
   private traceStarted = false;
   private readonly projectDirectories = { A: "project-a", B: "worktree/project-b" };
 
@@ -186,8 +185,17 @@ export class VSCodeFixture {
       try {
         if (this.app) await this.app.close();
       } finally {
-        this.tmux(["kill-server"]);
-        rmSync(this.tmuxSocket, { force: true });
+        for (const shell of this.shells) shell.kill();
+        if (existsSync(join(this.directory, "bin/pi-mux"))) {
+          execFileSync(
+            "flock",
+            ["-w", "30", "-o", this.startupLock, compiledPiMux!, "stop", "--force"],
+            {
+              env: this.env,
+              encoding: "utf8",
+            },
+          );
+        }
       }
     }
   }
@@ -242,21 +250,39 @@ export class VSCodeFixture {
     await row.locator(".session-name").describe(`${key} session name`).click({ steps: 15 });
   }
 
-  setSessionPhase(key: string, phase: string | null, lastRun?: PiMuxLastRun): void {
+  setSessionPhase(
+    key: string,
+    phase: string | null,
+    lastRun?: PiMuxLastRun,
+    title: string | null = null,
+  ): void {
+    const { id, session } = this.sessions[key];
+    if (lastRun !== undefined) {
+      const entry = {
+        type: "custom",
+        id: randomUUID().slice(0, 8),
+        parentId: null,
+        timestamp: new Date().toISOString(),
+        customType: "pi-mux-last-run",
+        data: { sessionId: id, ...lastRun },
+      };
+      appendFileSync(session, JSON.stringify(entry) + "\n");
+    }
+    this.publishState(
+      key,
+      phase === null ? ["--clear"] : [phase, "--title", JSON.stringify(title)],
+    );
+  }
+
+  publishState(key: string, args: string[]): void {
     const runtime = this.sessionRuntime(key);
     if (runtime === undefined) throw new Error(`Pi-mux runtime not found for session ${key}`);
-    const option = JSON.stringify({
-      version: 1,
-      sessionId: this.sessions[key].id,
-      state: phase,
-      lastRun,
-    });
-    const args = ["set-option", "-p", "-t", runtime.target];
-    if (phase === null) {
-      this.tmux([...args, "-u", "@pi_session_state"]);
-      return;
-    }
-    this.tmux([...args, "@pi_session_state", option]);
+    const { id, pid, serverPid } = runtime;
+    const token = readFileSync(join(this.directory, "runtime/pi", String(pid)), "utf8").split(
+      "\0",
+    )[2];
+    const source = JSON.stringify({ socket: this.muxSocket, serverPid, pid, token });
+    this.piMux(["state", id, ...args, "--source", source]);
   }
 
   async activateSession(key: string): Promise<void> {
@@ -280,14 +306,7 @@ export class VSCodeFixture {
 
   async expectPiVisible(cwd?: string): Promise<void> {
     if (cwd !== undefined) {
-      await expect
-        .poll(() => {
-          const targets = this.tmux(["list-clients", "-F", "#{session_name}"]).trim().split("\n");
-          return this.piProcesses().some(
-            (entry) => entry.cwd === cwd && targets.includes(entry.target),
-          );
-        })
-        .toBe(true);
+      await expect.poll(() => this.displayClient()?.cwd).toBe(cwd);
     }
     await expect
       .poll(() => this.snapshot().tabs.some((tab) => tab.terminal && tab.active))
@@ -312,39 +331,29 @@ export class VSCodeFixture {
     const runtime = this.sessionRuntime(key)!;
     await this.expectPiVisible(cwd);
     await expect
-      .poll(() => {
-        const display = this.snapshot().terminals.find((terminal) => terminal.owned);
-        return this.displayClient(display?.pid)?.target === runtime.target;
-      })
-      .toBe(true);
-    await expect
-      .poll(() =>
-        this.tmux(["display-message", "-p", "-t", runtime.target, "#{pane_title}"]).trim(),
-      )
-      .toContain(`Fixture ${key}`);
-    const paneTitle = this.tmux([
-      "display-message",
-      "-p",
-      "-t",
-      runtime.target,
-      "#{pane_title}",
-    ]).trim();
+      .poll(() => this.displayClient())
+      .toMatchObject({
+        id: runtime.id,
+        cwd,
+        file: this.sessions[key].session,
+      });
+    const nativeTitle = `π - Fixture ${key} - ${basename(cwd)}`;
     await expect
       .poll(() =>
         this.snapshot()
           .terminals.filter((terminal) => terminal.owned)
           .map(({ name }) => name),
       )
-      .toEqual([paneTitle]);
+      .toEqual([nativeTitle]);
     await expect
       .poll(() =>
         this.snapshot()
           .tabs.filter((tab) => tab.terminal)
           .map(({ label, active }) => ({ label, active })),
       )
-      .toEqual([{ label: paneTitle, active: true }]);
+      .toEqual([{ label: nativeTitle, active: true }]);
     const tab = this.page.locator(".tabs-container [role=tab]").describe("Native Pi display tab");
-    await expect(tab.locator(".label-name")).toHaveText(paneTitle);
+    await expect(tab.locator(".label-name")).toHaveText(nativeTitle);
     await expect(tab.locator(".label-description")).toHaveText("~");
     const display = this.snapshot().terminals.find((terminal) => terminal.owned)!;
     expect(readlinkSync(`/proc/${display.pid}/cwd`)).toBe(join(this.directory, "home"));
@@ -361,46 +370,22 @@ export class VSCodeFixture {
           .describe("Pending session refresh"),
       ).toHaveCount(0);
     }
-    return paneTitle;
+    return nativeTitle;
   }
 
   sessionRuntime(key: string) {
     const { id, cwd } = this.sessions[key];
-    return this.piProcesses().find((entry) => {
-      const encoded = this.tmux([
-        "display-message",
-        "-p",
-        "-t",
-        entry.target,
-        "#{@pi-tmux-session}",
-      ]).trim();
-      return (
-        entry.cwd === cwd &&
-        encoded !== "" &&
-        JSON.parse(Buffer.from(encoded, "base64").toString("utf8")).id === id
-      );
-    });
+    return this.piProcesses().find((entry) => entry.cwd === cwd && entry.id === id);
   }
 
-  displayClient(pid: number | undefined): { pid: number; target: string } | undefined {
-    return this.tmux(["list-clients", "-F", "#{client_pid}\t#{session_name}"])
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => {
-        const [clientPid, target] = line.split("\t");
-        return { pid: Number(clientPid), target };
-      })
-      .find((client) => {
-        if (client.pid === pid) return true;
-        try {
-          const status = readFileSync(`/proc/${client.pid}/status`, "utf8");
-          return Number(status.match(/^PPid:\s+(\d+)/m)?.[1]) === pid;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-          throw error;
-        }
-      });
+  displayClient(): (PiMuxCurrentSession & { clientPid: number }) | undefined {
+    const pid = this.snapshot().terminals.find((terminal) => terminal.owned)?.pid;
+    if (!pid) return undefined;
+    const clients = JSON.parse(
+      this.piMux(["list", "--displayed", "--json", "--client-pid", String(pid)]),
+    ) as (PiMuxCurrentSession & { clientPid: number })[];
+    if (clients.length > 1) throw new Error(`Ambiguous display for Terminal PID ${pid}`);
+    return clients[0];
   }
 
   async reloadWindow(): Promise<void> {
@@ -456,7 +441,7 @@ export class VSCodeFixture {
     await this.closePiDisplay();
     write(
       join(this.directory, "legacy-display.json"),
-      JSON.stringify({ socketName: this.tmuxSocket, target: runtime.target, cwd: runtime.cwd }),
+      JSON.stringify({ id: runtime.id, cwd: runtime.cwd }),
     );
     await this.page.keyboard.press("F1");
     const command = this.page
@@ -488,93 +473,30 @@ export class VSCodeFixture {
     await expect.poll(() => this.snapshot().tabs.filter((tab) => tab.terminal)).toHaveLength(0);
   }
 
-  piProcesses(): { pid: number; cwd: string; command: string; target: string }[] {
-    const panes = this.tmux([
-      "list-panes",
-      "-a",
-      "-F",
-      "#{session_name}\t#{pane_pid}\t#{pane_dead}",
-    ])
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => {
-        const [target, pid, dead] = line.split("\t");
-        return { target, pid: Number(pid), dead: dead === "1" };
-      })
-      .filter((pane) => !pane.dead);
-    if (panes.length === 0) return [];
-    const processes = execFileSync("ps", ["-eo", "pid=,ppid=,comm=,args="], { encoding: "utf8" })
-      .trim()
-      .split("\n")
-      .flatMap((line) => {
-        const match = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
-        return match
-          ? [
-              {
-                pid: Number(match[1]),
-                parent: Number(match[2]),
-                executable: match[3],
-                command: match[4],
-              },
-            ]
-          : [];
-      });
-    return panes.flatMap((pane) => {
-      const descendants = new Set([pane.pid]);
-      let previousSize = 0;
-      while (previousSize !== descendants.size) {
-        previousSize = descendants.size;
-        for (const entry of processes)
-          if (descendants.has(entry.parent)) descendants.add(entry.pid);
+  piProcesses() {
+    const records = join(this.directory, "runtime/pi");
+    if (!existsSync(records)) return [];
+    return readdirSync(records).flatMap((name) => {
+      const pid = Number(name);
+      const [id, parent, token, ...args] = readFileSync(join(records, name), "utf8").split("\0");
+      if (!token) return [];
+      try {
+        const cwd = readlinkSync(`/proc/${pid}/cwd`);
+        const env = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
+        if (!env.includes(`PI_TMUX_LAUNCH_TOKEN=${token}`)) return [];
+        return [{ id, pid, serverPid: Number(parent), cwd, args: args.slice(0, -1) }];
+      } catch (error) {
+        if (["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) return [];
+        throw error;
       }
-      return processes
-        .filter(
-          (entry) =>
-            descendants.has(entry.pid) &&
-            (entry.executable === "pi" ||
-              (/^(node|bun)$/.test(entry.executable) &&
-                /(?:^|\s|\/)pi(?:\s|$)|pi-coding-agent\/.*cli/.test(entry.command))),
-        )
-        .flatMap((entry) => {
-          try {
-            return [
-              {
-                pid: entry.pid,
-                cwd: readlinkSync(`/proc/${entry.pid}/cwd`),
-                command: entry.command,
-                target: pane.target,
-              },
-            ];
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-            throw error;
-          }
-        });
     });
   }
 
-  tmux(args: string[]): string {
-    const stopping = args[0] === "kill-server";
-    const command = stopping ? "flock" : join(this.directory, "bin/tmux");
-    const prefix = stopping ? [this.tmuxLock, realTmux, "-N"] : [];
-    const result = spawnSync(
-      command,
-      [...prefix, "-S", this.tmuxSocket, "-f", "/dev/null", ...args],
-      {
-        encoding: "utf8",
-        env: this.env,
-      },
-    );
-    if (result.error) throw result.error;
-    if (result.status === 0) return result.stdout;
-    if (
-      /no server running|error connecting to .*No such file or directory|no current target|no sessions/.test(
-        result.stderr,
-      )
-    )
-      return "";
-    throw new Error(`Fixture tmux ${args.join(" ")} failed: ${result.stderr}`);
+  startShell(cwd: string) {
+    const shell = spawn("/bin/bash", ["--noprofile", "--norc"], { env: this.env, cwd });
+    this.shells.add(shell);
+    shell.on("exit", () => this.shells.delete(shell));
+    return shell;
   }
 
   gitState(cwd: string): string {
@@ -678,7 +600,7 @@ export class VSCodeFixture {
     for (const directory of [
       "bin",
       "runtime",
-      "home/.config/tmux",
+      "runtime/pi",
       "agent/extensions/pi-extensions/pi-mux-bridge",
       "agent/extensions/pi-extensions/agents",
       "agent/extensions/pi-extensions/send-delay",
@@ -686,35 +608,40 @@ export class VSCodeFixture {
     ]) {
       mkdirSync(join(this.directory, directory), { recursive: true, mode: 0o700 });
     }
-    symlinkSync(compiledPiMux, join(this.directory, "bin/pi-mux"));
-    symlinkSync(realPi, join(this.directory, "bin/pi"));
-    // flock -o keeps the lock out of the daemonized tmux server so kill-server can take it: https://man7.org/linux/man-pages/man1/flock.1.html
-    write(
-      join(this.directory, "bin/tmux"),
+    const bin = join(this.directory, "bin");
+    symlinkSync(realPi, join(bin, "real-pi"));
+    writeFileSync(
+      join(bin, "pi"),
       `#!/bin/sh
-if [ "$1" != -S ] || [ "$2" != '${this.tmuxSocket}' ]; then
-  echo 'Fixture rejected non-isolated tmux command' >&2
+set -eu
+printf '%s\\0' "$PI_TMUX_SESSION_ID" "$PPID" "$PI_TMUX_LAUNCH_TOKEN" "$@" > "${this.directory}/runtime/pi/$$"
+exec "${bin}/real-pi" "$@"
+`,
+      { mode: 0o700 },
+    );
+    writeFileSync(join(bin, "uvx"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    writeFileSync(
+      join(bin, "pi-mux"),
+      `#!/bin/sh
+if [ "$PI_TMUX_SOCKET" != "${this.muxSocket}" ]; then
+  echo "Fixture rejected non-isolated pi-mux command" >&2
   exit 64
 fi
-for arg do
-  case "$arg" in
-    start-server|start|new-session|new)
-      exec flock -o '${this.tmuxLock}' /bin/sh -c '
-        if [ -e "$1" ]; then
-          echo "Fixture tmux environment is closed" >&2
-          exit 64
-        fi
-        shift
-        exec "$@"
-      ' sh '${this.closedFile}' '${realTmux}' "$@"
-      ;;
-  esac
-done
-exec '${realTmux}' -N "$@"
+case "$1:$2" in
+  new:*|open:*|restore:*|restart:*|inspect:--create-dispatch-worker|inspect:--dispatch-*ticket)
+    exec flock -s -o "${this.startupLock}" /bin/sh -c '
+      if [ -e "${this.closedFile}" ]; then
+        echo "Fixture pi-mux environment is closed" >&2
+        exit 64
+      fi
+      exec "$@"
+    ' sh "${compiledPiMux}" "$@"
+    ;;
+esac
+exec "${compiledPiMux}" "$@"
 `,
+      { mode: 0o700 },
     );
-    chmodSync(join(this.directory, "bin/tmux"), 0o700);
-    copyFileSync(join(dotfiles, "tmux/pi.conf"), join(this.directory, "home/.config/tmux/pi.conf"));
     const agentSource = join(dotfiles, ".pi/agent");
     // Copy every bridge source file, not a fixed list: the extension imports
     // sibling modules (e.g. messages.ts), and a missing copy makes Pi crash
@@ -764,7 +691,7 @@ exec '${realTmux}' -N "$@"
     write(
       join(this.directory, "pi-mux-fixture.json"),
       JSON.stringify(
-        { source, binary: compiledPiMux, realPi, realTmux, socket: this.tmuxSocket, env: this.env },
+        { source, binary: compiledPiMux, realPi, socket: this.muxSocket, env: this.env },
         null,
         2,
       ),
@@ -842,7 +769,7 @@ exec '${realTmux}' -N "$@"
 }
 
 function fixtureDirectory(): string {
-  const parent = "/tmp/work/vscode-agent-kit/tmux-runtime";
+  const parent = "/tmp/work/vscode-agent-kit/pi-mux-runtime";
   mkdirSync(parent, { recursive: true });
   return mkdtempSync(join(parent, "fixture-"));
 }
@@ -938,7 +865,7 @@ export async function provideVSCodeFixture(
         }
       });
     }
-    expect(host.tmux(["-V"]).trim()).toMatch(/^tmux 3\.8[a-z]?$/);
+    expect(JSON.parse(host.piMux(["inspect", "--paths"]))).toEqual({ socket: host.muxSocket });
     await use(host);
   } catch (error) {
     failed = true;

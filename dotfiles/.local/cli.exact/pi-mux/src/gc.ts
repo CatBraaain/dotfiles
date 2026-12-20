@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, renameSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { type TmuxConfig } from "./configuration";
+import { type Config } from "./configuration";
 import { HistorySummaryCache } from "./history-summary";
 import { readSnapshot } from "./restore-state";
 import { type ListedWorkspace, listWorkspaces } from "./session-list";
@@ -39,7 +39,7 @@ export function activeSessionIds(workspaces: readonly ListedWorkspace[]): Set<st
 }
 
 export async function archiveStaleSessions(
-  config: TmuxConfig,
+  config: Config,
   excludes: readonly string[],
 ): Promise<ArchiveResult> {
   if ((await configuredSessionRoot(config)) !== undefined) return { moved: [], failed: [] };

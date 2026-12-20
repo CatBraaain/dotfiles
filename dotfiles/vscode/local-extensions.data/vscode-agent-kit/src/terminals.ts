@@ -31,7 +31,7 @@ export function editorTerminals() {
       location: vscode.TerminalLocation.Editor,
       shellPath: "pi-mux",
       shellArgs,
-      env: { [OWNER_KEY]: OWNER_VALUE, TMUX: null, TMUX_PANE: null },
+      env: { [OWNER_KEY]: OWNER_VALUE },
       isTransient: true,
     });
   }

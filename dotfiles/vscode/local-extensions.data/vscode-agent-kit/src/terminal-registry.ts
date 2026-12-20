@@ -152,8 +152,8 @@ export class TerminalRegistry implements vscode.Disposable {
           `Pi session ${session.sessionId} is no longer running that file`,
         );
       }
-      const reuseDisplay = intent === "select" && hasLiveSession(workspaces, session.sessionId);
-      const display = await this.connect(session, reuseDisplay, signal, recovery);
+      const needsOpen = intent === "activate" || !hasLiveSession(workspaces, session.sessionId);
+      const display = await this.connect(session, needsOpen, signal, recovery);
       if (this.disposed || this.terminals.isRetired(display.terminal)) return display;
       this.onDisplayedSession?.({ sessionId: session.sessionId, cwd: session.cwd });
       return display;
@@ -310,7 +310,7 @@ export class TerminalRegistry implements vscode.Disposable {
 
   private async connect(
     session: PiSession,
-    reuseDisplay: boolean,
+    needsOpen: boolean,
     signal?: AbortSignal,
     recovery?: DisplayRecovery,
   ) {
@@ -318,14 +318,10 @@ export class TerminalRegistry implements vscode.Disposable {
       signal?.throwIfAborted();
       let existing = this.currentDisplay();
       let previousClosed = false;
-      if (existing !== undefined) {
-        const options = existing.creationOptions;
-        const hasLegacyTitle = options.name === "Pi" && existing.name === "Pi";
-        if (existing.exitStatus !== undefined || hasLegacyTitle || !reuseDisplay) {
-          this.closeDisplay(existing);
-          previousClosed = true;
-          existing = undefined;
-        }
+      if (existing?.exitStatus !== undefined) {
+        this.closeDisplay(existing);
+        previousClosed = true;
+        existing = undefined;
       }
       this.requireActive();
       signal?.throwIfAborted();
@@ -336,7 +332,13 @@ export class TerminalRegistry implements vscode.Disposable {
       return { terminal, created: existing === undefined };
     });
     try {
-      if (!created) await this.waitForClient(terminal, session, signal);
+      if (!created) {
+        await this.withAttachment(terminal, signal, async (attachment) => {
+          if (needsOpen) await this.mux.openDetached(session);
+          attachment.throwIfAborted();
+          await this.pollClient(terminal, session, attachment);
+        });
+      }
       this.requireActive();
       signal?.throwIfAborted();
       if (this.terminals.isRetired(terminal))
@@ -423,16 +425,6 @@ export class TerminalRegistry implements vscode.Disposable {
     if (this.display === terminal) this.display = undefined;
     if (this.displayedSession?.terminal === terminal) this.displayedSession.terminal = undefined;
     this.attachments.get(terminal)?.abort(new Error("Pi display closed during attachment"));
-  }
-
-  private waitForClient(
-    terminal: vscode.Terminal,
-    session: PiSession,
-    requestSignal?: AbortSignal,
-  ): Promise<void> {
-    return this.withAttachment(terminal, requestSignal, (signal) =>
-      this.pollClient(terminal, session, signal),
-    );
   }
 
   private async withAttachment<T>(

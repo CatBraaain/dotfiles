@@ -12,12 +12,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
 
 const sessionId = "session-a";
 const firstTime = "2026-01-01T00:00:00.000Z";
 const secondTime = "2026-01-01T00:00:01.000Z";
 const thirdTime = "2026-01-01T00:00:02.000Z";
-const tempRoot = "/tmp/work/dotfiles/pi-mux-session-metadata";
+const tempRoot = tmpdir();
 const fixtures: string[] = [];
 
 afterEach(() => {

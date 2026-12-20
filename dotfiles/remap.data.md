@@ -37,7 +37,6 @@ An empty cell keeps the entry at its original path; `-` removes it from `dist/`.
 | obs-studio | - | scoop/persist/obs-studio/config/obs-studio | - |
 | open-whispr |  | AppData/Roaming/open-whispr | - |
 | powershell | - | Documents/PowerShell | - |
-| psmux | - | .config/psmux | - |
 | rtk | .config/rtk | - | - |
 | sharex | - | Documents/ShareX | - |
 | tmux | .config/tmux | - | - |
