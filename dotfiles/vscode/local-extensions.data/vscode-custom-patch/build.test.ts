@@ -47,6 +47,7 @@ it("restores all outputs for unchanged build inputs and keeps two cache generati
         "src/scm-bridge.ts",
         "src/scm-selection.ts",
         "src/sort-workspace-folders.ts",
+        "src/windows-update.ts",
         "src/workbench-bundle.ts",
         "src/workbench-state.ts",
         sorter,

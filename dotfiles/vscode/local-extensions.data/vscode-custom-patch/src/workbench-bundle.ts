@@ -32,7 +32,7 @@ type BundleOptions = {
   editorPreview?: boolean;
 };
 
-const bundleRelativePath = join("vs", "workbench", "workbench.desktop.main.js");
+export const bundleRelativePath = join("vs", "workbench", "workbench.desktop.main.js");
 const scmBridge = sectionMarkers("SCM bridge");
 const fileSort = sectionMarkers("sort-files");
 const workspaceFolderSort = sectionMarkers("sort-workspace-folders");

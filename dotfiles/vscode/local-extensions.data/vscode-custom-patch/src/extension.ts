@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import * as vscode from "vscode";
 import { type EnsureResult, ensurePatched, installRoots, workbenchSearchDirs } from "./patch.ts";
+import { isVersionedWindowsApp, watchWindowsUpdate } from "./windows-update.ts";
 import { readInstalledWorkbenchRevision } from "./workbench-bundle.ts";
 import {
   isWorkbenchRevision,
@@ -17,9 +18,12 @@ const QUIT_AND_REOPEN = "Quit VS Code completely, then reopen it.";
 
 type WorkbenchRestart = { reason: "different" | "unconfirmed"; canRelaunch: boolean };
 
-export async function activate(): Promise<void> {
-  const result = applyPatch();
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  const { appRoot } = vscode.env;
+  const isVersioned = isVersionedWindowsApp(appRoot);
+  const result = applyPatch(isVersioned ? [join(appRoot, "out")] : undefined);
   reportPatchWarning(result);
+  if (isVersioned) watchWindowsUpdate(context, appRoot, applyPatch);
 
   const workbenchRestart = await getWorkbenchRestart();
   if (workbenchRestart) {
@@ -31,14 +35,16 @@ export async function activate(): Promise<void> {
   }
 }
 
-function applyPatch(): EnsureResult | undefined {
+function applyPatch(searchDirs?: string[]): EnsureResult | undefined {
   try {
     return ensurePatched({
-      searchDirs: workbenchSearchDirs({
-        execPath: process.execPath,
-        mainFilename: require.main?.filename,
-        extraRoots: installRoots(),
-      }),
+      searchDirs:
+        searchDirs ??
+        workbenchSearchDirs({
+          execPath: process.execPath,
+          mainFilename: require.main?.filename,
+          extraRoots: installRoots(),
+        }),
       plugins: [],
       scmSelectionSource: BUNDLED_SCM_SELECTION,
       sortFiles: true,

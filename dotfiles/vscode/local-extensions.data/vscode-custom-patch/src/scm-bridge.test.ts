@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -240,6 +248,96 @@ it("keeps the patch warning and asks to restart if the running workbench never r
   ]);
 });
 
+const nextCommit = "a".repeat(40);
+const ready = { type: "ready", update: { version: nextCommit } };
+
+function windowsBuild(commit: string, target = "user") {
+  const appRoot = join(root, commit.slice(0, 10), "resources", "app");
+  const out = join(appRoot, "out");
+  const html = join(out, htmlRelativePath);
+  const script = join(out, "vs", "workbench", "workbench.desktop.main.js");
+  mkdirSync(dirname(html), { recursive: true });
+  mkdirSync(dirname(script), { recursive: true });
+  writeFileSync(
+    join(appRoot, "product.json"),
+    JSON.stringify({ target, commit, win32VersionedUpdate: true }),
+  );
+  writeFileSync(html, "<html></html>");
+  writeFileSync(script, source);
+  return { appRoot, out, script };
+}
+
+it("prepares only the ready Windows update and selects repositories on its first launch", async () => {
+  const artifacts = await buildActivationFixture();
+  const current = windowsBuild("b".repeat(40));
+  const next = windowsBuild(nextCommit);
+  ensureWorkbenchBundle(current.out, defaultOptions());
+  const running = readFileSync(current.script, "utf8");
+  const states = [{ type: "updating", update: ready.update }, ready, ready];
+  assert.deepEqual(
+    activationMessages(artifacts, running, "", { appRoot: current.appRoot, states }),
+    [],
+  );
+  assert.equal(readFileSync(current.script, "utf8"), running);
+  assert.equal(readFileSync(bundle, "utf8"), source);
+  assert.equal(readFileSync(next.script, "utf8"), running);
+
+  const { registry, View, viewService } = loadRenderer("multiple", next.script);
+  const view = new View([alpha, beta], [alpha]);
+  const select = registry.getCommand(command);
+  assert.ok(select);
+  assert.equal(
+    select({ get: (service) => (service === viewService ? view : undefined) }, ["/beta"]),
+    "applied",
+  );
+  assert.deepEqual([...view.selected], [beta]);
+  assert.deepEqual(
+    activationMessages(artifacts, running, "", {
+      appRoot: next.appRoot,
+      states: [{ type: "idle" }],
+    }),
+    [],
+  );
+});
+
+it.each([
+  { scenario: "download in progress", states: [{ ...ready, type: "updating" }] },
+  { scenario: "unknown version", states: [{ type: "ready", update: { version: "unknown" } }] },
+  { scenario: "unavailable command", states: [] },
+  { scenario: "disabled background updates", states: [ready], background: false },
+  { scenario: "system setup", states: [ready], target: "system" },
+  {
+    scenario: "different commit with matching prefix",
+    states: [ready],
+    commit: "a".repeat(39) + "b",
+  },
+])(
+  "keeps startup repair but skips advance patching: $scenario",
+  async ({ states, background, target, commit }) => {
+    const artifacts = await buildActivationFixture();
+    const current = windowsBuild("b".repeat(40), target);
+    const next = windowsBuild(commit ?? nextCommit);
+    const messages = activationMessages(artifacts, source, "", {
+      appRoot: current.appRoot,
+      states,
+      background,
+    });
+    assert.deepEqual(messages, [[unconfirmedNotice]]);
+    assert.ok(readInstalledWorkbenchRevision(current.out));
+    assert.equal(readFileSync(next.script, "utf8"), source);
+  },
+);
+
+it("rejects a prepared workbench directory redirected outside the update", async () => {
+  const artifacts = await buildActivationFixture();
+  const current = windowsBuild("b".repeat(40));
+  const next = windowsBuild(nextCommit);
+  rmSync(dirname(next.script), { recursive: true });
+  symlinkSync(dirname(bundle), dirname(next.script), "junction");
+  activationMessages(artifacts, source, "", { appRoot: current.appRoot, states: [ready] });
+  assert.equal(readFileSync(bundle, "utf8"), source);
+});
+
 async function buildActivationFixture(): Promise<string> {
   const artifacts = join(root, "dist");
   const html = join(appOut, htmlRelativePath);
@@ -251,7 +349,14 @@ async function buildActivationFixture(): Promise<string> {
   return artifacts;
 }
 
-function activationMessages(artifacts: string, runningBundle = source, action = ""): string[][] {
+type WindowsUpdate = { appRoot: string; states: readonly unknown[]; background?: boolean };
+
+function activationMessages(
+  artifacts: string,
+  runningBundle = source,
+  action = "",
+  windows?: WindowsUpdate,
+): string[][] {
   const extension = join(artifacts, "extension.js");
   const rendererPath = join(root, "running-workbench.js");
   writeFileSync(rendererPath, runningBundle);
@@ -267,6 +372,7 @@ function activationMessages(artifacts: string, runningBundle = source, action = 
         WORKBENCH_STATE_COMMAND,
         RELAUNCH_COMMAND,
         action,
+        JSON.stringify(windows ?? null),
       ],
       { encoding: "utf8" },
     ),
@@ -277,7 +383,9 @@ const activateExtension = `
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { runInNewContext } = require("node:vm");
-const [path, root, rendererPath, stateCommand, relaunchCommand, action] = process.argv.slice(1);
+const [path, root, rendererPath, stateCommand, relaunchCommand, action, update] = process.argv.slice(1);
+const windows = JSON.parse(update);
+let poll;
 const renderer = { mode: "multiple" };
 runInNewContext(readFileSync(rendererPath, "utf8"), renderer);
 const module = { exports: {} };
@@ -285,6 +393,10 @@ const messages = [];
 const vscode = {
   commands: {
     async executeCommand(id, ...args) {
+      if (windows && id === "_update.state") {
+        if (!windows.states.length) throw new Error("Update state unavailable");
+        return windows.states.shift();
+      }
       if (![stateCommand, relaunchCommand].includes(id) || args.length !== 0) messages.push(["unexpected command", id]);
       const handler = renderer.fixture.registry.getCommand(id);
       if (!handler) throw new Error("Command not found: " + id);
@@ -296,7 +408,12 @@ const vscode = {
       });
     },
   },
-  env: { appRoot: root },
+  env: { appRoot: windows?.appRoot ?? root },
+  workspace: {
+    getConfiguration(section) {
+      return { get: key => section === "update" && key === "enableWindowsBackgroundUpdates" && windows.background !== false };
+    },
+  },
   window: {
     showInformationMessage(...args) { messages.push(args); return Promise.resolve(action || undefined); },
     showWarningMessage(message) { messages.push([message]); },
@@ -304,10 +421,19 @@ const vscode = {
 };
 runInNewContext(readFileSync(path, "utf8"), {
   module, exports: module.exports, AbortController, Buffer, console: { ...console, info() {} },
-  process: { ...process, execPath: join(root, "Code.exe") },
+  process: { ...process, platform: windows ? "win32" : process.platform, execPath: join(root, "Code.exe") },
   require: (id) => id === "vscode" ? vscode : require(id),
+  setTimeout(callback) { poll = callback; return callback; },
+  clearTimeout() { poll = undefined; },
 });
-module.exports.activate().then(() => setImmediate(() => console.log(JSON.stringify(messages))));
+const subscriptions = [];
+module.exports.activate({ subscriptions }).then(async () => {
+  const pending = windows?.states.length ?? 0;
+  for (let i = 0; i < pending && poll; i++) await poll();
+  for (const subscription of subscriptions) subscription.dispose();
+  if (poll) throw new Error("Update polling is still active");
+  setImmediate(() => console.log(JSON.stringify(messages)));
+});
 `;
 
 it.each([
@@ -432,7 +558,7 @@ it.each([
   assert.equal(getViews(), 0);
 });
 
-function loadRenderer(mode = "multiple") {
+function loadRenderer(mode = "multiple", bundlePath = bundle) {
   const globals = {
     mode,
     fixture: undefined as unknown as {
@@ -447,7 +573,7 @@ function loadRenderer(mode = "multiple") {
       viewService: unknown;
     },
   };
-  runInNewContext(readFileSync(bundle, "utf8"), globals);
+  runInNewContext(readFileSync(bundlePath, "utf8"), globals);
   return globals.fixture;
 }
 
