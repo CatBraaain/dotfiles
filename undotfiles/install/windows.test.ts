@@ -48,7 +48,7 @@ const workWinget = `w4po.ExplorerTabUtility AdrienAllard.FileConverter LocalSend
   M2Team.NanaZip OpenWhispr.OpenWhispr ShareX.ShareX Rime.Weasel Microsoft.WindowsTerminal`;
 const personalWinget = `HaraldBoegeholz.h2testw Mojang.MinecraftLauncher Valve.Steam`;
 
-const devScoopApps = ["nodejs-lts", "microsoft-coreutils", "psmux", "gh", "uv", "ripgrep", "flock"];
+const devScoopApps = ["nodejs-lts", "microsoft-coreutils", "gh", "uv", "ripgrep", "flock"];
 const workScoopApps = [
   "autologon",
   "easy-context-menu",

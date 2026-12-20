@@ -31,7 +31,6 @@ dev:
   - brew: gcc
   - brew: git
   - brew: powershell
-  - brew: tmux
   - brew: unzip
 
   # Language runtimes

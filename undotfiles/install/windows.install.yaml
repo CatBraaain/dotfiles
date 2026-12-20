@@ -15,7 +15,6 @@ dev:
 
   - scoop: nodejs-lts
   - scoop: microsoft-coreutils
-  - scoop: psmux
   - scoop: gh
   - scoop: uv
   - scoop: ripgrep
