@@ -86,13 +86,12 @@ export const openDesignDaemonEntry = join(openDesignDir, "apps", "daemon", "dist
 export const openDesignWebEntry = join(openDesignDir, "apps", "web", "out", "index.html");
 const openDesignBinDir = join(homedir(), ".local", "bin");
 export const openDesignBinPath = join(openDesignBinDir, "opendesign");
-// pnpm 12 validates the repo's packageManager pin and fails, so the wrapper must
-// cd into the repo before corepack resolves pnpm.
+const openDesignPnpm = "vp env exec --node 24 -- corepack pnpm";
 export const openDesignOdWrapper = [
   "#!/usr/bin/env bash",
   `repo="${openDesignDir}"`,
   `cd "$repo" || exit 127`,
-  `exec corepack pnpm exec od "$@"`,
+  `exec ${openDesignPnpm} exec od "$@"`,
 ].join("\n");
 export const openDesignOdWriteCommand = [
   `mkdir -p ${openDesignBinDir}`,
@@ -346,6 +345,7 @@ export class Bootstrap {
       ["openwhispr", () => installOpenWhispr(this.runtime)],
       ["rustdesk", (profile) => this.installRustDesk(profile)],
       ["surge-xt", (profile) => this.installSurgeXt(profile)],
+      ["vite-plus", (profile) => this.installVitePlus(profile)],
       ["opendesign", () => this.installOpenDesign()],
       ["tmp-disk", () => this.ensureTmpDisk()],
     ]);
@@ -734,6 +734,20 @@ export class Bootstrap {
     this.runtime.execute(["sudo", "chmod", "a+rX,go-w", directory]);
   }
 
+  private installVitePlus(profile: InstallProfile): void {
+    const home = process.env.VP_HOME || join(homedir(), ".vite-plus");
+    this.runtime.execute([
+      "env",
+      `VP_HOME=${home}`,
+      "bash",
+      "-o",
+      "pipefail",
+      "-c",
+      profileRunCommand("curl -fsSL https://vite.plus | bash", profile),
+    ]);
+    process.env.PATH = `${join(home, "bin")}:${process.env.PATH}`;
+  }
+
   private installOpenDesign(): void {
     if (!this.runtime.succeeds(["test", "-d", join(openDesignDir, ".git")])) {
       this.runtime.execute(["git", "clone", "--depth", "1", openDesignRepoUrl, openDesignDir]);
@@ -741,7 +755,7 @@ export class Bootstrap {
 
     // pnpm install's postinstall also builds the daemon CLI.
     if (!this.runtime.succeeds(["test", "-f", openDesignDaemonEntry])) {
-      this.runtime.execute(["bash", "-c", `cd ${openDesignDir} && corepack pnpm install`]);
+      this.runtime.execute(["bash", "-c", `cd ${openDesignDir} && ${openDesignPnpm} install`]);
     }
 
     if (!this.runtime.succeeds(["test", "-f", openDesignWebEntry])) {
@@ -749,7 +763,7 @@ export class Bootstrap {
         "bash",
         "-c",
         // The web build's TypeScript phase exceeds Node's default ~2GB heap.
-        `cd ${openDesignDir} && NODE_OPTIONS=--max-old-space-size=4096 corepack pnpm --filter @open-design/web build`,
+        `cd ${openDesignDir} && NODE_OPTIONS=--max-old-space-size=4096 ${openDesignPnpm} --filter @open-design/web build`,
       ]);
     }
 
@@ -940,6 +954,7 @@ function message(error: unknown): string {
 const systemRuntime: Runtime = {
   execute(command, options) {
     const result = Bun.spawnSync([...command], {
+      env: process.env,
       stdout: "inherit",
       stderr: "inherit",
       ...options,

@@ -131,6 +131,47 @@ describe("Linux install profile configuration", () => {
   });
 });
 
+describe("Linux OpenDesign install", () => {
+  it("makes the installed vp available to subsequent commands", async () => {
+    const { dev, work } = parseConfig(
+      await Bun.file(new URL("./linux.install.yaml", import.meta.url)).text(),
+    );
+    const entries = [...dev, ...work];
+    const vitePlus = entries.findIndex(
+      (entry) => entry.key === "custom" && entry.value === "vite-plus",
+    );
+    assert.ok(
+      vitePlus >= 0 && vitePlus < entries.findIndex((entry) => entry.value === "opendesign"),
+    );
+
+    const path = process.env.PATH;
+    const home = process.env.VP_HOME || `${process.env.HOME}/.vite-plus`;
+    let nextPath: string | undefined;
+    const { runtime, calls } = mockRuntime((command) => {
+      if (command.at(-1)?.endsWith("vp --version")) nextPath = process.env.PATH;
+    });
+    try {
+      process.env.PATH = "/usr/bin";
+      const source = "dev: [{ custom: vite-plus }, { run: vp --version }]";
+      assert.equal(await invoke("sync", "dev", source, runtime), 0);
+      assert.ok(calls.some((call) => call.endsWith("curl -fsSL https://vite.plus | bash")));
+      assert.equal(nextPath, `${home}/bin:/usr/bin`);
+    } finally {
+      process.env.PATH = path;
+    }
+  });
+
+  it("uses Node 24's Corepack for both builds and the launcher", async () => {
+    const { runtime, calls } = mockRuntime();
+    assert.equal(await invoke("sync", "dev", "dev: [{ custom: opendesign }]", runtime), 0);
+
+    const pnpm = "vp env exec --node 24 -- corepack pnpm";
+    assert.ok(calls.some((call) => call.endsWith(`${pnpm} install`)));
+    assert.ok(calls.some((call) => call.endsWith(`${pnpm} --filter @open-design/web build`)));
+    assert.ok(calls.some((call) => call.includes(`exec ${pnpm} exec od "$@"`)));
+  });
+});
+
 describe("Linux Playwright browser install", () => {
   it.each(["dev", "work", "personal"] as const)(
     "keeps stealthweb installed and only enables browser cache protection in dev (%s)",
@@ -160,15 +201,11 @@ describe("Linux Playwright browser install", () => {
       const runCalls = logs.filter((line) => line.startsWith("run: "));
       assert.deepEqual(
         runCalls,
-        [
-          "rustup update stable",
-          "rustup target add x86_64-pc-windows-gnu",
-          "curl -fsSL https://vite.plus | bash",
-          browserInstall,
-        ].map((command) =>
-          profile === "dev"
-            ? `run: export PLAYWRIGHT_SKIP_BROWSER_GC=1; ${command}`
-            : `run: ${command}`,
+        ["rustup update stable", "rustup target add x86_64-pc-windows-gnu", browserInstall].map(
+          (command) =>
+            profile === "dev"
+              ? `run: export PLAYWRIGHT_SKIP_BROWSER_GC=1; ${command}`
+              : `run: ${command}`,
         ),
       );
     },
