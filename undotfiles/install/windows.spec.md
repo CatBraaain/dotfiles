@@ -58,11 +58,13 @@ gsudo には `~/scoop/apps/gsudo/current/gsudo.exe` を使う。`gsudo status Is
 5. `bun`、`uv`、`run`、`custom` を種類ごとに分けず、連結したリストの記載順に実行する。
 6. プロファイルに応じて後処理を行う。
 
+標準設定では手順4で、`dev` の `nodejs-lts` と、`personal` の `msiafterburner`、`cpu-z`、`fancontrol`、`obs-studio`、`rtss`、`anki` をそれぞれのリストに従って Scoop で導入する。
+
 標準設定の `dev` では手順5で pi、uv による stealthweb、Playwright の Chrome for Testing、Vite+、Bun のパッケージの順に導入する。`work` ではこの後に RustDesk を導入する。
 
 ### 子プロセスの実行環境
 
-本処理のうち、Scoop のバケット追加・インストール・更新と `checkver`、`uv`、`run`、Playwright と Vite+ の導入は `gsudo -i Medium -d` で一般ユーザー権限に戻す。その他は呼び出し元の権限で実行する。Scoop は `cmd /c` 経由で `~/scoop/shims/scoop.cmd` を使い、`uv.exe`、`uvx.exe`、`gh.exe` も同じシムディレクトリから起動する。
+本処理のうち、Scoop のバケット追加・インストール・更新と `checkver`、`uv`、`run`、pi、Playwright と Vite+ の導入は `gsudo -i Medium -d` で一般ユーザー権限に戻す。その他は呼び出し元の権限で実行する。Scoop は `cmd /c` 経由で `~/scoop/shims/scoop.cmd` を使い、`uv.exe`、`uvx.exe`、`gh.exe` も同じシムディレクトリから起動する。
 
 作業ディレクトリが UNC パスの場合、次の子プロセスの作業ディレクトリを `SystemRoot` に変更する。それ以外では元の作業ディレクトリを引き継ぐ。
 
@@ -130,6 +132,8 @@ PowerShell コマンドを直接指定する場合は `run`、個別インスト
 導入先は `BUN_INSTALL` の値とする。未設定なら `%USERPROFILE%/.bun` を使い、`USERPROFILE` が絶対パスでなければこの項目を失敗とする。実行中の Bun がこの導入先の `bin/bun.exe` とパスの正規化後に一致する場合だけ、`bin/bun.exe.outdated` の削除を試みて `bun upgrade` を実行する。削除できなくても更新を試みる。
 
 ### `custom: pi`
+
+パッケージの導入からランチャーのビルド・配置まで一般ユーザー権限で実行する。npm コマンドには `Path` に依存せず、`~/scoop/apps/nodejs-lts/current` にある Node.js と付属の npm を使う。
 
 1. `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` を実行する。`npm prefix --global` の出力から前後の空白を除き、ドライブまたは UNC 共有を含む1行の絶対パスであることを確認する。
 2. リポジトリの `dist` 内の一時ディレクトリに、Bun で `.env` と `bunfig` の自動読み込みを無効にしたランチャー `pi.exe` をビルドする。識別文字列 `dotfiles Windows pi launcher` を含むことを確認してから、npm のグローバルプレフィックス直下に配置する。ビルド用ディレクトリは成否にかかわらず削除する。

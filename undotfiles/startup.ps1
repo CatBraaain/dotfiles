@@ -15,13 +15,14 @@ Remove-Item "C:\Users\Public\Desktop\*.lnk" -Force
 
 & runx $ahkExe --arg-line "`"$ahkfiles/Main/Main.ahk`"" --run-as
 
-& runx "C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe" --run-as --single-instance
+& runx "$HOME/scoop/apps/msiafterburner/current/MSIAfterburner.exe" --run-as --single-instance
 & runx "Taskmgr.exe" --win-action minimize --run-as --single-instance
 # & runx "C:\Program Files\Docker\Docker\Docker Desktop.exe" --single-instance
 & runx "C:\Program Files\ShareX\ShareX.exe" --single-instance
-& runx "C:\Program Files\obs-studio\bin\64bit\obs64.exe" `
+$obsDir = "$HOME/scoop/apps/obs-studio/current/bin/64bit"
+& runx "$obsDir/obs64.exe" `
     --arg-line "--startreplaybuffer --minimize-to-tray --disable-shutdown-check" `
-    --directory "C:\Program Files\obs-studio\bin\64bit" --single-instance
+    --directory $obsDir --single-instance
 & runx "explorer.exe" --win-title ".* - エクスプローラー" --win-action maximize
 & runx "pwsh" --arg-line "-c `"`"start-process -WindowStyle Hidden cmd.exe '/c code'`"`"" `
     --process-name "code.exe" --win-action activate --single-instance --log-level trace

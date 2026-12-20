@@ -11,9 +11,9 @@ dev:
       id: Microsoft.PowerShell
       args: [--no-upgrade]
   - winget: Git.Git
-  - winget: OpenJS.NodeJS.LTS
   - winget: Microsoft.VisualStudioCode
 
+  - scoop: nodejs-lts
   - scoop: microsoft-coreutils
   - scoop: psmux
   - scoop: gh
@@ -59,16 +59,16 @@ personal:
   - winget:
       id: Discord.Discord
       args: [--no-upgrade]
-  - winget: Guru3D.Afterburner
-  - winget: CPUID.CPU-Z
-  - winget: Rem0o.FanControl
   - winget: HaraldBoegeholz.h2testw
   - winget: Mojang.MinecraftLauncher
-  - winget: OBSProject.OBSStudio
-  - winget: Guru3D.RTSS
   - winget: Valve.Steam
-  - winget: Anki.Anki
 
+  - scoop: msiafterburner
+  - scoop: cpu-z
+  - scoop: fancontrol
+  - scoop: obs-studio
+  - scoop: rtss
+  - scoop: anki
   - scoop: losslesscut
   - scoop: gimp
   - scoop: shotcut

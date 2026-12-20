@@ -375,11 +375,7 @@ function resolvedScoopRelease(manifest: ScoopManifest | undefined) {
 }
 
 function runCheckver(stage: string, cachedVersions: ReadonlyMap<string, string>) {
-  const command = [
-    gsudoExecutable(),
-    "-i",
-    "Medium",
-    "-d",
+  const command = userCommand(
     "powershell",
     "-NoProfile",
     "-File",
@@ -387,7 +383,7 @@ function runCheckver(stage: string, cachedVersions: ReadonlyMap<string, string>)
     "-Dir",
     stage,
     "-Update",
-  ];
+  );
   const result = Bun.spawnSync(command, {
     cwd: cmdWorkingDirectory(),
     stdout: "pipe",
@@ -410,7 +406,11 @@ function directScoopCommand(args: readonly string[]): string[] {
 }
 
 function userScoopCommand(args: readonly string[]): string[] {
-  return [gsudoExecutable(), "-i", "Medium", "-d", ...directScoopCommand(args)];
+  return userCommand(...directScoopCommand(args));
+}
+
+function userCommand(...args: string[]): string[] {
+  return [gsudoExecutable(), "-i", "Medium", "-d", ...args];
 }
 
 function gsudoExecutable(): string {
@@ -602,13 +602,29 @@ function installBunPackage(name: string): void {
 }
 
 function installPi(): void {
-  runCmd(["npm", "install", "-g", "--ignore-scripts", PI_PACKAGE]);
-  const prefix = output(["cmd", "/c", "npm", "prefix", "--global"], {
-    cwd: cmdWorkingDirectory(),
-  });
+  run(
+    userCommand(
+      process.execPath,
+      "-e",
+      "(await import(process.argv[1])).installPiAsUser()",
+      import.meta.path,
+    ),
+  );
+}
+
+export function installPiAsUser(): void {
+  if (isElevated()) throw new Error("Cannot install pi with administrator privileges");
+  const nodeDir = scoopAppCurrentDir("nodejs-lts");
+  const npm = [
+    join(nodeDir, "node.exe"),
+    join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
+  ];
+  const cwd = cmdWorkingDirectory();
+  run([...npm, "install", "-g", "--ignore-scripts", PI_PACKAGE], { cwd });
+  const prefix = output([...npm, "prefix", "--global"], { cwd });
   if (
     !isAbsolute(prefix) ||
-    prefix.includes("\n") ||
+    /[\r\n]/.test(prefix) ||
     (process.platform === "win32" && parse(prefix).root.length <= 1)
   ) {
     throw new Error(`Invalid npm global prefix: ${prefix}`);
@@ -697,7 +713,7 @@ function installVitePlus(): void {
 }
 
 function userPowerShellCommand(command: string): string[] {
-  return [gsudoExecutable(), "-i", "Medium", "-d", "pwsh", "-NoProfile", "-Command", command];
+  return userCommand("pwsh", "-NoProfile", "-Command", command);
 }
 
 function runUserPowerShell(command: string): void {
@@ -712,7 +728,7 @@ function runUserPowerShell(command: string): void {
 }
 
 function runUserScoopShim(name: string, args: readonly string[], env?: NodeJS.ProcessEnv): void {
-  run([gsudoExecutable(), "-i", "Medium", "-d", scoopShimExecutable(name), ...args], {
+  run(userCommand(scoopShimExecutable(name), ...args), {
     cwd: cmdWorkingDirectory(),
     env,
   });
@@ -722,14 +738,7 @@ function cmdWorkingDirectory(): string | undefined {
   return process.cwd().startsWith("\\\\") ? process.env.SystemRoot : undefined;
 }
 
-function runCmd(command: readonly string[]): void {
-  run(["cmd", "/c", ...command], { cwd: cmdWorkingDirectory() });
-}
-
 function refreshProcessPath(): void {
-  // winget updates the registry PATH, but a running process keeps the PATH
-  // snapshot from its start, so npm installed above are unresolved
-  // until the registry values are re-read.
   const script =
     "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')";
   const combined = output(["powershell", "-NoProfile", "-Command", script]);

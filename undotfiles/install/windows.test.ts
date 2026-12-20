@@ -17,7 +17,7 @@ import * as os from "node:os";
 import { tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
 import type { InstallProfile } from "./marking";
-import { installWindows } from "./windows";
+import { installPiAsUser, installWindows } from "./windows";
 import { PI_LAUNCHER_NAME } from "./windows-pi";
 
 const wingetSourceId = "Microsoft.Winget.Source_8wekyb3d8bbwe";
@@ -28,9 +28,6 @@ const refreshPath = [
   "-Command",
   "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')",
 ];
-const piNpmInstall = ["cmd", "/c", "npm", "install", "-g", "--ignore-scripts"];
-const piInstall = [...piNpmInstall, "@earendil-works/pi-coding-agent"];
-const piPrefixQuery = ["cmd", "/c", "npm", "prefix", "--global"];
 const piBuild = [
   process.execPath,
   "build",
@@ -46,13 +43,12 @@ const pinnedBunInstall = [...bunInstall, "@example/cli@1.2.3"];
 const prettierInstall = [...bunInstall, "prettier"];
 const markdownTableInstall = [...bunInstall, "prettier-markdown-table"];
 
-const devWinget = `Git.Git OpenJS.NodeJS.LTS Microsoft.VisualStudioCode`;
+const devWinget = `Git.Git Microsoft.VisualStudioCode`;
 const workWinget = `w4po.ExplorerTabUtility AdrienAllard.FileConverter LocalSend.LocalSend
   M2Team.NanaZip OpenWhispr.OpenWhispr ShareX.ShareX Rime.Weasel Microsoft.WindowsTerminal`;
-const personalWinget = `Guru3D.Afterburner CPUID.CPU-Z Rem0o.FanControl HaraldBoegeholz.h2testw
-  Mojang.MinecraftLauncher OBSProject.OBSStudio Guru3D.RTSS Valve.Steam Anki.Anki`;
+const personalWinget = `HaraldBoegeholz.h2testw Mojang.MinecraftLauncher Valve.Steam`;
 
-const devScoopApps = ["microsoft-coreutils", "psmux", "gh", "uv", "ripgrep", "flock"];
+const devScoopApps = ["nodejs-lts", "microsoft-coreutils", "psmux", "gh", "uv", "ripgrep", "flock"];
 const workScoopApps = [
   "autologon",
   "easy-context-menu",
@@ -64,12 +60,25 @@ const workScoopApps = [
   "komac",
   "autohotkey",
 ];
-const personalScoopApps = ["losslesscut", "gimp", "shotcut", "unigetui"];
+const personalScoopApps = [
+  "msiafterburner",
+  "cpu-z",
+  "fancontrol",
+  "obs-studio",
+  "rtss",
+  "anki",
+  "losslesscut",
+  "gimp",
+  "shotcut",
+  "unigetui",
+];
 
 type FailingCommand =
   | "winget"
   | "bun"
   | "pi"
+  | "pi-child"
+  | "pi-elevated"
   | "pi-build"
   | "pinned-bun"
   | "uv"
@@ -187,6 +196,28 @@ function windowsFixture(
 
   const scoopAppsWin32Dir = win32.join(userProfile, "scoop", "apps");
   const elevationCheck = [gsudo, "status", "IsElevated"];
+  const piChild = [
+    gsudo,
+    "-i",
+    "Medium",
+    "-d",
+    process.execPath,
+    "-e",
+    "(await import(process.argv[1])).installPiAsUser()",
+    join(import.meta.dir, "windows.ts"),
+  ];
+  const nodeDir = scoopAppCurrent("nodejs-lts");
+  const nodeExe = join(nodeDir, "node.exe");
+  const npm = [nodeExe, join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js")];
+  const piInstall = [
+    ...npm,
+    "install",
+    "-g",
+    "--ignore-scripts",
+    "@earendil-works/pi-coding-agent",
+  ];
+  const piPrefixQuery = [...npm, "prefix", "--global"];
+  const piCommands = [piChild, elevationCheck, piInstall, piPrefixQuery, piBuild];
   const runningAppsQuery = [
     "powershell",
     "-NoProfile",
@@ -253,6 +284,7 @@ function windowsFixture(
     }[] = [];
     const stopped = new Error("parent process exited");
     let exitedCode: number | undefined;
+    let currentProcessElevated = elevated;
 
     const homedirSpy = spyOn(os, "homedir").mockReturnValue(userProfile);
     const spawn = spyOn(Bun, "spawnSync").mockImplementation(
@@ -311,7 +343,7 @@ function windowsFixture(
           commands.push(args);
         }
         if (options?.cwd !== undefined) workingDirectoryOverrides.push({ args, cwd: options.cwd });
-        if (command === "cmd" && args[2] === "npm") npmPaths.push(commandPath);
+        if (command === nodeExe) npmPaths.push(commandPath);
         if (options?.env) {
           const env = Object.fromEntries(
             Object.entries(options.env).filter(([name]) =>
@@ -325,18 +357,31 @@ function windowsFixture(
           }
         }
 
+        const runsPiChild = command === gsudo && args[4] === process.execPath;
+        if (runsPiChild) {
+          assert.deepEqual(args, piChild);
+          if (failingCommands.includes("pi-child"))
+            return { exitCode: 1 } as ReturnType<typeof Bun.spawnSync>;
+          currentProcessElevated = failingCommands.includes("pi-elevated");
+          try {
+            installPiAsUser();
+          } finally {
+            currentProcessElevated = elevated;
+          }
+        }
+
         const isElevationProbe =
           command === gsudo && args[1] === "status" && args[2] === "IsElevated";
         const refreshesPath = command === "powershell" && args[3]?.startsWith("[Environment]");
         const queriesRunningApps = command === "powershell" && args[3]?.startsWith("Get-Process ");
-        const queriesPrefix = command === "cmd" && args[2] === "npm" && args[3] === "prefix";
+        const queriesPrefix = command === nodeExe && args[2] === "prefix";
         const queriesRustDesk = command === "powershell" && args[3]?.includes("'RustDesk'");
         const stdout = refreshesPath
           ? resolvedRefreshedPath
           : queriesRunningApps
             ? fixture.runningProcessPaths.join("\r\n")
             : queriesPrefix
-              ? npmPrefix
+              ? fixture.npmPrefixOutput
               : queriesRustDesk
                 ? fixture.rustDeskVersion
                 : "1.0.0";
@@ -362,7 +407,7 @@ function windowsFixture(
         if (runsPowerShell && failingCommands.includes("pwsh-spawn"))
           throw new Error("spawn failed");
         const fails =
-          (isElevationProbe && !elevated) ||
+          (isElevationProbe && !currentProcessElevated) ||
           (failingCommands.includes("pi-build") && compilesLauncher) ||
           (failingCommands.includes("winget") && command === "winget" && args[1] === "install") ||
           (failingCommands.includes("bun") &&
@@ -472,6 +517,11 @@ function windowsFixture(
     appData,
     desktopShortcut,
     npmPrefix,
+    npmPrefixOutput: npmPrefix,
+    piChild,
+    piInstall,
+    piPrefixQuery,
+    piCommands,
     commands,
     links,
     gsudo,
@@ -530,9 +580,7 @@ test("dev runs WinGet, Scoop and the remaining entries in order", async () => {
       fixture.checkver,
       ...devScoopApps.map((app) => fixture.userScoop("install", fixture.scoopTarget(app))),
       fixture.userScoop("update", ...devScoopApps.filter((app) => !customManifestApps.has(app))),
-      piInstall,
-      piPrefixQuery,
-      piBuild,
+      ...fixture.piCommands,
       fixture.stealthwebInstall,
       fixture.chromiumInstall,
       fixture.vitePlusInstall,
@@ -1669,10 +1717,11 @@ test.each([
   [String.raw`\\wsl.localhost\Ubuntu\home\user\dotfiles`, true],
   [String.raw`C:\Users\user\dotfiles`, false],
 ])(
-  "sets a local working directory for bun, uv, Playwright, Vite+ and run only on a UNC path: %s",
+  "sets a local working directory for bun, npm, uv, Playwright, Vite+ and run only on a UNC path: %s",
   async (cwd, expectOverride) => {
     const fixture = windowsFixture(`dev:
   - bun: "@example/cli@1.2.3"
+  - custom: pi
   - uv: harlequin
   - custom: playwright-chromium
   - custom: vite-plus
@@ -1688,6 +1737,8 @@ personal: []
       const expected = expectOverride
         ? [
             { args: pinnedBunInstall, cwd: String.raw`C:\Windows` },
+            { args: fixture.piInstall, cwd: String.raw`C:\Windows` },
+            { args: fixture.piPrefixQuery, cwd: String.raw`C:\Windows` },
             { args: fixture.uvInstall("harlequin"), cwd: String.raw`C:\Windows` },
             { args: fixture.chromiumInstall, cwd: String.raw`C:\Windows` },
             { args: fixture.vitePlusInstall, cwd: String.raw`C:\Windows` },
@@ -1741,6 +1792,46 @@ personal: []
   },
 );
 
+test("stops before npm if the pi installer is still elevated", async () => {
+  const fixture = windowsFixture();
+  try {
+    await assert.rejects(
+      fixture.run("dev", "pi-elevated"),
+      /Cannot install pi with administrator privileges/,
+    );
+    assert.deepEqual(fixture.commands.slice(-2), [fixture.piChild, fixture.elevationCheck]);
+    assert.deepEqual(readdirSync(fixture.npmPrefix), []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("stops the elevated install when the pi child exits with an error", async () => {
+  const fixture = windowsFixture();
+  try {
+    await assert.rejects(
+      fixture.run("dev", "pi-child"),
+      /command failed with exit code 1: .*installPiAsUser/,
+    );
+    assert.deepEqual(fixture.commands.at(-1), fixture.piChild);
+    assert.deepEqual(readdirSync(fixture.npmPrefix), []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("rejects a multiline npm prefix before building the launcher", async () => {
+  const fixture = windowsFixture();
+  fixture.npmPrefixOutput = `${fixture.npmPrefix}\r\nextra`;
+  try {
+    await assert.rejects(fixture.run("dev"), /Invalid npm global prefix/);
+    assert.deepEqual(fixture.commands.at(-1), fixture.piPrefixQuery);
+    assert.deepEqual(readdirSync(fixture.npmPrefix), []);
+  } finally {
+    fixture.dispose();
+  }
+});
+
 test("pi installation failure is still fatal", async () => {
   const fixture = windowsFixture();
   try {
@@ -1748,7 +1839,7 @@ test("pi installation failure is still fatal", async () => {
       fixture.run("dev", "pi"),
       /command failed with exit code 1: .*pi-coding-agent/,
     );
-    assert.deepEqual(fixture.commands.at(-1), piInstall);
+    assert.deepEqual(fixture.commands.at(-1), fixture.piInstall);
   } finally {
     fixture.dispose();
   }
@@ -1900,9 +1991,7 @@ test.each(["work", "personal"] as const)(
         fixture.checkver,
         ...scoopApps.map((app) => fixture.userScoop("install", fixture.scoopTarget(app))),
         fixture.userScoop("update", ...scoopApps.filter((app) => !customManifestApps.has(app))),
-        piInstall,
-        piPrefixQuery,
-        piBuild,
+        ...fixture.piCommands,
         fixture.stealthwebInstall,
         fixture.chromiumInstall,
         fixture.vitePlusInstall,
