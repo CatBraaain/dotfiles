@@ -161,8 +161,10 @@ $env:CI = 'true'; irm https://vite.plus/ps1 | iex
 
 x64 のみ対応し、それ以外ではこの項目を失敗とする。
 
-1. `gh` で `rustdesk/rustdesk` の最新リリースタグを取得する。`HKLM` の通常および `WOW6432Node` 側のアンインストール情報を照会し、表示名が `RustDesk` の最初の結果の `DisplayVersion` がタグと一致すれば終了する。
-2. 版が異なるか見つからない場合は、`gh` でそのリリースの `rustdesk-<タグ>-x86_64.msi` を一時ディレクトリに取得する。MSI がなければ失敗とする。
+1. `gh` で `rustdesk/rustdesk` の最新リリースタグを取得する。`HKLM` の通常および `WOW6432Node` 側のアンインストール情報を照会し、表示名が `RustDesk` の最初の結果の `DisplayVersion` を確認する。次のいずれかに該当すれば、導入を省略する。
+   - `DisplayVersion` がタグと完全に一致する。
+   - `DisplayVersion` がピリオドで区切られた4つの数字列で、末尾のビルド番号を除いた先頭3区分がタグと一致する。
+2. どちらにも該当しない場合や `DisplayVersion` が見つからない場合は、`gh` でそのリリースの `rustdesk-<タグ>-x86_64.msi` を一時ディレクトリに取得する。MSI がなければ失敗とする。
 3. `msiexec /i <MSI> /qn` でサイレントインストールする。一時ディレクトリは取得やインストールの成否にかかわらず削除する。
 
 ## 後処理
