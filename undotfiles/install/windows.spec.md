@@ -80,7 +80,7 @@ gsudo には `~/scoop/apps/gsudo/current/gsudo.exe` を使う。`gsudo status Is
 1. `--version` のある項目を記載順に1件ずつ実行する。
 2. 残りの WinGet 項目を記載順に処理する。引数の内容と順序が同じ項目が連続する場合は ID をまとめる。
 
-各呼び出しは `winget install <ID...> <args...> --source winget` とする。
+各呼び出しは `winget install <ID...> <args...> --ignore-unavailable --source winget` とする。ソースに見つからない ID があっても、残りの ID の導入を続ける。
 
 ### Scoop
 

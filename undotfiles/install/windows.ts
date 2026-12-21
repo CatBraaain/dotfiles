@@ -681,7 +681,7 @@ function installWingetPackages(packages: readonly WingetPackage[]): void {
 
 function installWingetBatch(ids: readonly string[], args: readonly string[]): void {
   runAllowingFailure(
-    ["winget", "install", ...ids, ...args, "--source", "winget"],
+    ["winget", "install", ...ids, ...args, "--ignore-unavailable", "--source", "winget"],
     wingetUpToDateExitCodes,
   );
 }

@@ -103,7 +103,15 @@ type FailingCommand =
   | `scoop-bucket:${string}`;
 
 function wingetInstall(packageIds: string, ...options: string[]): string[] {
-  return ["winget", "install", ...packageIds.trim().split(/\s+/), ...options, "--source", "winget"];
+  return [
+    "winget",
+    "install",
+    ...packageIds.trim().split(/\s+/),
+    ...options,
+    "--ignore-unavailable",
+    "--source",
+    "winget",
+  ];
 }
 
 function windowsFixture(
