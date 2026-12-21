@@ -2,7 +2,7 @@ import { describe, it } from "bun:test";
 import assert from "node:assert/strict";
 import type { Socket } from "node:net";
 import { PassThrough } from "node:stream";
-import { readFrames } from "./mux-protocol";
+import { readFrames, type PiMetadata } from "./mux-protocol";
 import { INITIAL_SIZE, Terminals, type TerminalTask } from "./mux-terminal";
 
 function channel() {
@@ -21,14 +21,18 @@ function fixture() {
   const viewer = channel();
   const bridge = channel();
   const sizes: number[][] = [];
+  const written: Buffer[] = [];
   const terminal = {
     resize(cols: number, rows: number) {
       sizes.push([cols, rows]);
     },
+    write(bytes: Buffer) {
+      written.push(bytes);
+    },
   };
-  function task() {
+  function task(metadata?: PiMetadata) {
     return {
-      session: { stopping: false },
+      session: { stopping: false, metadata },
       proc: { terminal },
       bridge: bridge.socket,
       size: INITIAL_SIZE,
@@ -47,7 +51,7 @@ function fixture() {
       target,
     );
   }
-  return { terminals, viewer, bridge, sizes, task, attach };
+  return { terminals, viewer, bridge, sizes, written, task, attach };
 }
 
 describe("terminal focus", () => {
@@ -130,5 +134,86 @@ describe("terminal focus", () => {
     terminals.receive(viewer.socket, { op: "resize", epoch: 2, ...INITIAL_SIZE });
     assert.equal(bridge.events.length, windows ? 0 : 2);
     assert.equal(sizes.length, windows ? 2 : 0);
+  });
+});
+
+describe("terminal input", () => {
+  function piMetadata(startup: PiMetadata["startup"]): PiMetadata {
+    return { startup, cwd: "/project", file: "/project/session.jsonl" };
+  }
+
+  function input(terminals: Terminals, socket: Socket, bytes: string) {
+    terminals.receive(socket, {
+      op: "input",
+      epoch: 1,
+      bytes: Buffer.from(bytes).toString("base64"),
+    });
+  }
+
+  it("drops focus reports until the displayed pi reports startup ready", () => {
+    for (const metadata of [undefined, piMetadata("accepted")]) {
+      const { terminals, viewer, written, task, attach } = fixture();
+      attach(task(metadata));
+      input(terminals, viewer.socket, "\x1b[I");
+      input(terminals, viewer.socket, "\x1b[O");
+      assert.deepEqual(written, [], `startup: ${metadata?.startup ?? "none"}`);
+    }
+  });
+
+  it("forwards focus reports once the displayed pi reports startup ready", () => {
+    const { terminals, viewer, written, task, attach } = fixture();
+    attach(task(piMetadata("ready")));
+    input(terminals, viewer.socket, "\x1b[I");
+    assert.deepEqual(written, [Buffer.from("\x1b[I")]);
+  });
+
+  it("drops a focus report split across frames", () => {
+    const { terminals, viewer, written, task, attach } = fixture();
+    attach(task());
+    input(terminals, viewer.socket, "\x1b[");
+    input(terminals, viewer.socket, "I");
+    input(terminals, viewer.socket, "\x1b[");
+    input(terminals, viewer.socket, "O");
+    assert.deepEqual(written, []);
+  });
+
+  it("forwards a lone escape key at once during startup", () => {
+    const { terminals, viewer, written, task, attach } = fixture();
+    attach(task());
+    input(terminals, viewer.socket, "\x1b");
+    input(terminals, viewer.socket, "a");
+    assert.deepEqual(written, [Buffer.from("\x1b"), Buffer.from("a")]);
+  });
+
+  it("releases a held sequence prefix with the next frame", () => {
+    const { terminals, viewer, written, task, attach } = fixture();
+    attach(task());
+    input(terminals, viewer.socket, "\x1b[");
+    input(terminals, viewer.socket, "A");
+    assert.deepEqual(written, [Buffer.from("\x1b[A")]);
+  });
+
+  it("forwards a held sequence prefix once the displayed pi reports startup ready", () => {
+    const { terminals, viewer, written, task, attach } = fixture();
+    const target = task();
+    attach(target);
+    input(terminals, viewer.socket, "\x1b[");
+    target.session.metadata = piMetadata("ready");
+    input(terminals, viewer.socket, "I");
+    assert.deepEqual(written, [Buffer.from("\x1b[I")]);
+  });
+
+  it("keeps the other input sharing a frame with a dropped focus report", () => {
+    const { terminals, viewer, written, task, attach } = fixture();
+    attach(task());
+    input(terminals, viewer.socket, "a\x1b[Ib");
+    assert.deepEqual(written, [Buffer.from("ab")]);
+  });
+
+  it("keeps multi-byte input intact when dropping a focus report", () => {
+    const { terminals, viewer, written, task, attach } = fixture();
+    attach(task());
+    input(terminals, viewer.socket, "あ\x1b[Iい");
+    assert.deepEqual(written, [Buffer.from("あい")]);
   });
 });

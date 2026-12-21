@@ -17,6 +17,7 @@ export type TerminalTask = {
   bridge?: Socket;
   size: Size;
   titles?: TerminalTitles;
+  heldInput?: Buffer;
 };
 
 type Viewer = Size & {
@@ -64,8 +65,9 @@ export class Terminals {
       return;
     }
     if (typeof request.bytes !== "string") throw new Error("Invalid terminal input");
-    if (!task.session.stopping && !task.proc.terminal?.closed)
-      task.proc.terminal?.write(Buffer.from(request.bytes, "base64"));
+    const input = this.takeForwardableInput(task, Buffer.from(request.bytes, "base64"));
+    if (input.length && !task.session.stopping && !task.proc.terminal?.closed)
+      task.proc.terminal?.write(input);
   }
 
   switch(task: TerminalTask, clientPid?: number): void {
@@ -170,6 +172,18 @@ export class Terminals {
     if (title) sendFrame(viewer.socket, { event: "output", epoch: viewer.epoch, bytes: title });
   }
 
+  private takeForwardableInput(task: TerminalTask, received: Buffer): Buffer {
+    const input = task.heldInput ? Buffer.concat([task.heldInput, received]) : received;
+    if (task.session.metadata?.startup === "ready") {
+      task.heldInput = undefined;
+      return input;
+    }
+    const text = input.toString("latin1").replace(FOCUS_REPORT, "");
+    const prefix = FOCUS_REPORT_PREFIX.exec(text)?.[0];
+    task.heldInput = prefix ? Buffer.from(prefix, "latin1") : undefined;
+    return Buffer.from(prefix ? text.slice(0, -prefix.length) : text, "latin1");
+  }
+
   private remove(viewer: Viewer): void {
     if (!this.viewers.delete(viewer.socket)) return;
     this.paint(viewer.task, "remaining");
@@ -178,6 +192,8 @@ export class Terminals {
 
 const ESC = "\x1b";
 const BEL = "\x07";
+const FOCUS_REPORT = new RegExp(`${ESC}\\[[IO]`, "g");
+const FOCUS_REPORT_PREFIX = new RegExp(`${ESC}\\[$`);
 const MAX_TITLE_BYTES = 8192;
 const TITLE_HEADER_BYTES = "\x1b]0;".length;
 const TITLE_BODY = "[^\x00-\x1f]*";
