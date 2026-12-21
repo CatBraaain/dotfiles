@@ -12,6 +12,7 @@ import {
   readdirSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -714,6 +715,90 @@ test.skipIf(process.platform !== "linux")(
     assert(!baseline.paths.includes(target.gitConfig));
   },
 );
+
+function htmlshotSandbox() {
+  const f = sandbox();
+  const executable = join(f.dir, ".agents/cli/htmlshot");
+  const cache = join(f.dir, ".cache/ms-playwright");
+  const chromiumDirectory = join(cache, "chromium-10/chrome-linux64");
+  put(join(f.dir, ".agents/skills/htmlshot/SKILL.md"), "# htmlshot\n");
+  for (const path of [executable, join(chromiumDirectory, "chrome")]) {
+    put(path, "#!/bin/sh\nexit 0\n");
+    chmodSync(path, 0o755);
+  }
+  put(f.entrypoint, "export default process.env.CHROME_CONFIG_HOME ?? null;\n");
+  f.setScenarios({ ...f.example, runtime: { additional_skills: ["htmlshot"], runs: 1 } });
+  return { ...f, executable, cache, chromiumDirectory };
+}
+
+test.skipIf(process.platform !== "linux")(
+  "htmlshot grants only the CLI and selected Chromium distribution and uses trial-local state",
+  () => {
+    const f = htmlshotSandbox();
+    put(join(f.cache, "chromium-9/chrome-linux64/chrome"), "older");
+    put(join(f.cache, "chromium-10/chrome-linux/chrome"), "alternate layout");
+    put(join(f.cache, "chromium_headless_shell-11/chrome-linux64/chrome"), "unrelated");
+    const plan = f.preview();
+    assert.equal(plan.writeBoundary.htmlshot.executable.path, f.executable);
+    assert.equal(plan.writeBoundary.htmlshot.chromiumDirectory, f.chromiumDirectory);
+    const result = f.run(plan.digest);
+    assert.equal(result.status, 0, result.stderr);
+    const trial = join(result.root, "target/run-1");
+    const policy = Bun.YAML.parse(
+      readFileSync(join(trial, "agent/config/guardrails.yaml"), "utf8"),
+    ) as {
+      read: { allow: string[] }[];
+      write: unknown;
+    };
+    const paths = policy.read[0]!.allow;
+    assert.deepEqual(
+      paths.filter(
+        (path) => path.startsWith(join(f.dir, ".agents")) || path.startsWith(join(f.dir, ".cache")),
+      ),
+      [f.executable, f.chromiumDirectory],
+    );
+    assert.deepEqual(policy.write, [{ deny: "/" }, { allow: "." }]);
+    assert.equal(readlinkSync(join(result.root, "write-boundary/bin/htmlshot")), f.executable);
+    const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
+    assert.equal(session.tmp, session.cwd);
+    assert.equal(session.protectedSource, join(session.cwd, ".chrome"));
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "trials without the htmlshot skill do not grant its runtime or redirect temporary files",
+  () => {
+    const f = htmlshotSandbox();
+    f.setScenarios({ ...f.example, runtime: { runs: 1 } });
+    const plan = f.preview();
+    assert.equal(plan.writeBoundary.htmlshot, undefined);
+    const result = f.run(plan.digest);
+    assert.equal(result.status, 0, result.stderr);
+    const trial = join(result.root, "target/run-1");
+    const policy = readFileSync(join(trial, "agent/config/guardrails.yaml"), "utf8");
+    assert(!policy.includes(f.executable));
+    assert(!policy.includes(f.cache));
+    const session = JSON.parse(readFileSync(join(trial, "sessions/fake.jsonl"), "utf8"));
+    assert.equal(session.tmp, f.dir);
+    assert.equal(session.protectedSource, null);
+  },
+);
+
+for (const dependency of ["executable", "chromiumDirectory"] as const) {
+  test.skipIf(process.platform !== "linux")(
+    `htmlshot rejects a symlink redirecting ${dependency} before launch`,
+    () => {
+      const f = htmlshotSandbox();
+      const plan = f.preview();
+      const outside = join(f.dir, "outside");
+      renameSync(f[dependency], outside);
+      symlinkSync(outside, f[dependency]);
+      const result = f.run(plan.digest);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /canonical executable path/);
+    },
+  );
+}
 
 test.skipIf(process.platform !== "linux")(
   "the guarded AGENTS.md trial reads only its own instructions, fixture and runtime",

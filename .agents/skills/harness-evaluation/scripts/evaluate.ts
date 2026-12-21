@@ -331,8 +331,10 @@ async function execute(
             env: {
               ...options.env,
               PATH: [boundaryStage.bin, searchPath].join(delimiter),
-              ...(boundaryStage.mcp
-                ? { TMPDIR: options.cwd, NODE_DISABLE_COMPILE_CACHE: "1" }
+              ...(boundaryStage.mcp || plan.writeBoundary.htmlshot ? { TMPDIR: options.cwd } : {}),
+              ...(boundaryStage.mcp ? { NODE_DISABLE_COMPILE_CACHE: "1" } : {}),
+              ...(plan.writeBoundary.htmlshot
+                ? { CHROME_CONFIG_HOME: join(options.cwd, ".chrome") }
                 : {}),
               EVAL_GUARD_TICKET: plan.tools.includes("ticket_create")
                 ? JSON.stringify({

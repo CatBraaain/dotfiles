@@ -91,6 +91,8 @@ runtime:
 
 親のモデル・thinking が取得できない環境では YAML で指定する。追加ツールを使う場合は `agent_dir: isolated`、`extensions: false` のまま、たとえば `tools: [ticket_create]` と指定する。起票先は試行専用ストアに限る。起票には `~/.agents/cli/ticket`、Web検索・取得には `uvx` と `/usr/bin/which` が必要。自動発見で既存の同名スキルが優先される場合は、`skill_discovery: false` のまま、残すスキルだけを `additional_skills` に並べる。
 
+Linux・WSL の隔離試行で `additional_skills: [htmlshot]` を指定すると、Bash で画像を生成・検証できる。計画には、追加で読み取りを許可する `~/.agents/cli/htmlshot` と Playwright の Chromium 配布ディレクトリが表示される。どちらも導入済みであることが必要。
+
 ## 実行するシナリオの選び方
 
 1. シナリオのファイルやディレクトリが指定されていればそこを調べる。指定がなければ、[置き場所](#置き場所)に従って `.harness-evals/` を調べる。

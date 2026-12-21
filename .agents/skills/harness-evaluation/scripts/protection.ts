@@ -52,8 +52,33 @@ function findExecutable(name: string, searchPath: string) {
   }
 }
 
+function selectHtmlshot() {
+  const cache = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "ms-playwright");
+  const chrome = readdirSync(cache)
+    .filter((name) => /^chromium-\d+$/.test(name))
+    .sort((a, b) => Number(b.slice("chromium-".length)) - Number(a.slice("chromium-".length)))
+    .flatMap((version) =>
+      ["chrome-linux64", "chrome-linux"].map((layout) => join(cache, version, layout, "chrome")),
+    )
+    .find((path) => statSync(path, { throwIfNoEntry: false })?.isFile());
+  assert(chrome, `Missing Playwright Chromium for htmlshot in ${cache}`);
+  return {
+    executable: checkedExecutable(join(homedir(), ".agents", "cli", "htmlshot")),
+    chromiumDirectory: dirname(chrome),
+    chromium: checkedExecutable(chrome),
+  };
+}
+
+function checkedExecutable(path: string) {
+  assert.equal(realpathSync(path), path, `Expected a canonical executable path: ${path}`);
+  accessSync(path, constants.X_OK);
+  const stat = statSync(path);
+  assert(stat.isFile(), `Expected an executable file: ${path}`);
+  return { path, size: stat.size, modified: stat.mtimeMs };
+}
+
 export function selectWriteBoundary(
-  runtime: { agentDir: string; extensions: unknown; tools?: string[] },
+  runtime: { agentDir: string; extensions: unknown; tools?: string[]; skills?: string[] },
   searchPath: string,
 ) {
   const { tools = [] } = runtime;
@@ -151,6 +176,7 @@ export function selectWriteBoundary(
         ...(stealthweb ? ["--no-approve", "-e", "builtin:mcp"] : []),
       ],
       stealthweb,
+      htmlshot: runtime.skills?.includes("htmlshot") ? selectHtmlshot() : undefined,
       runtimePaths,
       executables,
       searchPath,
@@ -350,6 +376,8 @@ export function stageWriteBoundary(runRoot: string, boundary: WriteBoundary, dep
   symlinkSync(boundary.plan.executables.bun.path, join(bin, "bun"), "file");
   const ticket = boundary.plan.executables.ticket;
   if (ticket) symlinkSync(ticket.path, join(bin, "ticket"), "file");
+  const htmlshot = boundary.plan.htmlshot;
+  if (htmlshot) symlinkSync(htmlshot.executable.path, join(bin, "htmlshot"), "file");
   const mcp = prepareStealthweb(boundary.plan);
   installDependencies(boundary, depsRoot);
   symlinkSync(join(depsRoot, "node_modules"), join(stage, "node_modules"), "dir");
@@ -363,11 +391,13 @@ function restrictedReadPolicy(
   stage: BoundaryStage,
   inputs: string[],
 ) {
+  const { htmlshot } = boundary;
   const allowed = [
     stage.root,
     stage.depsRoot,
     ...boundary.runtimePaths,
     ...(boundary.executables.ticket ? [boundary.executables.ticket.path] : []),
+    ...(htmlshot ? [htmlshot.executable.path, htmlshot.chromiumDirectory] : []),
     ...inputs,
   ];
   for (const path of allowed) {
