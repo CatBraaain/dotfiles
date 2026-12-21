@@ -20,24 +20,41 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { markingPath, readInstallProfile, type InstallProfile } from "./marking.ts";
+import {
+  bundledNodePackages,
+  bunPackages,
+  goConflicts,
+  goDirectory,
+  goExecutable,
+  goInstallArg,
+  goToolPath,
+  isRecord,
+  npmPackages,
+  packageName,
+  toolPackages,
+} from "./packages.ts";
 import { PI_LAUNCHER_NAME, PI_PACKAGE } from "./windows-pi.ts";
 
 type WingetPackage = { key: "winget"; id: string; args: readonly string[] };
 type ScoopPackage = { key: "scoop"; name: string };
+type PackageKey = "bun" | "npm" | "cargo" | "uv" | "go";
+type PackageSpecs = Record<PackageKey, string[]>;
 type CustomInstaller = { install: () => void | Promise<void>; required?: true };
 type InstallEntry =
   | WingetPackage
   | ScoopPackage
-  | { key: "bun"; name: string }
+  | { key: "bun" | "npm" | "cargo" | "go"; name: string }
   | { key: "uv"; name: string; spec: string }
   | { key: "run"; command: string }
   | ({ key: "custom"; name: string } & CustomInstaller);
@@ -124,7 +141,26 @@ export async function installWindows(
   installWingetPackages(entries.filter((entry) => entry.key === "winget"));
   refreshProcessPath();
   installAndUpdateScoopApps(scoopAppNames(entries), bucketDir);
-  await installInOrder(entries.filter((entry) => entry.key !== "winget" && entry.key !== "scoop"));
+  const selected = [...necessary, ...entries];
+  const specs: PackageSpecs = { bun: [], npm: [], cargo: [], uv: [], go: [] };
+  for (const entry of selected) {
+    switch (entry.key) {
+      case "uv":
+      case "npm":
+      case "cargo":
+      case "go":
+      case "bun":
+        specs[entry.key].push(entry.name);
+        break;
+      case "custom":
+        if (entry.name === "pi") specs.npm.push(PI_PACKAGE);
+    }
+  }
+  const blockedGo = await installInOrder(
+    entries.filter((entry) => entry.key !== "winget" && entry.key !== "scoop"),
+    specs.go,
+  );
+  removeUndeclaredPackages(selected, specs, blockedGo);
 
   if (profile === "dev") return;
   removeDesktopShortcuts(desktop);
@@ -133,31 +169,72 @@ export async function installWindows(
 
 async function installInOrder(
   entries: readonly Exclude<InstallEntry, WingetPackage | ScoopPackage>[],
-): Promise<void> {
+  goSpecs: string[] = [],
+): Promise<string[] | null> {
+  let blockedGo: Set<string> | null = new Set();
   for (const entry of entries) {
-    switch (entry.key) {
-      case "bun":
-        installBunPackage(entry.name);
-        break;
-      case "run":
-        runUserPowerShell(entry.command);
-        break;
-      case "uv":
-      case "custom":
-        try {
-          if (entry.key === "uv") runUserScoopShim("uv.exe", ["tool", "install", "-q", entry.spec]);
-          else await entry.install();
-        } catch (error) {
-          if (entry.key === "custom" && entry.required) throw error;
-          console.error(`${entry.name} install failed: ${message(error)}`);
+    if (entry.key === "run") {
+      runUserPowerShell(entry.command);
+      continue;
+    }
+    try {
+      switch (entry.key) {
+        case "bun":
+          installBunPackage(entry.name);
+          break;
+        case "custom":
+          await entry.install();
+          break;
+        case "uv":
+          runUserScoopShim("uv.exe", ["tool", "install", "-q", entry.spec]);
+          break;
+        case "npm":
+          run(userCommand(...npmCommand(), "install", "-g", entry.name), {
+            cwd: cmdWorkingDirectory(),
+          });
+          break;
+        case "cargo":
+          run(userCommand(languageCommand("cargo"), "install", entry.name), {
+            cwd: cmdWorkingDirectory(),
+          });
+          break;
+        case "go": {
+          const executable = goExecutable(entry.name, "win32");
+          if (!blockedGo || blockedGo.has(executable)) break;
+          let status: string;
+          try {
+            status = output(
+              userCommand(
+                process.execPath,
+                "-e",
+                "console.log((await import(process.argv[1])).checkGoTargetAsUser(process.argv[2], process.argv.slice(3)))",
+                import.meta.path,
+                executable,
+                ...goSpecs,
+              ),
+              { cwd: cmdWorkingDirectory() },
+            );
+            if (status !== "ready" && status !== "conflict")
+              throw new Error(`Invalid Go preflight result: ${status}`);
+          } catch (error) {
+            blockedGo = null;
+            throw error;
+          }
+          if (status === "conflict") {
+            blockedGo.add(executable);
+            throw new Error(`Conflicting Go output or unmanaged file: ${executable}`);
+          }
+          run(userCommand(languageCommand("go"), "install", goInstallArg(entry.name)), {
+            cwd: cmdWorkingDirectory(),
+          });
         }
-        break;
-      default: {
-        const unexpected: never = entry;
-        throw new Error(`Unexpected install entry: ${String(unexpected)}`);
       }
+    } catch (error) {
+      if (entry.key === "custom" && entry.required) throw error;
+      console.error(`${entry.name} install failed: ${message(error)}`);
     }
   }
+  return blockedGo ? [...blockedGo] : null;
 }
 
 function selfElevate(): Promise<never> {
@@ -226,8 +303,13 @@ function runningScoopApps(): Set<string> {
   const escapedAppsDir = appsDir.replaceAll("'", "''");
   const script = `Get-Process | Where-Object { $_.Path -like '${escapedAppsDir}\\*' } | Select-Object -ExpandProperty Path`;
   const processPaths = output(["powershell", "-NoProfile", "-Command", script]);
+  return scoopAppsFromPaths(processPaths.split(/\r?\n/));
+}
+
+function scoopAppsFromPaths(paths: readonly string[]): Set<string> {
+  const appsDir = win32.join(homedir(), "scoop", "apps");
   const runningApps = new Set<string>();
-  for (const line of processPaths.split(/\r?\n/)) {
+  for (const line of paths) {
     const processPath = line.trim();
     if (!processPath) continue;
     const relativePath = win32.relative(appsDir, processPath);
@@ -262,11 +344,12 @@ function runScoop(command: readonly string[]): number | null {
   return runInheritingIO(command, { cwd: cmdWorkingDirectory() });
 }
 
-function runScoopAllowingFailure(command: readonly string[]): void {
+function runScoopAllowingFailure(command: readonly string[]): boolean {
   const exitCode = runScoop(command);
   if (exitCode !== 0) {
     console.error(`command failed with exit code ${exitCode}: ${command.join(" ")}`);
   }
+  return exitCode === 0;
 }
 
 function scoopAppNames(entries: readonly InstallEntry[]): string[] {
@@ -424,8 +507,8 @@ function scoopShimExecutable(name: string): string {
 function isScoopAppInstalled(app: string): boolean {
   const currentDir = scoopAppCurrentDir(app);
   return (
-    existsSync(join(currentDir, scoopManifestFile)) &&
-    existsSync(join(currentDir, scoopInstallInfoFile))
+    !!lstatSync(join(currentDir, scoopManifestFile), { throwIfNoEntry: false }) &&
+    !!lstatSync(join(currentDir, scoopInstallInfoFile), { throwIfNoEntry: false })
   );
 }
 
@@ -488,9 +571,19 @@ function parseInstallEntry(rawEntry: unknown, list: string, position: number): I
       if (typeof value !== "string" || !scoopAppName.test(value))
         throw new Error(`${label} has an invalid Scoop app name`);
       return { key, name: value };
+    case "cargo":
+    case "go":
+      if (typeof value !== "string") throw new Error(`${label} has an invalid ${key} package`);
+      try {
+        packageName(key, value);
+      } catch (error) {
+        throw new Error(`${label}: ${message(error)}`);
+      }
+      return { key, name: value };
+    case "npm":
     case "bun":
       if (!isBunPackageSpec(value))
-        throw new Error(`${label} has an invalid bun package name or version`);
+        throw new Error(`${label} has an invalid ${key} package name or version`);
       return { key, name: value };
     case "uv": {
       const match = typeof value === "string" ? uvPackageSpec.exec(value) : null;
@@ -601,6 +694,437 @@ function installBunPackage(name: string): void {
   }
 }
 
+type UserSync = { specs: PackageSpecs; running: string[]; blockedGo: string[] | null };
+
+function removeUndeclaredPackages(
+  entries: InstallEntry[],
+  specs: PackageSpecs,
+  blockedGo: string[] | null,
+): void {
+  const running = runningPackagePaths();
+  const command = userCommand(
+    process.execPath,
+    "-e",
+    "(await import(process.argv[1])).syncPackagesAsUser(JSON.parse(await Bun.stdin.text()))",
+    import.meta.path,
+  );
+  try {
+    run(command, {
+      cwd: cmdWorkingDirectory(),
+      stdin: Buffer.from(JSON.stringify({ specs, running, blockedGo } satisfies UserSync)),
+    });
+  } catch (error) {
+    console.error(`User package sync failed: ${message(error)}`);
+  }
+
+  try {
+    const listing = output([process.execPath, "pm", "ls", "-g"], { cwd: cmdWorkingDirectory() });
+    const names = bunPackages(listing);
+    const root = listing.slice(0, listing.lastIndexOf(" node_modules ("));
+    removeNodePackages("bun", root, names, specs.bun, running);
+  } catch (error) {
+    console.error(`bun state: ${message(error)}`);
+  }
+  removeScoopApps(entries, running);
+}
+
+function runningPackagePaths(): string[] {
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+    "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Select-Object ExecutablePath, CommandLine)",
+  ].join("; ");
+  const processes: unknown = JSON.parse(output(["powershell", "-NoProfile", "-Command", script]));
+  if (!Array.isArray(processes) || !processes.length)
+    throw new Error("Invalid running process list");
+  const paths = new Set<string>();
+  for (const proc of processes) {
+    if (!isRecord(proc)) throw new Error("Invalid process record");
+    const { ExecutablePath, CommandLine } = proc;
+    if (ExecutablePath !== null && typeof ExecutablePath !== "string")
+      throw new Error("Invalid process executable path");
+    if (CommandLine !== null && typeof CommandLine !== "string")
+      throw new Error("Invalid process command line");
+    if (ExecutablePath) paths.add(normalizePathEntry(ExecutablePath));
+    if (!CommandLine) continue;
+    const script = launcherScript(CommandLine);
+    if (script && win32.isAbsolute(script)) paths.add(normalizePathEntry(script));
+  }
+  return [...paths];
+}
+
+function launcherScript(commandLine: string): string | undefined {
+  const [command, ...args] = Array.from(commandLine.matchAll(/(?:"[^"]*"|[^\s"]+)+/g), ([arg]) =>
+    arg.replaceAll('"', ""),
+  );
+  if (!command) return;
+  const launcher = win32
+    .basename(command)
+    .toLowerCase()
+    .replace(/\.exe$/, "");
+  if (!/^(?:node|bun|pythonw?|pwsh|powershell|cmd|cscript|wscript)$/.test(launcher)) return;
+  let canRun = launcher === "bun";
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (arg === "--") return args[index + 1];
+    if (canRun && arg === "run") {
+      canRun = false;
+      continue;
+    }
+    if (launcher === "node" || launcher === "bun") {
+      if (/^(?:-e|--eval|-p|--print)(?:=|$)/.test(arg)) return;
+      if (
+        /^(?:-r|--require|--import|--preload|--loader|--experimental-loader|--env-file|--conditions|-C|--cwd|--config)$/.test(
+          arg,
+        )
+      ) {
+        index++;
+        continue;
+      }
+    }
+    if (arg.startsWith("-") || (launcher === "cmd" && /^\/[cdks]$/i.test(arg))) continue;
+    return arg;
+  }
+}
+
+export function syncPackagesAsUser({ specs, running, blockedGo }: UserSync): void {
+  if (isElevated()) throw new Error("Cannot remove user packages with administrator privileges");
+  for (const key of ["uv", "npm", "cargo", "go"] as const) {
+    try {
+      if (!hasManager(key)) {
+        if (specs[key].length) throw new Error(`${key} is not installed`);
+        continue;
+      }
+      switch (key) {
+        case "npm": {
+          const prefix = npmPrefix();
+          const listing = output([
+            ...npmCommand(),
+            "ls",
+            "-g",
+            "--prefix",
+            prefix,
+            "--depth=0",
+            "--json",
+          ]);
+          removeNodePackages(key, prefix, npmPackages(listing), specs.npm, running);
+          break;
+        }
+        case "uv":
+        case "cargo":
+          removeTools(key, specs[key], running);
+          break;
+        case "go":
+          if (blockedGo) removeGoTools(specs.go, running, blockedGo);
+      }
+    } catch (error) {
+      console.error(`${key} state: ${message(error)}`);
+    }
+  }
+}
+
+function languageCommand(key: "go" | "cargo"): string {
+  const exe = `${key}.exe`;
+  const shim = scoopShimExecutable(exe);
+  if (lstatSync(shim, { throwIfNoEntry: false })) return shim;
+  if (key === "cargo") {
+    const cargo = join(scoopAppCurrentDir("rustup"), ".cargo", "bin", exe);
+    if (lstatSync(cargo, { throwIfNoEntry: false })) return cargo;
+  }
+  return key;
+}
+
+function hasManager(key: Exclude<PackageKey, "bun">): boolean {
+  if (key === "cargo" || key === "go") {
+    if (languageCommand(key) !== key || Bun.which(`${key}.exe`)) return true;
+    if (!process.env.Path) throw new Error("Cannot inspect Path");
+    for (const dir of process.env.Path.split(";")) {
+      if (!dir) continue;
+      const file = join(dir.replace(/^"(.*)"$/, "$1"), `${key}.exe`);
+      if (lstatSync(file, { throwIfNoEntry: false })) throw new Error(`Not executable: ${file}`);
+    }
+    return false;
+  }
+  const files = key === "npm" ? npmCommand() : [scoopShimExecutable("uv.exe")];
+  const present = files.filter((file) => lstatSync(file, { throwIfNoEntry: false }));
+  if (present.length === files.length) return true;
+  if (present.length || isScoopAppInstalled(key === "npm" ? "nodejs-lts" : "uv"))
+    throw new Error(`Incomplete ${key} installation`);
+  return false;
+}
+
+function removeNodePackages(
+  key: "bun" | "npm",
+  root: string,
+  installed: string[],
+  specs: string[],
+  running: string[],
+): void {
+  const keep = new Set(specs.map((spec) => packageName(key, spec)));
+  if (key === "npm") {
+    for (const name of bundledNodePackages) keep.add(name);
+    if (running.includes(normalizePathEntry(join(root, "pi.exe")))) keep.add(PI_PACKAGE);
+  }
+  if (!installed.length) return;
+  const bin =
+    key === "npm"
+      ? root
+      : output([process.execPath, "pm", "bin", "-g"], { cwd: cmdWorkingDirectory() });
+  if (!isAbsolute(bin) || /[\r\n\0]/.test(bin)) throw new Error(`Invalid ${key} binary directory`);
+  const shims = running
+    .filter((path) => win32.dirname(path) === normalizePathEntry(bin))
+    .map((path) => win32.basename(path).replace(/\.(?:exe|cmd|ps1)$/, ""));
+  for (const name of installed) {
+    if (keep.has(name)) continue;
+    const directory = join(root, "node_modules", name);
+    if (
+      runsFromDirectory(directory, running) ||
+      (shims.length && hasActiveShim(directory, name, shims))
+    )
+      keep.add(name);
+  }
+  const command =
+    key === "npm"
+      ? [...npmCommand(), "uninstall", "-g", "--prefix", root]
+      : [process.execPath, "remove", "-g"];
+  for (const name of installed) {
+    if (!keep.has(name)) removePackage(key, name, [...command, name]);
+  }
+}
+
+function runsFromDirectory(directory: string, running: string[]): boolean {
+  const paths = [directory];
+  if (lstatSync(directory, { throwIfNoEntry: false })) paths.push(realpathSync(directory));
+  return paths.some((dir) =>
+    running.some((path) => path.startsWith(normalizePathEntry(dir) + win32.sep)),
+  );
+}
+
+function hasActiveShim(directory: string, name: string, shims: string[]): boolean {
+  const file = join(directory, "package.json");
+  const manifest: unknown = JSON.parse(readFileSync(file, "utf8"));
+  if (!isRecord(manifest)) throw new Error(`Invalid package manifest: ${file}`);
+  const bin = manifest.bin;
+  if (bin === undefined) return false;
+  if (typeof bin === "string") return shims.includes(win32.basename(name).toLowerCase());
+  if (!isRecord(bin)) throw new Error(`Invalid package bin: ${file}`);
+  return Object.keys(bin).some((key) => shims.includes(key.toLowerCase()));
+}
+
+function removeTools(key: "uv" | "cargo", specs: string[], running: string[]): void {
+  const uv = [scoopShimExecutable("uv.exe"), "tool"];
+  const command = key === "uv" ? uv : [languageCommand("cargo")];
+  const listing = key === "uv" ? [...command, "list"] : [...command, "install", "--list"];
+  const installed = toolPackages(key, output(listing));
+  if (!installed.size) return;
+  const keep = new Set(specs.map((spec) => packageName(key, spec)));
+  const root = key === "uv" ? output([...uv, "dir"]) : cargoInstallRoot();
+  const bin = key === "uv" ? output([...uv, "dir", "--bin"]) : join(root, "bin");
+  if ([root, bin].some((path) => !isAbsolute(path) || /[\r\n\0]/.test(path)))
+    throw new Error(`Invalid ${key} tool directory`);
+  for (const [name, binaries] of installed) {
+    const directory = normalizePathEntry(join(root, name));
+    if (keep.has(name)) continue;
+    if (key === "uv" && running.some((path) => path.startsWith(directory + win32.sep))) continue;
+    const active = binaries.some((file) => {
+      const executable = normalizePathEntry(join(bin, file));
+      return (
+        running.includes(executable) ||
+        (!executable.endsWith(".exe") && running.includes(executable + ".exe"))
+      );
+    });
+    if (active) continue;
+    removePackage(key, name, [...command, "uninstall", name]);
+  }
+}
+
+function cargoInstallRoot(): string {
+  if (process.env.CARGO_INSTALL_ROOT) return process.env.CARGO_INSTALL_ROOT;
+  const home = process.env.CARGO_HOME || join(homedir(), ".cargo");
+  for (const filename of ["config", "config.toml"]) {
+    const file = join(home, filename);
+    if (!lstatSync(file, { throwIfNoEntry: false })) continue;
+    const config = Bun.TOML.parse(readFileSync(file, "utf8"));
+    if (!isRecord(config)) throw new Error(`Invalid Cargo config: ${file}`);
+    const { install } = config;
+    if (install === undefined) return home;
+    if (!isRecord(install)) throw new Error(`Invalid install settings: ${file}`);
+    if (install.root === undefined) return home;
+    if (typeof install.root !== "string" || !install.root)
+      throw new Error(`Invalid install.root: ${file}`);
+    return resolve(dirname(home), install.root);
+  }
+  return home;
+}
+
+function removePackage(key: PackageKey, name: string, command: string[]): void {
+  try {
+    run(command, { cwd: cmdWorkingDirectory() });
+  } catch (error) {
+    console.error(`${key} uninstall ${name}: ${message(error)}`);
+  }
+}
+
+function readGoDirectory() {
+  return goDirectory(output([languageCommand("go"), "env", "-json", "GOPATH", "GOBIN"]), "win32");
+}
+
+function readGoTool(file: string): string | undefined {
+  if (!lstatSync(file).isFile()) return;
+  const result = Bun.spawnSync([languageCommand("go"), "version", "-m", file], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (result.exitCode === 0) return goToolPath(result.stdout.toString(), basename(file), "win32");
+  const reason = result.stderr.toString().trim();
+  if (result.exitCode === 1 && /: (?:not a Go executable|unrecognized file format)$/.test(reason))
+    return;
+  throw new Error(reason || `go version failed: ${file}`);
+}
+
+export function checkGoTargetAsUser(executable: string, specs: string[]): "ready" | "conflict" {
+  if (isElevated()) throw new Error("Cannot inspect Go tools with administrator privileges");
+  const { directory } = readGoDirectory();
+  const file = join(directory, executable);
+  const existing = lstatSync(file, { throwIfNoEntry: false });
+  const unmanaged = existing && !readGoTool(file) ? [executable] : [];
+  return goConflicts(specs, unmanaged, "win32").has(executable) ? "conflict" : "ready";
+}
+
+function removeGoTools(specs: string[], running: string[], blockedGo: string[]): void {
+  const { directory, isDefault } = readGoDirectory();
+  if (!isDefault) throw new Error(`Non-default GOBIN: ${directory}`);
+  const stat = lstatSync(directory, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isDirectory() || stat.isSymbolicLink())
+    throw new Error(`Unsafe Go directory: ${directory}`);
+
+  const keep = new Set(specs.map((spec) => packageName("go", spec)));
+  const conflicts = goConflicts(specs, [], "win32");
+  for (const name of blockedGo) conflicts.add(name);
+  const removals = new Map<string, string>();
+  for (const name of readdirSync(directory)) {
+    if (!/\.exe$/i.test(name) || conflicts.has(name.toLowerCase())) continue;
+    const file = join(directory, name);
+    if (running.includes(normalizePathEntry(file))) continue;
+    const path = readGoTool(file);
+    if (path && !keep.has(path)) removals.set(file, path);
+  }
+  for (const [file, path] of removals) {
+    const current = lstatSync(directory);
+    if (!current.isDirectory() || current.isSymbolicLink() || readGoTool(file) !== path)
+      throw new Error(`Go tool changed: ${file}`);
+    try {
+      unlinkSync(file);
+    } catch (error) {
+      console.error(`go uninstall ${path}: ${message(error)}`);
+    }
+  }
+}
+
+function scoopShimProvider(name: string): string {
+  const file = scoopShimExecutable(`${name}.shim`);
+  const firstLine = readFileSync(file, "utf8").split(/\r?\n/, 1)[0]!.trim();
+  const target = /^path\s*=\s*"([^"]+)"$/i.exec(firstLine)?.[1];
+  const [provider] = target && win32.isAbsolute(target) ? scoopAppsFromPaths([target]) : [];
+  if (!provider || !scoopAppName.test(provider))
+    throw new Error(`Invalid Scoop shim target: ${file}`);
+  return provider;
+}
+
+function scoopToolProviders(entries: InstallEntry[]): string[] {
+  const providers: string[] = [];
+  const shims = new Set<string>();
+  if (
+    lstatSync(scoopShimExecutable("uv.exe"), { throwIfNoEntry: false }) ||
+    lstatSync(scoopShimExecutable("uv.shim"), { throwIfNoEntry: false })
+  )
+    shims.add("uv");
+  for (const entry of entries) {
+    if (entry.key !== "custom") continue;
+    if (entry.name === "rustdesk") shims.add("gh");
+    if (entry.name === "playwright-chromium") shims.add("uvx");
+  }
+  for (const key of ["go", "cargo"] as const) {
+    const command = languageCommand(key);
+    if (command === scoopShimExecutable(`${key}.exe`)) shims.add(key);
+    else if (command !== key) providers.push(...scoopAppsFromPaths([command]));
+  }
+  for (const shim of shims) providers.push(scoopShimProvider(shim));
+  return providers;
+}
+
+function removeScoopApps(entries: InstallEntry[], running: string[]): void {
+  const declared = scoopAppNames(entries);
+  if (!lstatSync(scoopShimExecutable(scoopCmd), { throwIfNoEntry: false })) {
+    if (declared.length) throw new Error("Scoop is not installed");
+    return;
+  }
+  const keep = scoopAppsFromPaths(running);
+  const required = [
+    "scoop",
+    "gsudo",
+    "nodejs-lts",
+    "7zip",
+    "innounp",
+    "innounp-unicode",
+    "lessmsi",
+    "dark",
+    "wixtoolset",
+  ];
+  for (const app of [...required, ...declared]) keep.add(app.toLowerCase());
+
+  const apps = readdirSync(join(homedir(), "scoop", "apps"), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .filter(isScoopAppInstalled);
+  if (apps.every((app) => keep.has(app.toLowerCase()))) return;
+  for (const provider of scoopToolProviders(entries)) keep.add(provider);
+  if (apps.every((app) => keep.has(app.toLowerCase()))) return;
+
+  const dependencies = new Map<string, string[]>();
+  for (const app of apps) {
+    if (!scoopAppName.test(app)) throw new Error(`Invalid installed Scoop app: ${app}`);
+    const manifestPath = join(scoopAppCurrentDir(app), scoopManifestFile);
+    const manifest: unknown = JSON.parse(readFileSync(manifestPath, "utf8").replace(/^\uFEFF/, ""));
+    if (!isRecord(manifest)) throw new Error(`Invalid Scoop manifest: ${app}`);
+    const depends = manifest.depends === undefined ? [] : [manifest.depends].flat();
+    const names = depends.map((dep) => {
+      if (typeof dep !== "string") throw new Error(`Invalid Scoop dependency for ${app}`);
+      const parts = dep.split("/");
+      if (parts.length > 2 || !parts.every((part) => scoopAppName.test(part)))
+        throw new Error(`Invalid Scoop dependency for ${app}: ${dep}`);
+      return parts.at(-1)!.toLowerCase();
+    });
+    dependencies.set(app.toLowerCase(), names);
+  }
+
+  const order: string[] = [];
+  const visiting = new Set<string>();
+  function visit(app: string): void {
+    if (visiting.has(app)) throw new Error(`Circular Scoop dependency: ${app}`);
+    if (!dependencies.has(app) || order.includes(app)) return;
+    visiting.add(app);
+    for (const dep of dependencies.get(app)!) visit(dep);
+    visiting.delete(app);
+    order.push(app);
+  }
+  for (const app of dependencies.keys()) visit(app);
+  for (const app of order.reverse()) {
+    if (!keep.has(app)) {
+      const success = runScoopAllowingFailure(userScoopCommand(["uninstall", app]));
+      const directory = dirname(scoopAppCurrentDir(app));
+      if (
+        success &&
+        (!lstatSync(directory, { throwIfNoEntry: false }) || !readdirSync(directory).length)
+      )
+        continue;
+      if (success) console.error(`Scoop did not uninstall ${app}`);
+    }
+    for (const dep of dependencies.get(app)!) keep.add(dep);
+  }
+}
+
 function installPi(): void {
   run(
     userCommand(
@@ -612,23 +1136,29 @@ function installPi(): void {
   );
 }
 
-export function installPiAsUser(): void {
-  if (isElevated()) throw new Error("Cannot install pi with administrator privileges");
+function npmCommand(): string[] {
   const nodeDir = scoopAppCurrentDir("nodejs-lts");
-  const npm = [
-    join(nodeDir, "node.exe"),
-    join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
-  ];
-  const cwd = cmdWorkingDirectory();
-  run([...npm, "install", "-g", "--ignore-scripts", PI_PACKAGE], { cwd });
-  const prefix = output([...npm, "prefix", "--global"], { cwd });
+  return [join(nodeDir, "node.exe"), join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js")];
+}
+
+function npmPrefix(): string {
+  const prefix = output([...npmCommand(), "prefix", "--global"], { cwd: cmdWorkingDirectory() });
   if (
     !isAbsolute(prefix) ||
-    /[\r\n]/.test(prefix) ||
+    /[\r\n\0]/.test(prefix) ||
     (process.platform === "win32" && parse(prefix).root.length <= 1)
   ) {
     throw new Error(`Invalid npm global prefix: ${prefix}`);
   }
+  return prefix;
+}
+
+export function installPiAsUser(): void {
+  if (isElevated()) throw new Error("Cannot install pi with administrator privileges");
+  run([...npmCommand(), "install", "-g", "--ignore-scripts", PI_PACKAGE], {
+    cwd: cmdWorkingDirectory(),
+  });
+  const prefix = npmPrefix();
   const destination = join(prefix, "pi.exe");
   const dist = join(import.meta.dir, "../../dist");
   mkdirSync(dist, { recursive: true });
@@ -860,7 +1390,7 @@ function isElevated(): boolean {
   return status.exitCode === 0;
 }
 
-type CommandOptions = { cwd?: string; env?: NodeJS.ProcessEnv };
+type CommandOptions = { cwd?: string; env?: NodeJS.ProcessEnv; stdin?: Buffer };
 
 function run(command: readonly string[], options?: CommandOptions): void {
   const exitCode = runInheritingIO(command, options);

@@ -17,7 +17,12 @@ import * as os from "node:os";
 import { tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
 import type { InstallProfile } from "./marking";
-import { installPiAsUser, installWindows } from "./windows";
+import {
+  checkGoTargetAsUser,
+  installPiAsUser,
+  installWindows,
+  syncPackagesAsUser,
+} from "./windows";
 import { PI_LAUNCHER_NAME } from "./windows-pi";
 
 const wingetSourceId = "Microsoft.Winget.Source_8wekyb3d8bbwe";
@@ -86,6 +91,8 @@ type FailingCommand =
   | "pwsh"
   | "pwsh-spawn"
   | "running-apps"
+  | "running-packages"
+  | `scoop-uninstall:${string}`
   | "checkver"
   | `unresolved:${string}`
   | "scoop-batch-update"
@@ -209,6 +216,20 @@ function windowsFixture(
   const nodeDir = scoopAppCurrent("nodejs-lts");
   const nodeExe = join(nodeDir, "node.exe");
   const npm = [nodeExe, join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js")];
+  for (const file of [...npm, scoopCmd]) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, "tool");
+  }
+  function seedShim(name: string, app: string) {
+    const file = scoopShim(`${name}.exe`);
+    const target = win32.join(scoopAppCurrent(app), "bin", `${name}.exe`);
+    writeFileSync(file, "tool");
+    writeFileSync(scoopShim(`${name}.shim`), `path = "${target}"\r\n`);
+    return file;
+  }
+  seedShim("uv", "uv");
+  seedShim("uvx", "uv");
+  seedShim("gh", "gh");
   const piInstall = [
     ...npm,
     "install",
@@ -259,6 +280,26 @@ function windowsFixture(
   }
 
   const commands: string[][] = [];
+  const uv = [scoopShim("uv.exe"), "tool"];
+  const npmList = [...npm, "ls", "-g", "--prefix", npmPrefix, "--depth=0", "--json"];
+  const bunList = [process.execPath, "pm", "ls", "-g"];
+  const bunRoot = join(userProfile, "bun global");
+  const bunBin = join(userProfile, "bun bin");
+  const uvRoot = join(userProfile, "uv tools");
+  const uvBin = join(userProfile, "uv bin");
+  const outputs = new Map([
+    [bunList.join(" "), `${bunRoot} node_modules (0 installed)`],
+    [npmList.join(" "), "{}"],
+    [[...uv, "list"].join(" "), "No tools installed"],
+    [[...uv, "dir"].join(" "), uvRoot],
+    [[...uv, "dir", "--bin"].join(" "), uvBin],
+  ]);
+  const syncCalls: { args: string[]; elevated: boolean; cwd?: string }[] = [];
+  function result(stdout = "", exitCode = 0, stderr = "") {
+    return { stdout: Buffer.from(stdout), stderr: Buffer.from(stderr), exitCode } as ReturnType<
+      typeof Bun.spawnSync
+    >;
+  }
 
   async function execute(
     profile: InstallProfile,
@@ -270,6 +311,8 @@ function windowsFixture(
     const previousPath = process.env.Path;
     const previousAppData = process.env.LOCALAPPDATA;
     const previousUserProfile = process.env.USERPROFILE;
+    const previousCargoHome = process.env.CARGO_HOME;
+    const previousCargoRoot = process.env.CARGO_INSTALL_ROOT;
     const commandPaths: (string | undefined)[] = [];
     const npmPaths: (string | undefined)[] = [];
     const logs: string[] = [];
@@ -285,11 +328,70 @@ function windowsFixture(
     const stopped = new Error("parent process exited");
     let exitedCode: number | undefined;
     let currentProcessElevated = elevated;
+    let syncing = false;
+    const whichSpy = spyOn(Bun, "which").mockImplementation((exe) => {
+      if (exe === "cargo.exe" && outputs.has("cargo install --list")) return exe;
+      if (exe === "go.exe" && outputs.has("go env -json GOPATH GOBIN")) return exe;
+      return null;
+    });
 
     const homedirSpy = spyOn(os, "homedir").mockReturnValue(userProfile);
     const spawn = spyOn(Bun, "spawnSync").mockImplementation(
-      (args, options?: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
+      (args, options?: { cwd?: string; env?: NodeJS.ProcessEnv; stdin?: Buffer }) => {
         assert.ok(Array.isArray(args), "expected an argument vector");
+        const queriesPackages =
+          args[0] === "powershell" && args[3]?.includes("Get-CimInstance Win32_Process");
+        if (queriesPackages) syncing = true;
+        if (syncing) syncCalls.push({ args, elevated: currentProcessElevated, cwd: options?.cwd });
+        if (queriesPackages) {
+          return result(
+            JSON.stringify([
+              ...fixture.runningProcessPaths.map((ExecutablePath) => ({
+                ExecutablePath,
+                CommandLine: null,
+              })),
+              { ExecutablePath: process.execPath, CommandLine: fixture.runningCommandLine },
+            ]),
+            failingCommands.includes("running-packages") ? 1 : 0,
+            "cannot list processes",
+          );
+        }
+        const userChild = args[0] === gsudo && args[4] === process.execPath;
+        const checksGo = userChild && args[6]?.includes("checkGoTargetAsUser");
+        const syncsTools = userChild && args[6]?.includes("syncPackagesAsUser");
+        if (checksGo || syncsTools) {
+          assert.deepEqual(args.slice(0, 6), [gsudo, "-i", "Medium", "-d", process.execPath, "-e"]);
+          if (checksGo) {
+            commands.push(args);
+            commandPaths.push(options?.env?.Path);
+            if (options?.cwd) workingDirectoryOverrides.push({ args, cwd: options.cwd });
+          }
+          currentProcessElevated = fixture.syncElevated;
+          try {
+            if (checksGo) return result(checkGoTargetAsUser(args[8]!, args.slice(9)));
+            syncPackagesAsUser(JSON.parse(options!.stdin!.toString()));
+          } finally {
+            currentProcessElevated = elevated;
+          }
+          return result();
+        }
+        if (syncing || (!currentProcessElevated && args[0] === "go")) {
+          const scoopArgs = scoopArgsOf(args);
+          if (scoopArgs?.[0] === "uninstall") {
+            const app = scoopArgs[1]!;
+            if (failingCommands.includes(`scoop-uninstall:${app}`)) return result("", 1);
+            if (!fixture.stillInstalled.has(app)) rmSync(scoopAppCurrent(app), { recursive: true });
+          }
+          if (args[1] === "status") return result("", currentProcessElevated ? 0 : 1);
+          const query = args.join(" ");
+          if (fixture.failedQueries.has(query)) return result("", 1, "query failed");
+          if (args[0] === nodeExe && args[2] === "prefix") return result(fixture.npmPrefixOutput);
+          if (args[0] === process.execPath && args[1] === "pm")
+            return result(args[2] === "bin" ? bunBin : outputs.get(bunList.join(" ")));
+          if (args[0] === "go" && args[1] === "version" && !outputs.has(query))
+            return result("", 1, "file: not a Go executable");
+          return result(outputs.get(query));
+        }
         const commandPath = options?.env?.Path ?? options?.env?.PATH;
         commandPaths.push(commandPath);
         const [command] = args;
@@ -454,6 +556,8 @@ function windowsFixture(
     );
     process.env.LOCALAPPDATA = appData;
     process.env.USERPROFILE = userProfile;
+    process.env.CARGO_HOME = join(userProfile, ".cargo");
+    delete process.env.CARGO_INSTALL_ROOT;
     try {
       const readConfig = configText === undefined ? undefined : async () => configText;
       if (elevated) {
@@ -483,12 +587,17 @@ function windowsFixture(
       relaunch.mockRestore();
       spawn.mockRestore();
       homedirSpy.mockRestore();
+      whichSpy.mockRestore();
       if (previousAppData === undefined) delete process.env.LOCALAPPDATA;
       else process.env.LOCALAPPDATA = previousAppData;
       if (previousUserProfile === undefined) delete process.env.USERPROFILE;
       else process.env.USERPROFILE = previousUserProfile;
       if (previousPath === undefined) delete process.env.Path;
       else process.env.Path = previousPath;
+      if (previousCargoHome === undefined) delete process.env.CARGO_HOME;
+      else process.env.CARGO_HOME = previousCargoHome;
+      if (previousCargoRoot === undefined) delete process.env.CARGO_INSTALL_ROOT;
+      else process.env.CARGO_INSTALL_ROOT = previousCargoRoot;
     }
   }
 
@@ -519,6 +628,20 @@ function windowsFixture(
     npmPrefix,
     npmPrefixOutput: npmPrefix,
     piChild,
+    uv,
+    npm,
+    npmList,
+    bunList,
+    bunBin,
+    uvRoot,
+    uvBin,
+    bunRoot,
+    outputs,
+    syncCalls,
+    syncElevated: false,
+    runningCommandLine: "",
+    failedQueries: new Set<string>(),
+    stillInstalled: new Set<string>(),
     piInstall,
     piPrefixQuery,
     piCommands,
@@ -543,6 +666,7 @@ function windowsFixture(
     seedScoopBucket,
     removeScoopBucket,
     seedScoopApp,
+    seedShim,
     seedFailedScoopApp,
     directScoop,
     userScoop,
@@ -2272,6 +2396,12 @@ test.each([
   ["{ bun: 'cli@https://example.test/cli.tgz' }", /invalid bun package name/],
   ["{ bun: 'cli@1.2.3&echo' }", /invalid bun package name/],
   [`{ bun: ${JSON.stringify("@scope/cli@1.2.3\n")} }`, /invalid bun package name/],
+  ["{ npm: 'tool@next' }", /invalid npm package name/],
+  ["{ npm: 'tool.tgz' }", /invalid npm package name/],
+  ["{ cargo: '--list' }", /invalid cargo package/],
+  ["{ cargo: 'tool@' }", /invalid cargo version/],
+  ["{ go: 'example.org/../bin' }", /invalid go package/],
+  ["{ go: 'tool' }", /invalid go package/],
   ["{ uv: 1 }", /invalid uv package spec/],
   ["{ uv: '' }", /invalid uv package spec/],
   ["{ uv: '--force' }", /invalid uv package spec/],
@@ -2291,5 +2421,634 @@ test.each([
     assert.deepEqual(readdirSync(fixture.links), []);
   } finally {
     fixture.dispose();
+  }
+});
+
+const emptyWindows = "dev: []\nwork: []\npersonal: []";
+const goEnv = "go env -json GOPATH GOBIN";
+
+test("keeps necessary and cumulative packages only under their own managers and installs in order", async () => {
+  const fixture = windowsFixture(`necessary:
+  - scoop: base
+  - npm: necessary
+  - cargo: foundation
+  - uv: pre
+  - bun: beginning
+dev:
+  - npm: "@scope/cli@1.2.3"
+  - cargo: tool@2
+  - uv: Foo_bar[all] @ git+https://example.org/user/foo
+  - bun: pretty@1.2.3
+  - custom: pi
+work:
+  - npm: work
+  - scoop: work-app
+personal:
+  - npm: later
+  - scoop: more
+`);
+  const { outputs, npm, uv, npmPrefix, gsudo } = fixture;
+  fixture.packageExe("demo", "example.exe");
+  for (const app of ["base", "work-app", "more"]) fixture.seedScoopApp(app);
+  outputs.set(
+    fixture.bunList.join(" "),
+    `${fixture.bunRoot} node_modules (4 installed)
+├── pretty@1
+├── beginning@2
+├── @earendil-works/pi-coding-agent@1
+└── work@1`,
+  );
+  const names = [
+    "necessary",
+    "@scope/cli",
+    "work",
+    "later",
+    "npm",
+    "corepack",
+    "npx",
+    "@earendil-works/pi-coding-agent",
+  ];
+  outputs.set(
+    fixture.npmList.join(" "),
+    JSON.stringify({
+      dependencies: Object.fromEntries(names.map((name) => [name, { version: "1" }])),
+    }),
+  );
+  outputs.set([...uv, "list"].join(" "), "pre v1\nfoo--.bar v1\nunused v1\n- unused.exe");
+  outputs.set(
+    "cargo install --list",
+    "foundation v1:\n    base.exe\ntool v1:\n    tool.exe\nextra v1 (https://example.org/foo):\n    x.exe",
+  );
+  try {
+    const { commands, errors } = await fixture.run("work");
+    const medium = [gsudo, "-i", "Medium", "-d"];
+    assert.deepEqual(commands, [
+      fixture.elevationCheck,
+      refreshPath,
+      fixture.runningAppsQuery,
+      fixture.userScoop("update", "work-app"),
+      [...medium, ...npm, "install", "-g", "@scope/cli@1.2.3"],
+      [...medium, "cargo", "install", "tool@2"],
+      fixture.uvInstall("Foo_bar[all] @ git+https://example.org/user/foo"),
+      [...bunInstall, "pretty@1.2.3"],
+      ...fixture.piCommands,
+      [...medium, ...npm, "install", "-g", "work"],
+    ]);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(
+      fixture.syncCalls
+        .filter(({ args }) => args.includes("uninstall") || args.includes("remove"))
+        .map(({ args, elevated }) => ({ args, elevated })),
+      [
+        { args: [...uv, "uninstall", "unused"], elevated: false },
+        { args: [...npm, "uninstall", "-g", "--prefix", npmPrefix, "later"], elevated: false },
+        { args: ["cargo", "uninstall", "extra"], elevated: false },
+        {
+          args: [process.execPath, "remove", "-g", "@earendil-works/pi-coding-agent"],
+          elevated: true,
+        },
+        { args: [process.execPath, "remove", "-g", "work"], elevated: true },
+        { args: fixture.userScoop("uninstall", "more"), elevated: true },
+      ],
+    );
+    assert.equal(existsSync(fixture.desktopShortcut), false);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("dev removes undeclared tools even with empty lists, except for running packages and bundled tools", async () => {
+  const fixture = windowsFixture(emptyWindows);
+  const { outputs, npmPrefix, bunRoot, uv, uvBin, uvRoot } = fixture;
+  outputs.set(
+    fixture.bunList.join(" "),
+    `${bunRoot} node_modules (2 installed)\n├── running@1\n└── run@1`,
+  );
+  outputs.set(
+    fixture.npmList.join(" "),
+    JSON.stringify({
+      dependencies: {
+        "@scope/app": { version: "1" },
+        "@earendil-works/pi-coding-agent": { version: "1" },
+        npm: { version: "1" },
+      },
+    }),
+  );
+  outputs.set(
+    [...uv, "list"].join(" "),
+    "live v1\n- live.exe\nrunning v1\n- start.exe\nother v1\n- other.exe",
+  );
+  outputs.set("cargo install --list", "active v1:\n    active.exe\nidling v1:\n    resting.exe");
+  fixture.runningProcessPaths.push(
+    join(uvRoot, "live", "Scripts", "python.exe"),
+    join(uvBin, "START.EXE"),
+    join(fixture.userProfile, ".cargo", "bin", "active.exe"),
+    join(fixture.userProfile, "other", "resting.exe"),
+    join(fixture.userProfile, "unrelated", "other.exe"),
+  );
+  fixture.runningCommandLine = `node "${join(npmPrefix, "node_modules", "@scope/app", "cli.js")}"`;
+  fixture.runningProcessPaths.push(join(bunRoot, "node_modules", "running", "bin.exe"));
+  try {
+    const { errors } = await fixture.run("dev");
+    assert.deepEqual(errors, []);
+    const calls = fixture.syncCalls.map(({ args }) => args);
+    assert.match(calls[0]![3]!, /Get-CimInstance Win32_Process/);
+    assert.deepEqual(
+      calls.filter((args) => args.includes("uninstall") || args.includes("remove")),
+      [
+        [...uv, "uninstall", "other"],
+        [
+          ...fixture.npm,
+          "uninstall",
+          "-g",
+          "--prefix",
+          npmPrefix,
+          "@earendil-works/pi-coding-agent",
+        ],
+        ["cargo", "uninstall", "idling"],
+        [process.execPath, "remove", "-g", "run"],
+      ],
+    );
+    assert.equal(existsSync(fixture.desktopShortcut), true);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+for (const launcher of [
+  "bun run",
+  "node --require ./hook.cjs",
+  "node -r ./hook.cjs",
+  "node --import=./hook.cjs",
+]) {
+  test(`keeps only the launched package for ${launcher}, not paths passed as arguments`, async () => {
+    const fixture = windowsFixture(emptyWindows);
+    const root = join(fixture.bunRoot, "node_modules");
+    const script = join(root, "foo", launcher === "bun run" ? "cli.ts" : "cli.js");
+    const argument = join(root, "other", "input.js");
+    fixture.runningCommandLine = `${launcher} "${script}" "${argument}"`;
+    fixture.outputs.set(
+      fixture.bunList.join(" "),
+      `${fixture.bunRoot} node_modules (2 installed)\n├── foo@1\n└── other@1`,
+    );
+    try {
+      const { errors } = await fixture.run("dev");
+      assert.deepEqual(errors, []);
+      const removed = fixture.syncCalls.filter(({ args }) => args.includes("remove"));
+      assert.deepEqual(
+        removed.map(({ args }) => args.at(-1)),
+        ["other"],
+      );
+    } finally {
+      fixture.dispose();
+    }
+  });
+}
+
+test("does not mistake a preload option or script arguments for the launched package", async () => {
+  const fixture = windowsFixture(emptyWindows);
+  const unrelated = join(fixture.bunRoot, "node_modules", "other", "file.js");
+  fixture.runningCommandLine = `node --require "${unrelated}" ./local.js "${unrelated}"`;
+  fixture.outputs.set(
+    fixture.bunList.join(" "),
+    `${fixture.bunRoot} node_modules (1 installed)\n└── other@1`,
+  );
+  try {
+    const { errors } = await fixture.run("dev");
+    assert.deepEqual(errors, []);
+    assert.ok(
+      fixture.syncCalls.some(({ args }) => args.includes("remove") && args.at(-1) === "other"),
+    );
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("keeps the GitHub CLI and its dependencies only when RustDesk is selected", async () => {
+  for (const selected of [false, true]) {
+    const fixture = windowsFixture(
+      selected ? "dev: [{custom: rustdesk}]\nwork: []\npersonal: []" : emptyWindows,
+    );
+    const gh = fixture.seedScoopApp("gh");
+    writeFileSync(join(gh, "scoop-manifest.json"), '{"depends":"library"}');
+    fixture.seedScoopApp("library");
+    try {
+      const { errors } = await fixture.run("dev");
+      assert.deepEqual(errors, []);
+      const removed = fixture.syncCalls.filter(({ args }) => args.includes("uninstall"));
+      assert.deepEqual(
+        removed.map(({ args }) => args.at(-1)),
+        selected ? [] : ["gh", "library"],
+      );
+    } finally {
+      fixture.dispose();
+    }
+  }
+});
+
+test("protects the actual Scoop shim providers and their dependencies instead of guessed names", async () => {
+  const { fixture, root, dispose } = goFixture(emptyWindows);
+  try {
+    const go = fixture.seedShim("go", "go-nightly");
+    fixture.seedShim("cargo", "rust-custom");
+    fixture.seedShim("uv", "uv-custom");
+    fixture.outputs.set(
+      `${go} env -json GOPATH GOBIN`,
+      JSON.stringify({ GOPATH: root, GOBIN: "" }),
+    );
+    for (const app of ["go", "rust", "uv", "rust-custom", "uv-custom", "helper"])
+      fixture.seedScoopApp(app);
+    const nightly = fixture.seedScoopApp("go-nightly");
+    writeFileSync(join(nightly, "scoop-manifest.json"), '{"depends":"helper"}');
+    const { errors } = await fixture.run("dev");
+    assert.deepEqual(errors, []);
+    const removed = fixture.syncCalls.filter(({ args }) => args.includes("uninstall"));
+    assert.deepEqual(removed.map(({ args }) => args.at(-1)).sort(), ["go", "rust", "uv"]);
+  } finally {
+    dispose();
+  }
+});
+
+for (const shim of ["missing", "malformed"]) {
+  test(`aborts before any Scoop removal when a required shim target is ${shim}`, async () => {
+    const fixture = windowsFixture(emptyWindows);
+    fixture.seedScoopApp("unused");
+    const metadata = fixture.scoopShim("uv.shim");
+    if (shim === "missing") rmSync(metadata);
+    else writeFileSync(metadata, 'path = "relative/path"');
+    try {
+      await assert.rejects(fixture.run("dev"), /uv\.shim/);
+      assert.ok(!fixture.syncCalls.some(({ args }) => args.includes("uninstall")));
+    } finally {
+      fixture.dispose();
+    }
+  });
+}
+
+test("keeps dependencies of running apps, extraction helpers, and failed Scoop removals", async () => {
+  const fixture = windowsFixture("dev: [{scoop: Keep}]\nwork: []\npersonal: []");
+  const graph = {
+    keep: "main/b",
+    b: ["C"],
+    c: [],
+    running: "running-dep",
+    "running-dep": [],
+    gsudo: [],
+    scoop: [],
+    innounp: "helper",
+    helper: [],
+    "7zip": [],
+    dark: [],
+    lessmsi: [],
+    failed: ["dependent"],
+    dependent: "deep",
+    deep: [],
+    remains: "remains-dep",
+    "remains-dep": [],
+    unused: "common",
+    common: [],
+    running2: [],
+  };
+  for (const [app, depends] of Object.entries(graph)) {
+    const dir = fixture.seedScoopApp(app);
+    writeFileSync(join(dir, "scoop-manifest.json"), JSON.stringify({ depends }));
+  }
+  fixture.runningProcessPaths = [join(fixture.scoopAppCurrent("RUNNING"), "app.exe")];
+  fixture.stillInstalled.add("remains");
+  try {
+    const { errors } = await fixture.run("dev", "scoop-uninstall:failed");
+    const removals = fixture.syncCalls
+      .filter(({ args }) => args.includes("uninstall"))
+      .map(({ args }) => args.at(-1));
+    assert.ok(removals.indexOf("unused") < removals.indexOf("common"));
+    assert.deepEqual(removals.sort(), ["common", "failed", "remains", "running2", "unused"]);
+    assert.match(errors.join("\n"), /exit code 1: .*uninstall failed/);
+    assert.match(errors.join("\n"), /did not uninstall remains/);
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("aborts before any removal or desktop changes if the process snapshot fails", async () => {
+  const fixture = windowsFixture(emptyWindows);
+  fixture.seedScoopApp("unused");
+  try {
+    await assert.rejects(fixture.run("work", "running-packages"), /cannot list processes/);
+    assert.equal(fixture.syncCalls.length, 1);
+    assert.ok(existsSync(fixture.desktopShortcut));
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("aborts without uninstalling Scoop apps if any dependencies are invalid", async () => {
+  const fixture = windowsFixture(emptyWindows);
+  fixture.seedScoopApp("unused");
+  writeFileSync(join(fixture.seedScoopApp("broken"), "scoop-manifest.json"), '{"depends": [5]}');
+  try {
+    await assert.rejects(fixture.run("dev"), /Invalid Scoop dependency for broken/);
+    assert.ok(!fixture.syncCalls.some(({ args }) => args.includes("uninstall")));
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("reports missing managers only when declared, including declarations in necessary", async () => {
+  for (const declared of [false, true]) {
+    const necessary = declared
+      ? "necessary: [{uv: first}, {npm: cli}, {cargo: tool}, {go: example.org/command}]\n"
+      : "";
+    const fixture = windowsFixture(necessary + emptyWindows);
+    for (const file of [...fixture.npm, fixture.uv[0]!]) rmSync(file);
+    try {
+      const { errors } = await fixture.run("dev");
+      assert.deepEqual(
+        errors,
+        declared
+          ? ["uv", "npm", "cargo", "go"].map((key) => `${key} state: ${key} is not installed`)
+          : [],
+      );
+      assert.ok(fixture.syncCalls.some(({ args }) => args.includes("ls") && args.includes("pm")));
+    } finally {
+      fixture.dispose();
+    }
+  }
+});
+
+test("does not remove packages on a failed or malformed inventory and continues with independent managers", async () => {
+  const fixture = windowsFixture(emptyWindows);
+  fixture.outputs.set(
+    fixture.bunList.join(" "),
+    `${fixture.bunRoot} node_modules (2 installed)\n├── ok@1\nunrecognized`,
+  );
+  fixture.outputs.set("cargo install --list", "tool v1:\n    tool.exe\ninvalid");
+  fixture.outputs.set(
+    fixture.npmList.join(" "),
+    '{"dependencies":{"pkg":{"version":"1"},"bad":false}}',
+  );
+  fixture.failedQueries.add([...fixture.uv, "list"].join(" "));
+  fixture.seedScoopApp("other");
+  try {
+    const { errors } = await fixture.run("dev");
+    assert.deepEqual(
+      errors.map((e) => e.split(":")[0]),
+      ["uv state", "npm state", "cargo state", "bun state"],
+    );
+    assert.deepEqual(
+      fixture.syncCalls
+        .map(({ args }) => args)
+        .filter((args) => args.includes("uninstall") || args.includes("remove")),
+      [fixture.userScoop("uninstall", "other")],
+    );
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("refuses to inspect or remove user tools if the child remains elevated", async () => {
+  const fixture = windowsFixture(emptyWindows);
+  fixture.syncElevated = true;
+  try {
+    const { errors } = await fixture.run("dev");
+    assert.match(errors.join("\n"), /administrator privileges/);
+    assert.ok(
+      !fixture.syncCalls.some(({ args }) => args.includes("list") || args.includes("prefix")),
+    );
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("uses a local working directory for sync commands from UNC paths", async () => {
+  const { fixture, dispose } = goFixture(
+    `dev: [{npm: tool}, {cargo: crate}, {go: example.org/tool}]\nwork: []\npersonal: []`,
+  );
+  fixture.seedScoopApp("unused");
+  const getCwd = spyOn(process, "cwd").mockReturnValue(String.raw`\\wsl.localhost\ubuntu\repo`);
+  const previousRoot = process.env.SystemRoot;
+  const systemRoot = String.raw`C:\Windows`;
+  process.env.SystemRoot = systemRoot;
+  fixture.outputs.set("cargo install --list", "");
+  try {
+    const { errors, workingDirectoryOverrides } = await fixture.run("dev");
+    assert.deepEqual(errors, []);
+    assert.equal(workingDirectoryOverrides.length, 4);
+    assert.ok(workingDirectoryOverrides.every(({ cwd }) => cwd === systemRoot));
+    const elevated = fixture.syncCalls.filter((call) => call.elevated);
+    assert.equal(elevated.length, 4);
+    assert.ok(elevated.slice(1).every(({ cwd }) => cwd === systemRoot));
+    assert.deepEqual(elevated.at(-1)!.args, fixture.userScoop("uninstall", "unused"));
+  } finally {
+    if (previousRoot === undefined) delete process.env.SystemRoot;
+    else process.env.SystemRoot = previousRoot;
+    getCwd.mockRestore();
+    dispose();
+  }
+});
+
+function goFixture(config: string) {
+  const fixture = windowsFixture(config);
+  const previousCwd = process.cwd();
+  process.chdir(fixture.userProfile);
+  const root = process.platform === "win32" ? fixture.userProfile : "C:\\Go";
+  const bin = win32.join(root, "bin");
+  mkdirSync(bin, { recursive: true });
+  fixture.outputs.set(goEnv, JSON.stringify({ GOPATH: root + ";D:\\other", GOBIN: "" }));
+  function seedGo(name: string, path?: string) {
+    const file = join(bin, name);
+    writeFileSync(file, "test binary");
+    if (path) fixture.outputs.set(`go version -m ${file}`, `${file}: go1.25\n\tpath\t${path}\n`);
+    return file;
+  }
+  return {
+    fixture,
+    root,
+    bin,
+    seedGo,
+    dispose() {
+      process.chdir(previousCwd);
+      fixture.dispose();
+    },
+  };
+}
+
+test("rejects case-insensitive Go collisions and unmanaged outputs, removing only identifiable unused executables", async () => {
+  const { fixture, seedGo, bin, dispose } = goFixture(`necessary: [{go: example.org/name/v2}]
+dev:
+  - go: example.org/Name
+  - go: example.org/foreign
+  - go: example.org/link
+  - go: example.org/current@v1.2.3
+  - go: example.org/latest
+work: []
+personal: []`);
+  const files = [
+    seedGo("name.exe", "example.org/previous/name"),
+    seedGo("foreign.exe"),
+    seedGo("old.exe.bak", "example.org/old"),
+    seedGo("renamed.exe", "example.org/original"),
+    seedGo("running.exe", "example.org/running"),
+    seedGo("current.exe", "example.org/current"),
+  ];
+  fixture.runningProcessPaths.push(join(bin, "RUNNING.EXE"));
+  const link = join(bin, "link.exe");
+  symlinkSync("foreign.exe", link, "file");
+  const removed = seedGo("Old.exe", "example.org/old/v11");
+  try {
+    const { commands, errors } = await fixture.run("dev");
+    assert.deepEqual(
+      commands.filter((args) => args[4] === "go"),
+      [
+        [fixture.gsudo, "-i", "Medium", "-d", "go", "install", "example.org/current@v1.2.3"],
+        [fixture.gsudo, "-i", "Medium", "-d", "go", "install", "example.org/latest@latest"],
+      ],
+    );
+    assert.equal(errors.length, 3);
+    assert.ok(errors.every((error) => error.includes("Conflicting Go output or unmanaged file")));
+    assert.ok([...files, link].every((file) => existsSync(file)));
+    assert.equal(existsSync(removed), false);
+  } finally {
+    dispose();
+  }
+});
+
+for (const { kind, reason } of [
+  { kind: "non-default", reason: /go state: Non-default GOBIN/ },
+  { kind: "junction", reason: /go state: Unsafe Go directory/ },
+  { kind: "unreadable", reason: /go state: query failed/ },
+  { kind: "invalid-header", reason: /go state: invalid Go build header/ },
+  { kind: "invalid-path", reason: /go state: invalid Go build path/ },
+]) {
+  test(`keeps all Go tools if the install directory or inventory is unsafe: ${kind}`, async () => {
+    const { fixture, root, bin, seedGo, dispose } = goFixture(emptyWindows);
+    try {
+      if (kind === "non-default")
+        fixture.outputs.set(goEnv, JSON.stringify({ GOPATH: root + "2", GOBIN: bin }));
+      if (kind === "junction") {
+        rmSync(bin, { recursive: true });
+        mkdirSync("real");
+        symlinkSync(realpathSync("real"), bin, "junction");
+      }
+      const retained = seedGo("first.exe", "example.org/first");
+      const second = seedGo("second.exe", "example.org/second");
+      const inspection = `go version -m ${second}`;
+      if (kind === "unreadable") fixture.failedQueries.add(inspection);
+      if (kind === "invalid-header") fixture.outputs.set(inspection, "broken");
+      if (kind === "invalid-path")
+        fixture.outputs.set(inspection, `${second}: go1.25\n\tpath broken\n`);
+      const { errors } = await fixture.run("dev");
+      assert.match(errors.join("\n"), reason);
+      assert.ok(existsSync(retained) && existsSync(second));
+    } finally {
+      dispose();
+    }
+  });
+}
+
+test("keeps Bun packages identified by a running global executable alias", async () => {
+  const fixture = windowsFixture(emptyWindows);
+  fixture.outputs.set(
+    fixture.bunList.join(" "),
+    `${fixture.bunRoot} node_modules (2 installed)\n├── this-cli@1\n└── idle@1`,
+  );
+  fixture.runningProcessPaths.push(join(fixture.bunBin, "Alias.exe"));
+  for (const [name, bin] of Object.entries({
+    "this-cli": { alias: "entry.js" },
+    idle: "other.js",
+  })) {
+    const directory = join(fixture.bunRoot, "node_modules", name);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, "package.json"), JSON.stringify({ name, bin }));
+  }
+  try {
+    const { errors } = await fixture.run("dev");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(
+      fixture.syncCalls
+        .filter(({ args }) => args.includes("remove"))
+        .map(({ args }) => args.at(-1)),
+      ["idle"],
+    );
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("isolates missing files in installed managers from an actually absent manager", async () => {
+  const fixture = windowsFixture(emptyWindows);
+  fixture.seedScoopApp("uv");
+  rmSync(fixture.uv[0]!);
+  rmSync(fixture.npm[1]!);
+  try {
+    const { errors } = await fixture.run("dev");
+    assert.deepEqual(errors, [
+      "uv state: Incomplete uv installation",
+      "npm state: Incomplete npm installation",
+    ]);
+    assert.ok(!fixture.syncCalls.some(({ args }) => args.includes("uninstall")));
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("reports a failed uv uninstall by name and still removes the next tool", async () => {
+  const fixture = windowsFixture(emptyWindows);
+  fixture.outputs.set(
+    [...fixture.uv, "list"].join(" "),
+    "first v1\n- first.exe\nlast v1\n- last.exe",
+  );
+  fixture.failedQueries.add([...fixture.uv, "uninstall", "first"].join(" "));
+  try {
+    const { errors } = await fixture.run("dev");
+    assert.equal(errors.length, 1);
+    assert.match(errors[0]!, /uv uninstall first: command failed with exit code 1/);
+    assert.deepEqual(
+      fixture.syncCalls
+        .filter(({ args }) => args.includes("uninstall"))
+        .map(({ args }) => args.at(-1)),
+      ["first", "last"],
+    );
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("resolves running Cargo binaries under the configured install root", async () => {
+  const fixture = windowsFixture(emptyWindows);
+  const home = join(fixture.userProfile, ".cargo");
+  const bin = join(fixture.userProfile, "custom", "bin");
+  mkdirSync(home);
+  writeFileSync(join(home, "config.toml"), '[install]\nroot = "custom"\n');
+  fixture.outputs.set(
+    "cargo install --list",
+    "live v1:\n    special.exe\nother v1:\n    other.exe",
+  );
+  fixture.runningProcessPaths.push(join(bin, "special.exe"));
+  try {
+    const { errors } = await fixture.run("dev");
+    assert.deepEqual(errors, []);
+    assert.deepEqual(
+      fixture.syncCalls.filter(({ args }) => args.includes("uninstall")).map(({ args }) => args),
+      [["cargo", "uninstall", "other"]],
+    );
+  } finally {
+    fixture.dispose();
+  }
+});
+
+test("keeps all Go tools when preflight cannot inspect one destination", async () => {
+  const { fixture, seedGo, dispose } = goFixture(
+    "dev: [{go: example.org/wanted}]\nwork: []\npersonal: []",
+  );
+  const extra = seedGo("extra.exe", "example.org/extra");
+  const wanted = seedGo("wanted.exe", "example.org/wanted");
+  fixture.failedQueries.add(`go version -m ${wanted}`);
+  try {
+    const { commands, errors } = await fixture.run("dev");
+    assert.match(errors.join("\n"), /query failed/);
+    assert.ok(!commands.some((args) => args[4] === "go" && args[5] === "install"));
+    assert.ok(existsSync(extra) && existsSync(wanted));
+  } finally {
+    dispose();
   }
 });

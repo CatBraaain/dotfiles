@@ -1,6 +1,6 @@
 # Linux install spec
 
-`undotfiles/install/linux.ts` の観測可能な振る舞いの仕様。対象は、BunでCLIを実行するときの、`undotfiles/install/linux.install.yaml` に書かれた環境構成から、ホストのグローバルパッケージと指定コマンドの実行結果への同期である。読者は、このspecだけを読んで要件を承認するユーザーと、実装・テストの担当者。
+`undotfiles/install/linux.ts` の観測可能な振る舞いの仕様。対象は、BunでCLIを実行するときの、`undotfiles/install/linux.install.yaml` に書かれた環境構成から、ホストのグローバルパッケージと指定コマンドの実行結果への同期である。読者は、このspecだけを読んで要件を承認するユーザーと、実装・テストの担当者。本文で指定したコマンドや実行方法以外は実装に委ねる。
 
 - 対応プラットフォーム: Linux。
 - 実行形式: `bun undotfiles/install/linux.ts <sync|diff>`。引数は`sync`または`diff`の1つだけを受け付ける。
@@ -9,7 +9,7 @@
 - `sync` はパッケージ操作と`run`の実行の前に、`sudo -v` で認証する。認証に失敗したときは異常終了し、パッケージ操作と`run`の実行を行わない。以後のsudo呼び出しはsudoの通常の認証キャッシュを利用し、有効期限が切れた場合は再入力を求めることがある。
 - `diff` はsudoを実行しない。
 - `just install` は `sync` を実行する入口とする。`setup.sh`はBootstrapの外部呼び出し元であり、このspecの対象外とする。
-- パッケージ値はバージョン指定を含められる。Install / Ensure Phaseでは、宣言的Managerの各パッケージ値を、導入済みかどうかにかかわらずバックエンドのinstall操作へ渡す。`apt`と`flatpak`は未導入のパッケージだけをinstallする。バージョン指定がない値の最新化と、指定がある値への同期は、対象Managerの管理方式に従いバックエンドに委譲する。
+- パッケージ値はバージョン指定を含められる。バージョン指定がない値の最新化と、指定がある値への同期は、対象Managerの管理方式に従いバックエンドに委譲する。
 - `sync` と `diff` は、状態取得、パッケージ操作、Custom Handler、`run`の失敗を記録して後続処理を続ける。すべての処理後、失敗が1件以上あれば終了コード0以外で終了する。
 
 ## 設定
@@ -27,11 +27,12 @@
 | キー | 値 | 管理方式 |
 | --- | --- | --- |
 | `apt` | Debianパッケージ指定 | 存在保証 |
-| `flatpak` | FlatpakアプリID | 存在保証 |
+| `flatpak` | FlatpakアプリID | 宣言的 |
 | `uv` | Pythonパッケージ指定 | 宣言的 |
 | `bun` | npmパッケージ指定 | 宣言的 |
-| `cargo` | Rust binary crateのパッケージ指定 | 宣言的 |
-| `go` | Go toolのパッケージパス | 宣言的 |
+| `npm` | `name` または `@scope/name`。末尾に `@version` を指定できる | 宣言的 |
+| `cargo` | crates.io の crate名または `crate@version` | 宣言的 |
+| `go` | Go tool のパッケージパス。末尾に `@version` を指定できる | 宣言的 |
 | `brew` | Homebrew Formula名 | 宣言的 |
 | `brew-cask` | Homebrew Cask名 | 宣言的 |
 | `custom` | Custom Handler名 | Handlerによる存在保証 |
@@ -65,9 +66,26 @@
 
 ## Desired State
 
-`uv`、`bun`、`cargo`、`go`、`brew`、`brew-cask`の値から得られるパッケージ識別子の集合を、それぞれのDeclarative ManagerのDesired Stateとする。`cargo`のパッケージ指定はcrates.ioのcrate名または`crate@version`とし、Desired Stateのパッケージ識別子は`@version`より前のcrate名とする。`work`と`personal`では、各Managerが現在のグローバル状態とこのDesired Stateとの差分を管理する。`brew`の現在状態は`brew leaves`で取得し、他のFormulaの依存先であるFormulaを削除対象に含めない。`cargo`の現在状態は`cargo install --list`で取得する。`go`の現在状態は`gup list --json`で取得する。Managerの状態取得に失敗したときは、そのManagerのUninstall Phaseの削除を行わず、失敗として記録する。
+`dev` を含む全プロファイルで、選択した配列を連結し、宣言的Managerのキーごとにパッケージ識別子の集合を作る。これをそのManagerのDesired Stateとする。別のキーや選択外の配列に同じ名前があっても含めない。
 
-`apt`と`flatpak`はDesired Stateにないパッケージを削除しない。`custom`と`run`はパッケージのDesired Stateを持たない。Custom Handlerの個別の目的状態は、この共通契約の対象外とする。`drawio`、`android-sdk`、`blender`、`musescore`、`openwhispr`、`rustdesk`、`surge-xt`は目的状態を保証する。
+| キー | 現在状態の範囲 | 識別子 |
+| --- | --- | --- |
+| `flatpak` | 実行ユーザーのアプリのみ。system のアプリと全 runtime は保持 | アプリID |
+| `uv` | `uv tool` で導入したツール | extras と導入元を除いたパッケージ名。小文字にし、`.`、`_`、`-` の連続を1つの `-` とみなす |
+| `bun` | Bun でグローバルに直接追加したパッケージ | スコープを含むパッケージ名 |
+| `npm` | 実行ユーザーの npm の有効なグローバルプレフィックス1つに直接導入したパッケージ | スコープを含むパッケージ名 |
+| `cargo` | 有効なインストールルートで `cargo install --list` が追跡する crate。Git 由来も含む | crate名 |
+| `go` | Go の導入先直下の実行ファイル | ビルド情報のパッケージパスと、そのパスに対する `go install` の実行ファイル名 |
+| `brew` | Homebrew の Formula | Formula名 |
+| `brew-cask` | Homebrew の Cask | Cask名 |
+
+Go の既定の導入先は `GOPATH` の先頭のディレクトリの `bin` とし、`GOBIN` が指定されていればその値を使う。`sync` と `diff` は次の規則を適用する。
+
+- 導入先が既定と異なるか、ディレクトリ自体がシンボリックリンクなら、理由を報告して失敗とし、Go の削除をすべて見送る。既定の導入先が存在しないだけなら現在状態は空とする。
+- ビルド情報と実行ファイル名が一致する通常の実行ファイルは、手動でコピーしたものも `go install` と区別せず管理する。リンク、バックアップ、他のファイルは保持し、混在していても識別できたツールは照合する。
+- 選択した全配列で異なるパッケージパスが同じ実行ファイルに出力される場合、または出力先に管理外のファイルがある場合は、導入前に失敗として記録する。該当する出力先への導入と削除を行わず、`diff` でもその両方の予定を省く。
+
+`apt` は未宣言を理由にパッケージを削除しない。`custom`と`run`はパッケージのDesired Stateを持たない。Custom Handlerの個別の目的状態は、この共通契約の対象外とする。`drawio`、`android-sdk`、`blender`、`musescore`、`openwhispr`、`rustdesk`、`surge-xt`は目的状態を保証する。
 
 `blender`の目的状態は、download.blender.orgの最新安定版releaseのlinux-x64 tarballを`/opt/blender-{version}-linux-x64`（`{version}`は`数字.数字.数字`）へ展開し、`/usr/local/bin/blender`がその中の`blender`実行ファイルへのsymlinkであることとする。同じrelease versionが既に`/opt`に展開済みなら再取得せず、symlinkが目的と異なるときだけ張り直す。workプロファイルでの削除対象は、`/usr/local/bin/blender`のsymlink先が`/opt/blender-{version}-linux-x64/blender`に一致するときのsymlinkと、`/opt`直下で`blender-{version}-linux-x64`に一致するディレクトリであり、それ以外のblender関連パスは管理外として削除しない。releaseの一覧の取得に失敗した場合、またはx86_64以外のLinuxで実行した場合は失敗として記録する。
 
@@ -130,21 +148,22 @@ exec "/opt/musescore-4.7.6-x86_64/AppRun" "$@"
 
 ## sync
 
-`sync`は、`dev`ではInstall / Ensure Phaseだけを実行する。削除候補の状態取得とUninstall Phaseを省き、Personal-only Handlerの導入済みの配置も維持する。`work`と`personal`は、Install / Ensure Phase、状態取得、Uninstall Phaseの順で環境を同期する。
+`sync` は全プロファイルで Install / Ensure Phase、状態取得、Uninstall Phase の順で環境を同期する。宣言的Managerの導入・状態取得・削除は実行ユーザーの権限で行う。
 
 ### 1. Install / Ensure Phase
 
-最初に設定配列から全`apt`項目を収集し、1つのバッチとして処理する。その後、`apt`項目を除いた設定配列を先頭から末尾へ処理する。`flatpak`、`uv`、`bun`、`cargo`、`go`、`brew`、`brew-cask`では、配列上で連続する同じキーの項目を1つのバックエンド操作にまとめる。`custom`と`run`はまとめない。異なるキーが挟まれたあとに再び同じキーが現れた場合は、別のバッチとして処理する。`go install`は同一バッチ内の引数でバージョンsuffixが一致している必要があり、不一致のときはバックエンドが失敗する。宣言的Managerと`run`の各項目は、導入済みかどうかにかかわらず実行する。
+最初に設定配列から全`apt`項目を収集し、1つのバッチとして処理する。その後、`apt`項目を除いた設定配列を先頭から末尾へ処理する。宣言的Managerでは、配列上で連続する同じキーの項目を1つのバックエンド操作にまとめる。`custom`と`run`はまとめない。異なるキーが挟まれたあとに再び同じキーが現れた場合は、別のバッチとして処理する。`go install`は同一バッチ内の引数でバージョンsuffixが一致している必要があり、不一致のときはバックエンドが失敗する。`flatpak` 以外の宣言的Managerと `run` の各項目は、導入済みかどうかにかかわらず実行する。
 
 `dev`でも選択した項目の通常の更新と依存パッケージの導入を許容する。ただし、インストーラーからのAPT導入操作で導入済みのパッケージの削除が必要な場合は、APT操作を失敗として記録して後続処理を続ける。Homebrew FormulaとCaskの導入時は、Homebrewの自動クリーンアップを抑止する。`run`ではPlaywright CLIの既存ブラウザーの自動クリーンアップを抑止した環境でコマンドを実行する。
 
 | キー | 振る舞い |
 | --- | --- |
 | `apt` | 設定配列中の全パッケージ値から解決したDebianパッケージ名について`dpkg-query -W`で導入済みか確認し、未導入のものだけを1回のinstall操作で導入する。全対象が導入済みなら何もしない。未導入のものがあるときだけ、install操作の前に`sudo apt update`を1回実行する。 |
-| `flatpak` | 各アプリIDについて`flatpak info --user`で導入済みか確認し、未導入のものだけinstall操作を実行する。バッチ内の対象がすべて導入済みなら何もしない。未導入のものがあるときだけ、最初の`flatpak`バッチ処理前に`flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo`を1回実行する。 |
+| `flatpak` | 各アプリIDについて `flatpak info --user` で導入済みか確認し、未導入のものだけユーザー単位で導入する。バッチ内の対象がすべて導入済みなら何もしない。未導入のものがあるときだけ、最初の`flatpak`バッチ処理前に`flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo`を1回実行する。 |
 | `uv` | 指定されたPythonパッケージごとに `uv tool install -q` を実行する。連続する`uv`項目は1つの処理単位にまとめるが、1パッケージずつ実行する。導入済みの already installedメッセージは出ない。 |
 | `bun` | 指定されたnpmパッケージに対して `bun add -g --silent` を実行する。`bun add` の installed要約は出ない。 |
-| `cargo` | 指定されたRust binary crateに対して `cargo install --quiet` を実行する。既定のインストールルートにある導入済みcrateはCargoの判定に従って最新化または維持する。 |
+| `npm` | 指定されたパッケージに対して `npm install -g` を実行する。 |
+| `cargo` | 指定されたRust binary crateに対して `cargo install --quiet` を実行する。有効なインストールルートにある導入済みcrateはCargoの判定に従って最新化または維持する。 |
 | `go` | 指定されたGo toolに対して`go install`を実行する。バージョンsuffixがない値には`@latest`を付けて実行する。 |
 | `brew` | 指定されたFormulaに対して `HOMEBREW_NO_ENV_HINTS=1 brew install --quiet` を実行する。already-installed警告、reinstall案内、Homebrew の環境ヒントと進捗表示は出ない。 |
 | `brew-cask` | 指定されたCaskに対して `HOMEBREW_NO_ENV_HINTS=1 brew install --quiet --cask` を実行する。Not upgrading警告、Homebrew の環境ヒントと進捗表示は出ない。 |
@@ -153,26 +172,35 @@ exec "/opt/musescore-4.7.6-x86_64/AppRun" "$@"
 
 ### 2. State Read
 
-各Declarative Managerの現在状態を取得する。状態取得に失敗したManagerは、そのManagerのUninstall Phaseを行わず、失敗として記録する。
+`sync` と `diff` は宣言的Managerごとに次の規則で現在状態を取得する。
+
+| 条件 | 結果 |
+| --- | --- |
+| Manager が未導入で宣言が0件 | そのManagerをスキップする |
+| Manager が未導入で宣言がある | 失敗として記録する |
+| Manager が導入済みで状態取得に成功 | 現在状態を Desired State と照合する。宣言が0件なら Desired State は空集合とする |
+| Manager の有無・導入先・宣言・導入済み一覧・必要な依存関係を取得または解析できない | 未導入とみなさず、失敗として記録し、そのManagerの削除をすべて見送る |
 
 ### 3. Uninstall Phase
 
-各Declarative Managerで、現在のグローバル状態にあり、そのManagerのDesired Stateにない項目を削除する。
+現在状態にあって同じキーの Desired State にない項目を、次の表の順で削除する。保持する項目と同期処理に必要な直接・間接の依存先、npm 本体と Node.js 同梱ツールは保持する。
 
-| Manager | 削除対象 | 削除の単位 |
-| --- | --- | --- |
-| uv | Desired StateにないPythonパッケージ | uvごとにまとめて処理 |
-| bun | Desired Stateにないグローバルnpmパッケージ | bunごとにまとめて処理 |
-| cargo | Desired StateにないRust binary crate | `cargo uninstall`でcrate群として処理 |
-| go | Desired StateにないGo tool | gupごとにまとめて処理 |
-| brew | Desired StateにないFormula | Formula群として処理 |
-| brew-cask | Desired StateにないCask | Cask群として処理 |
+| Manager | 削除の単位 |
+| --- | --- |
+| `brew-cask` | Cask群 |
+| `brew` | Formula群。依存する側から削除し、他の Formula や Cask がまだ必要とするものは残す |
+| `bun` | Bun のグローバルパッケージ群 |
+| `cargo` | `cargo uninstall` で追跡中の crate群 |
+| `flatpak` | ユーザーのアプリIDごと。アプリデータは保持する |
+| `go` | 識別した実行ファイルのみ |
+| `npm` | 同じプレフィックスのグローバルパッケージ群 |
+| `uv` | uv のツール群 |
 
-Uninstall Phaseは、設定ファイル内の要素順序に従わない。Managerはキー名のアルファベット順、`brew-cask`、`brew`、`bun`、`cargo`、`go`、`uv`で処理する。`apt`、`flatpak`、`run`はこのフェーズで処理しない。workプロファイルでは、このフェーズの最後に、導入済みの各Personal-only Handlerの管理下パスの削除を実行する（`blender`の削除対象は`blender`の目的状態の節に従う）。personalプロファイルではPersonal-only Handlerの削除を行わない。
+`work` のみ、このフェーズの最後に導入済みの各Personal-only Handlerの管理下パスを削除する（`blender`の削除対象は`blender`の目的状態の節に従う）。
 
 ## diff
 
-`diff`はホストを変更しない。`dev`では削除候補の状態取得を行わず、Install / Ensure Phaseの予定だけを表示する。`work`と`personal`では、Declarative Managerの現在のグローバル状態とDesired Stateの差を、Uninstall Phaseと同じManager順で削除予定として表示する。状態取得に失敗したManagerの削除予定と導入予定は表示せず、他の項目の表示を続ける。
+`diff` はホストを変更しない。全プロファイルで、現在状態に Uninstall Phase と同じ削除・保持規則を適用し、同じManager順で削除予定を表示する。状態取得に失敗したManagerの削除予定と導入予定は表示せず、他の項目の表示を続ける。
 
 Install / Ensure Phaseの予定は「設定」の表に示した配列順と各配列内の項目順に従い、1項目ずつ表示する。APTとFlatpakは導入済みの項目を省く。それ以外のパッケージ項目は、導入済みかどうかにかかわらずinstall / update予定として表示する。`custom`と`run`は同期時に呼び出すHandler名または実行するコマンドを表示する。実行できないCustom Handlerはその位置で失敗として記録する。`work`では表示の最後に、導入済みのPersonal-only Handlerを`remove custom: {name}`として表示する。
 

@@ -1,32 +1,50 @@
-import { readdirSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, readFileSync, statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { markingPath, readInstallProfile, type InstallProfile } from "./marking.ts";
 import { installOpenWhispr } from "./openwhispr-linux.ts";
+
+import {
+  bundledNodePackages,
+  bunPackages,
+  goConflicts,
+  goDirectory,
+  goExecutable,
+  goInstallArg,
+  goToolPath,
+  isRecord,
+  npmPackages,
+  packageName,
+  toolPackages,
+} from "./packages.ts";
 
 export type Key =
   | "apt"
   | "flatpak"
   | "uv"
   | "bun"
+  | "npm"
   | "cargo"
   | "go"
   | "brew"
   | "brew-cask"
   | "custom"
   | "run";
-type DeclarativeKey = "uv" | "bun" | "cargo" | "go" | "brew" | "brew-cask";
-type BatchableKey = "apt" | "flatpak" | "uv" | "bun" | "cargo" | "go" | "brew" | "brew-cask";
+type DeclarativeKey = Exclude<Key, "apt" | "custom" | "run">;
+type BatchableKey = "apt" | DeclarativeKey;
 export type Entry = { key: Key; value: string };
 export type InstallBatch = { key: BatchableKey; values: readonly string[] } | Entry;
-type State = Map<DeclarativeKey, Map<string, string>>;
+type Removals = Map<DeclarativeKey, string[]>;
 type CustomHandler = (profile: InstallProfile) => void | Promise<void>;
 type PersonalOnlyHandler = { isInstalled: () => boolean; remove: () => void };
 export type ProfileEntries = { readonly [Profile in InstallProfile]: readonly Entry[] };
 
 export interface Runtime {
   execute(command: readonly string[], options?: { stdin: "inherit" }): void;
+  hasStore(manager: "bun" | "flatpak" | "cargo"): boolean;
+  which(command: string): string | null;
+  query(command: readonly string[]): { status: number; stdout: string; stderr: string };
   output(command: readonly string[]): string;
   outputAllowFailure(command: readonly string[]): string;
   succeeds(command: readonly string[]): boolean;
@@ -39,31 +57,13 @@ const declarativeKeys: readonly DeclarativeKey[] = [
   "brew",
   "bun",
   "cargo",
+  "flatpak",
   "go",
+  "npm",
   "uv",
 ];
-const batchableKeys = new Set<BatchableKey>([
-  "apt",
-  "flatpak",
-  "uv",
-  "bun",
-  "cargo",
-  "go",
-  "brew",
-  "brew-cask",
-]);
-const validKeys = new Set<Key>([
-  "apt",
-  "flatpak",
-  "uv",
-  "bun",
-  "cargo",
-  "go",
-  "brew",
-  "brew-cask",
-  "custom",
-  "run",
-]);
+const batchableKeys = new Set<BatchableKey>(["apt", ...declarativeKeys]);
+const validKeys = new Set<Key>([...batchableKeys, "custom", "run"]);
 const configPath = join(import.meta.dir, "linux.install.yaml");
 const androidSdkDir = join(homedir(), ".android-sdk");
 const flathubRepoUrl = "https://dl.flathub.org/repo/flathub.flatpakrepo";
@@ -119,6 +119,12 @@ export class Bootstrap {
   private readonly customHandlers: ReadonlyMap<string, CustomHandler>;
   private readonly personalOnlyHandlers: ReadonlyMap<string, PersonalOnlyHandler>;
   private flatpakRemotePrepared = false;
+  private readonly blockedGo = new Set<string>();
+  private readonly failedReads = new Set<DeclarativeKey>();
+  private goFiles = new Map<string, string>();
+  private npmPrefix = "";
+  private afterCaskFailure: string[] = [];
+  private brewDependencies = new Map<string, string[]>();
 
   constructor(
     private readonly entries: readonly Entry[],
@@ -138,20 +144,42 @@ export class Bootstrap {
     const entriesWithoutApt = this.entries.filter((entry) => entry.key !== "apt");
     for (const batch of coalesceEntries(entriesWithoutApt)) await this.install(batch, profile);
 
-    if (profile !== "dev") {
-      const states = this.readStates();
-      for (const key of declarativeKeys) this.removeUnused(key, states.get(key));
-      if (profile === "work") this.removePersonalOnlyPackages();
+    const removals = this.readRemovals();
+    for (const [key, names] of removals) {
+      const before = this.failures.length;
+      if (names.length > 0) this.removeUnused(key, names);
+      if (key === "brew-cask" && this.failures.length > before)
+        removals.set("brew", this.afterCaskFailure);
     }
+    if (profile === "work") this.removePersonalOnlyPackages();
     return this.finish();
   }
 
   async diff(profile: InstallProfile): Promise<number> {
-    const states = profile === "dev" ? undefined : this.readStates();
-    if (states) this.reportRemovals(states);
+    const removals = this.readRemovals();
+    const installed = new Set<Entry>();
+    const unavailable = new Set<Key>();
+    for (const entry of this.entries) {
+      if (entry.key === "flatpak" && !removals.has("flatpak")) continue;
+      if (unavailable.has(entry.key)) continue;
+      try {
+        if (entry.key === "apt" && isAptInstalled(this.runtime, entry.value)) installed.add(entry);
+        if (entry.key === "flatpak" && isFlatpakInstalled(this.runtime, entry.value))
+          installed.add(entry);
+      } catch (error) {
+        this.fail(`${entry.key} state: ${message(error)}`);
+        unavailable.add(entry.key);
+        if (entry.key === "flatpak") removals.delete("flatpak");
+      }
+    }
+    for (const [key, names] of removals) {
+      for (const name of names) this.runtime.log(`remove ${key}: ${name}`);
+    }
 
     for (const entry of this.entries) {
-      if (states && isDeclarative(entry.key) && !states.has(entry.key)) continue;
+      if (installed.has(entry) || unavailable.has(entry.key)) continue;
+      if (isDeclarative(entry.key) && !removals.has(entry.key)) continue;
+      if (entry.key === "go" && this.blockedGo.has(goExecutable(entry.value, "linux"))) continue;
       if (entry.key === "custom") {
         if (!this.customHandlers.has(entry.value))
           this.fail(`unknown custom handler: ${entry.value}`);
@@ -160,8 +188,6 @@ export class Bootstrap {
         else this.runtime.log(`custom: ${entry.value}`);
         continue;
       }
-      if (entry.key === "apt" && isAptInstalled(this.runtime, entry.value)) continue;
-      if (entry.key === "flatpak" && isFlatpakInstalled(this.runtime, entry.value)) continue;
       this.runtime.log(
         entry.key === "run"
           ? `run: ${profileRunCommand(entry.value, profile)}`
@@ -174,81 +200,169 @@ export class Bootstrap {
     return this.finish();
   }
 
-  private reportRemovals(states: State): void {
-    for (const key of declarativeKeys) {
-      const current = states.get(key);
-      if (!current) continue;
-      const desired = desiredNames(this.entries, key);
-      for (const name of current.keys()) {
-        if (!desired.has(name)) this.runtime.log(`remove ${key}: ${name}`);
-      }
-    }
+  private specs(key: DeclarativeKey): string[] {
+    return this.entries.filter((entry) => entry.key === key).map((entry) => entry.value);
   }
 
-  private readStates(): State {
-    const states: State = new Map();
+  private readRemovals(): Removals {
+    const removals: Removals = new Map();
     for (const key of declarativeKeys) {
+      if (key === "brew" || this.failedReads.has(key)) continue;
       try {
-        states.set(key, this.readState(key));
-      } catch (error) {
-        this.fail(`${key} state: ${message(error)}`);
-      }
-    }
-    return states;
-  }
-
-  private readState(key: DeclarativeKey): Map<string, string> {
-    switch (key) {
-      case "brew":
-        return names(this.runtime.output(["brew", "leaves"]));
-      case "brew-cask":
-        return names(this.runtime.output(["brew", "list", "--cask", "-1"]));
-      case "uv":
-        return names(this.runtime.output(["uv", "tool", "list"]), uvName);
-      case "bun":
-        return names(this.runtime.output(["bun", "pm", "ls", "-g"]), bunName);
-      case "cargo":
-        return names(this.runtime.output(["cargo", "install", "--list"]), cargoName);
-      case "go":
-        return new Map(
-          (
-            JSON.parse(this.runtime.output(["gup", "list", "--json"])) as Array<{
-              import_path: string;
-              name: string;
-            }>
-          ).map((tool) => [tool.import_path, tool.name]),
+        const specs = this.specs(key);
+        const command = key === "brew-cask" ? "brew" : key;
+        if (!this.runtime.which(command)) {
+          if (specs.length || (key === "brew-cask" && this.specs("brew").length))
+            throw new Error(`${command} is not installed`);
+          continue;
+        }
+        if (key === "brew-cask") {
+          const plan = brewRemovals(this.runtime, this.specs("brew"), specs);
+          for (const name of plan.blocked) this.fail(`remove brew: ${name} is pinned`);
+          this.afterCaskFailure = plan.afterCaskFailure;
+          this.brewDependencies = plan.dependencies;
+          removals.set("brew-cask", plan.casks);
+          removals.set("brew", plan.formulae);
+          continue;
+        }
+        const desired = new Set(specs.map((spec) => identifier(key, spec)));
+        const installed = this.installedNames(key);
+        removals.set(
+          key,
+          installed.filter((name) => !desired.has(name)),
         );
+      } catch (error) {
+        this.fail(`${key === "brew-cask" ? "brew" : key} state: ${message(error)}`);
+      }
+    }
+    return removals;
+  }
+
+  private installedNames(key: Exclude<DeclarativeKey, "brew" | "brew-cask">): string[] {
+    if ((key === "bun" || key === "flatpak" || key === "cargo") && !this.runtime.hasStore(key))
+      return [];
+    switch (key) {
+      case "uv":
+        return [...toolPackages(key, this.runtime.output(["uv", "tool", "list"])).keys()];
+      case "bun":
+        return bunPackages(this.runtime.output(["bun", "pm", "ls", "-g"]));
+      case "cargo":
+        return [...toolPackages(key, this.runtime.output(["cargo", "install", "--list"])).keys()];
+      case "flatpak": {
+        const output = this.runtime.output([
+          "flatpak",
+          "list",
+          "--user",
+          "--app",
+          "--columns=application",
+        ]);
+        const apps = output ? output.split("\n") : [];
+        if (apps.some((app) => !/^[a-zA-Z_][\w-]*(?:\.[\w-]+){2,}$/.test(app)))
+          throw new Error("invalid Flatpak application list");
+        return [...new Set(apps)];
+      }
+      case "npm": {
+        const prefix = this.runtime.output(["npm", "prefix", "--global"]);
+        if (!isAbsolute(prefix) || /[\r\n\0]/.test(prefix))
+          throw new Error(`invalid npm prefix: ${prefix}`);
+        this.npmPrefix = prefix;
+        const output = this.runtime.output([
+          "npm",
+          "ls",
+          "-g",
+          "--prefix",
+          prefix,
+          "--depth=0",
+          "--json",
+        ]);
+        return npmPackages(output).filter((name) => !bundledNodePackages.has(name));
+      }
+      case "go": {
+        this.goFiles = this.readGo("state");
+        return [...this.goFiles.keys()].filter(
+          (path) => !this.blockedGo.has(goExecutable(path, "linux")),
+        );
+      }
     }
   }
 
-  private removeUnused(key: DeclarativeKey, current: Map<string, string> | undefined): void {
-    if (!current) return;
-    const unused = [...current.entries()].filter(
-      ([name]) => !desiredNames(this.entries, key).has(name),
-    );
-    if (unused.length === 0) return;
-
-    this.attempt(`remove ${key}`, () => {
-      switch (key) {
-        case "brew":
-          this.runtime.execute(["brew", "uninstall", ...unused.map(([name]) => name)]);
-          return;
-        case "brew-cask":
-          this.runtime.execute(["brew", "uninstall", "--cask", ...unused.map(([name]) => name)]);
-          return;
-        case "bun":
-          this.runtime.execute(["bun", "remove", "-g", ...unused.map(([name]) => name)]);
-          return;
-        case "cargo":
-          this.runtime.execute(["cargo", "uninstall", ...unused.map(([name]) => name)]);
-          return;
-        case "uv":
-          this.runtime.execute(["uv", "tool", "uninstall", ...unused.map(([name]) => name)]);
-          return;
-        case "go":
-          this.runtime.execute(["gup", "remove", "--force", ...unused.map(([, binary]) => binary)]);
+  private readGo(phase: "install" | "state") {
+    const env = this.runtime.output(["go", "env", "-json", "GOPATH", "GOBIN"]);
+    const { directory, isDefault } = goDirectory(env, "linux");
+    const stat = lstatSync(directory, { throwIfNoEntry: false });
+    if (phase === "state") {
+      if (!isDefault) throw new Error(`non-default GOBIN: ${directory}`);
+      if (stat?.isSymbolicLink()) throw new Error(`Go directory is a symbolic link: ${directory}`);
+    }
+    const specs = this.specs("go");
+    const destinations = new Set(specs.map((spec) => goExecutable(spec, "linux")));
+    const files = new Map<string, string>();
+    const unmanaged: string[] = [];
+    if (stat) {
+      for (const name of readdirSync(directory)) {
+        if (phase === "install" && !destinations.has(name)) continue;
+        const file = join(directory, name);
+        const entry = lstatSync(file);
+        const path =
+          entry.isFile() && (entry.mode & 0o111) !== 0
+            ? readGoTool(this.runtime, file, name)
+            : undefined;
+        if (path) files.set(path, file);
+        else unmanaged.push(name);
       }
-    });
+    }
+    for (const name of goConflicts(specs, unmanaged, "linux")) {
+      if (!this.blockedGo.has(name))
+        this.fail(`go: conflicting output or unmanaged file: ${join(directory, name)}`);
+      this.blockedGo.add(name);
+    }
+    return files;
+  }
+
+  private removeUnused(key: DeclarativeKey, names: string[]): void {
+    if (key === "go") {
+      this.attempt("remove go", () => {
+        const current = this.readGo("state");
+        if (names.some((name) => current.get(name) !== this.goFiles.get(name)))
+          throw new Error("Go tools changed since state read");
+        for (const name of names)
+          this.attempt(`remove go: ${name}`, () =>
+            this.runtime.execute(["rm", "--", current.get(name)!]),
+          );
+      });
+      return;
+    }
+    if (key === "flatpak") {
+      for (const name of names) {
+        const command = ["flatpak", "uninstall", "--user", "--app", "--no-related", "-y", name];
+        this.attempt(`remove ${key}: ${name}`, () => this.runtime.execute(command));
+      }
+      return;
+    }
+    const commands = {
+      brew: ["env", "HOMEBREW_NO_AUTOREMOVE=1", "brew", "uninstall", "--formula"],
+      "brew-cask": ["env", "HOMEBREW_NO_AUTOREMOVE=1", "brew", "uninstall", "--cask"],
+      bun: ["bun", "remove", "-g"],
+      cargo: ["cargo", "uninstall"],
+      npm: ["npm", "uninstall", "-g", "--prefix", this.npmPrefix],
+      uv: ["uv", "tool", "uninstall"],
+    };
+    if (key === "brew" || key === "brew-cask") {
+      const retained = new Set<string>();
+      for (const name of names) {
+        if (!retained.has(name)) {
+          try {
+            this.runtime.execute([...commands[key], name]);
+            continue;
+          } catch (error) {
+            this.fail(`remove ${key}: ${name}: ${message(error)}`);
+          }
+        }
+        for (const dep of this.brewDependencies.get(`${key}:${name}`) ?? []) retained.add(dep);
+      }
+      return;
+    }
+    this.attempt(`remove ${key}`, () => this.runtime.execute([...commands[key], ...names]));
   }
 
   private async install(batch: InstallBatch, profile: InstallProfile): Promise<void> {
@@ -277,6 +391,9 @@ export class Bootstrap {
 
     const label = `install ${batch.key}: ${batch.values.join(" ")}`;
     this.attempt(label, () => {
+      if (batch.key !== "apt") {
+        for (const value of batch.values) identifier(batch.key, value);
+      }
       switch (batch.key) {
         case "apt": {
           const missing = batch.values.filter((value) => !isAptInstalled(this.runtime, value));
@@ -286,29 +403,54 @@ export class Bootstrap {
           return;
         }
         case "flatpak": {
-          const missing = batch.values.filter((value) => !isFlatpakInstalled(this.runtime, value));
+          let missing: string[];
+          try {
+            missing = batch.values.filter((value) => !isFlatpakInstalled(this.runtime, value));
+          } catch (error) {
+            this.failedReads.add("flatpak");
+            throw error;
+          }
           if (missing.length === 0) return;
           this.ensureFlatpakRemote();
-          this.runtime.execute(["flatpak", "install", "-y", "--user", "flathub", ...missing]);
+          this.runtime.execute([
+            "flatpak",
+            "install",
+            "-y",
+            "--user",
+            "--app",
+            "flathub",
+            ...missing,
+          ]);
           return;
         }
         case "uv":
           for (const value of batch.values)
-            this.runtime.execute(["uv", "tool", "install", "-q", value]);
+            this.attempt(`install uv: ${value}`, () =>
+              this.runtime.execute(["uv", "tool", "install", "-q", value]),
+            );
           return;
         case "bun":
           this.runtime.execute(["bun", "add", "-g", "--silent", ...batch.values]);
           return;
+        case "npm":
+          this.runtime.execute(["npm", "install", "-g", ...batch.values]);
+          return;
         case "cargo":
           this.runtime.execute(["cargo", "install", "--quiet", ...batch.values]);
           return;
-        case "go":
-          this.runtime.execute([
-            "go",
-            "install",
-            ...batch.values.map((value) => goInstallArg(value)),
-          ]);
+        case "go": {
+          try {
+            this.readGo("install");
+          } catch (error) {
+            this.failedReads.add("go");
+            throw error;
+          }
+          const tools = batch.values.filter(
+            (spec) => !this.blockedGo.has(goExecutable(spec, "linux")),
+          );
+          if (tools.length) this.runtime.execute(["go", "install", ...tools.map(goInstallArg)]);
           return;
+        }
         case "brew":
         case "brew-cask":
           this.runtime.execute([
@@ -872,75 +1014,195 @@ function profileRunCommand(command: string, profile: InstallProfile): string {
   return command;
 }
 
-function desiredNames(entries: readonly Entry[], key: DeclarativeKey): Set<string> {
-  return new Set(
-    entries.filter((entry) => entry.key === key).map((entry) => packageName(key, entry.value)),
-  );
+function brewName(name: unknown): string {
+  if (
+    typeof name !== "string" ||
+    !/^(?:[\w][\w.-]*\/[\w][\w.-]*\/)?[a-zA-Z0-9_][\w.@+-]*$/.test(name)
+  )
+    throw new Error(`invalid Homebrew name: ${name}`);
+  return name;
 }
 
-function aptPackageName(value: string): string {
-  return value.split(/[<>=!~[ ;]/, 1)[0]!;
+function brewNames(names: unknown): string[] {
+  if (!Array.isArray(names)) throw new Error("invalid Homebrew dependencies");
+  return names.map(brewName);
+}
+
+function brewRemovals(runtime: Runtime, desiredFormulae: string[], desiredCasks: string[]) {
+  const inventory = JSON.parse(runtime.output(["brew", "info", "--json=v2", "--installed"]));
+  if (!isRecord(inventory) || !Array.isArray(inventory.formulae) || !Array.isArray(inventory.casks))
+    throw new Error("invalid Homebrew inventory");
+
+  const formulae = new Map<string, string[]>();
+  const pinned = new Set<string>();
+  const casks = new Map<string, string[]>();
+  const caskFormulae = new Map<string, string[]>();
+  const aliases = new Map<string, string>();
+  const tokens = new Map<string, string>();
+  for (const formula of inventory.formulae) {
+    if (!isRecord(formula) || !Array.isArray(formula.installed) || !formula.installed.length)
+      throw new Error("invalid installed formula");
+    const name = brewName(formula.name);
+    if ("pinned" in formula && typeof formula.pinned !== "boolean")
+      throw new Error(`invalid Homebrew pin: ${name}`);
+    if (formula.pinned) pinned.add(name);
+    if (formulae.has(name)) throw new Error(`ambiguous formula: ${name}`);
+    for (const alias of [...brewNames(formula.aliases ?? []), ...brewNames(formula.oldnames ?? [])])
+      aliases.set(alias, name);
+    const deps: string[] = [];
+    for (const keg of formula.installed) {
+      if (!isRecord(keg) || !Array.isArray(keg.runtime_dependencies))
+        throw new Error(`missing dependencies: ${name}`);
+      for (const dep of keg.runtime_dependencies) {
+        if (!isRecord(dep)) throw new Error(`invalid dependency: ${name}`);
+        deps.push(brewName(dep.full_name));
+      }
+    }
+    formulae.set(name, deps);
+  }
+  for (const cask of inventory.casks) {
+    if (!isRecord(cask) || !isRecord(cask.depends_on)) throw new Error("invalid installed cask");
+    const name = brewName(cask.token);
+    if (casks.has(name)) throw new Error(`ambiguous cask: ${name}`);
+    for (const token of brewNames(cask.old_tokens ?? [])) tokens.set(token, name);
+    const dependencies = cask.depends_on;
+    casks.set(name, "cask" in dependencies ? brewNames(dependencies.cask) : []);
+    caskFormulae.set(name, "formula" in dependencies ? brewNames(dependencies.formula) : []);
+  }
+
+  const protectedFormulae = [...desiredFormulae];
+  for (const command of [
+    "brew",
+    "bun",
+    "node",
+    "npm",
+    "cargo",
+    "rustup",
+    "go",
+    "uv",
+    "flatpak",
+    "just",
+  ]) {
+    const executable = runtime.which(command);
+    const provider = executable?.match(/\/Cellar\/([^/]+)\//)?.[1];
+    if (provider) protectedFormulae.push(provider);
+  }
+  const unusedCasks = brewUnused(casks, tokens, desiredCasks);
+  for (const [name, dependencies] of caskFormulae) {
+    if (!unusedCasks.includes(name)) protectedFormulae.push(...dependencies);
+  }
+  const candidates = brewUnused(formulae, aliases, protectedFormulae);
+  const blocked = candidates.filter((name) => pinned.has(name));
+  protectedFormulae.push(...blocked);
+  const unusedFormulae = blocked.length
+    ? brewUnused(formulae, aliases, protectedFormulae)
+    : candidates;
+  const afterCaskFailure = brewUnused(formulae, aliases, [
+    ...protectedFormulae,
+    ...[...caskFormulae.values()].flat(),
+  ]);
+  const dependencies = new Map<string, string[]>();
+  for (const [key, packages, redirects] of [
+    ["brew", formulae, aliases],
+    ["brew-cask", casks, tokens],
+  ] as const) {
+    for (const [name, deps] of packages)
+      dependencies.set(
+        `${key}:${name}`,
+        deps.map((dep) => brewCanonicalName(packages, redirects, dep)),
+      );
+  }
+  return { casks: unusedCasks, formulae: unusedFormulae, blocked, afterCaskFailure, dependencies };
+}
+
+function brewCanonicalName(
+  packages: Map<string, string[]>,
+  aliases: Map<string, string>,
+  fullName: string,
+) {
+  const short = basename(brewName(fullName));
+  return packages.has(short) ? short : (aliases.get(short) ?? short);
+}
+
+function brewUnused(
+  dependencies: Map<string, string[]>,
+  aliases: Map<string, string>,
+  desired: string[],
+) {
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  const order: string[] = [];
+  function visit(fullName: string) {
+    const name = brewCanonicalName(dependencies, aliases, fullName);
+    if (visited.has(name)) return;
+    if (visiting.has(name)) throw new Error(`Homebrew dependency cycle: ${name}`);
+    const deps = dependencies.get(name);
+    if (!deps) return;
+    visiting.add(name);
+    deps.forEach(visit);
+    visiting.delete(name);
+    visited.add(name);
+    order.push(name);
+  }
+  desired.forEach(visit);
+  order.length = 0;
+  for (const name of dependencies.keys()) visit(name);
+  return order.reverse();
+}
+
+function identifier(key: DeclarativeKey, spec: string): string {
+  if (key === "brew" || key === "brew-cask") return brewName(spec);
+  if (key !== "flatpak") return packageName(key, spec);
+  if (!/^[a-zA-Z_][\w.-]*$/.test(spec)) throw new Error(`invalid Flatpak ID: ${spec}`);
+  return spec;
 }
 
 function isAptInstalled(runtime: Runtime, value: string): boolean {
-  return (
-    runtime.outputAllowFailure([
-      "dpkg-query",
-      "-W",
-      "-f=${db:Status-Status}",
-      aptPackageName(value),
-    ]) === "installed"
-  );
+  const name = value.split(/[=/]/, 1)[0]!;
+  if (!/^[a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?$/.test(name))
+    throw new Error(`invalid apt package: ${value}`);
+  const { status, stdout, stderr } = runtime.query([
+    "dpkg-query",
+    "-W",
+    "-f=${db:Status-Status}",
+    name,
+  ]);
+  if (status === 1 && stderr === `dpkg-query: no packages found matching ${name}`) return false;
+  if (
+    status !== 0 ||
+    !/^(?:not-installed|config-files|half-installed|unpacked|half-configured|triggers-awaited|triggers-pending|installed)$/.test(
+      stdout,
+    )
+  )
+    throw new Error(stderr || `invalid dpkg status for ${name}: ${stdout}`);
+  return stdout === "installed";
 }
 
 function isFlatpakInstalled(runtime: Runtime, value: string): boolean {
-  return runtime.succeeds(["flatpak", "info", "--user", value]);
+  if (!runtime.hasStore("flatpak")) return false;
+  const { status, stdout, stderr } = runtime.query([
+    "flatpak",
+    "info",
+    "--user",
+    "--show-ref",
+    value,
+  ]);
+  if (status === 0) {
+    const [kind, id, arch, branch, ...extra] = stdout.split("/");
+    if (id !== value || !arch || !branch || extra.length || (kind !== "app" && kind !== "runtime"))
+      throw new Error(`invalid Flatpak ref: ${stdout}`);
+    return kind === "app";
+  }
+  if (status === 1 && stderr.includes(value) && /\b(?:is )?not installed\b/.test(stderr))
+    return false;
+  throw new Error(stderr || `flatpak info failed: ${value}`);
 }
 
-function packageName(key: DeclarativeKey, value: string): string {
-  if (key === "brew" || key === "brew-cask") return value;
-  if (key === "go" || key === "cargo") return splitVersion(value)[0];
-  if (key === "bun") return bunName(value);
-  return value.split(/[<>=!~[ ;]/, 1)[0]!;
-}
-
-function cargoName(line: string): string {
-  return line.match(/^(\S+)\s+v[^:]+:$/)?.[1] ?? "";
-}
-
-function bunName(value: string): string {
-  const line = value.trim();
-  const packageValue = line.match(/^[├└]──\s+(\S+)/)?.[1];
-  if (line.startsWith("/") || (!packageValue && line.startsWith("-"))) return "";
-
-  const packageSpec = packageValue ?? line.split(/\s+/, 1)[0]!;
-  const versionAt = packageSpec.lastIndexOf("@");
-  return versionAt > 0 ? packageSpec.slice(0, versionAt) : packageSpec;
-}
-
-function splitVersion(value: string): [string, string | undefined] {
-  const index = value.lastIndexOf("@");
-  return index > 0 ? [value.slice(0, index), value.slice(index + 1)] : [value, undefined];
-}
-
-function goInstallArg(value: string): string {
-  const [, version] = splitVersion(value);
-  return version === undefined ? `${value}@latest` : value;
-}
-
-function uvName(value: string): string {
-  const line = value.trim();
-  return line.startsWith("-") ? "" : line.split(/\s+/, 1)[0]!;
-}
-
-function names(output: string, name = (line: string) => line): Map<string, string> {
-  return new Map(
-    output
-      .split("\n")
-      .map((line) => name(line.trim()))
-      .filter(Boolean)
-      .map((packageName) => [packageName, packageName]),
-  );
+function readGoTool(runtime: Runtime, file: string, name: string): string | undefined {
+  const { status, stdout, stderr } = runtime.query(["go", "version", "-m", file]);
+  if (status === 0) return goToolPath(stdout, name, "linux");
+  if (status === 1 && /: (?:not a Go executable|unrecognized file format)$/.test(stderr)) return;
+  throw new Error(stderr || `go version failed: ${file}`);
 }
 
 function isDeclarative(key: Key): key is DeclarativeKey {
@@ -951,7 +1213,108 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function installSettings(path: string) {
+  if (!statSync(path, { throwIfNoEntry: false })) return;
+  const settings = Bun.TOML.parse(readFileSync(path, "utf8"));
+  if (!isRecord(settings) || settings.install === undefined) return;
+  if (!isRecord(settings.install)) throw new Error(`invalid install settings in ${path}`);
+  return settings.install;
+}
+
+function bunGlobalDirectory() {
+  const env = process.env;
+  if (env.BUN_INSTALL_GLOBAL_DIR) return resolve(env.BUN_INSTALL_GLOBAL_DIR);
+  const config = env.XDG_CONFIG_HOME || homedir();
+  const globalDir = installSettings(join(config, ".bunfig.toml"))?.globalDir;
+  if (globalDir !== undefined && typeof globalDir !== "string")
+    throw new Error("invalid Bun globalDir");
+  if (globalDir)
+    return globalDir.startsWith("~/")
+      ? resolve(homedir(), globalDir.slice(2))
+      : resolve(config, globalDir);
+  return join(
+    env.BUN_INSTALL || join(env.XDG_CACHE_HOME || homedir(), ".bun"),
+    "install",
+    "global",
+  );
+}
+
+function cargoRoot() {
+  if (process.env.CARGO_INSTALL_ROOT) return resolve(process.env.CARGO_INSTALL_ROOT);
+  const home = process.env.CARGO_HOME || join(homedir(), ".cargo");
+  const legacy = join(home, "config");
+  const config = statSync(legacy, { throwIfNoEntry: false }) ? legacy : join(home, "config.toml");
+  const root = installSettings(config)?.root;
+  if (root === undefined) return home;
+  if (typeof root !== "string" || !root) throw new Error(`invalid Cargo install.root: ${config}`);
+  return root.includes("/") ? resolve(home, "..", root) : resolve(root);
+}
+
+function queryEnv(manager: string | undefined) {
+  const env = { ...process.env, LC_ALL: "C" };
+  if (manager === "bun") return { ...env, BUN_INSTALL_BIN: process.cwd() };
+  if (manager === "cargo") return { ...env, RUSTUP_AUTO_INSTALL: "0" };
+  if (manager === "uv") return { ...env, UV_NO_CACHE: "1" };
+  if (manager === "go")
+    return {
+      ...env,
+      GOTOOLCHAIN: "local",
+      GOENV:
+        process.env.GOENV ||
+        join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "go", "env"),
+      XDG_CONFIG_HOME: "/dev/null",
+    };
+  if (manager === "npm")
+    return {
+      ...env,
+      npm_config_cache: "/dev/null",
+      npm_config_logs_max: "0",
+      npm_config_update_notifier: "false",
+    };
+  return env;
+}
+
 const systemRuntime: Runtime = {
+  hasStore(manager) {
+    if (manager === "cargo") {
+      const root = cargoRoot();
+      return [".crates.toml", ".crates2.json"].some((name) =>
+        statSync(join(root, name), { throwIfNoEntry: false }),
+      );
+    }
+    const root =
+      manager === "bun"
+        ? bunGlobalDirectory()
+        : process.env.FLATPAK_USER_DIR ||
+          join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "flatpak");
+    const stat = statSync(root, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (!stat.isDirectory()) throw new Error(`invalid ${manager} directory: ${root}`);
+    return manager === "bun" || !!statSync(join(root, "repo"), { throwIfNoEntry: false });
+  },
+  which(command) {
+    const executable = Bun.which(command);
+    if (executable) return realpathSync(executable);
+    if (!process.env.PATH) throw new Error("cannot inspect PATH");
+    for (const directory of process.env.PATH.split(":")) {
+      const candidate = join(directory, command);
+      if (lstatSync(candidate, { throwIfNoEntry: false }))
+        throw new Error(`not executable: ${candidate}`);
+    }
+    return null;
+  },
+  query(command) {
+    const result = Bun.spawnSync([...command], {
+      env: queryEnv(command[0]),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return {
+      status: result.exitCode,
+      stdout: result.stdout.toString().trim(),
+      stderr: result.stderr.toString().trim(),
+    };
+  },
   execute(command, options) {
     const result = Bun.spawnSync([...command], {
       env: process.env,
@@ -962,7 +1325,11 @@ const systemRuntime: Runtime = {
     if (result.exitCode !== 0) throw new Error(command.join(" "));
   },
   output(command) {
-    const result = Bun.spawnSync([...command], { stdout: "pipe", stderr: "pipe" });
+    const result = Bun.spawnSync([...command], {
+      env: queryEnv(command[0]),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     if (result.exitCode !== 0)
       throw new Error(result.stderr.toString().trim() || command.join(" "));
     return result.stdout.toString().trim();
