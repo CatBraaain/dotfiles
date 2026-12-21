@@ -92,6 +92,7 @@ dev:
   - bun: oxfmt
   - bun: prettier
   - bun: prettier-markdown-table
+  - cargo: komac
 
   # Apps and SDKs
   - apt: chromium

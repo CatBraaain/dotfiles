@@ -135,11 +135,11 @@ function invoke(
 }
 
 describe("Linux install profile configuration", () => {
-  it("defines 74 dev entries, 19 work additions and three personal additions", async () => {
+  it("defines 75 dev entries, 19 work additions and three personal additions", async () => {
     const { dev, work, personal } = parseConfig(
       await Bun.file(new URL("./linux.install.yaml", import.meta.url)).text(),
     );
-    assert.equal(dev.length, 74);
+    assert.equal(dev.length, 75);
     assert.equal(work.length, 19);
     assert.ok(dev.some((entry) => entry.key === "brew" && entry.value === "gh"));
     assert.deepEqual(personal, [
