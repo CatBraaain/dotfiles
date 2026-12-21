@@ -80,6 +80,16 @@ function drag(terminal, start, end) {
   mouse(terminal, end, 0, true);
 }
 
+function screenRows(screen) {
+  return screen.getScreenLines().map(tui.stripTerminalSequences);
+}
+
+function rowOf(lines, text, from = 0) {
+  const index = lines.findIndex((line, row) => row >= from && line.trim() === text);
+  assert.ok(index >= 0, "row not found: " + JSON.stringify(text));
+  return index;
+}
+
 const firstRow = { row: 1, col: 0 };
 const secondRow = { row: 2, col: 4 };
 
@@ -173,28 +183,126 @@ await test("styled paragraph text copies visible characters without Markdown syn
   assert.deepEqual(copied, ["abc def"]);
 });
 
-await test("identical visible text in a transformed quote still uses standard copy", t => {
+await test("a transformed quote copies visible text only while it renders exactly as its source", t => {
   t.after(installAssistantProseCopy());
+  const quote = [text => "> " + text];
   const { document: proseDocument } = fixture(t, "abcd", { width: 4 });
-  const { terminal, screen, document, copied } = fixture(t, "abcd", {
-    width: 4, transformers: [text => "> " + text],
-  });
-  assert.deepEqual(document.render(4), proseDocument.render(4));
-  drag(terminal, firstRow, { row: 2, col: 3 });
-  assert.deepEqual(copied, [screen.getActiveSelectionText()]);
+  const narrow = fixture(t, "abcd", { width: 4, transformers: quote });
+  assert.deepEqual(narrow.document.render(4), proseDocument.render(4));
+  drag(narrow.terminal, firstRow, { row: 2, col: 3 });
+  assert.deepEqual(narrow.copied, ["abcd"]);
+  const wide = fixture(t, "abcd", { width: 8, transformers: quote });
+  drag(wide.terminal, { row: 1, col: 0 }, { row: 1, col: 6 });
+  assert.deepEqual(wide.copied, [wide.screen.getActiveSelectionText()]);
 });
 
-await test("selections outside top-level prose keep the native clipboard text", t => {
+await test("copies wrapped code blocks without display line breaks", t => {
   t.after(installAssistantProseCopy());
-  for (const { text, first = firstRow, lastRow, width } of [
-    { text: "abc def\n\n    code", lastRow: 4, width: 8 },
-    { text: "abc def\n\n- list", lastRow: 3, width: 12 },
-    { text: "> abc def", lastRow: 2, width: 5 },
-    { text: "a | b\n-- | --\nx | y", lastRow: 2, width: 12 },
-    { text: "abc def", first: { row: 0, col: 0 }, lastRow: 2, width: 5 },
+  const fence = "\x60\x60\x60";
+  const { terminal, screen, copied } = fixture(t, fence + "ts\nconst longVariableName = someFunction(argumentA, argumentB);\nconst x = 1;\n" + fence, {
+    width: 20,
+  });
+  const lines = screenRows(screen);
+  const open = rowOf(lines, fence + "ts");
+  const close = rowOf(lines, fence, open + 1);
+  drag(terminal, { row: open, col: 0 }, { row: close, col: 3 });
+  assert.deepEqual(copied, [fence + "ts\n  const longVariableName = someFunction(argumentA, argumentB);\n  const x = 1;\n" + fence]);
+  screen.resetTextSelection();
+  drag(terminal, { row: rowOf(lines, "someFunction(argum"), col: 5 }, { row: rowOf(lines, "entA, argumentB);"), col: 5 });
+  assert.deepEqual(copied.at(-1), "Function(argumentA,");
+});
+
+await test("copies wrapped list items without display line breaks", t => {
+  t.after(installAssistantProseCopy());
+  const { terminal, screen, copied } = fixture(t, "- abc def ghi jkl\n- mno", { width: 12 });
+  const lines = screenRows(screen);
+  const first = rowOf(lines, "- abc def");
+  const last = rowOf(lines, "- mno");
+  drag(terminal, { row: first, col: 0 }, { row: last, col: 5 });
+  assert.deepEqual(copied, ["- abc def ghi jkl\n- mno"]);
+  for (const { col, expected } of [{ col: 0, expected: "ghi jkl\n- mno" }, { col: 2, expected: "ghi jkl\n- mno" }, { col: 4, expected: "hi jkl\n- mno" }]) {
+    screen.resetTextSelection();
+    drag(terminal, { row: first + 1, col }, { row: last, col: 5 });
+    assert.equal(copied.at(-1), expected, "col " + col);
+  }
+});
+
+await test("copies across blocks that touch without a blank line", t => {
+  t.after(installAssistantProseCopy());
+  const fence = "\x60\x60\x60";
+  for (const { text, width, first, last, col, expected } of [
+    { text: fence + "\nabc def\n" + fence + "\npara two", width: 20, first: fence, last: "para two", col: 8,
+      expected: fence + "\n  abc def\n" + fence + "\n\npara two" },
+    { text: "abc def\n- item one", width: 12, first: "abc def", last: "- item one", col: 10,
+      expected: "abc def\n- item one" },
   ]) {
     const { terminal, screen, copied } = fixture(t, text, { width });
-    drag(terminal, first, { row: lastRow, col: width - 1 });
+    const lines = screenRows(screen);
+    drag(terminal, { row: rowOf(lines, first), col: 0 }, { row: rowOf(lines, last), col });
+    assert.deepEqual(copied, [expected], text);
+  }
+});
+
+await test("copies wrapped headings without display line breaks", t => {
+  t.after(installAssistantProseCopy());
+  const { terminal, screen, copied } = fixture(t, "# abc def ghi", { width: 10 });
+  const lines = screenRows(screen);
+  drag(terminal, { row: rowOf(lines, "abc def"), col: 1 }, { row: rowOf(lines, "ghi"), col: 3 });
+  assert.deepEqual(copied, ["abc def ghi"]);
+});
+
+await test("copies tabs inside a code block as the three spaces Pi displays", t => {
+  t.after(installAssistantProseCopy());
+  const fence = "\x60\x60\x60";
+  const { terminal, screen, copied } = fixture(t, fence + "\na\tb\n" + fence, { width: 12 });
+  const lines = screenRows(screen);
+  drag(terminal, { row: rowOf(lines, fence), col: 1 }, { row: rowOf(lines, fence, 2), col: 3 });
+  assert.deepEqual(copied, [fence + "\n  a   b\n" + fence]);
+});
+
+await test("copies quotes and tables that fit the width as displayed", t => {
+  t.after(installAssistantProseCopy());
+  for (const { text, width, first, last, col, expected } of [
+    { text: "> abc def", width: 20, first: "│ abc def", last: "│ abc def", col: 9, expected: "│ abc def" },
+    { text: "a | b\n-- | --\nx | y", width: 12, first: "┌───┬───┐", last: "└───┴───┘", col: 11,
+      expected: "┌───┬───┐\n│ a │ b │\n├───┼───┤\n│ x │ y │\n└───┴───┘" },
+  ]) {
+    const { terminal, screen, copied } = fixture(t, text, { width });
+    const lines = screenRows(screen);
+    drag(terminal, { row: rowOf(lines, first), col: 0 }, { row: rowOf(lines, last), col });
+    assert.deepEqual(copied, [expected], text);
+  }
+});
+
+await test("keeps the blank row after a code block when the selection ends on it", t => {
+  t.after(installAssistantProseCopy());
+  const fence = "\x60\x60\x60";
+  const { terminal, screen, copied } = fixture(t, fence + "\nabc def\n" + fence + "\npara two", {
+    width: 20,
+  });
+  const lines = screenRows(screen);
+  const open = rowOf(lines, fence);
+  assert.equal(lines[open + 3].trim(), "");
+  drag(terminal, { row: open, col: 0 }, { row: open + 3, col: 0 });
+  assert.deepEqual(copied, [fence + "\n  abc def\n" + fence + "\n"]);
+});
+
+await test("keeps the native clipboard text when the selection cannot be matched", t => {
+  t.after(installAssistantProseCopy());
+  const fence = "\x60\x60\x60";
+  const code = fence + "js\ncode\n" + fence;
+  for (const { text, width, first, last } of [
+    { text: "abc def", width: 5, first: 0, last: 2 },
+    { text: "abc def\n\n" + code, width: 12, first: { after: "abc def" }, last: { at: fence } },
+    { text: code + "\n\nabc def", width: 12, first: { at: fence + "js" }, last: { after: fence } },
+    { text: "> abc def", width: 6, first: { at: "│ ab" }, last: { at: "│ f" } },
+    { text: "aaaa | bbbb\n-- | --\nxxxxxxxxxx | y", width: 12, first: { at: "┌────┬───┐" }, last: { at: "└────┴───┘" } },
+  ]) {
+    const { terminal, screen, copied } = fixture(t, text, { width });
+    const lines = screenRows(screen);
+    const row = spec => typeof spec === "number" ? spec
+      : "at" in spec ? rowOf(lines, spec.at) : rowOf(lines, spec.after) + 1;
+    drag(terminal, { row: row(first), col: 0 }, { row: row(last), col: width - 1 });
     const native = screen.getActiveSelectionText();
     assert.ok(native, text);
     assert.deepEqual(copied, [native], text);

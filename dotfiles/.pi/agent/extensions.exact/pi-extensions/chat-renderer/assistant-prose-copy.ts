@@ -85,14 +85,16 @@ type ProjectedBlock = {
   raw?: string;
   logical?: string;
   breakSpaces?: string[];
-  paragraph?: ParagraphMap | null;
+  wide?: string[];
+  mapping?: BlockMap | null;
 };
-type ProseRow = { text: string; offset: number };
+type ProseRow = { text: string; offset: number; lead: number };
 
 const lineBreak = /\r\n?|\n/;
 const splitLineBreaks = /(\r\n?|\n)/;
 const tabExpansion = "   ";
 const uncachedWidth = -1;
+const unwrappedWidth = Number.MAX_SAFE_INTEGER;
 
 export function installAssistantProseCopy(): () => void {
   const clipboard = TuiAltScreen?.prototype as unknown as ClipboardHost | undefined;
@@ -346,10 +348,19 @@ function projectMarkdown(state: MarkdownHost, source: string, width: number) {
   renderer.renderBlock = function projectBlock(block, token, next, width, contentWidth) {
     renderBlock.call(this, block, token, next, width, contentWidth);
     const raw = takeRaw(token.raw);
-    const logical =
-      token.type === "paragraph" ? this.renderToken(token, contentWidth, next)[0] : undefined;
-    const breakSpaces = token.type === "paragraph" ? inlineBreakSpaces(token) : undefined;
-    blocks.push({ kind: token.type, raw, logical, breakSpaces, firstRow, lines: block.lines });
+    const isParagraph = token.type === "paragraph";
+    const logical = isParagraph ? this.renderToken(token, contentWidth, next)[0] : undefined;
+    const breakSpaces = isParagraph ? inlineBreakSpaces(token) : undefined;
+    const wide = isParagraph ? undefined : this.renderToken(token, unwrappedWidth, next);
+    blocks.push({
+      kind: token.type,
+      raw,
+      logical,
+      breakSpaces,
+      wide,
+      firstRow,
+      lines: block.lines,
+    });
     firstRow += block.lines.length;
     block.width = uncachedWidth;
   };
@@ -409,16 +420,8 @@ function selectionBlocks(
   const lastIndex = blocks.findIndex((block) => coversRow(block, last));
   if (firstIndex < 0 || lastIndex < firstIndex) return;
   const selected = blocks.slice(firstIndex, lastIndex + 1);
-  if (selected[0]?.kind !== "paragraph" || selected.at(-1)?.kind !== "paragraph") return;
-  for (const [index, block] of selected.entries()) {
-    if (block.kind === "paragraph") {
-      if (index > 0 && selected[index - 1]?.kind !== "space") return;
-      continue;
-    }
-    const isBetweenParagraphs =
-      selected[index - 1]?.kind === "paragraph" && selected[index + 1]?.kind === "paragraph";
-    if (block.kind !== "space" || block.lines.length !== 1 || !isBetweenParagraphs) return;
-  }
+  if (selected[0]?.kind === "space" || selected.at(-1)?.kind === "space") return;
+  if (selected.some((block) => block.kind === "space" && block.lines.length !== 1)) return;
   return selected;
 }
 
@@ -436,71 +439,77 @@ function copyBlocks(
   verifyRow?: VerifyRow,
 ): string | undefined {
   const parts: string[] = [];
-  for (const block of blocks) {
+  for (const [index, block] of blocks.entries()) {
     if (block.raw === undefined) return;
+    const previous = blocks[index - 1];
+    if (previous) parts.push(separatorBetween(previous, block));
     if (block.kind === "space") {
       if (block.raw.trim() !== "" || !lineBreak.test(block.raw)) return;
       parts.push(block.raw);
       continue;
     }
-    if (block.paragraph === undefined) block.paragraph = mapParagraph(block, pad, width) ?? null;
-    const paragraph = block.paragraph;
-    if (!paragraph) return;
+    if (block.mapping === undefined) block.mapping = mapBlock(block, pad, width) ?? null;
+    const mapping = block.mapping;
+    if (!mapping) return;
     if (verifyRow) {
       const first = Math.max(range.firstRow, block.firstRow);
-      const last = Math.min(range.lastRow, block.firstRow + paragraph.rows.length - 1);
+      const last = Math.min(range.lastRow, block.firstRow + mapping.rows.length - 1);
       for (let row = first; row <= last; row++) {
-        if (!verifyRow(row, paragraph.rows[row - block.firstRow]!.text)) return;
+        const mapped = mapping.rows[row - block.firstRow]!;
+        if (!verifyRow(row, " ".repeat(mapped.lead) + mapped.text)) return;
       }
     }
     let start: number | undefined = 0;
-    let end: number | undefined = paragraph.text.length;
+    let end: number | undefined = mapping.text.length;
     if (coversRow(block, range.firstRow)) {
-      const row = paragraph.rows[range.firstRow - block.firstRow];
+      const row = mapping.rows[range.firstRow - block.firstRow];
       if (!row) return;
       start = columnOffset(row, range.startColumn - pad);
     }
     if (coversRow(block, range.lastRow)) {
-      const row = paragraph.rows[range.lastRow - block.firstRow];
+      const row = mapping.rows[range.lastRow - block.firstRow];
       if (!row) return;
       end = columnOffset(row, range.endColumn - pad);
     }
     if (start === undefined || end === undefined || end < start) return;
-    const text = restoreSelectedTabs(paragraph, start, end);
+    const text = restoreSelectedTabs(mapping, start, end);
     if (text === undefined) return;
     parts.push(text);
   }
   return parts.join("");
 }
 
-function columnOffset(row: ProseRow, column: number): number | undefined {
-  if (column <= 0) return row.offset;
-  if (column >= visibleWidth(row.text)) return row.offset + row.text.length;
-  const prefix = sliceByColumn(row.text, 0, column, true);
-  if (visibleWidth(prefix) === column) return row.offset + prefix.length;
+function separatorBetween(previous: ProjectedBlock, next: ProjectedBlock): string {
+  if (previous.kind === "space") return "";
+  if (next.kind !== "space") return "\n";
+  return previous.raw?.endsWith("\n") ? "\n" : "";
 }
 
-type ParagraphMap = { text: string; rows: ProseRow[]; tabs: number[] };
+function columnOffset(row: ProseRow, column: number): number | undefined {
+  const contentColumn = column - row.lead;
+  if (contentColumn <= 0) return row.offset;
+  if (contentColumn >= visibleWidth(row.text)) return row.offset + row.text.length;
+  const prefix = sliceByColumn(row.text, 0, contentColumn, true);
+  if (visibleWidth(prefix) === contentColumn) return row.offset + prefix.length;
+}
 
-function restoreSelectedTabs(
-  paragraph: ParagraphMap,
-  start: number,
-  end: number,
-): string | undefined {
+type BlockMap = { text: string; rows: ProseRow[]; tabs: number[] };
+
+function restoreSelectedTabs(mapping: BlockMap, start: number, end: number): string | undefined {
   let offset = start;
   let text = "";
-  for (const tabStart of paragraph.tabs) {
+  for (const tabStart of mapping.tabs) {
     const tabEnd = tabStart + tabExpansion.length;
     if (tabEnd <= start) continue;
     if (tabStart >= end) break;
     if (tabStart < start || tabEnd > end) return;
-    text += paragraph.text.slice(offset, tabStart) + "\t";
+    text += mapping.text.slice(offset, tabStart) + "\t";
     offset = tabEnd;
   }
-  return text + paragraph.text.slice(offset, end);
+  return text + mapping.text.slice(offset, end);
 }
 
-function mapParagraph(block: ProjectedBlock, pad: number, width: number): ParagraphMap | undefined {
+function mapParagraph(block: ProjectedBlock, pad: number, width: number): BlockMap | undefined {
   if (block.logical === undefined || block.raw === undefined || !block.breakSpaces) return;
   const contentWidth = width - pad * 2;
   if (contentWidth < 1) return;
@@ -534,7 +543,7 @@ function mapParagraph(block: ProjectedBlock, pad: number, width: number): Paragr
         return;
       if (!plain.startsWith(line, offset)) offset += /^\s*/u.exec(plain.slice(offset))![0].length;
       if (!plain.startsWith(line, offset)) return;
-      rows.push({ text: line, offset: text.length + offset });
+      rows.push({ text: line, offset: text.length + offset, lead: 0 });
       offset += line.length;
     }
     if (plain.slice(offset).trim() !== "") return;
@@ -553,4 +562,60 @@ function mapParagraph(block: ProjectedBlock, pad: number, width: number): Paragr
     text += projected + separator;
   }
   return { text, rows, tabs };
+}
+
+function mapBlock(block: ProjectedBlock, pad: number, width: number): BlockMap | undefined {
+  if (block.kind === "paragraph") return mapParagraph(block, pad, width);
+  const { raw, wide } = block;
+  if (raw === undefined || wide === undefined || wide.length === 0) return;
+  const logicalLines = wide.map(stripTerminalSequences);
+  const text = logicalLines.join("\n");
+  const margin = " ".repeat(pad);
+  const rows: ProseRow[] = [];
+  let line = 0;
+  let lineStart = 0;
+  let offset = 0;
+  for (const painted of block.lines) {
+    const plain = stripTerminalSequences(painted);
+    if (!plain.startsWith(margin)) return;
+    const shown = plain.slice(pad).trimEnd();
+    const padding = width - pad - visibleWidth(shown);
+    if (padding < pad || plain !== margin + shown + " ".repeat(padding)) return;
+    const rest = logicalLines[line];
+    if (rest === undefined) return;
+    const matched = shown === "" ? undefined : matchRow(rest, offset, shown);
+    const isRestBlank = rest.slice(offset).trim() === "";
+    if (matched) {
+      offset = matched.offset + matched.text.length;
+      rows.push({ ...matched, offset: lineStart + matched.offset });
+    } else if (isRestBlank && logicalLines[line + 1]?.startsWith(shown)) {
+      line += 1;
+      lineStart += rest.length + 1;
+      offset = shown.length;
+      rows.push({ text: shown, lead: 0, offset: lineStart });
+    } else if (shown === "") {
+      rows.push({ text: "", lead: 0, offset: lineStart + offset });
+    } else return;
+  }
+  const last = logicalLines[line];
+  if (line !== logicalLines.length - 1 || last?.slice(offset).trim() !== "") return;
+
+  const expandedRaw = raw.replaceAll("\t", tabExpansion);
+  const tabs: number[] = [];
+  if (raw.includes("\t") && (expandedRaw === text || expandedRaw === text + "\n")) {
+    let expandedBefore = 0;
+    for (const tab of raw.matchAll(/\t/g)) {
+      tabs.push(tab.index + expandedBefore);
+      expandedBefore += tabExpansion.length - 1;
+    }
+  }
+  return { text, rows, tabs };
+}
+
+function matchRow(rest: string, offset: number, shown: string): ProseRow | undefined {
+  const fragment = shown.trimStart();
+  const restStart = rest.slice(offset).search(/\S/u);
+  if (rest.startsWith(shown, offset)) return { text: shown, lead: 0, offset };
+  if (restStart >= 0 && rest.startsWith(fragment, offset + restStart))
+    return { text: fragment, lead: shown.length - fragment.length, offset: offset + restStart };
 }
