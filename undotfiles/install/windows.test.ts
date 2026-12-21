@@ -47,6 +47,8 @@ const bunInstall = [process.execPath, "add", "-g", "--silent"];
 const pinnedBunInstall = [...bunInstall, "@example/cli@1.2.3"];
 const prettierInstall = [...bunInstall, "prettier"];
 const markdownTableInstall = [...bunInstall, "prettier-markdown-table"];
+const uvPythonInstallCommand =
+  '$uv = "$HOME/scoop/shims/uv.exe"; & $uv python install 3.15 --default --preview-features python-install-default; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; & $uv python upgrade';
 
 const devWinget = `Git.Git Microsoft.VisualStudioCode`;
 const workWinget = `w4po.ExplorerTabUtility AdrienAllard.FileConverter LocalSend.LocalSend
@@ -710,6 +712,7 @@ test("dev runs WinGet, Scoop and the remaining entries in order", async () => {
       fixture.vitePlusInstall,
       prettierInstall,
       markdownTableInstall,
+      fixture.userPowerShell(uvPythonInstallCommand),
     ]);
     assert.deepEqual(npmPaths, Array(2).fill("machine;user"));
     assert.equal(readFileSync(join(fixture.npmPrefix, "pi.exe"), "utf8"), PI_LAUNCHER_NAME);
@@ -2121,6 +2124,7 @@ test.each(["work", "personal"] as const)(
         fixture.vitePlusInstall,
         prettierInstall,
         markdownTableInstall,
+        fixture.userPowerShell(uvPythonInstallCommand),
       ];
       assert.deepEqual(commands.slice(0, installerCommands.length), installerCommands);
       assert.deepEqual(

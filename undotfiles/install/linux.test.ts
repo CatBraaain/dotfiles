@@ -135,11 +135,11 @@ function invoke(
 }
 
 describe("Linux install profile configuration", () => {
-  it("defines 73 dev entries, 19 work additions and three personal additions", async () => {
+  it("defines 74 dev entries, 19 work additions and three personal additions", async () => {
     const { dev, work, personal } = parseConfig(
       await Bun.file(new URL("./linux.install.yaml", import.meta.url)).text(),
     );
-    assert.equal(dev.length, 73);
+    assert.equal(dev.length, 74);
     assert.equal(work.length, 19);
     assert.ok(dev.some((entry) => entry.key === "brew" && entry.value === "gh"));
     assert.deepEqual(personal, [
@@ -239,6 +239,8 @@ describe("Linux Playwright browser install", () => {
         [],
       );
       const browserInstall = "uvx playwright install chrome-for-testing";
+      const pythonInstall =
+        "uv python install 3.15 --default --preview-features python-install-default && uv python upgrade";
       const uvInstall = logs.indexOf("install / update brew: uv");
       const stealthwebInstall = logs.indexOf(
         "install / update uv: stealthweb @ git+https://github.com/CatBraaain/stealthweb",
@@ -250,11 +252,15 @@ describe("Linux Playwright browser install", () => {
       const runCalls = logs.filter((line) => line.startsWith("run: "));
       assert.deepEqual(
         runCalls,
-        ["rustup update stable", "rustup target add x86_64-pc-windows-gnu", browserInstall].map(
-          (command) =>
-            profile === "dev"
-              ? `run: export PLAYWRIGHT_SKIP_BROWSER_GC=1; ${command}`
-              : `run: ${command}`,
+        [
+          "rustup update stable",
+          pythonInstall,
+          "rustup target add x86_64-pc-windows-gnu",
+          browserInstall,
+        ].map((command) =>
+          profile === "dev"
+            ? `run: export PLAYWRIGHT_SKIP_BROWSER_GC=1; ${command}`
+            : `run: ${command}`,
         ),
       );
     },

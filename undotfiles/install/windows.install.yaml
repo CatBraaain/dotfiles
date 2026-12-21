@@ -26,6 +26,7 @@ dev:
   - custom: vite-plus
   - bun: prettier
   - bun: prettier-markdown-table
+  - run: '$uv = "$HOME/scoop/shims/uv.exe"; & $uv python install 3.15 --default --preview-features python-install-default; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; & $uv python upgrade'
 
 work:
   - winget:
