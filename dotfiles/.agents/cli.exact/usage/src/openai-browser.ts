@@ -32,6 +32,8 @@ export async function readCreditGrants(
       "--disable-background-networking",
       "--disable-sync",
       "--remote-debugging-pipe",
+      // --remote-debugging-pipe sets navigator.webdriver, which Google sign-in rejects as automation (https://support.google.com/accounts/answer/7675428)
+      "--disable-blink-features=AutomationControlled",
       ...(options.mode === "query" ? ["--headless"] : []),
       "about:blank",
     ],
