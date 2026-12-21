@@ -80,6 +80,7 @@ dev:
   - brew: gopls
   - brew: just
   - brew: just-lsp
+  - brew: komac
   - brew: mise
   - brew: nixfmt
   - brew: pandoc
@@ -92,7 +93,6 @@ dev:
   - bun: oxfmt
   - bun: prettier
   - bun: prettier-markdown-table
-  - cargo: komac
 
   # Apps and SDKs
   - apt: chromium
