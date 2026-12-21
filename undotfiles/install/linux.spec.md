@@ -1,6 +1,8 @@
 # Linux install spec
 
-`undotfiles/install/linux.ts` の観測可能な振る舞いの仕様。対象は、BunでCLIを実行するときの、`undotfiles/install/linux.install.yaml` に書かれた環境構成から、ホストのグローバルパッケージと指定コマンドの実行結果への同期である。読者は、このspecだけを読んで要件を承認するユーザーと、実装・テストの担当者。本文で指定したコマンドや実行方法以外は実装に委ねる。
+この仕様は、`undotfiles/install/linux.ts` が設定を検証し、プロファイルに応じて処理対象を選び、環境を同期するか差分を表示するまでの振る舞いを定める。読者は、このspecだけを読んで要件を承認するユーザーと、実装・テストの担当者。
+
+設定の形式、処理順、権限、各 Manager と Custom Handler の振る舞い、失敗時の処理はこの仕様で定める。各プロファイルに含める具体的な項目とその値、記載順は `linux.install.yaml` で定める。本文で指定したコマンドや実行方法以外は実装に委ねる。
 
 - 対応プラットフォーム: Linux。
 - 実行形式: `bun undotfiles/install/linux.ts <sync|diff>`。引数は`sync`または`diff`の1つだけを受け付ける。
@@ -37,8 +39,6 @@
 | `brew-cask` | Homebrew Cask名 | 宣言的 |
 | `custom` | Custom Handler名 | Handlerによる存在保証 |
 | `run` | シェルコマンド | 毎回実行 |
-
-`dev` 配列では、`uvx playwright install chrome-for-testing` で Chrome for Testing を導入する。
 
 設定の例:
 
@@ -85,7 +85,7 @@ Go の既定の導入先は `GOPATH` の先頭のディレクトリの `bin` と
 - ビルド情報と実行ファイル名が一致する通常の実行ファイルは、手動でコピーしたものも `go install` と区別せず管理する。リンク、バックアップ、他のファイルは保持し、混在していても識別できたツールは照合する。
 - 選択した全配列で異なるパッケージパスが同じ実行ファイルに出力される場合、または出力先に管理外のファイルがある場合は、導入前に失敗として記録する。該当する出力先への導入と削除を行わず、`diff` でもその両方の予定を省く。
 
-`apt` は未宣言を理由にパッケージを削除しない。`custom`と`run`はパッケージのDesired Stateを持たない。Custom Handlerの個別の目的状態は、この共通契約の対象外とする。`drawio`、`android-sdk`、`blender`、`musescore`、`openwhispr`、`rustdesk`、`surge-xt`は目的状態を保証する。
+`apt` は未宣言を理由にパッケージを削除しない。`custom`と`run`はパッケージのDesired Stateを持たない。`drawio`、`android-sdk`、`blender`、`musescore`、`openwhispr`、`rustdesk`、`surge-xt`、`opendesign`、`tmp-disk` の各 Custom Handler は、パッケージの Desired State とは別に、それぞれの目的状態を保証する。
 
 `blender`の目的状態は、download.blender.orgの最新安定版releaseのlinux-x64 tarballを`/opt/blender-{version}-linux-x64`（`{version}`は`数字.数字.数字`）へ展開し、`/usr/local/bin/blender`がその中の`blender`実行ファイルへのsymlinkであることとする。同じrelease versionが既に`/opt`に展開済みなら再取得せず、symlinkが目的と異なるときだけ張り直す。workプロファイルでの削除対象は、`/usr/local/bin/blender`のsymlink先が`/opt/blender-{version}-linux-x64/blender`に一致するときのsymlinkと、`/opt`直下で`blender-{version}-linux-x64`に一致するディレクトリであり、それ以外のblender関連パスは管理外として削除しない。releaseの一覧の取得に失敗した場合、またはx86_64以外のLinuxで実行した場合は失敗として記録する。
 
@@ -109,7 +109,7 @@ Go の既定の導入先は `GOPATH` の先頭のディレクトリの `bin` と
 
 `surge-xt`の目的状態は、Surge XTのx86_64 Linux向け最新GitHub release（`surge-synthesizer/releases-xt`）に含まれる`.deb`（`surge-xt-linux-x64-{version}.deb`）を導入し、既に同じrelease versionが導入済みなら再導入しないこととする。releaseの取得に失敗した場合、またはx86_64以外のLinuxで実行した場合は失敗として記録する。
 
-`musescore`は個人用の`personal`配列に置くCustom Handlerとする。目的状態は、公式GitHub release `musescore/MuseScore`の`v4.7.6`にある`MuseScore-Studio-4.7.6.261022093-x86_64.AppImage`をFUSE不要の方式で展開した内容が`/opt/musescore-4.7.6-x86_64/`にあり、`/usr/local/bin/musescore`が、その中の`AppRun`を絶対パスで呼び出して引数をそのまま渡す実行可能なwrapperであることとする。メニュー登録と既定のファイル関連付けは変更しない。wrapperの内容は次の2行と末尾の改行に完全一致するものとする。
+`musescore`の目的状態は、公式GitHub release `musescore/MuseScore`の`v4.7.6`にある`MuseScore-Studio-4.7.6.261022093-x86_64.AppImage`をFUSE不要の方式で展開した内容が`/opt/musescore-4.7.6-x86_64/`にあり、`/usr/local/bin/musescore`が、その中の`AppRun`を絶対パスで呼び出して引数をそのまま渡す実行可能なwrapperであることとする。メニュー登録と既定のファイル関連付けは変更しない。wrapperの内容は次の2行と末尾の改行に完全一致するものとする。
 
 ```bash
 #!/usr/bin/env bash

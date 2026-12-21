@@ -1,6 +1,8 @@
 # Windows インストーラー仕様
 
-この仕様は、Windows の環境を構成する利用者と実装・テストの担当者に向けて、プロファイルごとの導入・削除対象、処理順、権限、ファイルの変更、失敗時の振る舞いを定める。本文で指定したコマンドや実行方法以外は実装に委ねる。
+この仕様は、Windows の環境を構成する利用者と実装・テストの担当者に向けて、`undotfiles/install/windows.ts` が設定を検証し、プロファイルに応じて処理対象を選び、導入・削除と後処理を行うときの振る舞いを定める。
+
+設定の形式、処理順、権限、パッケージ管理と個別インストーラーの振る舞い、ファイルの変更、失敗時の処理はこの仕様で定める。各リストに含める具体的な項目とその値、記載順は `windows.install.yaml` で定める。本文で指定したコマンドや実行方法以外は実装に委ねる。
 
 ## 実行条件
 
@@ -47,8 +49,8 @@
 
 gsudo には `~/scoop/apps/gsudo/current/gsudo.exe` を使う。`gsudo status IsElevated` で権限を判定する。終了コードが 0 なら管理者として本処理に進む。それ以外なら次の順で処理する。
 
-1. `necessary` の `custom` を記載順に実行する。標準設定では Bun 本体を更新する。
-2. `necessary` の `scoop` を一般ユーザーのまま直接更新する。標準設定の対象は `gsudo` と `just`。ここでは新規インストールを行わない。`necessary` の `winget`、`bun`、`uv`、`npm`、`cargo`、`go` は検証のみで実行しない。
+1. `necessary` の `custom` を記載順に実行する。
+2. `necessary` の `scoop` を一般ユーザーのまま直接更新する。ここでは新規インストールを行わない。`necessary` の `winget`、`bun`、`uv`、`npm`、`cargo`、`go` は検証のみで実行しない。
 3. `gsudo -d` で同じ Bun とスクリプトを管理者として再起動する。環境と標準入出力・標準エラーを引き継ぎ、再起動先で設定の読み込みと権限判定からやり直す。親はその終了を待ち、同じ終了コードを返す。コードが得られない場合は 1 を返す。
 
 管理者としての本処理では `necessary` を実行せず、選択したリストを連結して次の順で処理する。各処理の終了を待ってから次へ進む。
@@ -60,10 +62,6 @@ gsudo には `~/scoop/apps/gsudo/current/gsudo.exe` を使う。`gsudo status Is
 5. `bun`、`uv`、`npm`、`cargo`、`go`、`run`、`custom` を種類ごとに分けず、連結したリストの記載順に実行する。
 6. `dev` を含む全プロファイルで、設定にないパッケージをアンインストールする。
 7. プロファイルに応じて後処理を行う。
-
-標準設定では手順4で、`dev` の `nodejs-lts` と、`personal` の `msiafterburner`、`cpu-z`、`fancontrol`、`obs-studio`、`rtss`、`anki` をそれぞれのリストに従って Scoop で導入する。
-
-標準設定の `dev` では手順5で pi、uv による stealthweb、Playwright の Chrome for Testing、Vite+、Bun のパッケージの順に導入する。`work` ではこの後に RustDesk を導入する。
 
 ### 子プロセスの実行環境
 
@@ -82,7 +80,7 @@ gsudo には `~/scoop/apps/gsudo/current/gsudo.exe` を使う。`gsudo status Is
 1. `--version` のある項目を記載順に1件ずつ実行する。
 2. 残りの WinGet 項目を記載順に処理する。引数の内容と順序が同じ項目が連続する場合は ID をまとめる。
 
-各呼び出しは `winget install <ID...> <args...> --source winget` とする。標準設定では、各プロファイルの WinGet 項目の先頭に `args: [--no-upgrade]` の項目をまとめて記載する。
+各呼び出しは `winget install <ID...> <args...> --source winget` とする。
 
 ### Scoop
 
@@ -190,7 +188,7 @@ PowerShell コマンドを直接指定する場合は `run`、個別インスト
 
 ### `custom: vite-plus`
 
-標準設定の `dev` では `custom: vite-plus` で Vite+ を導入する。一般ユーザー権限の `pwsh -NoProfile -Command` で次のコマンドを実行する。このプロセス内だけで `CI` を `true` に設定し、Node.js とパッケージマネージャーの管理に関する入力を求めずに実行する。
+一般ユーザー権限の `pwsh -NoProfile -Command` で次のコマンドを実行し、Vite+ を導入する。このプロセス内だけで `CI` を `true` に設定し、Node.js とパッケージマネージャーの管理に関する入力を求めずに実行する。
 
 ```powershell
 $env:CI = 'true'; irm https://vite.plus/ps1 | iex
