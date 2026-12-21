@@ -10,6 +10,8 @@ import { remainingTimeout } from "./util";
 const GRANTS_PAGE = "https://platform.openai.com/settings/organization/billing/credit-grants";
 const GRANTS_API = "https://api.openai.com/v1/dashboard/billing/credit_grants";
 const SHUTDOWN_TIMEOUT_MS = 2_000;
+const ORGANIZATION_ID = /^org-[A-Za-z0-9_-]{1,128}$/;
+const USER_ID = /^user-[A-Za-z0-9_-]{1,128}$/;
 
 type Options = { mode: "login" } | { mode: "query"; organization: string; timeoutMs: number };
 type JsonObject = Record<string, unknown>;
@@ -140,14 +142,13 @@ export async function observeCreditGrants(
       if (params.redirectResponse || typeof params.documentURL !== "string") return;
       const page = new URL(params.documentURL);
       if (page.origin + page.pathname !== GRANTS_PAGE) return;
-      const organization = organizationHeader(params.request.headers) ?? undefined;
+      const organization = subjectHeader(params.request.headers, ORGANIZATION_ID) ?? undefined;
       if (options.mode === "query" && options.organization !== organization) return;
       request = { id: requestId, organization, success: false };
       return;
     }
     if (!request || request.id !== requestId) return;
     if (method === "Network.responseReceived" && isObject(response)) {
-      const responseOrganization = organizationHeader(response.headers);
       request.success =
         response.url === GRANTS_API &&
         typeof response.status === "number" &&
@@ -156,11 +157,7 @@ export async function observeCreditGrants(
         !response.fromDiskCache &&
         !response.fromServiceWorker &&
         !response.fromPrefetchCache;
-      if (
-        request.success &&
-        responseOrganization !== undefined &&
-        responseOrganization !== request.organization
-      ) {
+      if (request.success && isConflictingOrganization(response.headers, request.organization)) {
         request = undefined;
         return result.reject(new Error("Conflicting Credit grants organization."));
       }
@@ -296,16 +293,20 @@ function connectBrowser(
   return send;
 }
 
-function organizationHeader(headers: unknown): string | null | undefined {
+function subjectHeader(headers: unknown, pattern: RegExp): string | null | undefined {
   if (headers === undefined) return undefined;
   if (!isObject(headers)) return null;
   const keys = Object.keys(headers).filter((name) => name.toLowerCase() === "openai-organization");
   if (keys.length === 0) return undefined;
   if (keys.length !== 1) return null;
-  const organization = headers[keys[0]!];
-  return typeof organization === "string" && /^org-[A-Za-z0-9_-]{1,128}$/.test(organization)
-    ? organization
-    : null;
+  const subject = headers[keys[0]!];
+  return typeof subject === "string" && pattern.test(subject) ? subject : null;
+}
+
+function isConflictingOrganization(headers: unknown, organization: string | undefined): boolean {
+  if (typeof subjectHeader(headers, USER_ID) === "string") return false;
+  const responseOrganization = subjectHeader(headers, ORGANIZATION_ID);
+  return responseOrganization !== undefined && responseOrganization !== organization;
 }
 
 function parseGrantsBody(reply: JsonObject): JsonObject {

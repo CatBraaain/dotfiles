@@ -55,6 +55,7 @@ describe("Credit grants browser", () => {
       { "OpenAI-Organization": "" },
       { "OpenAI-Organization": "org-other" },
       { "OpenAI-Organization": "org-chosen\norg-other" },
+      { "OpenAI-Organization": "user-acting\norg-other" },
       { "OpenAI-Organization": "org-chosen", "openai-organization": "org-other" },
       { "OpenAI-Organization": "org-chosen", "openai-organization": "org-chosen" },
     ]) {
@@ -77,6 +78,13 @@ describe("Credit grants browser", () => {
       browser.reply({ body: JSON.stringify(response) });
       assert.deepEqual(await browser.result, { organization: query.organization, body: response });
     }
+  });
+
+  it("accepts a response header that names the acting user instead of the organization", async () => {
+    const browser = await openTab(query);
+    browser.exchange("match", { headers: { "OpenAI-Organization": "user-acting" } });
+    browser.reply({ body: JSON.stringify(body) });
+    assert.deepEqual(await browser.result, { organization: query.organization, body });
   });
 
   it("refuses conflicting or unidentifiable organization fields in the body", async () => {
