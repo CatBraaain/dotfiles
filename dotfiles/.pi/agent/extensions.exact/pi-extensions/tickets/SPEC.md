@@ -45,7 +45,7 @@ extensions.exact/pi-extensions/tickets/
 
 ## 実行と中断
 
-5つのtoolは、配置済みの絶対パスの `ticket`（Windows は `ticket.exe`）を、対応する固定サブコマンドでシェルなしで起動する。登録Bashの有無に依存しない。子プロセスの作業ディレクトリは実行ファイルの配置先とし、セッションcwdから環境や実行ファイルを読み込まない。子プロセスの環境変数は固定のメンバー（`HOME` と `USERPROFILE` はホームディレクトリ、`TICKET_ABORT_PIPE` は `1`、`SYSTEMROOT` と `ProgramW6432`・`ProgramFiles`・`ProgramFiles(x86)` は pi のプロセス環境の値）だけを渡す。`TICKET_HOME` は、pi のプロセス環境に設定され空でないときだけ同じ値を渡す。
+5つのtoolは、配置済みの絶対パスの `ticket`（Windows は `ticket.exe`）を、対応する固定サブコマンドでシェルなしで起動する。登録Bashの有無に依存しない。子プロセスの作業ディレクトリは実行ファイルの配置先とし、セッションcwdから環境や実行ファイルを読み込まない。子プロセスの環境変数は固定のメンバー（`HOME` と `USERPROFILE` はホームディレクトリ、`TICKET_ABORT_PIPE` は `1`、`SYSTEMROOT` と `ProgramW6432`・`ProgramFiles`・`ProgramFiles(x86)` は pi のプロセス環境の値）だけを渡す。`TICKET_HOME` は、pi のプロセス環境に設定され空でないときだけ同じ値を渡す。`ticket dispatch status --json` には `--session-cwd` を付けず、照会に必要な `pi-mux` の配置先（ホームディレクトリ直下の `.local/cli`）だけを `PATH` に設定する。
 
 stdout・stderrを別々に回収し、CLIの終了と両方の出力の回収が終わってから結果を返す。回収上限は両方を合わせ、pi SDK の `exec` 既定と同じく、256 MiB とランタイムの文字列長上限の小さい方とする。超過したらCLIに中断を伝え、部分出力を返さない。
 
@@ -57,7 +57,15 @@ stdout・stderrを別々に回収し、CLIの終了と両方の出力の回収�
 
 ほかのtoolは初回に `--json` なしで実行し、成功時はstdoutのテキストを空白・改行も含めて `content` にそのまま格納する。各コマンドのテキスト形式はCLI仕様に従う。
 
-CLIの非0終了と実行不能はtool failureとして返す。CLIのstderrから末尾の改行を1個だけ除いたテキストを `Error` としてthrowし、piがtool呼び出しを失敗として報告する。stderrが空ならエラーメッセージを使う。
+`ticket_create` は、作成に成功し、`create` の出力の `status` が `open` の場合だけ `ticket dispatch status --json` で稼働状態を照会する。照会結果にかかわらず作成は成功として返す。`open` 以外は作成結果だけを返す。
+
+| 照会結果 | `content` の作成結果に追記する警告 |
+| --- | --- |
+| `running: true` | なし |
+| `running: false` | dispatcher 停止中: `open` のチケットは自動では着手されない。 |
+| 照会失敗（非0終了、JSON不正、`running` が真偽値でない場合など） | dispatcher の状態を確認できなかった。 |
+
+この照会を除き、CLIの非0終了と実行不能はtool failureとして返す。CLIのstderrから末尾の改行を1個だけ除いたテキストを `Error` としてthrowし、piがtool呼び出しを失敗として報告する。stderrが空ならエラーメッセージを使う。
 
 toolのcontentは最大50 KiBまたは2,000行とする。上限を超えるときは先頭を返し、上限・全体量・完全本文をCLIで得る旨をmarkerに含める。
 

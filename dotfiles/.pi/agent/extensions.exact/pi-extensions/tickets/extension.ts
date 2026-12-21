@@ -201,7 +201,7 @@ export const ticketToolDescriptions = {
   ticket_create:
     "`ticket create` でチケットを作成し、`id`・`status`・`after`・`path` を返す。" +
     " `title` はチケットの H1 見出しになる。`body` を指定すると、H1 の直後に本文として追加する。" +
-    " `status` の既定は `open` で、すぐに引き渡せる。自分で着手する場合は `locked` を指定する。" +
+    " `status` の既定は `open` で、稼働中の dispatcher が着手する (`ticket dispatch status` で確認)。特定のセッションが着手する場合は `locked` を指定する。" +
     " ほかのチケットを待つ場合は、同じプロジェクトのチケット ID（一意な接頭辞も可）を `after` に指定し、`status` を省略すると `blocked` になる。 " +
     projectDescription +
     " 入力は CLI が検証し、不正な場合は CLI のエラーを返す。",
@@ -220,6 +220,8 @@ export const ticketToolDescriptions = {
     " `selector` にはチケット ID、一意な接頭辞、または `next`（既定）を指定する。 " +
     projectDescription,
 } as const;
+
+const dispatchStatusOutput = Type.Object({ running: Type.Boolean() });
 
 const ticketListOutput = Type.Array(
   Type.Object({
@@ -338,6 +340,7 @@ export function spawnTicketCli(
         ProgramFiles: process.env.ProgramFiles,
         "ProgramFiles(x86)": process.env["ProgramFiles(x86)"],
         TICKET_ABORT_PIPE: "1",
+        ...(args[0] === "dispatch" ? { PATH: join(home, ".local", "cli") } : {}),
         ...(process.env.TICKET_HOME ? { TICKET_HOME: process.env.TICKET_HOME } : {}),
       },
       shell: false,
@@ -404,7 +407,9 @@ function deployedTicketRunner(home: string): TicketCliRunner {
   const executable = ticketCliPath(home);
   return ([command, ...args], cwd, signal) => {
     if (!command) throw new Error("Missing ticket command");
-    return spawnTicketCli(executable, [command, "--session-cwd", cwd, ...args], signal, { home });
+    const cliArgs =
+      command === "dispatch" ? [command, ...args] : [command, "--session-cwd", cwd, ...args];
+    return spawnTicketCli(executable, cliArgs, signal, { home });
   };
 }
 
@@ -432,6 +437,21 @@ export default function ticketsExtension(pi: ExtensionAPI, deps: TicketsExtensio
     signal: AbortSignal | undefined,
   ): Promise<unknown> {
     return JSON.parse(await runTicket(appendJsonFlag(args), ctx, signal)) as unknown;
+  }
+
+  async function dispatcherWarning(
+    ctx: ExtensionToolContext,
+    signal: AbortSignal | undefined,
+  ): Promise<string | undefined> {
+    try {
+      const status = await runTicketJson(["dispatch", "status"], ctx, signal);
+      if (!Value.Check(dispatchStatusOutput, status))
+        throw new Error("Invalid dispatch status JSON");
+      if (!status.running) return "dispatcher 停止中: `open` のチケットは自動では着手されない。";
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return "dispatcher の状態を確認できなかった。";
+    }
   }
 
   pi.registerTool({
@@ -509,10 +529,14 @@ export default function ticketsExtension(pi: ExtensionAPI, deps: TicketsExtensio
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       try {
-        return {
-          content: [{ type: "text", text: await runTicket(buildCreateArgs(params), ctx, signal) }],
-          details: undefined,
-        };
+        const created = await runTicket(buildCreateArgs(params), ctx, signal);
+        const [, statusLine] = created.split(/\r?\n/, 2);
+        const warning =
+          statusLine === "status: open" ? await dispatcherWarning(ctx, signal) : undefined;
+        const text = warning
+          ? `${created}${created.endsWith("\n") ? "" : "\n"}${warning}\n`
+          : created;
+        return { content: [{ type: "text", text }], details: undefined };
       } catch (error) {
         if (error instanceof TicketCliFailure) return error.toolResult;
         throw error;

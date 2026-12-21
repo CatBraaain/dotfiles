@@ -10,7 +10,7 @@ description: >-
 
 ## 最短経路（頻出フロー）
 
-1. 起票: すぐ別の担当に任せるなら `ticket_create` の既定の `open`、自分ですぐ着手するなら `locked` を明示する。依存先の完了を待つなら `after` を指定し、`status` は省略する
+1. 起票: dispatcher に任せるなら `ticket_create` の既定の `open`（起票前に `ticket dispatch status` で稼働を確認）、自分ですぐ着手するなら `locked` を明示する。依存先の完了を待つなら `after` を指定し、`status` は省略する
 2. 着手: 既存ticket に自分で着手するなら、user の承認を得て `ticket_set` で `locked` にしてから作業を始める
 3. 完了: `ticket_edit` で対処記録を本文へ追記し、`ticket_set` で `closed` にする
 
@@ -65,24 +65,26 @@ description: >-
 使用できるstatusは6種。
 
 - `draft`: アイデア蓄積の途中段階。即座に取り掛からない
-- `open`: 割り当て待ちの作業。すぐ別の担当へ任せるときに使う。dispatcher の通常の対象になる
+- `open`: 割り当て待ちの作業。dispatcher に任せるときに使う。dispatcher の通常の対象になる
 - `blocked`: 外部要因（依存ticket の未完了を含む）の解消待ち。着手しない
-- `locked`: 自分で対応する作業を確保している。他のセッションは着手しない
+- `locked`: 特定のセッションが対応する作業を確保している。他のセッションは着手しない
 - `closed`: 完了
 - `cancelled`: 中止
+
+`open` で起票するときは `ticket dispatch status` で dispatcher の稼働を確認する。停止中の dispatcher は着手しないので、user に `ticket dispatch start` を提案するか、`locked` で自分が着手する。
 
 状態は「問題が解消したか」と「今後も対処するか」を分けて選ぶ。`cancelled` は対処の中止であり、問題の不存在や解消の証明を要しない。未再現・原因不明・再発の可能性だけを理由に `open` / `blocked` へ残さず、対処を続ける根拠や次の作業がなければ、理由を示して `cancelled` を推奨し、user の承認後に変更する。
 
 - 調査で再現せず、具体的な追加調査・修正を行わない → 解消済みとはせず、見送りとして `cancelled` を推奨する
 - 対処を続けるが、依存ticket の完了や必要な権限の付与を待つ → 具体的な外部要因と解除条件を示して `blocked` にする。単なる再発待ちは、この外部要因に含めない
-- 修正案やworktree を破棄しても、ticket の状態は次の対応に合わせて選ぶ。自分で別案を進めるなら `locked` のまま、すぐに別の担当へ任せるなら `open`、対処も中止するなら `cancelled`
+- 修正案やworktree を破棄しても、ticket の状態は次の対応に合わせて選ぶ。自分で別案を進めるなら `locked` のまま、dispatcher に任せるなら `open`、対処も中止するなら `cancelled`
 
 `after` は、着手前に完了を待つ同一 `<project>/` 内の ticket の ID を frontmatter に単一の文字列で指定する。依存がなければ省略する。存在する未完了の ticket（`closed`・`cancelled` を除く）だけを指定でき、複数依存は不可。status の同時明示が優先される。
 
 遷移のタイミング:
 
 - 起票 → `status` と `after` を省略すると `open`
-- 既存ticket をすぐに別の担当へ任せる → `open`
+- 既存ticket を dispatcher に任せる → `open`
 - 自分で対処に着手する（調査を含む）→ `locked`。`draft` からは `open` を経由しない
 - 外部要因の解消待ち → `blocked`（待つ理由と解除条件を本文に）
 - 未解決 `after` の指定 → `blocked`（status 未指定時。依存先ID と解除条件を本文に）
@@ -110,7 +112,7 @@ Ticket の操作は ticket tools（`ticket_list` / `ticket_show` / `ticket_creat
 
 ## 引継ぎ
 
-委譲・再開の引継ぎでは、対象project・ticket ID を明記し、更新を「保存済み（成功を確認した更新）・未反映（未実行の本文・status・`after` の差分）・結果不明（送信したが成否が分からない更新）」の3つに分けて渡す。結果不明を未保存と決めつけない。再開時は `ticket_show` で現在の本文と、必要なら status・`after` を確認し、残る更新だけを実行する。
+ticket を介した委譲・再開では、対象project・ticket ID を明記し、更新を「保存済み（成功を確認した更新）・未反映（未実行の本文・status・`after` の差分）・結果不明（送信したが成否が分からない更新）」の3つに分けて渡す。結果不明を未保存と決めつけない。再開時は `ticket_show` で現在の本文と、必要なら status・`after` を確認し、残る更新だけを実行する。
 
 ## 一覧
 

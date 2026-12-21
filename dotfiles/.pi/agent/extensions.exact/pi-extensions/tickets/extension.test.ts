@@ -301,7 +301,7 @@ describe("tool descriptions", () => {
     const create = ticketToolDescriptions.ticket_create;
     assert.match(create, /title/);
     assert.match(create, /body/);
-    assert.match(create, /status/);
+    assert.match(create, /稼働中の dispatcher が着手する \(`ticket dispatch status` で確認\)/);
     assert.match(create, /after/);
     assert.match(create, /project/);
 
@@ -481,7 +481,8 @@ const ALL_LIST_TEXT = `proj\t${LIST_TEXT}`;
 
 describe("ticket tool results", () => {
   const SHOW_TEXT = "id: 20260101-000000\nstatus: open\nafter: -\ntitle: A\n\nbody:\n# A\n";
-  const CREATED_TEXT = "created 20260101-000000\nstatus: open\nafter: -\npath: /p/a.md";
+  const CREATED_TEXT = "created 20260101-000000\nstatus: open\nafter: -\npath: /p/a.md\n";
+  const BLOCKED_TEXT = "created 20260101-000000\nstatus: blocked\nafter: a\npath: /p/a.md\n";
   const UPDATED_TEXT = "updated 20260101-000000\nstatus: open\nafter: -\npath: /p/a.md";
 
   it("ticket_list keeps the CLI text format and order without details", async () => {
@@ -590,9 +591,8 @@ describe("ticket tool results", () => {
     assert.ok(text.split("\n").length <= DEFAULT_MAX_LINES);
   });
 
-  it("write tools return the CLI stdout as content without refetching", async () => {
+  it("ticket_set and ticket_edit return the CLI stdout as content without refetching", async () => {
     const cases: Array<[string, Record<string, unknown>, string[]]> = [
-      ["ticket_create", { title: "t" }, ["create", '{"title":"t"}']],
       ["ticket_set", { status: "closed" }, ["set", '{"status":"closed"}']],
       ["ticket_edit", { old: "a", new: "b" }, ["edit", "--", "a", "b"]],
     ];
@@ -608,11 +608,63 @@ describe("ticket tool results", () => {
     }
   });
 
-  it("ticket_create returns the created text from the CLI", async () => {
-    const result = await exec(findTool(captureTools(fakeRunner(CREATED_TEXT)), "ticket_create"), {
-      title: "A",
-    });
+  it("ticket_create warns when the dispatcher is stopped for an open ticket", async () => {
+    const fake = fakeRunner(([command]) =>
+      command === "create" ? CREATED_TEXT : '{"running":false,"projects":[]}',
+    );
+    const result = await exec(findTool(captureTools(fake), "ticket_create"), { title: "A" });
+    assert.deepEqual(fake.calls, [
+      { args: ["create", '{"title":"A"}'], cwd: SESSION_CWD },
+      { args: ["dispatch", "status", "--json"], cwd: SESSION_CWD },
+    ]);
+    assert.deepEqual(result.content, [
+      {
+        type: "text",
+        text: CREATED_TEXT + "dispatcher 停止中: `open` のチケットは自動では着手されない。\n",
+      },
+    ]);
+    assert.equal(result.details, undefined);
+  });
+
+  it("ticket_create keeps the original open ticket text when the dispatcher is running", async () => {
+    const fake = fakeRunner(([command]) =>
+      command === "create" ? CREATED_TEXT : '{"running":true}',
+    );
+    const result = await exec(findTool(captureTools(fake), "ticket_create"), { title: "A" });
+    assert.deepEqual(fake.calls[1]?.args, ["dispatch", "status", "--json"]);
     assert.deepEqual(result.content, [{ type: "text", text: CREATED_TEXT }]);
+  });
+
+  it("ticket_create keeps the successful result when the dispatcher check fails", async () => {
+    for (const response of [
+      new Error("dispatch status failed"),
+      "not JSON",
+      '{"running":"false"}',
+    ]) {
+      const fake = fakeRunner(([command]) => {
+        if (command === "create") return CREATED_TEXT;
+        if (response instanceof Error) throw response;
+        return response;
+      });
+      const result = await exec(findTool(captureTools(fake), "ticket_create"), { title: "A" });
+      assert.notEqual(result.isError, true);
+      assert.deepEqual(result.content, [
+        { type: "text", text: CREATED_TEXT + "dispatcher の状態を確認できなかった。\n" },
+      ]);
+      assert.equal(fake.calls.length, 2);
+    }
+  });
+
+  it("ticket_create skips the dispatcher check when the CLI infers blocked from after", async () => {
+    const fake = fakeRunner(BLOCKED_TEXT);
+    const result = await exec(findTool(captureTools(fake), "ticket_create"), {
+      title: "A",
+      after: "a",
+    });
+    assert.deepEqual(fake.calls, [
+      { args: ["create", '{"title":"A","after":"a"}'], cwd: SESSION_CWD },
+    ]);
+    assert.deepEqual(result.content, [{ type: "text", text: BLOCKED_TEXT }]);
   });
 
   it("ticket_set rejects without calling the runner when status and after are both absent", async () => {
@@ -641,7 +693,7 @@ describe("ticket tool results", () => {
     const cases: Array<[string, Record<string, unknown>, string]> = [
       ["ticket_list", {}, LIST_JSON],
       ["ticket_show", { selector: "a" }, SHOW_TEXT],
-      ["ticket_create", { title: "t" }, CREATED_TEXT],
+      ["ticket_create", { title: "t", after: "a" }, BLOCKED_TEXT],
       ["ticket_set", { status: "closed" }, UPDATED_TEXT],
       ["ticket_edit", { old: "a", new: "b" }, UPDATED_TEXT],
     ];
@@ -705,8 +757,14 @@ describe("shell-free deployed ticket routing", () => {
         '    await Bun.write(join(homedir(), args[0] + ".done"), "completed"); break; }',
         '  case "large": process.stdout.write("日本語\\n".repeat(150_000)); break;',
         '  case "env": await Bun.write(join(homedir(), "env.json"), JSON.stringify({ TICKET_HOME: process.env.TICKET_HOME ?? null })); break;',
+        '  case "dispatch":',
+        '    await Bun.write(join(homedir(), "dispatch.json"), JSON.stringify({ args, path: process.env.PATH }));',
+        '    process.stderr.write("status unavailable"); process.exit(1);',
         "  default:",
         '    await Bun.write(join(homedir(), "record.json"), JSON.stringify({ cwd: process.cwd(), args }));',
+        '    if (args[0] === "create" && !JSON.parse(args[3]).after) {',
+        '      console.log("created 20260101-000000\\nstatus: open\\nafter: -\\npath: /p/a.md"); break;',
+        "    }",
         '    console.log(args[0] === "list" ? ' +
           JSON.stringify(ALL_LIST_JSON) +
           ' : "fixture output");',
@@ -750,6 +808,20 @@ describe("shell-free deployed ticket routing", () => {
       });
     });
   }
+
+  it("runs dispatch status without session flags and keeps creation successful on exit 1", async () => {
+    const create = findTool(captureTools({ homeDirectory: home }), "ticket_create");
+    const result = await exec(create, { title: "A" });
+    assert.deepEqual(JSON.parse(await readFile(join(home, "dispatch.json"), "utf8")), {
+      args: ["dispatch", "status", "--json"],
+      path: join(home, ".local", "cli"),
+    });
+    assert.notEqual(result.isError, true);
+    assert.match(
+      result.content[0]!.text,
+      /^created [\s\S]*\ndispatcher の状態を確認できなかった。\n$/,
+    );
+  });
 
   it("keeps ticket writes sequential and reads parallel", () => {
     const tools = captureTools();
