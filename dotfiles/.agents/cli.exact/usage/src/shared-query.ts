@@ -299,11 +299,13 @@ function isResolution(value: unknown, providerId: string): value is AuthResoluti
     const auth = value.auth;
     return (
       value.status === "resolved" &&
-      value.type === "browser" &&
+      value.type === "session" &&
+      typeof value.creditHomeDir === "string" &&
+      isSubscriptionRequest({ homeDir: value.creditHomeDir, variables: {} }) &&
       Number.isFinite(value.expiresAtMs) &&
       isRecord(auth) &&
       typeof auth.creditSession === "string" &&
-      auth.creditSession.length > 0 &&
+      /^[0-9a-f]{64}$/.test(auth.creditSession) &&
       isRecord(auth.headers) &&
       Object.keys(auth.headers).length === 0 &&
       Array.isArray(auth.secrets) &&

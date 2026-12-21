@@ -23,6 +23,7 @@ interface Entry {
 }
 
 export class QueryCache {
+  private readonly pending = new Map<string, Entry>();
   private readonly entries = new Map<string, Entry>();
 
   constructor(
@@ -32,34 +33,43 @@ export class QueryCache {
   ) {}
 
   async queryAll(requests: readonly ProviderRequest[]) {
-    const entries = requests.map((request) => this.lookup(request));
+    const entries = requests.map((request) => this.lookup(request, "once"));
     const results = await Promise.all(entries.map((entry) => entry.outcome));
-    return results.map((result, index): UsageResult => {
-      if (result.provider !== "openai" || result.status !== "ready") return result;
-      const resolution = authAt(requests[index]!.resolution, this.now());
-      if (
-        resolution.status === "resolved" &&
-        resolution.auth.creditSession &&
-        loadCreditLogin(this.queryDirectory)?.session === resolution.auth.creditSession &&
-        this.now() < entries[index]!.expiresAtMs
-      )
-        return result;
-      return {
-        ...result,
-        long: null,
-        longResetsAt: null,
-        longWindowMinutes: null,
-        status: "query-failed",
-      };
-    });
+    return results.map((result, index) => this.forDelivery(requests[index]!, result));
   }
 
-  lookup({ providerId, resolution }: ProviderRequest): Entry {
+  forDelivery(request: ProviderRequest, result: UsageResult): UsageResult {
+    if (result.provider !== "openai" || result.status !== "ready") return result;
+    const session = loadCreditLogin(this.queryDirectory)?.session;
+    return canDeliverCredits(request.resolution, session, result, this.now())
+      ? result
+      : missingCredits();
+  }
+
+  lookup(
+    { providerId, resolution: supplied }: ProviderRequest,
+    mode: "once" | "subscription" = "subscription",
+  ): Entry {
+    const { creditHomeDir, ...resolution }: AuthResolution & { creditHomeDir?: string } = supplied;
     const nowMs = this.now();
     const request = { providerId, resolution: authAt(resolution, nowMs) };
     const key = createHash("sha256").update(JSON.stringify(request)).digest("hex");
+    if (
+      creditHomeDir &&
+      request.resolution.status === "resolved" &&
+      request.resolution.type === "session"
+    ) {
+      const auth = { ...request.resolution.auth, creditHomeDir };
+      request.resolution.auth = auth;
+    }
+    const reuseResult = providerId !== "openai" || mode === "subscription";
+    const pending = this.pending.get(key);
+    if (pending) {
+      if (reuseResult) this.entries.set(key, pending);
+      return pending;
+    }
     const cached = this.entries.get(key);
-    if (cached && nowMs < cached.expiresAtMs) return cached;
+    if (reuseResult && cached && nowMs < cached.expiresAtMs) return cached;
 
     for (const [id, entry] of this.entries) {
       if (nowMs >= entry.expiresAtMs) this.entries.delete(id);
@@ -69,19 +79,49 @@ export class QueryCache {
       expiresAtMs: Infinity,
       outcome: this.query(request).then(
         (result) => {
+          this.pending.delete(key);
           entry.result = result;
           entry.expiresAtMs = nextDeadline(result, this.now());
           return result;
         },
         (error: unknown) => {
-          this.entries.delete(key);
+          this.pending.delete(key);
+          if (this.entries.get(key) === entry) this.entries.delete(key);
           throw error;
         },
       ),
     };
-    this.entries.set(key, entry);
+    this.pending.set(key, entry);
+    if (reuseResult) this.entries.set(key, entry);
     return entry;
   }
+}
+
+export function canDeliverCredits(
+  original: AuthResolution,
+  currentSession: string | undefined,
+  result: UsageResult,
+  nowMs: number,
+): boolean {
+  const resolution = authAt(original, nowMs);
+  return (
+    resolution.status === "resolved" &&
+    currentSession !== undefined &&
+    currentSession === resolution.auth.creditSession &&
+    (result.longResetsAt === null || nowMs < result.longResetsAt * MILLISECONDS_PER_SECOND)
+  );
+}
+
+export function missingCredits(): UsageResult {
+  return {
+    provider: "openai",
+    status: "query-failed",
+    short: null,
+    shortResetsAt: null,
+    long: null,
+    longResetsAt: null,
+    longWindowMinutes: null,
+  };
 }
 
 function nextDeadline(result: UsageResult, nowMs: number): number {

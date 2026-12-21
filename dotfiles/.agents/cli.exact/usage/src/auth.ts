@@ -11,7 +11,8 @@ export const PROVIDER_ENV_VARS: Readonly<Record<string, string>> = {
 export type AuthResolution =
   | {
       status: "resolved";
-      type: "oauth" | "api_key" | "browser";
+      type: "oauth" | "api_key" | "session";
+      creditHomeDir?: string;
       auth: ResolvedAuth;
       expiresAtMs?: number;
     }
@@ -71,10 +72,10 @@ export function resolveAuth(providerId: string, context: AuthContext): AuthResol
     const login = loadCreditLogin(context.queryDirectory);
     const codex = resolveAuth("openai-codex", context);
     if (!login || codex.status !== "resolved" || login.account !== accountHash(codex))
-      return { status: "unavailable", message: "No matching OpenAI browser login." };
+      return { status: "unavailable", message: "No matching OpenAI session." };
     return {
       status: "resolved",
-      type: "browser",
+      type: "session",
       expiresAtMs: codex.expiresAtMs,
       auth: { headers: {}, secrets: [], creditSession: login.session },
     };

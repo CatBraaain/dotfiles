@@ -99,14 +99,19 @@ export async function streamUsage(
     const providers = adapters.filter(({ id }) => hasConfiguredAuth(id, context));
     const entries = providers.map(({ id }) => {
       const resolution = projectResolution(resolveAuth(id, context));
-      const entry = cache.lookup({ providerId: id, resolution });
+      if (resolution.status === "resolved" && resolution.type === "session")
+        resolution.creditHomeDir = ticket.request.homeDir;
+      const request = { providerId: id, resolution };
+      const entry = cache.lookup(request);
       const authDeadline = resolution.status === "resolved" ? resolution.expiresAtMs : undefined;
-      return { entry, deadline: Math.min(authDeadline ?? Infinity, entry.expiresAtMs) };
+      return { entry, request, deadline: Math.min(authDeadline ?? Infinity, entry.expiresAtMs) };
     });
 
     const pending = entries.filter(({ entry }) => !entry.result).map(({ entry }) => entry.outcome);
     if (pending.length === 0) {
-      const rows = entries.map(({ entry }) => formatUsageResultJson(entry.result!));
+      const rows = entries.map(({ entry, request }) =>
+        formatUsageResultJson(cache.forDelivery(request, entry.result!)),
+      );
       const index = rows.findIndex(({ provider }) => provider === current);
       if (index > 0) rows.unshift(...rows.splice(index, 1));
       write(rows);

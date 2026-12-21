@@ -1,4 +1,5 @@
 import { authAt, type AuthResolution } from "./auth";
+import { QUERY_TIMEOUT_MS } from "./http";
 import type {
   ProviderUsageState,
   ResolvedAuth,
@@ -6,8 +7,6 @@ import type {
   UsageProviderAdapter,
 } from "./types";
 import { errorMessage, redactUsageError } from "./util";
-
-const QUERY_TIMEOUT_MS = 15_000;
 
 export interface QueryOptions {
   resolveAuth: (providerId: string) => AuthResolution | Promise<AuthResolution>;

@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { ADAPTERS } from "./adapters";
 import { openaiAdapter } from "./openai-credits";
 import { run } from "./main";
-import type { readCreditGrants } from "./openai-browser";
 import { networkFlags } from "./runtime-context";
 import { queryShared, runQueryWorker, workerInvocation } from "./shared-query";
 import type { UsageProviderAdapter } from "./types";
@@ -15,12 +14,7 @@ const simulatedAdapters = ADAPTERS.map((adapter): UsageProviderAdapter => ({
   ...adapter,
   async query(auth, signal, timeoutMs, guard) {
     if (adapter.id === "openai")
-      return openaiAdapter({ queryDirectory: directory, readGrants: simulatedGrants }).query(
-        auth,
-        signal,
-        timeoutMs,
-        guard,
-      );
+      return openaiAdapter({ queryDirectory: directory }).query(auth, signal, timeoutMs, guard);
     if (process.env.ZAI_API_KEY) throw new Error("Fixture found an inherited provider secret.");
     if (auth.headers.Authorization === "Bearer failed-codex") throw new Error("Codex failed.");
     const token = auth.apiKey ?? auth.headers.Authorization ?? "";
@@ -82,37 +76,56 @@ function trace(event: string): void {
   appendFileSync(audit, `${event} ${Date.now()}\n`);
 }
 
-async function simulatedGrants(...[profile, options]: Parameters<typeof readCreditGrants>) {
-  if (profile !== join(directory, "openai-browser")) throw new Error("Unexpected profile.");
-  if (options.mode === "query") {
-    appendFileSync(audit, "credits started\n");
-    const gate = join(directory, "delay-credits");
-    const deadline = performance.now() + 5_000;
-    while (existsSync(gate) && performance.now() < deadline) await Bun.sleep(15);
-    if (existsSync(gate)) throw new Error("Credit grants were not released.");
-    await Bun.sleep(250);
-  }
-  return {
-    organization: "org-test",
-    body: {
-      grants: {
-        data: [
-          {
-            id: "chatgpt_api_credits_promo_fixture",
-            grant_amount: 100,
-            used_amount: 37,
-            effective_at: 1,
-            expires_at: new Date(2099, 6, 1, 9, 0, 15, 456).getTime() / 1000,
-            is_scheduled: false,
-            is_held_for_prepaid_transition: false,
-          },
-        ],
+const cohort = workerInvocation(args);
+let expiresAtMs: number | undefined;
+
+async function simulatedGrants(url: string | URL | Request, init?: RequestInit) {
+  const headers = new Headers(init?.headers);
+  const authorization = headers.get("Authorization");
+  const organization = headers.get("OpenAI-Organization");
+  if (
+    url === "https://api.openai.com/v1/dashboard/onboarding/login" &&
+    authorization === "Bearer access-fixture"
+  )
+    return Response.json({
+      user: {
+        session: { sensitive_id: "sess-fixture" },
+        orgs: { data: [{ id: "org-test", personal: true }] },
       },
+    });
+  if (
+    url !== "https://api.openai.com/v1/dashboard/billing/credit_grants" ||
+    authorization !== "Bearer sess-fixture"
+  )
+    throw new Error("Unexpected credit request.");
+  if (organization !== "org-test") throw new Error("Unexpected credit organization.");
+  if (!cohort) return Response.json({ grants: { data: [] } });
+
+  appendFileSync(audit, "credits started\n");
+  const gate = join(directory, "delay-credits");
+  const deadline = performance.now() + 5_000;
+  while (existsSync(gate) && performance.now() < deadline) await Bun.sleep(15);
+  if (existsSync(gate)) throw new Error("Credit grants were not released.");
+  const ttl = process.env.USAGE_TEST_CREDIT_TTL_MS;
+  expiresAtMs ??= ttl ? Date.now() + Number(ttl) : new Date(2099, 6, 1, 9, 0, 15, 456).getTime();
+  return Response.json({
+    grants: {
+      data: [
+        {
+          id: "chatgpt_api_credits_promo_fixture",
+          grant_amount: 100,
+          used_amount: 37,
+          effective_at: 1,
+          expires_at: expiresAtMs / 1000,
+          is_scheduled: false,
+          is_held_for_prepaid_transition: false,
+        },
+      ],
     },
-  };
+  });
 }
 
-const cohort = workerInvocation(args);
+globalThis.fetch = Object.assign(simulatedGrants, { preconnect: fetch.preconnect });
 if (cohort) {
   try {
     await runQueryWorker(cohort, directory, simulatedAdapters, 3_000);
@@ -124,7 +137,11 @@ if (cohort) {
 process.exit(
   await run(args, {
     queryDirectory: directory,
-    readGrants: simulatedGrants,
+    readPlatformCredentials: async () => ({
+      accessToken: "access-fixture",
+      refreshToken: "refresh-fixture",
+      deviceId: "",
+    }),
     query: (requests) =>
       queryShared(requests, directory, {
         busy: () => trace("busy"),

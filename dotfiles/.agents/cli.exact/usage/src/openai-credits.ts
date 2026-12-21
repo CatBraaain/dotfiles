@@ -1,8 +1,21 @@
-import { createHash, randomUUID } from "node:crypto";
-import { existsSync, renameSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, renameSync, rmSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type { AuthOptions, AuthResolution } from "./auth";
-import { readCreditGrants } from "./openai-browser";
+import { loadAuthContext, resolveAuth } from "./auth";
+import { QUERY_TIMEOUT_MS } from "./http";
+import { readPlatformCredentials } from "./openai-browser";
+import {
+  accessExpiryMs,
+  exchangeSession,
+  fetchCreditGrants,
+  isAccessTokenUsable,
+  isOpenAILogin,
+  isPlatformCredentials,
+  refreshAccessToken,
+  type OpenAILogin,
+  type PlatformCredentials,
+} from "./openai-session";
 import {
   openQueryDirectory,
   queryDirectoryPath,
@@ -10,16 +23,21 @@ import {
   stagePrivateFile,
 } from "./query-rendezvous";
 import type { UsageProviderAdapter } from "./types";
+import { remainingTimeout } from "./util";
 
 const LOGIN_FILE = "openai-login.json";
-const PROFILE = "openai-browser";
-const MAX_LOGIN_BYTES = 1024;
+const PROFILE_PREFIX = "openai-login-";
+const MAX_LOGIN_BYTES = 64 * 1024;
 const MILLISECONDS_PER_SECOND = 1000;
 const SECONDS_PER_MINUTE = 60;
 const PROMO_PREFIX = "chatgpt_api_credits_promo_";
 
 export interface CreditLoginOptions extends AuthOptions {
-  readGrants?: typeof readCreditGrants;
+  readPlatformCredentials?: typeof readPlatformCredentials;
+}
+
+interface StoredOpenAILogin extends OpenAILogin {
+  path: string;
 }
 
 export async function loginOpenAI(
@@ -30,14 +48,37 @@ export async function loginOpenAI(
   if (!account) throw new Error("A valid Codex OAuth account is required for login.");
   const directory = openQueryDirectory(options.queryDirectory);
   const path = join(directory, LOGIN_FILE);
-  renameSync(stagePrivateFile(path, "null"), path);
-  const read = options.readGrants ?? readCreditGrants;
-  const { organization, body } = await read(join(directory, PROFILE), { mode: "login" });
+  const profileDir = mkdtempSync(join(directory, PROFILE_PREFIX));
+  let credentials: PlatformCredentials;
+  try {
+    credentials = await (options.readPlatformCredentials ?? readPlatformCredentials)(profileDir);
+  } finally {
+    rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 });
+  }
+  if (!isPlatformCredentials(credentials)) throw new Error("Invalid OpenAI Platform sign-in.");
+  if (accountHash(await resolveCodex()) !== account)
+    throw new Error("The Codex account changed during login.");
+
+  const signal = new AbortController().signal;
+  const { sessionKey, organization } = await exchangeSession(
+    credentials.accessToken,
+    signal,
+    QUERY_TIMEOUT_MS,
+  );
+  const body = await fetchCreditGrants(sessionKey, organization, signal, QUERY_TIMEOUT_MS);
   if (!grantPage(body)) throw new Error("Invalid Credit grants response.");
   if (accountHash(await resolveCodex()) !== account)
     throw new Error("The Codex account changed during login.");
-  const login = JSON.stringify({ account, organization, session: randomUUID() });
-  renameSync(stagePrivateFile(path, login), path);
+
+  writeCreditLogin(path, {
+    account,
+    session: randomBytes(32).toString("hex"),
+    organization,
+    accessToken: credentials.accessToken,
+    refreshToken: credentials.refreshToken,
+    accessExpiresAt: accessExpiryMs(credentials.accessToken, 0, (options.now ?? Date.now)()),
+    deviceId: credentials.deviceId,
+  });
 }
 
 export function accountHash(resolution: AuthResolution) {
@@ -50,44 +91,65 @@ export function loadCreditLogin(queryDirectory?: string) {
   try {
     if (!existsSync(queryDirectoryPath(queryDirectory))) return;
     const directory = openQueryDirectory(queryDirectory);
-    const file = readPrivateFile(join(directory, LOGIN_FILE), MAX_LOGIN_BYTES);
+    const path = join(directory, LOGIN_FILE);
+    const file = readPrivateFile(path, MAX_LOGIN_BYTES);
     if (!file) return;
     const login: unknown = JSON.parse(file.toString("utf8"));
-    if (!isRecord(login)) return null;
-    const { account, organization, session } = login;
-    if (
-      typeof account !== "string" ||
-      !account ||
-      typeof organization !== "string" ||
-      !organization ||
-      typeof session !== "string" ||
-      !session
-    )
-      return null;
-    return { directory, account, organization, session };
+    return isOpenAILogin(login) ? { ...login, path } : null;
   } catch {
     return null;
   }
 }
 
-export function openaiAdapter(options: CreditLoginOptions = {}): UsageProviderAdapter {
+function writeCreditLogin(path: string, login: OpenAILogin) {
+  const contents = JSON.stringify(login);
+  if (!isOpenAILogin(login) || Buffer.byteLength(contents) > MAX_LOGIN_BYTES)
+    throw new Error("Invalid OpenAI login record.");
+  const staged = stagePrivateFile(path, contents);
+  try {
+    if (readPrivateFile(staged, MAX_LOGIN_BYTES)?.toString("utf8") !== contents)
+      throw new Error("Could not verify the saved OpenAI login.");
+    renameSync(staged, path);
+  } catch (error) {
+    unlinkSync(staged);
+    throw error;
+  }
+}
+
+export function openaiAdapter(options: AuthOptions = {}): UsageProviderAdapter {
   return {
     id: "openai",
     displayName: "OpenAI",
     semantics: { kind: "consumer-subscription", label: "Monthly OpenAI API credits" },
-    async query(auth, _signal, timeoutMs) {
+    async query(auth, signal, timeoutMs) {
+      const startedAt = Date.now();
+      const now = options.now ?? Date.now;
+      const homeDir = "creditHomeDir" in auth ? auth.creditHomeDir : options.homeDir;
+      if (typeof homeDir !== "string") throw new Error("Missing OpenAI account context.");
+      const context = await loadAuthContext({ homeDir, now });
+      const account = accountHash(resolveAuth("openai-codex", context));
       const login = loadCreditLogin(options.queryDirectory);
       if (!login || login.session !== auth.creditSession) throw new Error("OpenAI login changed.");
-      const read = options.readGrants ?? readCreditGrants;
-      const response = await read(join(login.directory, PROFILE), {
-        mode: "query",
-        organization: login.organization,
-        timeoutMs,
+      if (account !== login.account) throw new Error("The Codex account changed before dispatch.");
+      const accessToken = await usableAccessToken(login, {
+        queryDirectory: options.queryDirectory,
+        signal,
+        timeoutMs: remainingTimeout(timeoutMs, startedAt),
+        nowMs: now(),
       });
-      if (response.organization !== login.organization)
-        throw new Error("Unexpected OpenAI organization.");
-      const capturedAt = (options.now ?? Date.now)();
-      const credits = summarizeGrants(response.body, capturedAt / MILLISECONDS_PER_SECOND);
+      const { sessionKey } = await exchangeSession(
+        accessToken,
+        signal,
+        remainingTimeout(timeoutMs, startedAt),
+      );
+      const body = await fetchCreditGrants(
+        sessionKey,
+        login.organization,
+        signal,
+        remainingTimeout(timeoutMs, startedAt),
+      );
+      const capturedAt = now();
+      const credits = summarizeGrants(body, capturedAt / MILLISECONDS_PER_SECOND);
       if (!credits) throw new Error("No verifiable monthly API credits.");
       return {
         providerId: this.id,
@@ -111,6 +173,30 @@ export function openaiAdapter(options: CreditLoginOptions = {}): UsageProviderAd
   };
 }
 
+async function usableAccessToken(
+  login: StoredOpenAILogin,
+  context: {
+    queryDirectory?: string;
+    signal: AbortSignal;
+    timeoutMs: number;
+    nowMs: number;
+  },
+): Promise<string> {
+  if (isAccessTokenUsable(login.accessExpiresAt, context.nowMs)) return login.accessToken;
+  const refreshed = await refreshAccessToken(
+    login.refreshToken,
+    login.deviceId,
+    context.signal,
+    context.timeoutMs,
+    context.nowMs,
+  );
+  const current = loadCreditLogin(context.queryDirectory);
+  if (current?.session !== login.session) throw new Error("OpenAI login changed.");
+  const { path, ...record } = login;
+  writeCreditLogin(path, { ...record, ...refreshed });
+  return refreshed.accessToken;
+}
+
 function isRecord(input: unknown): input is Record<string, unknown> {
   return input !== null && typeof input === "object" && !Array.isArray(input);
 }
@@ -123,11 +209,11 @@ function grantPage(body: Record<string, unknown>) {
 
 export function summarizeGrants(body: Record<string, unknown>, nowSeconds: number) {
   const page = grantPage(body);
-  if (!page || page.hasMore) return null;
+  if (!page || (page.hasMore !== undefined && page.hasMore !== false)) return null;
   let granted = 0n;
   let used = 0n;
-  let expiresAt = Infinity;
-  let windowStart: number | undefined;
+  let expiresAt: number | undefined;
+  let period: { start: number; end: number | null } | undefined;
   for (const row of page.rows) {
     if (!isRecord(row) || typeof row.id !== "string" || !row.id.trim()) return null;
     if (!row.id.startsWith(PROMO_PREFIX)) continue;
@@ -138,23 +224,28 @@ export function summarizeGrants(body: Record<string, unknown>, nowSeconds: numbe
       is_held_for_prepaid_transition: held,
     } = row;
     if (scheduled === true || held === true) continue;
-    if (!isTimestamp(start) || !isTimestamp(end) || start >= end) return null;
-    if (nowSeconds < start || nowSeconds >= end) continue;
-    if (scheduled !== false || held !== false) return null;
     const { grant_amount: amount, used_amount: spent } = row;
-    if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) return null;
+    const validAmount = typeof amount === "number" && Number.isFinite(amount) && amount > 0;
+    if (end === null && validAmount && spent === amount) continue;
+    if (!isTimestamp(start) || !(end === null || isTimestamp(end))) return null;
+    if (end !== null && start >= end) return null;
+    if (nowSeconds < start || (end !== null && nowSeconds >= end)) continue;
+    if (scheduled !== false || held !== false) return null;
+    if (!validAmount) return null;
     if (typeof spent !== "number" || !Number.isFinite(spent) || spent < 0 || spent > amount)
       return null;
-    if (!granted) windowStart = start;
-    else if (windowStart !== start || expiresAt !== end) windowStart = undefined;
+    if (!granted) period = { start, end };
+    else if (period && (period.start !== start || period.end !== end)) period = undefined;
     granted += decimalUnits(amount);
     used += decimalUnits(spent);
-    expiresAt = Math.min(expiresAt, end);
+    if (end !== null) expiresAt = expiresAt === undefined ? end : Math.min(expiresAt, end);
   }
   if (!granted) return null;
   const remaining = Number((100n * (granted - used) + granted / 2n) / granted);
   const windowMinutes =
-    windowStart === undefined ? undefined : (expiresAt - windowStart) / SECONDS_PER_MINUTE;
+    period?.end === undefined || period.end === null
+      ? undefined
+      : (period.end - period.start) / SECONDS_PER_MINUTE;
   return { remaining, expiresAt, windowMinutes };
 }
 

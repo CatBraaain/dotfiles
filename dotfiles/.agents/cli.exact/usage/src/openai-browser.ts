@@ -2,29 +2,55 @@ import { spawn } from "node:child_process";
 import { existsSync, globSync, lstatSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { Readable, Writable } from "node:stream";
-import { MAX_SUCCESS_BODY_BYTES } from "./http";
-import { remainingTimeout } from "./util";
+import { isPlatformCredentials, type PlatformCredentials } from "./openai-session";
 
-const GRANTS_PAGE = "https://platform.openai.com/settings/organization/billing/credit-grants";
-const GRANTS_API = "https://api.openai.com/v1/dashboard/billing/credit_grants";
-const SHUTDOWN_TIMEOUT_MS = 2_000;
-const ORGANIZATION_ID = /^org-[A-Za-z0-9_-]{1,128}$/;
-const USER_ID = /^user-[A-Za-z0-9_-]{1,128}$/;
+const PLATFORM_HOME = "https://platform.openai.com/home";
+const PLATFORM_ORIGIN = "https://platform.openai.com/";
+const SHUTDOWN_GRACE_MS = 2_000;
+const POLL_INTERVAL_MS = 1_000;
+const COMMAND_TIMEOUT_MS = 5_000;
+export const LOGIN_TIMEOUT_MS = 5 * 60_000;
 
-type Options = { mode: "login" } | { mode: "query"; organization: string; timeoutMs: number };
-type JsonObject = Record<string, unknown>;
-type CreditGrants = { organization: string; body: JsonObject };
-
-export async function readCreditGrants(
-  profileDir: string,
-  options: Options,
-): Promise<CreditGrants> {
-  const startedAt = Date.now();
-  if (options.mode === "query" && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) {
-    throw new Error("Credit grants deadline expired.");
+export const PLATFORM_AUTH_EXPRESSION = `(() => {
+  if (location.origin !== "https://platform.openai.com") return null;
+  let auth;
+  try {
+    auth = JSON.parse(localStorage.getItem("oai-auth:onboard") || "null");
+  } catch {
+    return null;
   }
+  const accessToken = typeof auth?.accessToken === "string" ? auth.accessToken : "";
+  const refreshToken = typeof auth?.refreshToken === "string" ? auth.refreshToken : "";
+  if (!accessToken || !refreshToken) return null;
+  const did = /(?:^|;\\s*)oai-did=([^;\\s]+)/.exec(document.cookie || "");
+  return { accessToken, refreshToken, deviceId: did?.[1] ? decodeURIComponent(did[1]) : "" };
+})()`;
+
+type JsonObject = Record<string, unknown>;
+type Pending = {
+  done: (reply: JsonObject | undefined) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+type PageTarget = { targetId: string; url: unknown };
+
+interface BrowserConnection {
+  pages(): Promise<PageTarget[]>;
+  inPage(targetId: string, method: string, params: JsonObject): Promise<JsonObject | undefined>;
+}
+
+export interface BrowserLoginOptions {
+  output?: Writable;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  commandTimeoutMs?: number;
+}
+
+export async function readPlatformCredentials(
+  profileDir: string,
+  options: BrowserLoginOptions = {},
+): Promise<PlatformCredentials> {
   const browser = spawn(
     browserExecutable(),
     [
@@ -36,12 +62,10 @@ export async function readCreditGrants(
       "--remote-debugging-pipe",
       // --remote-debugging-pipe sets navigator.webdriver, which Google sign-in rejects as automation (https://support.google.com/accounts/answer/7675428)
       "--disable-blink-features=AutomationControlled",
-      ...(options.mode === "query" ? ["--headless"] : []),
       "about:blank",
     ],
     { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], windowsHide: true },
   );
-
   const [, , , commands, messages] = browser.stdio;
   const closed = new Promise<void>((done) => browser.once("close", () => done()));
   browser.on("error", () => messages?.destroy());
@@ -49,18 +73,217 @@ export async function readCreditGrants(
     browser.kill();
     throw new Error("Browser debugging pipes are unavailable.");
   }
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const signals = [controller.signal, ...(options.signal ? [options.signal] : [])];
+  process.once("SIGINT", cancel);
   try {
-    return await observeCreditGrants(commands, messages, options, startedAt);
+    return await waitForPlatformCredentials(commands, messages, {
+      ...options,
+      signal: AbortSignal.any(signals),
+    });
   } finally {
-    const graceMs =
-      options.mode === "login"
-        ? SHUTDOWN_TIMEOUT_MS
-        : Math.min(SHUTDOWN_TIMEOUT_MS, remainingTimeout(options.timeoutMs, startedAt));
-    const forceClose = setTimeout(() => browser.kill("SIGKILL"), graceMs);
+    process.off("SIGINT", cancel);
+    const forceClose = setTimeout(() => browser.kill("SIGKILL"), SHUTDOWN_GRACE_MS);
     if (commands.writable) commands.end('{"id":0,"method":"Browser.close"}\0');
     await closed;
     clearTimeout(forceClose);
   }
+}
+
+export function waitForPlatformCredentials(
+  commands: Writable,
+  messages: Readable,
+  options: BrowserLoginOptions = {},
+): Promise<PlatformCredentials> {
+  (options.output ?? process.stderr).write(
+    "Sign in to OpenAI Platform in the opened browser window with the account Codex uses. Press Ctrl+C to cancel.\n",
+  );
+  const result = Promise.withResolvers<PlatformCredentials>();
+  const connection = connectBrowser(
+    commands,
+    messages,
+    result.reject,
+    options.commandTimeoutMs ?? COMMAND_TIMEOUT_MS,
+  );
+  const timeoutMs = options.timeoutMs ?? LOGIN_TIMEOUT_MS;
+  const timeout = setTimeout(
+    () => result.reject(new Error("OpenAI Platform sign-in timed out.")),
+    timeoutMs,
+  );
+  const abort = () => result.reject(new Error("OpenAI login cancelled."));
+  const signal = options.signal;
+  signal?.addEventListener("abort", abort, { once: true });
+  if (signal?.aborted) abort();
+  let active = true;
+  void (async () => {
+    while (active) {
+      const value = await poll(connection);
+      if (value !== undefined) {
+        if (!isPlatformCredentials(value)) throw new Error("Invalid OpenAI Platform sign-in.");
+        return value;
+      }
+      await Bun.sleep(options.pollIntervalMs ?? POLL_INTERVAL_MS);
+    }
+    throw new Error("OpenAI login cancelled.");
+  })().then(result.resolve, result.reject);
+  return result.promise.finally(() => {
+    active = false;
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", abort);
+    messages.pause();
+  });
+}
+
+async function poll(connection: BrowserConnection): Promise<unknown> {
+  const pages = await connection.pages();
+  const platform = pages.find((page) => String(page.url).startsWith(PLATFORM_ORIGIN));
+  if (platform) {
+    const reply = await connection.inPage(platform.targetId, "Runtime.evaluate", {
+      expression: PLATFORM_AUTH_EXPRESSION,
+      returnByValue: true,
+    });
+    return remoteObject(reply)?.value ?? undefined;
+  }
+  const blank = pages.find((page) => page.url === "about:blank");
+  if (blank) await connection.inPage(blank.targetId, "Page.navigate", { url: PLATFORM_HOME });
+  return undefined;
+}
+
+function remoteObject(reply: JsonObject | undefined): JsonObject | undefined {
+  if (!reply || reply.error !== undefined || !isObject(reply.result)) return undefined;
+  const outer = reply.result;
+  return isObject(outer.result) && !("type" in outer) ? outer.result : outer;
+}
+
+function connectBrowser(
+  commands: Writable,
+  messages: Readable,
+  reject: (error: Error) => void,
+  commandTimeoutMs: number,
+): BrowserConnection {
+  const replies = new Map<number, Pending>();
+  const pageReplies = new Map<string, Pending>();
+  let commandId = 0;
+
+  function command(method: string, params: JsonObject): Promise<JsonObject | undefined> {
+    return new Promise((done) => {
+      const id = ++commandId;
+      replies.set(id, {
+        done,
+        timer: setTimeout(() => settle(replies, id, undefined), commandTimeoutMs),
+      });
+      commands.write(JSON.stringify({ id, method, params }) + "\0");
+    });
+  }
+
+  function sendToPage(
+    sessionId: string,
+    method: string,
+    params: JsonObject,
+  ): Promise<JsonObject | undefined> {
+    return new Promise((done) => {
+      const id = ++commandId;
+      const key = `${sessionId}:${id}`;
+      pageReplies.set(key, {
+        done,
+        timer: setTimeout(() => settle(pageReplies, key, undefined), commandTimeoutMs),
+      });
+      void command("Target.sendMessageToTarget", {
+        sessionId,
+        message: JSON.stringify({ id, method, params }),
+      }).then((ack) => {
+        if (ack === undefined) settle(pageReplies, key, undefined);
+      });
+    });
+  }
+
+  async function pages(): Promise<PageTarget[]> {
+    const reply = await command("Target.getTargets", {});
+    const infos = reply && Array.isArray(reply.targetInfos) ? reply.targetInfos : [];
+    return infos.filter(
+      (info): info is PageTarget =>
+        isObject(info) && info.type === "page" && typeof info.targetId === "string",
+    );
+  }
+
+  async function inPage(
+    targetId: string,
+    method: string,
+    params: JsonObject,
+  ): Promise<JsonObject | undefined> {
+    const attached = await command("Target.attachToTarget", { targetId });
+    const sessionId = attached?.sessionId;
+    if (typeof sessionId !== "string") return undefined;
+    try {
+      return await sendToPage(sessionId, method, params);
+    } finally {
+      void command("Target.detachFromTarget", { sessionId });
+    }
+  }
+
+  function settle(
+    map: Map<number | string, Pending>,
+    key: number | string,
+    reply: JsonObject | undefined,
+  ) {
+    const pending = map.get(key);
+    if (!pending) return;
+    map.delete(key);
+    clearTimeout(pending.timer);
+    pending.done(reply);
+  }
+
+  function endSession(sessionId: string) {
+    const prefix = `${sessionId}:`;
+    for (const key of pageReplies.keys()) {
+      if (key.startsWith(prefix)) settle(pageReplies, key, undefined);
+    }
+  }
+
+  function disconnected() {
+    reject(new Error("OpenAI sign-in browser disconnected."));
+  }
+
+  function onPageMessage(sessionId: string, raw: unknown) {
+    let inner: JsonObject;
+    try {
+      inner = JSON.parse(String(raw)) as JsonObject;
+    } catch {
+      return;
+    }
+    if (inner.sessionId !== undefined && inner.sessionId !== sessionId) return;
+    if (inner.method === "Inspector.detached") return endSession(sessionId);
+    if (typeof inner.id !== "number") return;
+    settle(pageReplies, `${sessionId}:${inner.id}`, inner);
+  }
+
+  function onMessage(message: JsonObject) {
+    if (message.method === "Target.receivedMessageFromTarget" && isObject(message.params)) {
+      onPageMessage(String(message.params.sessionId), message.params.message);
+      return;
+    }
+    if (message.method === "Target.detachedFromTarget" && isObject(message.params)) {
+      endSession(String(message.params.sessionId));
+      return;
+    }
+    if (typeof message.id === "number")
+      settle(replies, message.id, isObject(message.result) ? message.result : undefined);
+  }
+
+  commands.on("error", disconnected);
+  messages.on("error", disconnected).on("close", disconnected).on("end", disconnected);
+  let buffer = "";
+  messages.setEncoding("utf8").on("data", (chunk: string) => {
+    const frames = (buffer + chunk).split("\0");
+    buffer = frames.pop() ?? "";
+    try {
+      for (const frame of frames) onMessage(JSON.parse(frame));
+    } catch {
+      reject(new Error("Could not read the OpenAI sign-in from the browser."));
+    }
+  });
+  return { pages, inPage };
 }
 
 function browserExecutable(): string {
@@ -95,7 +318,7 @@ function browserExecutable(): string {
     const path = Bun.which(name);
     if (path) return path;
   }
-  throw new Error("Chrome, Chromium or Edge is required for Credit grants.");
+  throw new Error("Chrome, Chromium or Edge is required for OpenAI login.");
 }
 
 function chromeForTesting(): string | undefined {
@@ -109,213 +332,6 @@ function chromeForTesting(): string | undefined {
     const file = lstatSync(path, { throwIfNoEntry: false });
     if (file?.isFile() && file.uid === account.uid && Bun.which(path)) return path;
   }
-}
-
-export async function observeCreditGrants(
-  commands: Writable,
-  messages: Readable,
-  options: Options,
-  startedAt: number,
-  terminal: { input: Readable; output: Writable } = {
-    input: process.stdin,
-    output: process.stderr,
-  },
-): Promise<CreditGrants> {
-  const result = Promise.withResolvers<CreditGrants>();
-  let request: { id: string; organization?: string; success: boolean } | undefined;
-  let candidate: CreditGrants | undefined;
-  const send = connectBrowser(commands, messages, onNetworkEvent, result.reject);
-
-  function onNetworkEvent(method: string, params: JsonObject) {
-    const { requestId, response } = params;
-    if (typeof requestId !== "string") return;
-    if (method === "Network.requestWillBeSent") {
-      if (requestId === request?.id) request = undefined;
-      if (
-        !isObject(params.request) ||
-        params.request.url !== GRANTS_API ||
-        params.request.method !== "GET"
-      )
-        return;
-      request = undefined;
-      candidate = undefined;
-      if (params.redirectResponse || typeof params.documentURL !== "string") return;
-      const page = new URL(params.documentURL);
-      if (page.origin + page.pathname !== GRANTS_PAGE) return;
-      const organization = subjectHeader(params.request.headers, ORGANIZATION_ID) ?? undefined;
-      if (options.mode === "query" && options.organization !== organization) return;
-      request = { id: requestId, organization, success: false };
-      return;
-    }
-    if (!request || request.id !== requestId) return;
-    if (method === "Network.responseReceived" && isObject(response)) {
-      request.success =
-        response.url === GRANTS_API &&
-        typeof response.status === "number" &&
-        response.status >= 200 &&
-        response.status < 300 &&
-        !response.fromDiskCache &&
-        !response.fromServiceWorker &&
-        !response.fromPrefetchCache;
-      if (request.success && isConflictingOrganization(response.headers, request.organization)) {
-        request = undefined;
-        return result.reject(new Error("Conflicting Credit grants organization."));
-      }
-    }
-    if (method === "Network.loadingFailed" || method === "Network.requestServedFromCache")
-      request = undefined;
-    if (method !== "Network.loadingFinished" || !request?.success) return;
-    const current = request;
-    const organization = current.organization;
-    if (!organization)
-      return result.reject(new Error("Could not identify the Credit grants organization."));
-    send("Network.getResponseBody", { requestId }, (reply) => {
-      if (current !== request) return;
-      const body = parseGrantsBody(reply);
-      const bodyOrganization = isObject(body.organization)
-        ? body.organization.id
-        : body.organization;
-      if (
-        (Object.hasOwn(body, "organization_id") && body.organization_id !== organization) ||
-        (Object.hasOwn(body, "organization") && bodyOrganization !== organization)
-      ) {
-        return result.reject(new Error("Conflicting Credit grants organization."));
-      }
-      candidate = { organization, body };
-      if (options.mode === "query") return result.resolve(candidate);
-      terminal.output.write(
-        `\nUse organization ${organization} for the current Codex account? [y/N] `,
-      );
-    });
-  }
-
-  const timeout =
-    options.mode === "query"
-      ? setTimeout(
-          result.reject,
-          remainingTimeout(options.timeoutMs, startedAt),
-          new Error("Credit grants deadline expired."),
-        )
-      : undefined;
-  const prompt = options.mode === "login" ? createInterface(terminal) : undefined;
-  try {
-    if (prompt) {
-      terminal.output.write(
-        `Sign in to OpenAI Platform for the current Codex account. Select the receiving organization and open ${GRANTS_PAGE} in this tab. Wait for the confirmation prompt.\n`,
-      );
-      prompt.on("line", (line) => {
-        if (candidate && /^y(es)?$/i.test(line.trim())) result.resolve(candidate);
-        else result.reject(new Error("Credit grants organization not confirmed."));
-      });
-      prompt.on("SIGINT", () => prompt.close());
-      prompt.on("close", () => result.reject(new Error("Credit grants login cancelled.")));
-    }
-    return await result.promise;
-  } finally {
-    clearTimeout(timeout);
-    prompt?.close();
-    messages.pause();
-  }
-}
-
-function connectBrowser(
-  commands: Writable,
-  messages: Readable,
-  onNetworkEvent: (method: string, params: JsonObject) => void,
-  reject: (error: Error) => void,
-) {
-  const replies = new Map<number, (reply: JsonObject) => void>();
-  let commandId = 0;
-  let sessionId: string | undefined;
-
-  function send(method: string, params: JsonObject, onReply?: (reply: JsonObject) => void) {
-    const id = ++commandId;
-    if (onReply) replies.set(id, onReply);
-    commands.write(JSON.stringify({ id, method, params, sessionId }) + "\0");
-  }
-
-  function attach({ targetInfos }: JsonObject) {
-    const page =
-      Array.isArray(targetInfos) &&
-      targetInfos.find((target) => target.type === "page" && target.url === "about:blank");
-    if (typeof page?.targetId !== "string") throw new Error("Missing browser tab.");
-    send("Target.attachToTarget", { targetId: page.targetId, flatten: true }, (reply) => {
-      if (typeof reply.sessionId !== "string") throw new Error("Missing browser session.");
-      sessionId = reply.sessionId;
-      send("Network.enable", { maxResourceBufferSize: MAX_SUCCESS_BODY_BYTES, maxPostDataSize: 1 });
-      send("Network.setCacheDisabled", { cacheDisabled: true });
-      send("Page.navigate", { url: GRANTS_PAGE });
-    });
-  }
-
-  function onMessage(message: JsonObject) {
-    if (message.error) throw new Error("Browser command failed.");
-    if (
-      sessionId &&
-      message.method === "Target.detachedFromTarget" &&
-      isObject(message.params) &&
-      message.params.sessionId === sessionId
-    ) {
-      return disconnected();
-    }
-    if (typeof message.id === "number" && isObject(message.result)) {
-      replies.get(message.id)?.(message.result);
-      replies.delete(message.id);
-      return;
-    }
-    if (
-      sessionId &&
-      message.sessionId === sessionId &&
-      typeof message.method === "string" &&
-      isObject(message.params)
-    ) {
-      if (message.method === "Inspector.detached") throw new Error("Browser tab closed.");
-      onNetworkEvent(message.method, message.params);
-    }
-  }
-
-  function disconnected() {
-    reject(new Error("Credit grants browser disconnected."));
-  }
-  commands.on("error", disconnected);
-  messages.on("error", disconnected).on("close", disconnected).on("end", disconnected);
-  let buffer = "";
-  messages.setEncoding("utf8").on("data", (chunk: string) => {
-    const frames = (buffer + chunk).split("\0");
-    buffer = frames.pop() ?? "";
-    try {
-      for (const frame of frames) onMessage(JSON.parse(frame));
-    } catch {
-      reject(new Error("Could not read the Credit grants response from the browser."));
-    }
-  });
-  send("Target.getTargets", {}, attach);
-  return send;
-}
-
-function subjectHeader(headers: unknown, pattern: RegExp): string | null | undefined {
-  if (headers === undefined) return undefined;
-  if (!isObject(headers)) return null;
-  const keys = Object.keys(headers).filter((name) => name.toLowerCase() === "openai-organization");
-  if (keys.length === 0) return undefined;
-  if (keys.length !== 1) return null;
-  const subject = headers[keys[0]!];
-  return typeof subject === "string" && pattern.test(subject) ? subject : null;
-}
-
-function isConflictingOrganization(headers: unknown, organization: string | undefined): boolean {
-  if (typeof subjectHeader(headers, USER_ID) === "string") return false;
-  const responseOrganization = subjectHeader(headers, ORGANIZATION_ID);
-  return responseOrganization !== undefined && responseOrganization !== organization;
-}
-
-function parseGrantsBody(reply: JsonObject): JsonObject {
-  if (typeof reply.body !== "string") throw new Error("Missing Credit grants body.");
-  const bytes = Buffer.from(reply.body, reply.base64Encoded ? "base64" : "utf8");
-  if (bytes.length > MAX_SUCCESS_BODY_BYTES) throw new Error("Credit grants response too large.");
-  const body: unknown = JSON.parse(new TextDecoder("utf8", { fatal: true }).decode(bytes));
-  if (!isObject(body)) throw new Error("Invalid Credit grants response.");
-  return body;
 }
 
 function isObject(value: unknown): value is JsonObject {

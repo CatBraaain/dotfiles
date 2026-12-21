@@ -2,11 +2,17 @@ import THIRD_PARTY_LICENSE from "../LICENSE" with { type: "text" };
 import { ADAPTERS, adapterForProvider } from "./adapters";
 import { canonicalProviderId, hasConfiguredAuth, loadAuthContext, resolveAuth } from "./auth";
 import { renderUsageResults, renderUsageTable } from "./format";
-import { formatUsageResultJson, summarizeProviderUsageJson, type UsageResult } from "./summary";
-import { loginOpenAI, type CreditLoginOptions } from "./openai-credits";
+import {
+  formatUsageResultJson,
+  summarizeProviderUsageJson,
+  summarizeResult,
+  type UsageResult,
+} from "./summary";
+import { loginOpenAI, openaiAdapter, type CreditLoginOptions } from "./openai-credits";
 import { queryProviders } from "./query";
 import { queryShared, subscribeShared, runQueryWorker, workerInvocation } from "./shared-query";
-import type { ProviderRequest } from "./query-cache";
+import { subscriptionRequest } from "./subscription";
+import { canDeliverCredits, missingCredits, type ProviderRequest } from "./query-cache";
 import type { ProviderUsageState, UsageProviderAdapter } from "./types";
 import { errorMessage, redactUsageError } from "./util";
 
@@ -87,14 +93,27 @@ export async function run(argv: string[], env: RunEnv = {}): Promise<number> {
       requested.size > 0 ? requested.has(adapter.id) : hasConfiguredAuth(adapter.id, context),
     );
     const currentProvider = canonicalProviderId(context.defaultProvider ?? "");
-    const resolveProviderAuth = (id: string) => resolveAuth(requested.get(id) ?? id, context);
+    const requests = selected.map(({ id }) => {
+      const resolution = resolveAuth(requested.get(id) ?? id, context);
+      if (resolution.status === "resolved" && resolution.type === "session")
+        resolution.creditHomeDir = subscriptionRequest(env).homeDir;
+      return { providerId: id, resolution };
+    });
+    async function canDisplayCredits(result: UsageResult) {
+      const original = requests.find(({ providerId }) => providerId === "openai")?.resolution;
+      if (original?.status !== "resolved") return false;
+      const latest = resolveAuth("openai", await loadAuthContext(env));
+      return (
+        latest.status === "resolved" &&
+        canDeliverCredits(original, latest.auth.creditSession, result, context.now())
+      );
+    }
     const displayState = (id: string) => (id === currentProvider ? "current" : "configured");
     if (env.query && !env.renderProviderState && selected.length > 0) {
-      const requests = selected.map(({ id }) => ({
-        providerId: id,
-        resolution: resolveProviderAuth(id),
-      }));
       const results = await env.query(requests);
+      const index = results.findIndex((row) => row.provider === "openai" && row.status === "ready");
+      if (index >= 0 && !(await canDisplayCredits(results[index]!)))
+        results[index] = missingCredits();
       const currentIndex = results.findIndex(({ provider }) => provider === currentProvider);
       if (currentIndex > 0) results.unshift(...results.splice(currentIndex, 1));
       const output = options.json
@@ -103,10 +122,27 @@ export async function run(argv: string[], env: RunEnv = {}): Promise<number> {
       if (output) stdout(output);
       return results.every(({ status }) => status !== "ready") ? 1 : 0;
     }
-    const states = await queryProviders(selected, {
-      resolveAuth: resolveProviderAuth,
+    const local = selected.map((adapter) =>
+      adapter.id === "openai" && !env.adapters
+        ? openaiAdapter({ ...env, homeDir: subscriptionRequest(env).homeDir })
+        : adapter,
+    );
+    const states = await queryProviders(local, {
+      resolveAuth: (id) => requests.find(({ providerId }) => providerId === id)!.resolution,
       displayState,
     });
+    const index = states.findIndex(
+      (state) => state.providerId === "openai" && state.status === "ready",
+    );
+    if (index >= 0 && !(await canDisplayCredits(summarizeResult(states[index]!)))) {
+      states[index] = {
+        providerId: "openai",
+        providerName: "OpenAI",
+        displayState: displayState("openai"),
+        status: "query-failed",
+        message: "OpenAI credits unavailable.",
+      };
+    }
     const output = options.json
       ? JSON.stringify(
           states.map((state) => summarizeProviderUsageJson(state)),
@@ -126,7 +162,10 @@ function parseArgs(argv: string[]): Options {
   const options: Options = { positional: [], json: false };
   for (const arg of argv) {
     if (arg === "--json") options.json = true;
-    else if (arg.startsWith("-")) throw new Error(`unknown option: ${arg}`);
+    else if (arg.startsWith("-"))
+      throw new Error(
+        argv.includes("login") ? "login accepts no options" : `unknown option: ${arg}`,
+      );
     else options.positional.push(arg);
   }
   if (options.positional[0] === "subscribe" && (!options.json || argv.length !== 2)) {

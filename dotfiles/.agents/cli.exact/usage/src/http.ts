@@ -1,6 +1,7 @@
 import type { ResolvedAuth } from "./types";
 import { abortError, errorMessage, redactSecrets } from "./util";
 
+export const QUERY_TIMEOUT_MS = 15_000;
 export const MAX_SUCCESS_BODY_BYTES = 64 * 1024;
 const MAX_ERROR_BODY_BYTES = 4 * 1024;
 
@@ -10,6 +11,7 @@ export interface ProviderJsonRequest {
   redirect?: RequestRedirect;
   userAgent?: boolean;
   maxSuccessBodyBytes?: number;
+  validateResponse?: (headers: Headers, body: Record<string, unknown>) => void;
   responseError?: (status: number, text: string) => string | undefined;
 }
 
@@ -46,6 +48,7 @@ export async function fetchProviderJson(
       headers,
       ...(request.body ? { body: JSON.stringify(request.body) } : {}),
       redirect: "error",
+      verbose: false,
       signal: controller.signal,
     });
     if (response.redirected) throw new Error(`${description} refused a redirected response.`);
@@ -70,6 +73,7 @@ export async function fetchProviderJson(
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error(`${description} response was not an object.`);
     }
+    request.validateResponse?.(response.headers, parsed as Record<string, unknown>);
     return redactResponseStrings(parsed, auth.secrets) as Record<string, unknown>;
   } catch (error) {
     if (timedOut) {
