@@ -1,7 +1,9 @@
 import { appendFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { ADAPTERS } from "./adapters";
+import { openaiAdapter } from "./openai-credits";
 import { run } from "./main";
+import type { readCreditGrants } from "./openai-browser";
 import { networkFlags } from "./runtime-context";
 import { queryShared, runQueryWorker, workerInvocation } from "./shared-query";
 import type { UsageProviderAdapter } from "./types";
@@ -11,8 +13,16 @@ const audit = join(directory, "test-audit");
 const args = process.argv.slice(2);
 const simulatedAdapters = ADAPTERS.map((adapter): UsageProviderAdapter => ({
   ...adapter,
-  async query(auth) {
+  async query(auth, signal, timeoutMs, guard) {
+    if (adapter.id === "openai")
+      return openaiAdapter({ queryDirectory: directory, readGrants: simulatedGrants }).query(
+        auth,
+        signal,
+        timeoutMs,
+        guard,
+      );
     if (process.env.ZAI_API_KEY) throw new Error("Fixture found an inherited provider secret.");
+    if (auth.headers.Authorization === "Bearer failed-codex") throw new Error("Codex failed.");
     const token = auth.apiKey ?? auth.headers.Authorization ?? "";
     if (
       token === "Bearer oversized-refresh" &&
@@ -51,9 +61,10 @@ const simulatedAdapters = ADAPTERS.map((adapter): UsageProviderAdapter => ({
               unit: "percent",
               windowMinutes: 10_080,
               remaining: token.startsWith("alternate-") ? 25 : 75,
-              resetsAt: token.startsWith("reset-")
-                ? (Date.now() + 500) / 1_000
-                : Date.parse("2026-06-21T00:00:00") / 1_000,
+              resetsAt:
+                token.startsWith("reset-") || token === "Bearer reset-codex"
+                  ? (Date.now() + 500) / 1_000
+                  : Date.parse("2026-06-21T00:00:00") / 1_000,
             },
           ],
       metrics: token.startsWith("large-")
@@ -71,6 +82,36 @@ function trace(event: string): void {
   appendFileSync(audit, `${event} ${Date.now()}\n`);
 }
 
+async function simulatedGrants(...[profile, options]: Parameters<typeof readCreditGrants>) {
+  if (profile !== join(directory, "openai-browser")) throw new Error("Unexpected profile.");
+  if (options.mode === "query") {
+    appendFileSync(audit, "credits started\n");
+    const gate = join(directory, "delay-credits");
+    const deadline = performance.now() + 5_000;
+    while (existsSync(gate) && performance.now() < deadline) await Bun.sleep(15);
+    if (existsSync(gate)) throw new Error("Credit grants were not released.");
+    await Bun.sleep(250);
+  }
+  return {
+    organization: "org-test",
+    body: {
+      grants: {
+        data: [
+          {
+            id: "chatgpt_api_credits_promo_fixture",
+            grant_amount: 100,
+            used_amount: 37,
+            effective_at: 1,
+            expires_at: new Date(2099, 6, 1, 9, 0, 15, 456).getTime() / 1000,
+            is_scheduled: false,
+            is_held_for_prepaid_transition: false,
+          },
+        ],
+      },
+    },
+  };
+}
+
 const cohort = workerInvocation(args);
 if (cohort) {
   try {
@@ -83,6 +124,7 @@ if (cohort) {
 process.exit(
   await run(args, {
     queryDirectory: directory,
+    readGrants: simulatedGrants,
     query: (requests) =>
       queryShared(requests, directory, {
         busy: () => trace("busy"),

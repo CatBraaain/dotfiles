@@ -753,6 +753,166 @@ describe("shared usage server processes", () => {
 
 describe("direct usage subscriptions", () => {
   it(
+    "queries monthly credits alone and honors the preferred provider",
+    async () => {
+      const { home, call, calls } = await setup();
+      const path = await home(
+        {
+          "openai-codex": {
+            type: "oauth",
+            access: "valid",
+            refresh: "unused",
+            expires: Date.now() + 60_000,
+            accountId: "credits-only",
+          },
+        },
+        "openai",
+      );
+      assert.equal((await call(path, ["login", "openai"])).code, 0);
+      const single = await call(path, ["openai", "openai", "--json"]);
+      assert.equal(single.code, 0, single.stderr);
+      const rows = JSON.parse(single.stdout);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].provider, "openai");
+      assert.equal(rows[0].long, 63);
+      assert.equal(await calls("openai-codex"), 0);
+      const combined = await call(path, ["--json"]);
+      const [credits, codex] = JSON.parse(combined.stdout);
+      assert.deepEqual(credits, rows[0]);
+      assert.equal(codex.provider, "openai-codex");
+      assert.equal(codex.long, 75);
+      assert.equal(await calls("credits"), 1);
+      assert.equal(await calls("openai-codex"), 1);
+    },
+    processTimeoutMs,
+  );
+  it(
+    "renews Codex limits on reset while the first browser response is still pending",
+    async () => {
+      const { home, call, directory, calls } = await setup();
+      const path = await home({
+        "openai-codex": {
+          type: "oauth",
+          access: "reset-codex",
+          refresh: "unused",
+          expires: Date.now() + 60_000,
+          accountId: "pending-credits",
+        },
+      });
+      assert.equal((await call(path, ["login", "openai"])).code, 0);
+      const gate = join(directory, "delay-credits");
+      await writeFile(gate, "");
+      const ticket = await call(path, ["subscribe", "--json"]);
+      const stream = subscribe(ticket.stdout);
+      try {
+        const deadline = performance.now() + 4_000;
+        while ((await calls("openai-codex")) < 2 && performance.now() < deadline)
+          await Bun.sleep(15);
+        assert.ok((await calls("openai-codex")) >= 2);
+        assert.equal(await calls("credits"), 1);
+        await rm(gate);
+        const [row, credits] = await stream.read();
+        assert.equal(row.long, 75);
+        assert.equal(credits.provider, "openai");
+        assert.equal(credits.short, null);
+        assert.equal(credits.long, 63);
+      } finally {
+        stream.socket.destroy();
+      }
+    },
+    processTimeoutMs,
+  );
+
+  it(
+    "shares credits between subscribers and CLI calls even when Codex fails, until the next login",
+    async () => {
+      const { home, call, calls, audit } = await setup();
+      const oauth = {
+        type: "oauth",
+        access: "failed-codex",
+        refresh: "unused",
+        expires: Date.now() + 60_000,
+        accountId: "credit-account",
+      };
+      const path = await home({ "openai-codex": oauth, openai: authKey("not-a-browser-login") });
+      const before = await call(path, ["--json"]);
+      assert.equal(before.code, 1);
+      const unavailable = {
+        provider: "openai",
+        short: null,
+        shortResetsAt: null,
+        long: null,
+        longResetsAt: null,
+        longWindowMinutes: null,
+      };
+      assert.deepEqual(JSON.parse(before.stdout), [{ ...unavailable, provider: "openai-codex" }]);
+      const explicit = await call(path, ["openai", "--json"]);
+      assert.equal(explicit.code, 1);
+      assert.deepEqual(JSON.parse(explicit.stdout), [unavailable]);
+      assert.equal(await calls("credits"), 0);
+
+      const login = await call(path, ["login", "openai"]);
+      assert.equal(login.code, 0, login.stderr);
+      const list = await call(path, ["list", "--json"]);
+      assert.deepEqual(JSON.parse(list.stdout)[1], {
+        id: "openai",
+        displayName: "OpenAI",
+        semantics: "consumer-subscription",
+        authenticated: true,
+        authType: "browser",
+      });
+      assert.deepEqual(await call(path, ["openai-codex", "--json"]), before);
+      assert.equal(await calls("credits"), 0);
+      const ticket = await call(path, ["subscribe", "--json"]);
+      const stream = subscribe(ticket.stdout);
+      try {
+        await waitForAudit(audit, /^credits started$/m);
+        const cli = await call(path, ["--json"]);
+        assert.equal(cli.code, 0, cli.stderr);
+        const results = JSON.parse(cli.stdout);
+        assert.deepEqual(await stream.read(), results);
+        assert.deepEqual(results, [
+          { ...unavailable, provider: "openai-codex" },
+          {
+            ...unavailable,
+            long: 63,
+            longResetsAt: results[1].longResetsAt,
+            longWindowMinutes: ((Date.parse(results[1].longResetsAt) + 456) / 1000 - 1) / 60,
+          },
+        ]);
+        assert.match(results[1]!.longResetsAt, /^2099-07-01T09:00:15[+-]\d{2}:\d{2}$/);
+        const table = await call(path, []);
+        assert.equal(table.code, 0);
+        assert.equal(
+          table.stdout,
+          [
+            "         short  shortResetsAt   long  longResetsAt",
+            "Codex        —              —      —             —",
+            "OpenAI       —              —    63%   07/01 09:00",
+            "",
+          ].join("\n"),
+        );
+        assert.equal(await calls("credits"), 1);
+        assert.equal((await call(path, ["login", "openai"])).code, 0);
+        assert.deepEqual(await call(path, ["--json"]), cli);
+        assert.equal(await calls("credits"), 2);
+
+        await saveAuth(path, {
+          "openai-codex": { ...oauth, access: "valid", accountId: "unrelated" },
+        });
+        const changed = await call(path, ["--json"]);
+        assert.equal(changed.code, 0);
+        assert.equal(JSON.parse(changed.stdout)[0].long, 75);
+        assert.deepEqual(JSON.parse(changed.stdout)[1], unavailable);
+        assert.equal(await calls("credits"), 2);
+      } finally {
+        stream.socket.destroy();
+      }
+    },
+    processTimeoutMs,
+  );
+
+  it(
     "shares one live server and in-flight results with CLI callers without exposing credentials",
     async () => {
       const { home, call, calls, audit, directory } = await setup();
@@ -980,9 +1140,9 @@ describe("shared provider deadlines", () => {
     );
     assert.deepEqual(
       results.map(({ status }) => status),
-      ["ready", "ready", "auth-unavailable"],
+      ["ready", "ready", "ready", "auth-unavailable"],
     );
-    assert.deepEqual(started, new Set(["openai-codex", "commandcode"]));
+    assert.deepEqual(started, new Set(["openai-codex", "openai", "commandcode"]));
   });
 });
 

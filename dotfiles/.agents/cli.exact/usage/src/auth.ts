@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { accountHash, loadCreditLogin } from "./openai-credits";
 import type { ResolvedAuth } from "./types";
 
 export const PROVIDER_ENV_VARS: Readonly<Record<string, string>> = {
@@ -8,16 +9,23 @@ export const PROVIDER_ENV_VARS: Readonly<Record<string, string>> = {
 };
 
 export type AuthResolution =
-  | { status: "resolved"; type: "oauth" | "api_key"; auth: ResolvedAuth; expiresAtMs?: number }
+  | {
+      status: "resolved";
+      type: "oauth" | "api_key" | "browser";
+      auth: ResolvedAuth;
+      expiresAtMs?: number;
+    }
   | { status: "unavailable"; message: string };
 
 export interface AuthOptions {
+  queryDirectory?: string;
   homeDir?: string;
   variables?: Record<string, string | undefined>;
   now?: () => number;
 }
 
 export interface AuthContext {
+  queryDirectory?: string;
   credentials: Record<string, unknown>;
   variables: Record<string, string | undefined>;
   defaultProvider?: string;
@@ -33,6 +41,7 @@ export async function loadAuthContext(options: AuthOptions = {}): Promise<AuthCo
   ]);
   return {
     credentials,
+    queryDirectory: options.queryDirectory,
     variables,
     defaultProvider:
       typeof settings.defaultProvider === "string" ? settings.defaultProvider : undefined,
@@ -51,12 +60,25 @@ function credentialIds(providerId: string): string[] {
 }
 
 export function hasConfiguredAuth(providerId: string, context: AuthContext): boolean {
+  if (providerId === "openai") return loadCreditLogin(context.queryDirectory) !== undefined;
   if (credentialIds(providerId).some((id) => Object.hasOwn(context.credentials, id))) return true;
   const variable = PROVIDER_ENV_VARS[providerId];
   return Boolean(variable && context.variables[variable]?.trim());
 }
 
 export function resolveAuth(providerId: string, context: AuthContext): AuthResolution {
+  if (providerId === "openai") {
+    const login = loadCreditLogin(context.queryDirectory);
+    const codex = resolveAuth("openai-codex", context);
+    if (!login || codex.status !== "resolved" || login.account !== accountHash(codex))
+      return { status: "unavailable", message: "No matching OpenAI browser login." };
+    return {
+      status: "resolved",
+      type: "browser",
+      expiresAtMs: codex.expiresAtMs,
+      auth: { headers: {}, secrets: [], creditSession: login.session },
+    };
+  }
   const storedId = credentialIds(providerId).find((id) => Object.hasOwn(context.credentials, id));
   if (storedId !== undefined) {
     return resolveStoredCredential(

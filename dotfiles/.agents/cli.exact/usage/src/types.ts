@@ -44,6 +44,7 @@ export interface UsageReport {
 
 export interface ResolvedAuth {
   apiKey?: string;
+  creditSession?: string;
   headers: Record<string, string>;
   secrets: string[];
 }

@@ -87,12 +87,13 @@ export async function streamUsage(
   ticket: Ticket,
   adapters: readonly UsageProviderAdapter[],
   cache: QueryCache,
+  queryDirectory?: string,
 ): Promise<void> {
   const write = subscriptionWriter(socket, ticket.key);
   const controller = new AbortController();
   socket.once("close", () => controller.abort());
   while (!socket.destroyed) {
-    const context = await loadAuthContext(ticket.request);
+    const context = await loadAuthContext({ ...ticket.request, queryDirectory });
     if (socket.destroyed) break;
     const current = canonicalProviderId(context.defaultProvider ?? "");
     const providers = adapters.filter(({ id }) => hasConfiguredAuth(id, context));

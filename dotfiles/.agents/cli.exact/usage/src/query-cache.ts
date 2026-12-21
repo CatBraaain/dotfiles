@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { authAt, type AuthResolution } from "./auth";
 import { MAX_SUCCESS_BODY_BYTES } from "./http";
+import { loadCreditLogin } from "./openai-credits";
 import { queryProviders } from "./query";
 import { summarizeResult, type UsageResult } from "./summary";
 import type { UsageProviderAdapter } from "./types";
@@ -27,7 +28,31 @@ export class QueryCache {
   constructor(
     private readonly query: (request: ProviderRequest) => Promise<UsageResult>,
     private readonly now = Date.now,
+    private readonly queryDirectory?: string,
   ) {}
+
+  async queryAll(requests: readonly ProviderRequest[]) {
+    const entries = requests.map((request) => this.lookup(request));
+    const results = await Promise.all(entries.map((entry) => entry.outcome));
+    return results.map((result, index): UsageResult => {
+      if (result.provider !== "openai" || result.status !== "ready") return result;
+      const resolution = authAt(requests[index]!.resolution, this.now());
+      if (
+        resolution.status === "resolved" &&
+        resolution.auth.creditSession &&
+        loadCreditLogin(this.queryDirectory)?.session === resolution.auth.creditSession &&
+        this.now() < entries[index]!.expiresAtMs
+      )
+        return result;
+      return {
+        ...result,
+        long: null,
+        longResetsAt: null,
+        longWindowMinutes: null,
+        status: "query-failed",
+      };
+    });
+  }
 
   lookup({ providerId, resolution }: ProviderRequest): Entry {
     const nowMs = this.now();
@@ -61,6 +86,8 @@ export class QueryCache {
 
 function nextDeadline(result: UsageResult, nowMs: number): number {
   if (result.status !== "ready") return nowMs + REFRESH_MS;
+  if (result.provider === "openai" && result.longResetsAt !== null)
+    return Math.min(nowMs + REFRESH_MS, result.longResetsAt * MILLISECONDS_PER_SECOND);
   const low = [result.short, result.long].some(
     (remaining) => remaining !== null && remaining <= LOW_REMAINING_PERCENT,
   );

@@ -173,12 +173,15 @@ export async function runQueryWorker(
     }
   }
 
-  const cache = new QueryCache((request) =>
-    track(async () => {
-      if (runtimeContext() !== runtime)
-        throw new Error("Runtime context changed before the query.");
-      return queryRequestedProvider(request, adapters);
-    }),
+  const cache = new QueryCache(
+    (request) =>
+      track(async () => {
+        if (runtimeContext() !== runtime)
+          throw new Error("Runtime context changed before the query.");
+        return queryRequestedProvider(request, adapters);
+      }),
+    Date.now,
+    directoryOverride,
   );
 
   let accepted = 0;
@@ -190,7 +193,7 @@ export async function runQueryWorker(
       const requests = parseRequest(request);
       accepted++;
       try {
-        return await Promise.all(requests.map((item) => cache.lookup(item).outcome));
+        return await cache.queryAll(requests);
       } finally {
         accepted--;
       }
@@ -208,7 +211,7 @@ export async function runQueryWorker(
       const ticket = tickets.consume(nonce);
       if (!ticket || retiring) return false;
       subscribers++;
-      void track(() => streamUsage(socket, ticket, adapters, cache))
+      void track(() => streamUsage(socket, ticket, adapters, cache, directoryOverride))
         .catch(() => socket.destroy())
         .finally(() => {
           subscribers--;
@@ -274,7 +277,11 @@ function parseRequest(request: unknown): ProviderRequest[] {
   }
   let previousProviderIndex = -1;
   for (const item of request) {
-    if (!isRecord(item) || typeof item.providerId !== "string" || !isResolution(item.resolution)) {
+    if (
+      !isRecord(item) ||
+      typeof item.providerId !== "string" ||
+      !isResolution(item.resolution, item.providerId)
+    ) {
       throw new Error("Invalid local query provider request.");
     }
     const adapter = adapterForProvider(item.providerId);
@@ -285,9 +292,24 @@ function parseRequest(request: unknown): ProviderRequest[] {
   return request as ProviderRequest[];
 }
 
-function isResolution(value: unknown): value is AuthResolution {
+function isResolution(value: unknown, providerId: string): value is AuthResolution {
   if (!isRecord(value)) return false;
   if (value.status === "unavailable") return typeof value.message === "string";
+  if (providerId === "openai") {
+    const auth = value.auth;
+    return (
+      value.status === "resolved" &&
+      value.type === "browser" &&
+      Number.isFinite(value.expiresAtMs) &&
+      isRecord(auth) &&
+      typeof auth.creditSession === "string" &&
+      auth.creditSession.length > 0 &&
+      isRecord(auth.headers) &&
+      Object.keys(auth.headers).length === 0 &&
+      Array.isArray(auth.secrets) &&
+      auth.secrets.length === 0
+    );
+  }
   if (value.status !== "resolved" || (value.type !== "api_key" && value.type !== "oauth"))
     return false;
   if (

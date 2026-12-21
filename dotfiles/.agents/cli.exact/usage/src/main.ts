@@ -1,14 +1,9 @@
 import THIRD_PARTY_LICENSE from "../LICENSE" with { type: "text" };
 import { ADAPTERS, adapterForProvider } from "./adapters";
-import {
-  canonicalProviderId,
-  hasConfiguredAuth,
-  loadAuthContext,
-  resolveAuth,
-  type AuthOptions,
-} from "./auth";
+import { canonicalProviderId, hasConfiguredAuth, loadAuthContext, resolveAuth } from "./auth";
 import { renderUsageResults, renderUsageTable } from "./format";
 import { formatUsageResultJson, summarizeProviderUsageJson, type UsageResult } from "./summary";
+import { loginOpenAI, type CreditLoginOptions } from "./openai-credits";
 import { queryProviders } from "./query";
 import { queryShared, subscribeShared, runQueryWorker, workerInvocation } from "./shared-query";
 import type { ProviderRequest } from "./query-cache";
@@ -19,11 +14,11 @@ export { THIRD_PARTY_LICENSE };
 
 const USAGE = `usage: usage [<provider> ...] [--json]
        usage list [--json]
-       usage subscribe --json`;
+       usage subscribe --json
+       usage login openai`;
 
-export interface RunEnv extends AuthOptions {
+export interface RunEnv extends CreditLoginOptions {
   adapters?: readonly UsageProviderAdapter[];
-  queryDirectory?: string;
   renderProviderState?: (state: ProviderUsageState) => string;
   query?: (requests: readonly ProviderRequest[]) => Promise<UsageResult[]>;
   stdout?: (text: string) => void;
@@ -49,6 +44,10 @@ export async function run(argv: string[], env: RunEnv = {}): Promise<number> {
     return 2;
   }
   try {
+    if (options.positional[0] === "login") {
+      await loginOpenAI(env, async () => resolveAuth("openai-codex", await loadAuthContext(env)));
+      return 0;
+    }
     const context = await loadAuthContext(env);
     if (options.positional[0] === "subscribe") {
       const connection = await subscribeShared(env, env.queryDirectory);
@@ -141,6 +140,11 @@ function validateProviders(
   adapters: readonly UsageProviderAdapter[],
   useRegistry: boolean,
 ): void {
+  if (options.positional[0] === "login") {
+    if (options.json || options.positional.length !== 2 || options.positional[1] !== "openai")
+      throw new Error("login requires openai and accepts no other arguments");
+    return;
+  }
   if (options.positional[0] === "subscribe") return;
   if (options.positional[0] === "list") {
     if (options.positional.length !== 1) throw new Error("list does not accept provider arguments");

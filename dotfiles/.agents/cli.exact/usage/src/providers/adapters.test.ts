@@ -10,10 +10,10 @@ const auth: ResolvedAuth = {
 };
 
 describe("adapter registry", () => {
-  it("contains exactly the three supported providers", () => {
+  it("contains exactly the four supported providers", () => {
     assert.deepEqual(
       ADAPTERS.map((adapter) => adapter.id),
-      ["openai-codex", "commandcode", "zai"],
+      ["openai-codex", "openai", "commandcode", "zai"],
     );
     assert.equal(adapterForProvider("unsupported"), undefined);
   });

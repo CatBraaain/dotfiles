@@ -3,7 +3,11 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { linkSync, lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { openWindowsQueryDirectory, verifyWindowsQueryFile } from "./windows-query-directory";
+import {
+  openWindowsQueryDirectory,
+  verifyWindowsQueryFile,
+  windowsQueryStatePath,
+} from "./windows-query-directory";
 
 const DIRECTORY_MODE = 0o700;
 const PRIVATE_FILE_MODE = 0o600;
@@ -35,12 +39,21 @@ export function posixQueryStatePath(accountHome: string): string {
   return join(home, ".usage-ipc-v2");
 }
 
+export function queryDirectoryPath(override?: string): string {
+  if (override !== undefined) return resolve(override);
+  if (process.platform === "win32") return windowsQueryStatePath();
+  const account = userInfo();
+  if (account.uid !== process.geteuid?.())
+    throw new Error("Query account does not match the effective user.");
+  return posixQueryStatePath(account.homedir);
+}
+
 export function openQueryDirectory(override?: string): string {
   if (process.platform === "win32") return openWindowsQueryDirectory(override);
 
   const uid = process.geteuid?.();
   if (uid === undefined) throw new Error("Cannot determine the local account.");
-  const path = override === undefined ? accountQueryPath(uid) : resolve(override);
+  const path = queryDirectoryPath(override);
   const ancestors: string[] = [];
   for (let parent = dirname(path); ; parent = dirname(parent)) {
     ancestors.unshift(parent);
@@ -68,12 +81,6 @@ export function openQueryDirectory(override?: string): string {
     throw new Error("Cannot verify the private query directory.");
   }
   return path;
-}
-
-function accountQueryPath(uid: number): string {
-  const account = userInfo();
-  if (account.uid !== uid) throw new Error("Query account does not match the effective user.");
-  return posixQueryStatePath(account.homedir);
 }
 
 export function cohortId(directory: string, queryContext: string): string {
@@ -167,7 +174,7 @@ export function removePeer(path: string): void {
   }
 }
 
-function stagePrivateFile(path: string, contents: string | Buffer): string {
+export function stagePrivateFile(path: string, contents: string | Buffer): string {
   const staged = `${path}.${randomUUID()}.tmp`;
   writeFileSync(staged, contents, { flag: "wx", mode: PRIVATE_FILE_MODE });
   return staged;
@@ -184,7 +191,7 @@ function assertPlainFileIfPresent(path: string) {
   }
 }
 
-function readPrivateFile(path: string, maxBytes: number): Buffer | undefined {
+export function readPrivateFile(path: string, maxBytes: number): Buffer | undefined {
   const entry = assertPlainFileIfPresent(path);
   if (!entry) return undefined;
   if (entry.size > maxBytes) throw new Error("Oversized query rendezvous entry.");

@@ -62,6 +62,7 @@ async function withCli(action: (fixture: Fixture) => Promise<void>): Promise<voi
   }));
   const env: RunEnv = {
     homeDir,
+    queryDirectory: join(homeDir, "private"),
     variables: {},
     now: () => 1_000,
     adapters,
@@ -324,6 +325,10 @@ describe("run", () => {
     ["first", "unknown"],
     ["list", "first"],
     ["first", "list"],
+    ["login"],
+    ["login", "other"],
+    ["login", "openai", "--json"],
+    ["login", "openai", "extra"],
     ["subscribe"],
     ["subscribe", "first", "--json"],
     ["--json", "subscribe", "--json"],
@@ -336,7 +341,7 @@ describe("run", () => {
         assert.match(stderr[0]!, /^usage: /);
         assert.equal(
           stderr[1],
-          "usage: usage [<provider> ...] [--json]\n       usage list [--json]\n       usage subscribe --json",
+          "usage: usage [<provider> ...] [--json]\n       usage list [--json]\n       usage subscribe --json\n       usage login openai",
         );
       });
     });
@@ -663,7 +668,7 @@ describe("stored auth to fixed endpoint integration", () => {
 });
 
 describe("supported provider boundary", () => {
-  it("lists exactly three providers in both output formats without requests", async () => {
+  it("lists exactly four providers in both output formats without requests", async () => {
     await withCli(async ({ env, agentDir, stdout }) => {
       await writeFile(join(agentDir, "auth.json"), "{}");
       env.adapters = undefined;
@@ -671,19 +676,18 @@ describe("supported provider boundary", () => {
       const rows = JSON.parse(stdout[0]!) as Array<{ id: string }>;
       assert.deepEqual(
         rows.map((row) => row.id),
-        ["openai-codex", "commandcode", "zai"],
+        ["openai-codex", "openai", "commandcode", "zai"],
       );
       stdout.length = 0;
       assert.equal(await run(["list"], env), 0);
       assert.deepEqual(
         stdout[0]!.split("\n").map((line) => line.split("\t")[0]),
-        ["openai-codex", "commandcode", "zai"],
+        ["openai-codex", "openai", "commandcode", "zai"],
       );
     });
   });
   for (const providerId of [
     "baseten",
-    "openai",
     "deepseek",
     "github-copilot",
     "openrouter",

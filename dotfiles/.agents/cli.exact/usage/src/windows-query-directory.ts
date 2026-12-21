@@ -32,8 +32,12 @@ const TRUSTED_SYSTEM_OWNERS = [
   "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
 ];
 
+export function windowsQueryStatePath(): string {
+  return win32.join(localAppData(), "usage-ipc-v2");
+}
+
 export function openWindowsQueryDirectory(override?: string): string {
-  const path = override ?? win32.join(localAppData(), "usage-ipc-v2");
+  const path = override ?? windowsQueryStatePath();
   const directory = win32.normalize(path);
   const { root } = win32.parse(directory);
   const { kernel, userSid } = windowsSecurity();

@@ -82,6 +82,7 @@ function roundedRemaining(bucket: UsageBucket | undefined): number | null {
 }
 
 function selectWindows(report: UsageReport): { long?: UsageBucket; short?: UsageBucket } {
+  if (report.providerId === "openai") return { long: report.buckets[0] };
   const windows = report.buckets.filter((bucket) => {
     const isSupplementary = report.providerId === "zai" && bucket.id === "mcp-monthly";
     return !isSupplementary && isPositiveFinite(bucket.windowMinutes);

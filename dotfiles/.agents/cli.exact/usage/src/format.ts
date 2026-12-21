@@ -4,6 +4,7 @@ import { sanitizeDisplayText } from "./util";
 
 const PROVIDER_NAMES: Readonly<Record<string, string>> = {
   "openai-codex": "Codex",
+  openai: "OpenAI",
   commandcode: "Command",
   zai: "Z.AI",
 };

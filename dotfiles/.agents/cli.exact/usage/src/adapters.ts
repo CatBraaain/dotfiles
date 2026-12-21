@@ -1,4 +1,5 @@
 import { fetchProviderJson } from "./http";
+import { openaiAdapter } from "./openai-credits";
 import { abortError } from "./util";
 import type { ResolvedAuth, UsageProviderAdapter } from "./types";
 import type {
@@ -41,6 +42,7 @@ export const ADAPTERS: readonly UsageProviderAdapter[] = [
       return normalizeCodexBackendPayload(payload as CodexBackendPayload, Date.now());
     },
   },
+  openaiAdapter(),
   {
     id: "commandcode",
     displayName: "Command Code",
