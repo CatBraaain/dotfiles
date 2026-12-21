@@ -15,7 +15,7 @@ async function main(): Promise<void> {
       const cliDir = join(distCliDir, entry.name);
       if (!entry.isDirectory() || !existsSync(join(cliDir, "src", "main.ts"))) return;
       const buildPath = `${cliDir}.compile${exeSuffix}`;
-      await compileWithCache({ cliDir, buildPath });
+      await compileWithCache({ cliDir, buildPath, aot: true });
       await rm(cliDir, { recursive: true });
       await rename(buildPath, `${cliDir}${exeSuffix}.executable`);
     }),

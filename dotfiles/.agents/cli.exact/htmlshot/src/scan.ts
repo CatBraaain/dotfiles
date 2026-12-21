@@ -40,7 +40,7 @@ function dedupe(violations: Violation[]): Violation[] {
 function urlTokens(value: string): string[] {
   return value
     .split(",")
-    .map((part) => part.trim().split(/\s+/)[0])
+    .map((part) => part.trim().split(/\s+/)[0] ?? "")
     .filter((token) => token.length > 0);
 }
 

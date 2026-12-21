@@ -45,7 +45,8 @@ export function parseSessionFileName(
 ): { startedAt: string; sessionId: string } | null {
   const match = SESSION_FILE_PATTERN.exec(fileName);
   if (match === null) return null;
-  const [, day, hour, minute, second, millisecond, sessionId] = match;
+  const [, day, hour, minute, second, millisecond] = match;
+  const sessionId = match[6]!;
   return { startedAt: `${day}T${hour}:${minute}:${second}.${millisecond}Z`, sessionId };
 }
 
@@ -89,7 +90,7 @@ function listProjectDirs(root: string, projectPattern: string | undefined): stri
 export function resolveSessionById(files: SessionFile[], idPrefix: string): SessionResolution {
   const candidates = files.filter((file) => file.sessionId.startsWith(idPrefix));
   if (candidates.length === 0) return { status: "notFound" };
-  if (candidates.length === 1) return { status: "unique", file: candidates[0] };
+  if (candidates.length === 1) return { status: "unique", file: candidates[0]! };
   return { status: "ambiguous", candidates };
 }
 

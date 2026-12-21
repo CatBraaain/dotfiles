@@ -14,6 +14,7 @@ type CompileRequest = {
   entryPath: string;
   buildPath: string;
   bytecode?: boolean;
+  aot?: boolean;
   installDependencies?: () => Promise<void>;
 };
 
@@ -29,6 +30,7 @@ export async function compileWithCache(request: CompileRequest): Promise<void> {
   );
   const compileFlags = ["--compile", "--compile-autoload-package-json"];
   if (request.bytecode) compileFlags.push("--bytecode", "--format=esm");
+  if (request.aot) compileFlags.push("--aot");
   const cachePath = join(cacheDir, await hashSource(request, compileFlags));
   await mkdir(dirname(request.buildPath), { recursive: true });
   try {

@@ -31,7 +31,7 @@ export async function run(argv: string[]): Promise<number> {
     console.error(USAGE);
     return 1;
   }
-  const [input] = parsed.positional;
+  const input = parsed.positional[0]!;
   try {
     const line =
       subcommand === "shot"
@@ -58,7 +58,7 @@ const VALUE_OPTIONS = new Set(["-o", "--width", "--height", "--scale"]);
 function parseArgs(args: string[]): Parsed {
   const parsed: Parsed = { positional: [], width: 1200, height: 800, unsafe: false };
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
+    const arg = args[i]!;
     const value = (): string => {
       const next = args[i + 1];
       if (next === undefined) throw new Error(`missing value for ${arg}`);

@@ -18,6 +18,7 @@ type HookContext = {
     cliDir: string;
     buildPath: string;
     bytecode?: boolean;
+    aot?: boolean;
     installDependencies?: () => Promise<void>;
   }): Promise<void>;
   hasWslDistro(): Promise<boolean>;
@@ -97,13 +98,14 @@ async function createHookContext(): Promise<HookContext> {
       const { distPath } = resolvePaths(hookDir, distDir, homeRoot, path);
       return mergeHookFile(path, patch, hookDir, distPath);
     },
-    compileWithCache: ({ cliDir, buildPath, bytecode, installDependencies }) =>
+    compileWithCache: ({ cliDir, buildPath, bytecode, aot, installDependencies }) =>
       compileWithCache({
         name: basename(cliDir),
         cliDir,
         entryPath: join(cliDir, "src", "main.ts"),
         buildPath,
         bytecode,
+        aot,
         installDependencies,
       }),
     hasWslDistro: () => hasWslDistro(),
