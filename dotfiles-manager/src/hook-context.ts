@@ -2,8 +2,8 @@
 // (spec: SPEC.md §フックシステム). Resolves the manager-injected environment
 // into the path and mirror helpers hooks share with the engine.
 import { readFile, realpath, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { compileWithCache } from "./compile-cache.ts";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { compileClis } from "./compile-cache.ts";
 import { resolvePaths } from "./home-path.ts";
 import { hasWslDistro } from "./wsl.ts";
 
@@ -14,13 +14,7 @@ type HookContext = {
   syncGithubMirror(repo: string): Promise<string>;
   transform(path: string, edit: (content: string) => string | Promise<string>): Promise<void>;
   merge(path: string, patch: Record<string, unknown>): Promise<void>;
-  compileWithCache(request: {
-    cliDir: string;
-    buildPath: string;
-    bytecode?: boolean;
-    aot?: boolean;
-    installDependencies?: () => Promise<void>;
-  }): Promise<void>;
+  compileClis(): Promise<void>;
   hasWslDistro(): Promise<boolean>;
 };
 
@@ -98,16 +92,7 @@ async function createHookContext(): Promise<HookContext> {
       const { distPath } = resolvePaths(hookDir, distDir, homeRoot, path);
       return mergeHookFile(path, patch, hookDir, distPath);
     },
-    compileWithCache: ({ cliDir, buildPath, bytecode, aot, installDependencies }) =>
-      compileWithCache({
-        name: basename(cliDir),
-        cliDir,
-        entryPath: join(cliDir, "src", "main.ts"),
-        buildPath,
-        bytecode,
-        aot,
-        installDependencies,
-      }),
+    compileClis: () => compileClis(distDir),
     hasWslDistro: () => hasWslDistro(),
   };
 }

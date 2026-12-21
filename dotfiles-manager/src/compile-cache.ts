@@ -1,92 +1,95 @@
-// Compile cache shared by build hooks that produce standalone executables
-// (bun build --compile). dist is rebuilt from scratch on every build, so the
-// cached binaries live outside dist under
-// <repoRoot>/.cache/compile-cache/<name>/<platform>/ and are keyed by a hash of
-// the CLI source tree plus the Bun version. Entries are separated per platform
-// so builds on one host (for example WSL) do not evict or reuse the binaries
-// built on another host sharing the same repository (for example Windows).
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { existsSync } from "node:fs";
+import { copyFile, mkdir, readdir, readFile, rename, rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 
-type CompileRequest = {
-  name: string;
-  cliDir: string;
-  entryPath: string;
-  buildPath: string;
-  bytecode?: boolean;
-  aot?: boolean;
-  installDependencies?: () => Promise<void>;
-};
+const COMPILE_FLAGS = ["--compile", "--compile-autoload-package-json", "--aot"];
+const CLI_ENTRY = join("src", "main.ts");
 
-// Compiles entryPath into buildPath, reusing a cached binary when the source
-// tree is unchanged. Cache read/write failures degrade to a plain compile.
-export async function compileWithCache(request: CompileRequest): Promise<void> {
-  const cacheDir = join(
-    dirname(resolveDistDir()),
-    ".cache",
-    "compile-cache",
-    request.name,
-    process.platform,
+export async function compileClis(distDir: string): Promise<void> {
+  const distCliDir = process.cwd();
+  const entries = await readdir(distCliDir, { withFileTypes: true });
+  const exeSuffix = process.platform === "win32" ? ".exe" : "";
+  await Promise.all(
+    entries.map(async (entry) => {
+      const cliDir = join(distCliDir, entry.name);
+      if (!entry.isDirectory() || !existsSync(join(cliDir, CLI_ENTRY))) return;
+      const buildPath = `${cliDir}.compile${exeSuffix}`;
+      const cacheDir = join(
+        dirname(distDir),
+        ".cache",
+        "compile-cache",
+        entry.name,
+        process.platform,
+      );
+      await compileWithCache(cliDir, buildPath, cacheDir);
+      await rm(cliDir, { recursive: true });
+      await rename(buildPath, `${cliDir}${exeSuffix}.executable`);
+    }),
   );
-  const compileFlags = ["--compile", "--compile-autoload-package-json"];
-  if (request.bytecode) compileFlags.push("--bytecode", "--format=esm");
-  if (request.aot) compileFlags.push("--aot");
-  const cachePath = join(cacheDir, await hashSource(request, compileFlags));
-  await mkdir(dirname(request.buildPath), { recursive: true });
+}
+
+async function compileWithCache(
+  cliDir: string,
+  buildPath: string,
+  cacheDir: string,
+): Promise<void> {
+  const cachePath = join(cacheDir, await hashSource(cliDir));
   try {
-    await copyFile(cachePath, request.buildPath);
+    await copyFile(cachePath, buildPath);
     return;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  await request.installDependencies?.();
-  await compile(request, compileFlags);
+  await installDependencies(cliDir);
+  await compile(cliDir, buildPath);
   try {
     await mkdir(cacheDir, { recursive: true });
-    await copyFile(request.buildPath, cachePath);
+    await copyFile(buildPath, cachePath);
     await pruneOldEntries(cacheDir, cachePath);
   } catch {
     // A cache write failure must not fail the build.
   }
 }
 
-async function compile(request: CompileRequest, compileFlags: string[]): Promise<void> {
-  if (process.platform !== "win32" || request.buildPath.endsWith(".exe")) {
-    await compileTo(request, compileFlags, request.buildPath);
-    return;
-  }
-  const stagingDir = await mkdtemp(join(dirname(request.buildPath), ".compile-"));
-  const stagedExecutable = join(stagingDir, "output.exe");
-  try {
-    await compileTo(request, compileFlags, stagedExecutable);
-    await rename(stagedExecutable, request.buildPath);
-  } finally {
-    await rm(stagingDir, { recursive: true, force: true });
-  }
+async function installDependencies(cliDir: string): Promise<void> {
+  const manifest = Bun.file(join(cliDir, "package.json"));
+  if (!(await manifest.exists())) return;
+  const { dependencies, optionalDependencies, peerDependencies } = await manifest.json();
+  const hasRuntimeDependencies = [dependencies, optionalDependencies, peerDependencies].some(
+    (group) => Object.keys(group ?? {}).length > 0,
+  );
+  if (!hasRuntimeDependencies) return;
+
+  const installArgs = ["install", "--frozen-lockfile", "--production"];
+  const isWindowsUnc = process.platform === "win32" && pathToFileURL(cliDir).hostname !== "";
+  if (isWindowsUnc) installArgs.push("--backend=copyfile");
+  const installer = Bun.spawn([process.execPath, ...installArgs], {
+    cwd: cliDir,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+  const exitCode = await installer.exited;
+  if (exitCode !== 0)
+    throw new Error(`Dependency installation failed for ${cliDir}: exit code ${exitCode}`);
 }
 
-async function compileTo(
-  request: CompileRequest,
-  compileFlags: string[],
-  outputPath: string,
-): Promise<void> {
+async function compile(cliDir: string, buildPath: string): Promise<void> {
   const compiled = Bun.spawn(
-    [process.execPath, "build", ...compileFlags, request.entryPath, "--outfile", outputPath],
+    [process.execPath, "build", ...COMPILE_FLAGS, join(cliDir, CLI_ENTRY), "--outfile", buildPath],
     { stdout: "inherit", stderr: "inherit" },
   );
   const exitCode = await compiled.exited;
   if (exitCode !== 0) {
-    await rm(request.buildPath, { force: true });
-    throw new Error(`bun build --compile failed for ${request.name} (exit code ${exitCode})`);
+    await rm(buildPath, { force: true });
+    throw new Error(`bun build --compile failed for ${basename(cliDir)} (exit code ${exitCode})`);
   }
 }
 
-// Hashes the compile inputs: the Bun version, the compile flags, and every
-// file in the source tree keyed by its dist-relative path.
-async function hashSource(request: CompileRequest, compileFlags: string[]): Promise<string> {
+async function hashSource(cliDir: string): Promise<string> {
   const hasher = new Bun.CryptoHasher("sha256");
   hasher.update(`bun=${process.versions.bun}\n`);
-  hasher.update(`flags=${compileFlags.join(" ")}\n`);
+  hasher.update(`flags=${COMPILE_FLAGS.join(" ")}\n`);
   const files: string[] = [];
   async function walk(directory: string, relative: string): Promise<void> {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -95,10 +98,10 @@ async function hashSource(request: CompileRequest, compileFlags: string[]): Prom
       else files.push(childRelative);
     }
   }
-  await walk(request.cliDir, "");
+  await walk(cliDir, "");
   for (const file of files.sort()) {
     hasher.update(`${file}\n`);
-    hasher.update(await readFile(join(request.cliDir, file)));
+    hasher.update(await readFile(join(cliDir, file)));
   }
   return hasher.digest("hex");
 }
@@ -110,11 +113,4 @@ async function pruneOldEntries(cacheDir: string, keepPath: string): Promise<void
     const entryPath = join(cacheDir, entry.name);
     if (entry.isFile() && entryPath !== keepPath) await rm(entryPath, { force: true });
   }
-}
-
-function resolveDistDir(): string {
-  const value = process.env.DOTFILES_DIST_DIR;
-  if (value === undefined || value === "")
-    throw new Error("hook environment variable is not set: DOTFILES_DIST_DIR");
-  return value;
 }
