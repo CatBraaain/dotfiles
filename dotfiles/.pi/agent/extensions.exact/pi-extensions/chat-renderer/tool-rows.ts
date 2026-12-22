@@ -48,6 +48,12 @@ type SummaryCache = {
   lines: string[];
 };
 
+type ExpandedRowOutput = {
+  lines: readonly string[];
+  headerRow: number;
+  output: readonly string[];
+};
+
 type ChildLinesEntry = { readonly kind: "lines"; readonly lines: readonly string[] };
 
 type ChildLinesLayout = {
@@ -122,6 +128,7 @@ export function installToolRowFolding(
   const rowPlacements = new WeakMap<ToolExecutionComponent, ToolRowPlacement>();
   const openGroups = new WeakSet<ToolExecutionComponent>();
   const summaries = new WeakMap<ToolExecutionComponent, SummaryCache>();
+  const expandedRows = new WeakMap<ToolExecutionComponent, ExpandedRowOutput>();
   const positions = new WeakMap<Component, { parent: Container; index: number }>();
   const pendingRedraws = new Map<ToolRowState, { isPending(): boolean }>();
   let renderingTool: ToolRowState | undefined;
@@ -403,23 +410,10 @@ export function installToolRowFolding(
   ): string[] {
     const host = childLinesHost(container);
     const { children } = container;
-    const previous = host.childLines;
-    const previousParts = previous?.parts;
-    if (
-      previousParts !== undefined &&
-      previous?.width === width &&
-      previous.children.length === children.length &&
-      children.every((child, index) => {
-        if (child !== previous.children[index]) return false;
-        const part = parts[index]!;
-        const oldPart = previousParts[index]!;
-        return (
-          part === oldPart ||
-          (part.length === oldPart.length && part.every((line, row) => line === oldPart[row]))
-        );
-      })
-    ) {
-      return previous.lines;
+    const kept = keptLayout(host.childLines, width, children, parts);
+    if (kept) {
+      host.childLines = kept;
+      return kept.lines;
     }
     const lines: string[] = [];
     for (const part of parts) {
@@ -429,10 +423,46 @@ export function installToolRowFolding(
       width,
       children: [...children],
       parts,
-      entries: parts.map((part) => ({ kind: "lines", lines: part })),
+      entries: toChildLinesEntries(parts),
       lines,
     };
     return lines;
+  }
+
+  function keptLayout(
+    previous: ChildLinesLayout | undefined,
+    width: number,
+    children: readonly Component[],
+    parts: readonly (readonly string[])[],
+  ): ChildLinesLayout | undefined {
+    if (
+      !previous?.parts ||
+      previous.width !== width ||
+      previous.children.length !== children.length
+    )
+      return undefined;
+    const previousParts = previous.parts;
+    let keptParts: (readonly string[])[] | undefined;
+    for (const [index, child] of children.entries()) {
+      if (child !== previous.children[index]) return undefined;
+      const part = parts[index]!;
+      const previousPart = previousParts[index]!;
+      if (part === previousPart) continue;
+      if (!hasSameLines(part, previousPart)) return undefined;
+      keptParts ??= [...previousParts];
+      keptParts[index] = part;
+    }
+    return keptParts
+      ? { ...previous, parts: keptParts, entries: toChildLinesEntries(keptParts) }
+      : previous;
+  }
+
+  function hasSameLines(lines: readonly string[], other: readonly string[]): boolean {
+    return lines.length === other.length && lines.every((line, index) => line === other[index]);
+  }
+
+  function toChildLinesEntries(parts: readonly (readonly string[])[]): readonly ChildLinesEntry[] {
+    return parts.map((lines) => ({ kind: "lines", lines }));
   }
 
   function childLinesHost(container: Container): ContainerWithChildLines {
@@ -474,7 +504,7 @@ export function installToolRowFolding(
         siblings[position.index] === this &&
         messageRows.hidesLeadingSpacer(siblings[position.index + 1])
       )
-        return [];
+        return EMPTY_LINES;
     }
     return originalSpacerRender.call(this, width);
   }
@@ -495,10 +525,20 @@ export function installToolRowFolding(
     } finally {
       renderingTool = previousTool;
     }
+    const cached = expandedRows.get(this);
+    if (cached?.lines === lines) {
+      headerRows.set(this, cached.headerRow);
+      return cached.output;
+    }
     const headerRow = lines.findIndex((line) => stripTerminalSequences(line).trim() !== "");
-    headerRows.set(this, headerRow < 0 ? 0 : headerRow);
-    if (headerRow < 0) return renderSummary(row, width);
-    return lines.at(-1) === "" ? lines : [...lines, ""];
+    if (headerRow < 0) {
+      headerRows.set(this, 0);
+      return renderSummary(row, width);
+    }
+    headerRows.set(this, headerRow);
+    const output = lines.at(-1) === "" ? lines : [...lines, ""];
+    expandedRows.set(this, { lines, headerRow, output });
+    return output;
   }
 
   function foldedLines(

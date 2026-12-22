@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, it } from "bun:test";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   AssistantMessageComponent,
+  CompactionSummaryMessageComponent,
   createCodemodeExtension,
   CustomMessageComponent,
   initTheme,
@@ -24,6 +25,7 @@ import {
   TuiAltScreen,
   TuiMainScreen,
   visibleWidth,
+  type Component,
   type TUI,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
@@ -1546,6 +1548,82 @@ describe("collapsed row summary cache", () => {
     row.setExpanded(false);
     assert.deepEqual(chat.render(80), folded);
     assert.equal(composeCalls, 1);
+  });
+});
+
+describe("unchanged render output", () => {
+  it("returns one shared array for a spacer it hides", () => {
+    const chat = transcript;
+    const spacer = new Spacer(1);
+    chat.addChild(spacer);
+    chat.addChild(
+      new CompactionSummaryMessageComponent({
+        role: "compactionSummary",
+        summary: "Compaction details",
+        tokensBefore: 789,
+        timestamp: 0,
+      }),
+    );
+    chat.render(80);
+    assert.equal(spacer.render(80), spacer.render(80));
+  });
+
+  it("returns the same lines for an expanded row while its native lines are unchanged", () => {
+    dispose();
+    const nativeRender = ToolExecutionComponent.prototype.render;
+    dispose = installToolRowFolding(
+      (row, width) => formatCollapsedToolRow(row, plainTheme, width),
+      plainTheme,
+      { transcript, getTuiMode: fullscreenMode },
+    );
+    const row = createRow("self_tool", fakeTui, {
+      renderShell: "self",
+      renderCall(_args, theme, context) {
+        const box = new Box(context.outputPad, 1, (text) => theme.bg("toolSuccessBg", text));
+        box.addChild(new Text("self header", 0, 0));
+        const container = new Container();
+        container.addChild(box);
+        return container;
+      },
+      renderResult() {
+        return new Container();
+      },
+    });
+    row.setExpanded(true);
+    const first = row.render(80);
+    assert.equal(row.render(80), first);
+    const wider = row.render(120);
+    assert.notEqual(wider, first);
+    const native = nativeRender.call(row, 120) as readonly string[];
+    assert.deepEqual(wider, native.at(-1) === "" ? native : [...native, ""]);
+  });
+
+  it("keeps the array a child re-created with the same lines for the next identity check", () => {
+    const chat = transcript;
+    let latestOutput: readonly string[] | undefined;
+    const child = {
+      render: () => {
+        latestOutput = ["recreated"];
+        return latestOutput;
+      },
+      invalidate() {},
+    } as unknown as Component;
+    chat.addChild(createRow("read"));
+    chat.addChild(child);
+    const first = chat.render(80);
+    const firstOutput = latestOutput!;
+    const layout = chat as unknown as {
+      childLines: {
+        parts: readonly (readonly string[])[];
+        entries: readonly { kind: string; lines: readonly string[] }[];
+      };
+    };
+    assert.equal(layout.childLines.parts[1], firstOutput);
+    assert.equal(chat.render(80), first);
+    const secondOutput = latestOutput!;
+    assert.notEqual(secondOutput, firstOutput);
+    assert.equal(layout.childLines.parts[1], secondOutput);
+    assert.deepEqual(layout.childLines.entries[1], { kind: "lines", lines: secondOutput });
   });
 });
 
