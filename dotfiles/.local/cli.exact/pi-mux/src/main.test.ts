@@ -3722,7 +3722,7 @@ const browserCommand = [
   "--from",
   "git+https://github.com/CatBraaain/stealthweb",
   "stealthweb",
-  "serve",
+  "server",
   "stop",
 ];
 
@@ -3858,7 +3858,7 @@ describe("stop and restart", () => {
       writeFileSync(fixture.snapshot, valid);
       const result = fixture.run([operation, "--force"], { FIXTURE_BROWSER_STATUS: "9" });
       assert.equal(result.status, 1);
-      assert.match(result.stderr, /stealthweb serve stop failed with exit code 9/);
+      assert.match(result.stderr, /stealthweb server stop failed with exit code 9/);
       assert.doesNotMatch(result.stderr, /waiting for waiting-user/);
       assert.deepEqual(JSON.parse(readFileSync(browser, "utf8")), browserCommand);
       assert.deepEqual(readFileSync(file), bytes);
@@ -3885,7 +3885,7 @@ describe("stop and restart", () => {
       writeFileSync(failure, "");
       const result = fixture.run(["restart"], { FIXTURE_BROWSER_STATUS: "17" });
       assert.equal(result.status, 2, result.stderr);
-      assert.match(result.stderr, /stealthweb serve stop failed with exit code 17/);
+      assert.match(result.stderr, /stealthweb server stop failed with exit code 17/);
       assert.match(result.stderr, /restore retry:/);
       assert.notEqual((await fixture.inventory()).generation, generation);
       assert.deepEqual(candidates(fixture), ["retry"]);

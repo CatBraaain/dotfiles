@@ -909,7 +909,7 @@ CLIは対象の状態を繰り返し確認し、置き換えの条件を満た�
 
 `stop [--force]` は専用serverの管理外から実行する。会話の停止手順に入る前に、スケジューラによる定期タスクの受付と新規起動を止め、スケジューラの終了または不在を確認する。専用serverが不在の場合も同じ確認を行う。会話の待機から終了確認までは、同じ引数の [`restart`](#restart) と同じ規則に従う。`--force` が省略するのは実行フェーズの待機だけで、会話の保存・停止対象の確認・世代保護・共有ブラウザの停止は維持する。停止後は専用serverを起動せず、会話を復元せずに返る。
 
-専用serverと配下の全piの停止を確認した後、`uvx --from git+https://github.com/CatBraaain/stealthweb stealthweb serve stop` を実行し、既定ポートの Playwright サーバーと共有ブラウザの停止を待つ。専用serverが不在のときは停止コマンドを実行しない。
+専用serverと配下の全piの停止を確認した後、`uvx --from git+https://github.com/CatBraaain/stealthweb stealthweb server stop` を実行し、既定ポートの Playwright サーバーと共有ブラウザの停止を待つ。専用serverが不在のときは停止コマンドを実行しない。
 
 停止コマンドのstderrはそのまま利用者へ渡す。停止済みを含め、終了コード0を成功とする。起動失敗・シグナル終了・非0終了の場合は、失敗の理由（起動エラー・シグナル名・終了コード）をstderrへ表示する。`stop` はこの場合、専用serverを停止したまま会話を復元せず、非0で終了する。
 

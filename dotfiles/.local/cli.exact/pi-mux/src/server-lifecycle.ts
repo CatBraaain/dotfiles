@@ -94,7 +94,7 @@ async function stopSharedBrowser(config: Config): Promise<number> {
         "--from",
         "git+https://github.com/CatBraaain/stealthweb",
         "stealthweb",
-        "serve",
+        "server",
         "stop",
       ],
       { env: config.env, stdin: "ignore", stdout: "ignore", stderr: "inherit" },
@@ -102,9 +102,9 @@ async function stopSharedBrowser(config: Config): Promise<number> {
     const exitCode = await child.exited;
     if (!child.signalCode && exitCode === 0) return 0;
     const reason = child.signalCode ?? `exit code ${exitCode}`;
-    console.error(`pi-mux: stealthweb serve stop failed with ${reason}`);
+    console.error(`pi-mux: stealthweb server stop failed with ${reason}`);
   } catch (error) {
-    console.error(`pi-mux: cannot run stealthweb serve stop via uvx: ${errorMessage(error)}`);
+    console.error(`pi-mux: cannot run stealthweb server stop via uvx: ${errorMessage(error)}`);
   }
   return 1;
 }
