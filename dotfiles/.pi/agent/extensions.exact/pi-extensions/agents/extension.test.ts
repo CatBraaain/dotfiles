@@ -5887,14 +5887,9 @@ describe("subagent", () => {
     });
     try {
       await extension.sessionStart();
-      const result = await extension.executeSubagent({
-        agent: "worker",
-        task: "work",
-        cwd: "/child",
-      });
+      const result = await extension.executeSubagent({ agent: "worker", task: "work" });
       assert.equal(result.content[0].text, "done");
       assert.equal(extension.spawnCalls.length, 1);
-      assert.equal(extension.spawnCalls[0]?.cwd, "/child");
       assert.deepEqual(extension.spawnCalls[0]?.args.slice(1), [
         "--mode",
         "json",
@@ -5910,7 +5905,7 @@ describe("subagent", () => {
     }
   });
 
-  it("cwd を省略した subagent は親の cwd で起動する", async () => {
+  it("subagent は親の cwd で起動する", async () => {
     const extension = captureAgentsExtension();
     extension.respondToChild((child) => {
       child.stdout.emit(
@@ -6276,6 +6271,7 @@ emit({ type: "message_end", message: { role: "assistant", content: [{ type: "tex
     );
     const stopLogging = startResourceLogging();
     const extension = captureAgentsExtension();
+    extension.context.cwd = root;
     const observed: ChildLaunch[] = [];
     extension.events.on(CHILD_LAUNCHED_EVENT, (data) => observed.push(data as ChildLaunch));
     let childHandle: ChildProcess | undefined;
@@ -6299,7 +6295,7 @@ emit({ type: "message_end", message: { role: "assistant", content: [{ type: "tex
     try {
       await extension.sessionStart();
       const result = await extension.executeSubagent(
-        { agent: "worker", task: "spawn a grandchild", cwd: root },
+        { agent: "worker", task: "spawn a grandchild" },
         undefined,
         undefined,
         "outer",
@@ -7884,7 +7880,7 @@ describe("independent child session storage", () => {
           await extension.sessionStart();
           const executions = [0, 1].map((index) =>
             extension.executeSubagent(
-              { agent: "worker", task: "same task", cwd: temporaryRoot },
+              { agent: "worker", task: "same task" },
               undefined,
               undefined,
               `call-${instance}-${index}`,
@@ -8099,8 +8095,8 @@ describe("independent child session storage", () => {
     }
   });
 
-  it.each(["resume", "fork"])("uses the parent store for %s from a different cwd", async (mode) => {
-    const root = mkdtempSync(join(tmpdir(), "agents-session-cwd-"));
+  it.each(["resume", "fork"])("uses the parent store for %s by session id", async (mode) => {
+    const root = mkdtempSync(join(tmpdir(), "agents-session-store-"));
     const extension = captureAgentsExtension();
     try {
       const parentDir = join(root, "sessions");
@@ -8108,27 +8104,23 @@ describe("independent child session storage", () => {
       const sessionDir = join(parentDir, "subagents");
       const original = SessionManager.create(root, sessionDir);
       original.appendMessage({ role: "user", content: "original", timestamp: Date.now() });
-      const cwd = join(root, "other");
-      mkdirSync(cwd);
       await extension.sessionStart();
       const execution = extension.executeSubagent({
         agent: "worker",
         task: "continue",
-        cwd,
         session: original.getSessionId(),
         fork: mode === "fork",
       });
       const call = extension.spawnCalls[0]!;
       const source = call.args[call.args.indexOf(mode === "fork" ? "--fork" : "--session") + 1]!;
       const dir = call.args[call.args.indexOf("--session-dir") + 1]!;
-      assert.equal(call.cwd, cwd);
       assert.equal(dir, sessionDir);
       assert.equal(source, original.getSessionFile());
       const manager =
         mode === "fork"
-          ? SessionManager.forkFrom(source, call.cwd, dir)
+          ? SessionManager.forkFrom(source, call.cwd!, dir)
           : SessionManager.open(source, dir);
-      assert.equal(manager.getCwd(), mode === "fork" ? cwd : root);
+      assert.equal(manager.getCwd(), mode === "fork" ? call.cwd : root);
       const child = extension.children[0]!;
       child.stdout.emit("data", Buffer.from(`${JSON.stringify(manager.getHeader())}\n`));
       succeedChild(child);
@@ -8144,13 +8136,13 @@ describe("independent child session storage", () => {
     }
   });
 
-  it("shares the top-level store with a grandchild working elsewhere", async () => {
+  it("shares the top-level store with a grandchild", async () => {
     const previousDir = process.env.PI_SUBAGENT_SESSION_DIR;
     const parent = captureAgentsExtension();
     parent.respondToChild(succeedChild);
     try {
       await parent.sessionStart();
-      await parent.executeSubagent({ agent: "worker", task: "work", cwd: "/child" });
+      await parent.executeSubagent({ agent: "worker", task: "work" });
       const spawn = parent.spawnCalls[0]!;
       const dir = spawn.args[spawn.args.indexOf("--session-dir") + 1]!;
       assert.equal(dir, join(parentSessionDir(), "subagents"));
@@ -8162,7 +8154,7 @@ describe("independent child session storage", () => {
       child.respondToChild(succeedChild);
       try {
         await child.sessionStart();
-        await child.executeSubagent({ agent: "chat", task: "nested", cwd: "/grandchild" });
+        await child.executeSubagent({ agent: "chat", task: "nested" });
         const grandchild = child.spawnCalls[0]!;
         assert.equal(grandchild.args[grandchild.args.indexOf("--session-dir") + 1], dir);
         assert.equal(grandchild.env?.PI_SUBAGENT_SESSION_DIR, dir);
@@ -8183,7 +8175,7 @@ describe("independent child session storage", () => {
     extension.respondToChild(succeedChild);
     try {
       await extension.sessionStart();
-      await extension.executeSubagent({ agent: "worker", task: "work", cwd: "/child" });
+      await extension.executeSubagent({ agent: "worker", task: "work" });
       const { args } = extension.spawnCalls[0]!;
       const parentDir = SessionManager.create(extension.context.cwd).getSessionDir();
       assert.equal(args[args.indexOf("--session-dir") + 1], join(parentDir, "subagents"));

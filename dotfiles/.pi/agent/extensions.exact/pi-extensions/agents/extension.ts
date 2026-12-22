@@ -1140,9 +1140,6 @@ export default function agentsExtension(
     parameters: Type.Object({
       task: Type.String({ description: "子プロセスに委譲するタスク" }),
       agent: Type.String({ description: "設定済みの子エージェント名" }),
-      cwd: Type.Optional(
-        Type.String({ description: "作業ディレクトリ。省略時は親の作業ディレクトリを使う。" }),
-      ),
       session: Type.Optional(
         Type.String({
           description:
@@ -1218,7 +1215,7 @@ export default function agentsExtension(
       let result: ChildRun;
       try {
         result = await runChild(
-          resolve(params.cwd ?? ctx.cwd),
+          ctx.cwd,
           params.task,
           params.agent,
           agentMode,
