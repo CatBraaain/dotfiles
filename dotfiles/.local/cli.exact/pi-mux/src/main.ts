@@ -85,6 +85,13 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   pi-mux restart [--force]`);
       return 0;
     }
+    if (operation.kind === "new") {
+      const origin = process.env.PI_MUX_AGENT_ORIGIN;
+      if (origin !== undefined && origin !== "machine")
+        throw new Error("PI_MUX_AGENT_ORIGIN must be machine");
+      if (origin === "machine" && operation.request === undefined)
+        throw new Error("PI_MUX_AGENT_ORIGIN=machine requires an initial request");
+    }
     if (operation.kind === "worktree-snapshot") {
       console.log(JSON.stringify(getWorktreeSnapshot(operation.request)));
       return 0;

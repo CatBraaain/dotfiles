@@ -5,6 +5,7 @@ import type {
   ExtensionContext,
   ExtensionToolContext,
   ToolDefinition,
+  TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { quote } from "shell-quote";
 import { Type, type Static } from "typebox";
@@ -23,6 +24,10 @@ const SEND_QUESTION = "Allow sending a message to another session?";
 const ALLOW_ONCE = "Allow once";
 const DENY_OPTION_LABEL = "No, deny (reason next)";
 const GROUP_ENTRY = "agents.group";
+const MACHINE_START_ENTRY = "agents.machine-start";
+const MACHINE_START_COMPLETED_ENTRY = "agents.machine-start-completed";
+const machineStart = Type.Object({ sessionId: Type.String(), origin: Type.Literal("machine") });
+const machineStartCompleted = Type.Object({ sessionId: Type.String() });
 const SESSION_ID = /^[a-zA-Z0-9](?:[a-zA-Z0-9._-]*[a-zA-Z0-9])?$/;
 const membership = Type.Object({
   sessionId: Type.String(),
@@ -143,8 +148,11 @@ export function buildCreateCommand(
     input.message,
   ];
   if (platform === "win32")
-    return `${clearParent} && ${buildWindowsCliInvocation("pi-mux.exe", args)}`;
-  const piScript = [clearParent, `exec ${quote(["pi-mux", ...args])}`].join("\n");
+    return `${clearParent} && PI_MUX_AGENT_ORIGIN=machine ${buildWindowsCliInvocation("pi-mux.exe", args)}`;
+  const piScript = [
+    clearParent,
+    `PI_MUX_AGENT_ORIGIN=machine exec ${quote(["pi-mux", ...args])}`,
+  ].join("\n");
   return quote(["bash", "-lc", piScript]);
 }
 
@@ -223,6 +231,40 @@ function groupForPeer(ctx: ExtensionContext) {
   return { sessionId, groupId: storedGroupId(ctx, sessionId) ?? sessionId };
 }
 
+function hasSessionEntry(
+  ctx: ExtensionContext,
+  customType: string,
+  schema: typeof machineStart | typeof machineStartCompleted,
+  sessionId: string,
+): boolean {
+  return ctx.sessionManager
+    .getEntries()
+    .some(
+      (entry) =>
+        entry.type === "custom" &&
+        entry.customType === customType &&
+        Value.Check(schema, entry.data) &&
+        entry.data.sessionId === sessionId,
+    );
+}
+
+function isMachineStartOrigin(): boolean {
+  return (
+    process.env.PI_AGENT_START_ORIGIN === "machine" || process.env.TICKET_DISPATCH_ROLE === "pi"
+  );
+}
+
+function isMachineStartGated(ctx: ExtensionContext): boolean {
+  const sessionManager = ctx.sessionManager;
+  if (!sessionManager) return isMachineStartOrigin();
+  const sessionId = sessionManager.getSessionId();
+  if (typeof sessionId !== "string") return isMachineStartOrigin();
+  return (
+    hasSessionEntry(ctx, MACHINE_START_ENTRY, machineStart, sessionId) &&
+    !hasSessionEntry(ctx, MACHINE_START_COMPLETED_ENTRY, machineStartCompleted, sessionId)
+  );
+}
+
 async function requestApproval(
   context: ExtensionToolContext,
   action: AgentAction,
@@ -273,10 +315,23 @@ export function registerAgentTool(pi: ExtensionAPI, currentMode: () => string): 
   }
 
   pi.on("session_start", (event, ctx) => {
-    const groupId = process.env.PI_AGENT_GROUP_ID;
-    if (event.reason !== "startup" || !groupId || !SESSION_ID.test(groupId)) return;
+    if (event.reason !== "startup") return;
     const sessionId = ctx.sessionManager.getSessionId();
+    if (typeof sessionId !== "string") return;
+    if (isMachineStartOrigin()) {
+      if (!hasSessionEntry(ctx, MACHINE_START_ENTRY, machineStart, sessionId))
+        pi.appendEntry(MACHINE_START_ENTRY, { sessionId, origin: "machine" });
+    }
+
+    const groupId = process.env.PI_AGENT_GROUP_ID;
+    if (!groupId || !SESSION_ID.test(groupId)) return;
     if (sessionId === process.env.PI_TMUX_SESSION_ID) recordGroup(ctx, sessionId, groupId);
+  });
+
+  pi.on("turn_end", (event: TurnEndEvent, ctx) => {
+    if (event.outcome !== "completed" || !isMachineStartGated(ctx)) return;
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (typeof sessionId === "string") pi.appendEntry(MACHINE_START_COMPLETED_ENTRY, { sessionId });
   });
 
   const tool: ToolDefinition<typeof parameters> & { reachesTools(): string[] } = {
@@ -313,6 +368,8 @@ export function registerAgentTool(pi: ExtensionAPI, currentMode: () => string): 
         throw new Error(
           `agent is restricted to the main agent (current agent: ${process.env.PI_AGENT_NAME ?? "unknown"})`,
         );
+      if (isMachineStartGated(ctx))
+        throw new Error("agent is unavailable until the first completed turn");
       signal?.throwIfAborted();
       const action = toAction(input, ctx.cwd);
       if (action.kind === "create" && action.mode !== undefined && currentMode() !== "max")

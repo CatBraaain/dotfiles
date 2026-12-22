@@ -31,7 +31,10 @@ export function piLaunch(
   return {
     ...target,
     command,
-    env: config.env,
+    env:
+      request !== undefined && !target.ticket && config.agentStartOrigin === "machine"
+        ? { ...config.env, PI_AGENT_START_ORIGIN: "machine" }
+        : config.env,
     mode: request !== undefined ? "create" : warm ? "warm" : undefined,
   };
 }

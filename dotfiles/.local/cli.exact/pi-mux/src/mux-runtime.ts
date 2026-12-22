@@ -517,6 +517,8 @@ function piEnvironment(socket: string, launch: PiLaunch, token: string): Record<
   env.PI_TMUX_SESSION_ID = launch.id;
   env.PI_TMUX_LAUNCH_TOKEN = token;
   if (launch.mode) env.PI_TMUX_STARTUP_MODE = launch.mode;
+  if (launch.mode === "create" && !launch.ticket && launch.env.PI_AGENT_START_ORIGIN === "machine")
+    env.PI_AGENT_START_ORIGIN = "machine";
   if (launch.groupId) env.PI_AGENT_GROUP_ID = launch.groupId;
   if (launch.ticket) {
     env.TICKET_DISPATCH_ROLE = "pi";

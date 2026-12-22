@@ -235,6 +235,7 @@ describe.skipIf(windows)("common independent startup command", () => {
     assert.deepEqual(tokens.slice(0, 2), ["bash", "-lc"]);
     const script = tokens[2] as string;
     const inner = parse(script);
+    assert.ok(inner.includes("PI_MUX_AGENT_ORIGIN=machine"));
     assert.equal(
       inner.some((token) => String(token).startsWith("XDG_RUNTIME_DIR=")),
       false,
@@ -256,6 +257,7 @@ describe.skipIf(windows)("common independent startup command", () => {
   it("places --max right before the initial request when mode is max", () => {
     const command = buildCreateCommand({ message: "fix it", cwd: "/repo", mode: "max" });
     const inner = parse(parse(command)[2] as string);
+    assert.ok(inner.includes("PI_MUX_AGENT_ORIGIN=machine"));
     assert.deepEqual(inner.slice(inner.indexOf("exec")), [
       "exec",
       "pi-mux",
@@ -374,6 +376,7 @@ describe("Windows commands", () => {
         "unset",
         ...PARENT_PI_ENV_KEYS,
         { op: "&&" },
+        "PI_MUX_AGENT_ORIGIN=machine",
         "MSYS2_ARG_CONV_EXCL=*",
         "pi-mux.exe",
         "new",
@@ -681,6 +684,148 @@ describe("session groups", () => {
       "--max",
       request.message,
     ]);
+  });
+});
+
+describe("machine-start agent gate", () => {
+  function conversation(entries: { type: string; customType: string; data: unknown }[] = []) {
+    const handlers: CapturedHandlers = new Map();
+    const tool = captureTool(handlers, undefined, (customType, data) => {
+      entries.push({ type: "custom", customType, data });
+    });
+    const { ui, calls } = approvalUi({ dialog: "once" });
+    const executor = recordingExecutor();
+    const context = mockContext(ui, executor.executeTool);
+    context.sessionManager = { getSessionId: () => "machine-session", getEntries: () => entries };
+    return {
+      entries,
+      calls,
+      commands: executor.commands,
+      start(reason: string) {
+        handlers.get("session_start")!({ reason }, context);
+      },
+      end(outcome: "completed" | "aborted" | "error") {
+        handlers.get("turn_end")!({ outcome }, context);
+      },
+      run(input: AgentInput) {
+        return tool.execute("test", input, undefined, undefined, context);
+      },
+    };
+  }
+
+  async function withStartEnvironment(
+    changes: Record<string, string | undefined>,
+    run: () => Promise<void>,
+  ) {
+    const previous = Object.fromEntries(Object.keys(changes).map((key) => [key, process.env[key]]));
+    for (const [key, value] of Object.entries(changes)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    try {
+      await run();
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  }
+
+  it("blocks creation and sending before the first completed turn without approval or bash", async () => {
+    await withStartEnvironment(
+      { PI_AGENT_START_ORIGIN: "machine", TICKET_DISPATCH_ROLE: undefined },
+      async () => {
+        const session = conversation();
+        session.start("startup");
+        for (const input of [request, sendRequest])
+          await assert.rejects(session.run(input), /first completed turn/);
+        assert.equal(session.calls.selections.length, 0);
+        assert.equal(session.commands.length, 0);
+      },
+    );
+  });
+
+  it("keeps the gate after aborted and error outcomes and across resume", async () => {
+    await withStartEnvironment(
+      { PI_AGENT_START_ORIGIN: "machine", TICKET_DISPATCH_ROLE: undefined },
+      async () => {
+        const initial = conversation();
+        initial.start("startup");
+        initial.end("aborted");
+        initial.end("error");
+        assert.equal(initial.entries.length, 1);
+
+        delete process.env.PI_AGENT_START_ORIGIN;
+        const resumed = conversation(initial.entries);
+        resumed.start("resume");
+        await assert.rejects(resumed.run(sendRequest), /first completed turn/);
+        assert.equal(resumed.calls.selections.length, 0);
+        assert.equal(resumed.commands.length, 0);
+      },
+    );
+  });
+
+  it("unlocks after completion and preserves the unlocked state on resume", async () => {
+    await withStartEnvironment(
+      { PI_AGENT_START_ORIGIN: "machine", TICKET_DISPATCH_ROLE: undefined },
+      async () => {
+        const initial = conversation();
+        initial.start("startup");
+        initial.end("completed");
+        assert.deepEqual(initial.entries.at(-1), {
+          type: "custom",
+          customType: "agents.machine-start-completed",
+          data: { sessionId: "machine-session" },
+        });
+        delete process.env.PI_AGENT_START_ORIGIN;
+
+        const resumed = conversation(initial.entries);
+        resumed.start("resume");
+        for (const input of [request, sendRequest]) await resumed.run(input);
+        assert.equal(resumed.calls.selections.length, 2);
+        assert.equal(resumed.commands.length, 2);
+      },
+    );
+  });
+
+  it("blocks ticket Pi sessions before approval or bash", async () => {
+    await withStartEnvironment(
+      { PI_AGENT_START_ORIGIN: undefined, TICKET_DISPATCH_ROLE: "pi" },
+      async () => {
+        const session = conversation();
+        session.start("startup");
+        await assert.rejects(session.run(request), /first completed turn/);
+        assert.equal(session.calls.selections.length, 0);
+        assert.equal(session.commands.length, 0);
+      },
+    );
+  });
+
+  it("does not gate dispatcher workers", async () => {
+    await withStartEnvironment(
+      { PI_AGENT_START_ORIGIN: undefined, TICKET_DISPATCH_ROLE: "dispatcher" },
+      async () => {
+        const session = conversation();
+        session.start("startup");
+        await session.run(request);
+        assert.equal(session.calls.selections.length, 1);
+        assert.equal(session.commands.length, 1);
+      },
+    );
+  });
+
+  it("does not gate direct Pi sessions", async () => {
+    await withStartEnvironment(
+      { PI_AGENT_START_ORIGIN: undefined, TICKET_DISPATCH_ROLE: undefined },
+      async () => {
+        const session = conversation();
+        session.start("startup");
+        await session.run(request);
+        assert.equal(session.calls.selections.length, 1);
+        assert.equal(session.commands.length, 1);
+      },
+    );
   });
 });
 

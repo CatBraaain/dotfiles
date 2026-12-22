@@ -28,13 +28,17 @@
 
 実行時ゲートは `PI_AGENT_NAME` を agents拡張が設定することを前提とする。agents拡張の負う名前の正本は [agent管理の仕様](agent-management.spec.md#概要)が定める。
 
+機械起動セッションでは、起動後最初の完了ターンが終わるまで、作成・送信ともに `agent` ツールエラーで拒否し、承認や bash 実行を行わない。最初の完了ターンは `turn_end` の `outcome` が `completed` になった時点とする。そのターン内で呼び出された `agent` も拒否する。中断・エラー・自動リトライでは制限を解除せず、次に `completed` となるターンまで拒否を続ける。最初の完了ターン後は通常の承認規則に戻る。
+
+対象は、このツールの `newagent` が `PI_MUX_AGENT_ORIGIN=machine` を付けて起動した `pi-mux new` の pi と、pi-mux のチケット内部起動が生成した pi（`TICKET_DISPATCH_ROLE=pi`）とする。pi-mux は前者へ `PI_AGENT_START_ORIGIN=machine` を渡し、agents拡張はこの値または `TICKET_DISPATCH_ROLE=pi` で機械起動を識別する。dispatcher worker（`TICKET_DISPATCH_ROLE=dispatcher`）自体はPi本体ではなく `agent` ツールを持たないため、ゲート対象外とする。dispatcher worker が起動したチケット作業用piは対象に含む。dispatcherの起動をユーザーが指示した場合も、その結果として内部起動したpiは対象とする。起動元と初回ターンの完了状態はセッションに保存し、再起動・再開後も維持する。通常の `pi` または起動元指定のない `pi-mux new` でユーザーが直接開始したセッションには適用しない。
+
 ## 動作分岐
 
 `session-id` の有無で動作が分かれ、どちらも呼び出し時点で登録されているbashツールを1回だけ使う。
 
 | 条件 | 実行するコマンド | 成功時の status |
 | --- | --- | --- |
-| `session-id` 省略 | `pi-mux new --detached --cwd <absolute-cwd> [--group-id <groupId>] <message>`。`mode` 指定時は `<message>` の直前に `--max` を付ける | `created` |
+| `session-id` 省略 | 環境変数 `PI_MUX_AGENT_ORIGIN=machine` を設定して `pi-mux new --detached --cwd <absolute-cwd> [--group-id <groupId>] <message>` を実行する。`mode` 指定時は `<message>` の直前に `--max` を付ける | `created` |
 | `session-id` 指定 | `pi-mux send [--wait <seconds>] <session-id> <message>` | `delivered` |
 
 - 作成では会話IDの発行をCLIに任せる。成功時はCLIの出力を本文に含め、会話IDとその会話への接続コマンドを示す。CLIがヘルプだけを表示する場合など、会話IDを返さなければ `error` とする。作成はdetachedで行い、呼び出し元や他の端末への自動attach・画面表示は行わない。

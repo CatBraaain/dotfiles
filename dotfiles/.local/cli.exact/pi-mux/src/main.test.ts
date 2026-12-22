@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { canonicalSocketPath, withLock } from "./locks";
 import { parseOperation } from "./main";
+import { piLaunch } from "./launch-session";
 import { platform } from "./platform";
 import { planRestore } from "./restoration";
 import { SessionFixture, finish, waitFor } from "./test-support/session-fixture";
@@ -1413,6 +1414,52 @@ describe("new initial request", () => {
   });
 });
 
+describe("machine start origin", () => {
+  it("does not mark a ticket launch as a machine-origin launch", async () => {
+    await using fixture = new SessionFixture();
+    const launch = piLaunch(
+      { ...fixture.config, agentStartOrigin: "machine" },
+      {
+        id: "ticket-session",
+        cwd: fixture.cwd,
+        request: "ticket request",
+        ticket: {
+          name: "handle_project_20260920-120418",
+          project: "project",
+          ticketId: "20260920-120418",
+        },
+      },
+    );
+    assert.equal(launch.env.PI_AGENT_START_ORIGIN, undefined);
+  });
+
+  it("validates the internal origin only after the help checks", async () => {
+    await using fixture = new SessionFixture();
+    const invalidOrigin = fixture.run(["new", "--detached", "request"], {
+      PI_MUX_AGENT_ORIGIN: "interactive",
+    });
+    assert.equal(invalidOrigin.status, 1);
+    assert.match(invalidOrigin.stderr, /PI_MUX_AGENT_ORIGIN must be machine/);
+
+    const missingRequest = fixture.run(["new", "--detached"], {
+      PI_MUX_AGENT_ORIGIN: "machine",
+    });
+    assert.equal(missingRequest.status, 1);
+    assert.match(missingRequest.stderr, /requires an initial request/);
+
+    const help = fixture.run(["new", "--help"], { PI_MUX_AGENT_ORIGIN: "interactive" });
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, /Usage:/);
+    assert.deepEqual(fixture.launches(), []);
+
+    const direct = fixture.run(["new", "--detached", "manual request"]);
+    assert.equal(direct.status, 0, direct.stderr);
+    const launch = fixture.launches()[0]!;
+    assert.equal(launch.env.PI_AGENT_START_ORIGIN, undefined);
+    assert.equal(launch.env.PI_MUX_AGENT_ORIGIN, undefined);
+  });
+});
+
 describe("new group membership", () => {
   it("accepts one complete group ID only with an initial request", () => {
     for (const groupId of ["0", "A.b_2-c"]) {
@@ -2270,6 +2317,7 @@ describe("managed conversations", () => {
       const short = "-short \"quote\" 'single'\r\nsecond line";
       Object.assign(fixture.env, {
         PI_AGENT_GROUP_ID: "parent",
+        PI_MUX_AGENT_ORIGIN: "machine",
         PI_SESSION_ID: "caller",
         TICKET_DISPATCH_ID: "inherited",
         TMUX: "outside",
@@ -2279,6 +2327,7 @@ describe("managed conversations", () => {
         finish(fixture.start("new", "--detached", "--max", "--group-id", "group-A", request)),
         finish(fixture.start("new", "--detached", short)),
       ]);
+      delete fixture.env.PI_MUX_AGENT_ORIGIN;
       const launches = fixture.launches();
       assert.equal(launches.length, 3);
       const warm = launches[0]!;
@@ -2305,7 +2354,9 @@ describe("managed conversations", () => {
           prompt,
         ]);
         assert.equal(launch.env.PI_AGENT_GROUP_ID, index === 0 ? "group-A" : undefined);
+        assert.equal(launch.env.PI_AGENT_START_ORIGIN, "machine");
         for (const key of [
+          "PI_MUX_AGENT_ORIGIN",
           "PI_SESSION_ID",
           "TICKET_DISPATCH_ID",
           "TMUX",

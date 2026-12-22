@@ -75,14 +75,16 @@ describe("dedicated server configuration", () => {
       PI_TMUX_SESSION_ID: "parent",
       PI_TMUX_LAUNCH_TOKEN: "old",
       PI_AGENT_GROUP_ID: "parent-group",
+      PI_MUX_AGENT_ORIGIN: "machine",
       PI_SESSION_ID: "parent",
       TICKET_DISPATCH_ID: "ticket",
       TMUX: "parent",
       TMUX_PANE: "%1",
     };
     withEnvironment({ ...inherited, PI_CODING_AGENT_SESSION_DIR: "/custom/sessions" }, () => {
-      const { env, socket } = configuration();
+      const { agentStartOrigin, env, socket } = configuration();
       assert.equal(socket, inherited.PI_TMUX_SOCKET);
+      assert.equal(agentStartOrigin, "machine");
       assert.equal(env.PI_CODING_AGENT_SESSION_DIR, "/custom/sessions");
       for (const name of Object.keys(inherited)) assert.equal(env[name], undefined, name);
     });

@@ -91,6 +91,7 @@ export class SessionFixture {
     agentDir: this.agentDir,
     stateDirectory: this.stateDirectory,
     env: this.env,
+    agentStartOrigin: undefined,
     piCommand() {
       return [node, pi];
     },

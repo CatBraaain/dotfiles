@@ -19,6 +19,7 @@ const PARENT_ENV_KEYS = new Set([
   "PI_HARDWARE_CURSOR",
   "PI_MUX_WINDOWS_START_RIGHT",
   "PI_MUX_WINDOWS_BOOTSTRAP",
+  "PI_MUX_AGENT_ORIGIN",
 ]);
 
 export function isParentEnvironmentKey(name: string): boolean {
@@ -62,6 +63,7 @@ export function configuration(api: PlatformApi = platform) {
     stateDirectory: join(agentDir, "pi-tmux"),
     socket,
     env,
+    agentStartOrigin: process.env.PI_MUX_AGENT_ORIGIN === "machine" ? "machine" : undefined,
     piCommand,
   };
 }
