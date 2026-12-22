@@ -2484,6 +2484,37 @@ describe("managed conversations", () => {
   });
 });
 
+describe("pi launch environment", () => {
+  const colortermCases = [
+    {
+      name: "without COLORTERM",
+      serverColorterm: "24bit",
+      callerColorterm: undefined,
+      expected: "truecolor",
+    },
+    {
+      name: "with COLORTERM set",
+      serverColorterm: undefined,
+      callerColorterm: "24bit",
+      expected: "24bit",
+    },
+  ];
+  it.each(colortermCases)(
+    "passes $expected to pi when the caller starts it $name, whatever the server started with",
+    async ({ serverColorterm, callerColorterm, expected }) => {
+      await using fixture = new SessionFixture();
+      if (serverColorterm !== undefined) fixture.env.COLORTERM = serverColorterm;
+      fixture.cli("new", "--detached");
+      if (callerColorterm === undefined) delete fixture.env.COLORTERM;
+      else fixture.env.COLORTERM = callerColorterm;
+      fixture.cli("new", "--detached", "second request");
+      const launch = fixture.launches()[1];
+      assert.equal(launch?.env.COLORTERM, expected);
+    },
+    integrationTimeoutMs,
+  );
+});
+
 describe("temporary reopen and state publication", () => {
   it(
     "excludes the temporary target before startup restore and promotes the same pi only on running",

@@ -1012,6 +1012,7 @@ pi-mux: <操作>: waiting for waiting-user: <待機中の数>/<配下のpiの数
 | `PI_TMUX_SESSION_ID` | すべてのpi実体に、その会話ID |
 | `PI_TMUX_LAUNCH_TOKEN` | すべてのpi実体に、[state](#state) の通知元照合に使う起動トークン |
 | `PI_TMUX_STARTUP_MODE` | warm会話の起動では `warm`、初期依頼ありの `new` では `create` |
+| `COLORTERM` | すべてのpi実体に、呼び出し元の値。未設定のときは `truecolor` |
 
 ### 端末への入出力
 

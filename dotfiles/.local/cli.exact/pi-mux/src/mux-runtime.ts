@@ -23,6 +23,7 @@ import {
   type WorkerLaunch,
 } from "./mux-protocol";
 import { INITIAL_SIZE, Terminals, type TerminalTask } from "./mux-terminal";
+import { platform } from "./platform";
 import {
   errorMessage,
   isRecord,
@@ -508,6 +509,10 @@ function piEnvironment(socket: string, launch: PiLaunch, token: string): Record<
   for (const [key, value] of Object.entries(launch.env)) {
     if (!isParentEnvironmentKey(key)) env[key] = value;
   }
+  const callerHasColorterm = Object.keys(env).some(
+    (key) => (platform.windows ? key.toUpperCase() : key) === "COLORTERM",
+  );
+  if (!callerHasColorterm) env.COLORTERM = "truecolor";
   env.PI_TMUX_SOCKET = socket;
   env.PI_TMUX_SESSION_ID = launch.id;
   env.PI_TMUX_LAUNCH_TOKEN = token;
