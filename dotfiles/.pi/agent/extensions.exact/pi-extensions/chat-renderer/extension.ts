@@ -1,5 +1,6 @@
+import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import {
   getMarkdownTheme,
   InteractiveMode,
@@ -21,7 +22,7 @@ import {
   type Tokens,
   type TUI,
 } from "@earendil-works/pi-tui";
-import type { AgentToolDetails } from "../agents/extension.ts";
+import type { AgentToolDetails, SubagentSessionReference } from "../agents/extension.ts";
 import { isRecontextPayload } from "../recontext/extension.ts";
 import { spinnerFrame } from "../titlebar/extension.ts";
 import { spinnerTimers } from "../shared/spinner-timers.ts";
@@ -164,6 +165,7 @@ const executionEndedAtMsByCallId = new Map<string, number>();
 const executionStartedAtMsByCallId = new Map<string, number>();
 const LEGACY_STAMP_ENTRY_TYPE = "pi-stamp";
 const EMPTY_ROW = { render: () => [] as string[], invalidate: () => {} };
+let parentSessionFile: string | undefined;
 
 export default function (pi: ExtensionAPI) {
   const registerable = pi as ExtensionAPI & {
@@ -179,6 +181,7 @@ export default function (pi: ExtensionAPI) {
   });
   let dispose: (() => void) | undefined;
   pi.on?.("session_start", async (_event, ctx) => {
+    parentSessionFile = ctx.sessionManager.getSessionFile();
     dispose?.();
     dispose = undefined;
     executionEndedAtMsByCallId.clear();
@@ -226,6 +229,7 @@ export default function (pi: ExtensionAPI) {
     recordMessageStart(event.message);
   });
   pi.on?.("session_shutdown", () => {
+    parentSessionFile = undefined;
     dispose?.();
     dispose = undefined;
     executionEndedAtMsByCallId.clear();
@@ -735,20 +739,30 @@ function subagentRenderers(): ToolRenderers {
     renderCall(args: any, theme: any) {
       return new Text(formatSubagentCall(args, theme), 0, 0);
     },
-    renderResult(result: any, options: any, theme: any) {
+    renderResult(result: any, options: any, theme: any, context: any) {
       const details = result.details as AgentToolDetails | undefined;
       const childResult = details?.results[0];
-      if (!childResult) {
-        const fallback = result.content[0];
-        return new Text(fallback?.type === "text" ? fallback.text : "(no output)", 0, 0);
-      }
-
-      const actions = childResult.actions;
-      const finalOutput = getFinalOutput(childResult.messages);
-      const childCwd = childResult.cwd ?? process.cwd();
+      const sessionReference = childResult?.sessionReference;
+      if (sessionReference && !options.expanded) return new Container();
+      const restored = sessionReference
+        ? restoreSubagentSessionForRow(sessionReference, parentSessionFile, context?.state)
+        : undefined;
+      const parentOutput = parentOutputText(result, childResult?.sessionId);
+      const actions = sessionReference ? (restored?.actions ?? []) : (childResult?.actions ?? []);
+      const inlineOutput = getFinalOutput(childResult?.messages ?? []);
+      const finalOutput = sessionReference
+        ? restored?.finalOutput || parentOutput.output
+        : childResult
+          ? inlineOutput
+          : parentOutput.output;
+      const sessionId =
+        childResult?.sessionId ?? sessionReference?.sessionId ?? parentOutput.sessionId;
+      const agent = childResult?.agent ?? context?.args?.agent ?? "";
+      const task = childResult?.task ?? context?.args?.task ?? "";
+      const childCwd = childResult?.cwd ?? context?.cwd ?? process.cwd();
       const container = new Container();
       container.addChild(new Text(theme.fg("muted", "┌─── Task ──────"), 0, 0));
-      container.addChild(new Text(theme.fg("text", childResult.task), 0, 0));
+      container.addChild(new Text(theme.fg("text", task), 0, 0));
       container.addChild(new Text(theme.fg("muted", "└───────────────"), 0, 0));
       if (actions.length > 0) {
         container.addChild(new Text(theme.fg("muted", "┌─── Actions ───"), 0, 0));
@@ -765,10 +779,10 @@ function subagentRenderers(): ToolRenderers {
         container.addChild(new Markdown(finalOutput.trim(), 0, 0, getMarkdownTheme()));
         container.addChild(new Text(theme.fg("muted", "└───────────────"), 0, 0));
       }
-      if (childResult.sessionId && !options.isPartial) {
-        container.addChild(new Text(theme.fg("muted", `session: ${childResult.sessionId}`), 0, 0));
+      if (sessionId && !options.isPartial) {
+        container.addChild(new Text(theme.fg("muted", `session: ${sessionId}`), 0, 0));
       }
-      if (childResult.pending) {
+      if (childResult?.pending) {
         function isPending(): boolean {
           return childResult?.pending === true;
         }
@@ -776,7 +790,7 @@ function subagentRenderers(): ToolRenderers {
           render() {
             if (!isPending()) return [];
             requestSpinnerFrame(isPending);
-            return [theme.fg("muted", `${spinnerFrame(spinnerTimers.now())} ${childResult.agent}`)];
+            return [theme.fg("muted", `${spinnerFrame(spinnerTimers.now())} ${agent}`)];
           },
           invalidate: () => {},
         });
@@ -786,8 +800,245 @@ function subagentRenderers(): ToolRenderers {
   };
 }
 
+type SubagentAction = NonNullable<AgentToolDetails["results"][number]["actions"]>[number];
+
+interface RestoredSubagentSession {
+  actions: SubagentAction[];
+  finalOutput: string;
+}
+
+interface SubagentSessionRenderState {
+  referenceKey?: string;
+  restored?: RestoredSubagentSession | null;
+}
+
+function restoreSubagentSessionForRow(
+  reference: unknown,
+  parentFile: string | undefined,
+  state: unknown,
+): RestoredSubagentSession | undefined {
+  const renderState = isRecord(state) ? (state as SubagentSessionRenderState) : undefined;
+  const referenceKey = JSON.stringify([reference, parentFile]);
+  if (renderState?.referenceKey === referenceKey) return renderState.restored ?? undefined;
+
+  const restored = restoreSubagentSession(reference, parentFile);
+  if (renderState) {
+    renderState.referenceKey = referenceKey;
+    renderState.restored = restored ?? null;
+  }
+  return restored;
+}
+
+export function restoreSubagentSession(
+  reference: unknown,
+  parentFile: string | undefined,
+): RestoredSubagentSession | undefined {
+  if (!isSubagentSessionReference(reference) || !parentFile) return undefined;
+  const sessionFile = resolveSubagentSessionFile(parentFile, reference.fileName);
+  if (!sessionFile) return undefined;
+
+  try {
+    if (!lstatSync(sessionFile).isFile()) return undefined;
+    const lines = readFileSync(sessionFile, "utf8")
+      .split(/\r?\n/)
+      .filter((line) => line.trim());
+    if (lines.length === 0) return undefined;
+    const records = lines.map((line) => JSON.parse(line) as unknown);
+    const [header, ...entries] = records;
+    if (
+      !isRecord(header) ||
+      header.type !== "session" ||
+      header.id !== reference.sessionId ||
+      typeof header.timestamp !== "string" ||
+      !Number.isFinite(Date.parse(header.timestamp))
+    ) {
+      return undefined;
+    }
+    const timestampedEntries = entries.map((entry) => {
+      if (
+        !isRecord(entry) ||
+        typeof entry.type !== "string" ||
+        typeof entry.id !== "string" ||
+        !(entry.parentId === null || typeof entry.parentId === "string") ||
+        typeof entry.timestamp !== "string"
+      ) {
+        return undefined;
+      }
+      const timestampMs = Date.parse(entry.timestamp);
+      if (!Number.isFinite(timestampMs)) return undefined;
+      return { entry, timestampMs };
+    });
+    if (timestampedEntries.some((entry) => entry === undefined)) return undefined;
+
+    const inRangeEntries = timestampedEntries.filter(
+      (entry) =>
+        entry!.timestampMs >= reference.startedAtMs && entry!.timestampMs <= reference.endedAtMs,
+    );
+    const messages = inRangeEntries
+      .filter((entry) => entry!.entry.type === "message")
+      .map((entry) => entry!.entry.message);
+    if (messages.some((message) => !isRecord(message))) return undefined;
+
+    const actions = restoreSubagentActions(messages as Record<string, unknown>[], reference);
+    if (!actions) return undefined;
+    const finalOutput = getFinalOutput(messages);
+    return { actions, finalOutput };
+  } catch {
+    return undefined;
+  }
+}
+
+function isSubagentSessionReference(value: unknown): value is SubagentSessionReference {
+  if (!isRecord(value)) return false;
+  const { startedAtMs, endedAtMs, toolCallTimings } = value;
+  if (
+    value.version !== 1 ||
+    typeof value.invocationId !== "string" ||
+    value.invocationId === "" ||
+    typeof value.sessionId !== "string" ||
+    value.sessionId === "" ||
+    typeof value.fileName !== "string" ||
+    value.fileName === "" ||
+    !value.fileName.endsWith(".jsonl") ||
+    typeof startedAtMs !== "number" ||
+    !Number.isSafeInteger(startedAtMs) ||
+    typeof endedAtMs !== "number" ||
+    !Number.isSafeInteger(endedAtMs) ||
+    startedAtMs > endedAtMs ||
+    !Array.isArray(toolCallTimings)
+  ) {
+    return false;
+  }
+
+  const toolCallIds = new Set<string>();
+  for (const timing of toolCallTimings) {
+    if (!isRecord(timing)) return false;
+    const { toolCallId, startedAtMs: actionStartedAtMs, endedAtMs: actionEndedAtMs } = timing;
+    if (
+      typeof toolCallId !== "string" ||
+      toolCallId === "" ||
+      toolCallIds.has(toolCallId) ||
+      (actionStartedAtMs !== undefined &&
+        (typeof actionStartedAtMs !== "number" ||
+          !Number.isSafeInteger(actionStartedAtMs) ||
+          actionStartedAtMs < startedAtMs ||
+          actionStartedAtMs > endedAtMs)) ||
+      (actionEndedAtMs !== undefined &&
+        (typeof actionEndedAtMs !== "number" ||
+          !Number.isSafeInteger(actionEndedAtMs) ||
+          actionEndedAtMs < startedAtMs ||
+          actionEndedAtMs > endedAtMs)) ||
+      (typeof actionStartedAtMs === "number" &&
+        typeof actionEndedAtMs === "number" &&
+        actionStartedAtMs > actionEndedAtMs)
+    ) {
+      return false;
+    }
+    toolCallIds.add(toolCallId);
+  }
+  return true;
+}
+
+function resolveSubagentSessionFile(parentFile: string, fileName: string): string | undefined {
+  if (basename(fileName) !== fileName || /[\\/]/.test(fileName)) return undefined;
+  const parentDirectory = dirname(parentFile);
+  const parentDirectoryName = basename(parentDirectory);
+  const childDirectory =
+    parentDirectoryName === "subagents"
+      ? parentDirectory
+      : parentDirectoryName === "archive"
+        ? join(dirname(parentDirectory), "subagents")
+        : join(parentDirectory, "subagents");
+  const resolvedChildDirectory = resolve(childDirectory);
+  const resolvedFile = resolve(resolvedChildDirectory, fileName);
+  return dirname(resolvedFile) === resolvedChildDirectory ? resolvedFile : undefined;
+}
+
+function restoreSubagentActions(
+  messages: Record<string, unknown>[],
+  reference: SubagentSessionReference,
+): SubagentAction[] | undefined {
+  const toolCalls = new Map<string, { name: string; args: Record<string, unknown> }>();
+  const toolResults = new Map<string, Record<string, unknown>>();
+  for (const message of messages) {
+    if (message.role === "assistant" && Array.isArray(message.content)) {
+      for (const part of message.content) {
+        if (!isRecord(part) || part.type !== "toolCall") continue;
+        if (
+          typeof part.id !== "string" ||
+          part.id === "" ||
+          typeof part.name !== "string" ||
+          !isRecord(part.arguments) ||
+          toolCalls.has(part.id)
+        ) {
+          return undefined;
+        }
+        toolCalls.set(part.id, { name: part.name, args: part.arguments });
+      }
+    }
+    if (message.role === "toolResult") {
+      if (
+        typeof message.toolCallId !== "string" ||
+        message.toolCallId === "" ||
+        typeof message.toolName !== "string" ||
+        !Array.isArray(message.content) ||
+        toolResults.has(message.toolCallId)
+      ) {
+        return undefined;
+      }
+      toolResults.set(message.toolCallId, message);
+    }
+  }
+
+  if (toolCalls.size !== reference.toolCallTimings.length || toolResults.size !== toolCalls.size) {
+    return undefined;
+  }
+  const actions: SubagentAction[] = [];
+  for (const timing of reference.toolCallTimings) {
+    const toolCall = toolCalls.get(timing.toolCallId);
+    const toolResult = toolResults.get(timing.toolCallId);
+    if (!toolCall || !toolResult || toolResult.toolName !== toolCall.name) return undefined;
+    actions.push({
+      toolCallId: timing.toolCallId,
+      name: toolCall.name,
+      args: toolCall.args,
+      ...(timing.startedAtMs === undefined ? {} : { startedAt: timing.startedAtMs }),
+      ...(timing.endedAtMs === undefined ? {} : { endedAt: timing.endedAtMs }),
+      result: {
+        content: toolResult.content as Array<{ type: string; text?: string }>,
+        ...(toolResult.details === undefined ? {} : { details: toolResult.details }),
+        ...(toolResult.isError === true ? { isError: true } : {}),
+      },
+      isError: toolResult.isError === true,
+    });
+  }
+  return actions;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parentOutputText(
+  result: { content?: { type: string; text?: string }[] },
+  sessionId?: string,
+): { output: string; sessionId?: string } {
+  const output = allTextContent({ content: result.content ?? [] });
+  const sessionLineStart = output.lastIndexOf("\n\nsession: ");
+  if (sessionLineStart === -1) return { output, ...(sessionId ? { sessionId } : {}) };
+
+  const recordedSessionId = output.slice(sessionLineStart + "\n\nsession: ".length);
+  if (recordedSessionId === "" || recordedSessionId.includes("\n")) {
+    return { output, ...(sessionId ? { sessionId } : {}) };
+  }
+  return {
+    output: output.slice(0, sessionLineStart),
+    sessionId: sessionId ?? recordedSessionId,
+  };
+}
+
 function formatSubagentAction(
-  action: AgentToolDetails["results"][number]["actions"][number],
+  action: SubagentAction,
   cwd: string,
   theme: Theme,
   width: number,

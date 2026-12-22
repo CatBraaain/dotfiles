@@ -6564,7 +6564,7 @@ emit({ type: "message_end", message: { role: "assistant", content: [{ type: "tex
       // 受領は全伴: 最終イベントまで処理して確定する
       assert.equal(result.isError, undefined);
       assert.equal(result.content[0].text, "finished");
-      assert.equal(result.details.results[0].actions[0].result?.content?.[0]?.text, "done");
+      assert.equal(result.details, undefined);
       // 送出は間引き: 初回・start・flush の数回に留まる
       assert.ok(onUpdateCalls < 10, `onUpdate called ${onUpdateCalls} times`);
     } finally {
@@ -6586,10 +6586,7 @@ emit({ type: "message_end", message: { role: "assistant", content: [{ type: "tex
     try {
       await extension.sessionStart();
       const result = await extension.executeSubagent({ agent: "worker", task: "work" });
-      const action = result.details.results[0].actions[0];
-      assert.equal(action.result?.content?.[0]?.text, "/child");
-      assert.equal(action.isError, false);
-      assert.ok(action.startedAt !== undefined && action.endedAt !== undefined);
+      assert.equal(result.details, undefined);
     } finally {
       extension.restore();
     }
@@ -6609,7 +6606,7 @@ emit({ type: "message_end", message: { role: "assistant", content: [{ type: "tex
     try {
       await extension.sessionStart();
       const result = await extension.executeSubagent({ agent: "worker", task: "work" });
-      assert.equal(result.details.results[0].actions[0].result, undefined);
+      assert.equal(result.details, undefined);
     } finally {
       extension.restore();
     }
@@ -6629,8 +6626,30 @@ emit({ type: "message_end", message: { role: "assistant", content: [{ type: "tex
     try {
       await extension.sessionStart();
       const result = await extension.executeSubagent({ agent: "worker", task: "work" });
+      const legacyInlineResult = {
+        ...result,
+        details: {
+          results: [
+            {
+              agent: "worker",
+              task: "work",
+              cwd: "/parent",
+              pending: false,
+              messages: [],
+              actions: [
+                {
+                  name: "subagent",
+                  args: { agent: "chat", task: "work" },
+                  isError: true,
+                  result: { content: [{ type: "text", text: "Permission denied" }] },
+                },
+              ],
+            },
+          ],
+        },
+      };
       const rendered = extension.renderResult(
-        result,
+        legacyInlineResult,
         { isPartial: false },
         {
           fg: (color: string, text: string) => `[${color}]${text}`,
@@ -6668,7 +6687,7 @@ emit({ type: "message_end", message: { role: "assistant", content: [{ type: "tex
       controller.abort();
       const result = await execution;
       assert.equal(result.isError, true);
-      assert.equal(result.details.results[0].stopReason, "aborted");
+      assert.equal(result.details, undefined);
       assert.match(result.content[0].text, /aborted/);
       assert.deepEqual(extension.children[0]?.killHistory, ["SIGTERM"]);
       assert.equal(scheduledAbortTimer, true);
@@ -6734,7 +6753,8 @@ setTimeout(() => process.exit(0), 10_000);`,
             Date.now() - stoppingAt < 5000,
             "stopping must precede the child's natural exit",
           );
-          assert.equal(result.details.results[0].stopReason, reason);
+          assert.equal(result.isError, true);
+          assert.match(result.content[0].text, new RegExp(reason));
           assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
         } finally {
           controller.abort();
@@ -6779,7 +6799,7 @@ setTimeout(() => process.exit(0), 10_000);`,
           await new Promise((resolve) => setImmediate(resolve));
           controller.abort();
           const result = await execution;
-          assert.equal(result.details.results[0].stopReason, "aborted");
+          assert.equal(result.details, undefined);
           assert.match(
             result.content[0].text,
             /Could not confirm that the Windows subagent process tree stopped/,
@@ -6892,7 +6912,7 @@ setTimeout(() => process.exit(0), 10_000);`,
       await extension.sessionStart();
       const result = await extension.executeSubagent({ agent: "worker", task: "work" });
       assert.equal(result.isError, true);
-      assert.equal(result.details.results[0].stopReason, "killed");
+      assert.equal(result.details, undefined);
       assert.match(result.content[0].text, /killed by a signal/);
     } finally {
       extension.restore();
@@ -6930,7 +6950,7 @@ setTimeout(() => process.exit(0), 10_000);`,
       await new Promise((resolve) => setImmediate(resolve));
       const result = await execution;
       assert.equal(result.isError, true);
-      assert.equal(result.details.results[0].stopReason, "stalled");
+      assert.equal(result.details, undefined);
       assert.match(result.content[0].text, /Child stalled: no child events for 15 min/);
       assert.deepEqual(extension.children[0]?.killHistory, ["SIGTERM"]);
       assert.ok(clearedTimers >= 1, "停止時に無進捗タイマーが解除される");
@@ -6972,7 +6992,7 @@ setTimeout(() => process.exit(0), 10_000);`,
         ),
       );
       const result = await execution;
-      assert.equal(result.details.results[0].stopReason, "stalled");
+      assert.equal(result.details, undefined);
       assert.match(result.content[0].text, /Child stalled: no child events for 15 min/);
       assert.doesNotMatch(result.content[0].text, /late child error/);
     } finally {
@@ -7016,7 +7036,7 @@ setTimeout(() => process.exit(0), 10_000);`,
       extension.children[0]?.emit("close", 1);
       const result = await execution;
       assert.equal(result.isError, true);
-      assert.notEqual(result.details.results[0].stopReason, "stalled");
+      assert.equal(result.details, undefined);
     } finally {
       __abortTimer.set = originalSet;
       __abortTimer.clear = originalClear;
@@ -7696,10 +7716,12 @@ describe("independent child session storage", () => {
           sessionDir,
           mode: "new",
           phase: "start",
+          startedAtMs: start.data.startedAtMs,
           sessionId: "child-id",
           sessionFile,
         },
       });
+      assert.equal(typeof start.data.startedAtMs, "number");
       child.stdout.emit(
         "data",
         Buffer.from(
@@ -7719,23 +7741,325 @@ describe("independent child session storage", () => {
       child.emit("close", 0);
       const result = await execution;
       assert.equal(result.content[0].text, "done\n\nsession: child-id");
+      const expectedEndData = { ...start.data };
+      delete expectedEndData.startedAtMs;
       assert.deepEqual(extension.appendedEntries[1], {
         customType: start.customType,
         data: {
-          ...start.data,
+          ...expectedEndData,
           phase: "end",
+          endedAtMs: extension.appendedEntries[1]!.data.endedAtMs,
           exitCode: 0,
           stopReason: "stop",
           sessionFileExists: false,
         },
       });
+      assert.equal(typeof extension.appendedEntries[1]!.data.endedAtMs, "number");
       assert.equal(extension.appendedEntries.length, 2);
       assert.equal(JSON.stringify(extension.appendedEntries).includes("private reasoning"), false);
-      assert.equal("inlineEvents" in result.details.results[0], false);
+      assert.equal(result.details, undefined);
     } finally {
       extension.restore();
     }
   });
+
+  it("stores a session reference instead of copying verified child messages and actions", async () => {
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const temporaryAgentDir = mkdtempSync(join(tmpdir(), "agents-session-reference-"));
+    let extension: ReturnType<typeof captureAgentsExtension> | undefined;
+    try {
+      process.env.PI_CODING_AGENT_DIR = temporaryAgentDir;
+      const sessionDir = join(parentSessionDir(), "subagents");
+      let expectedSessionId = "";
+      let expectedFileName = "";
+      extension = captureAgentsExtension();
+      extension.respondToChild((child) => {
+        const manager = SessionManager.create("/parent", sessionDir);
+        const sessionHeader = manager.getHeader();
+        assert.ok(sessionHeader);
+        expectedSessionId = sessionHeader.id;
+        expectedFileName = `${sessionHeader.timestamp.replace(/[:.]/g, "-")}_${sessionHeader.id}.jsonl`;
+        child.stdout.emit("data", Buffer.from(`${JSON.stringify(sessionHeader)}\n`));
+
+        const userMessage = {
+          role: "user",
+          content: "Task: work",
+          timestamp: Date.now(),
+        } as unknown as Parameters<typeof manager.appendMessage>[0];
+        const toolCallMessage = {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "child-tool-call",
+              name: "bash",
+              arguments: { command: "printf output" },
+            },
+          ],
+          stopReason: "toolUse",
+          timestamp: Date.now(),
+        } as unknown as Parameters<typeof manager.appendMessage>[0];
+        const toolResultMessage = {
+          role: "toolResult",
+          toolCallId: "child-tool-call",
+          toolName: "bash",
+          content: [{ type: "text", text: "output" }],
+          isError: false,
+          timestamp: Date.now(),
+        } as unknown as Parameters<typeof manager.appendMessage>[0];
+        const finalMessage = {
+          role: "assistant",
+          content: [{ type: "text", text: "completed" }],
+          stopReason: "stop",
+          timestamp: Date.now(),
+        } as unknown as Parameters<typeof manager.appendMessage>[0];
+        const messages = [userMessage, toolCallMessage, toolResultMessage, finalMessage];
+        messages.forEach((message) => manager.appendMessage(message));
+
+        const events = [
+          ...messages.slice(0, 2).map((message) => ({ type: "message_end", message })),
+          {
+            type: "tool_execution_start",
+            toolCallId: "child-tool-call",
+            toolName: "bash",
+            args: { command: "printf output" },
+          },
+          {
+            type: "tool_execution_end",
+            toolCallId: "child-tool-call",
+            toolName: "bash",
+            result: { content: [{ type: "text", text: "output" }] },
+            isError: false,
+          },
+          { type: "message_end", message: toolResultMessage },
+          { type: "message_end", message: finalMessage },
+        ];
+        child.stdout.emit(
+          "data",
+          Buffer.from(`${events.map((event) => JSON.stringify(event)).join("\n")}\n`),
+        );
+        child.emit("close", 0);
+      });
+
+      await extension.sessionStart();
+      const result = await extension.executeSubagent({ agent: "worker", task: "work" });
+      assert.ok(result.details);
+      const childResult = result.details.results[0];
+      const reference = childResult.sessionReference;
+      assert.ok(reference);
+      assert.equal(reference.version, 1);
+      assert.equal(reference.invocationId, "call");
+      assert.equal(reference.sessionId, expectedSessionId);
+      assert.equal(reference.fileName, expectedFileName);
+      assert.equal(reference.toolCallTimings.length, 1);
+      assert.equal(reference.toolCallTimings[0]?.toolCallId, "child-tool-call");
+      assert.equal("messages" in childResult, false);
+      assert.equal("actions" in childResult, false);
+      assert.equal(JSON.stringify(reference).includes(sessionDir), false);
+      assert.equal(result.content[0].text, `completed\n\nsession: ${expectedSessionId}`);
+      assert.equal(result.isError, undefined);
+    } finally {
+      extension?.restore();
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      rmSync(temporaryAgentDir, { recursive: true, force: true });
+    }
+  });
+
+  it("omits details and preserves the parent output when the child session file is invalid", async () => {
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const temporaryAgentDir = mkdtempSync(join(tmpdir(), "agents-invalid-session-reference-"));
+    let extension: ReturnType<typeof captureAgentsExtension> | undefined;
+    try {
+      process.env.PI_CODING_AGENT_DIR = temporaryAgentDir;
+      const currentExtension = captureAgentsExtension();
+      extension = currentExtension;
+      let expectedSessionId = "";
+      currentExtension.respondToChild((child) => {
+        const sessionDir = join(parentSessionDir(), "subagents");
+        mkdirSync(sessionDir, { recursive: true });
+        const manager = SessionManager.create("/parent", sessionDir);
+        const sessionHeader = manager.getHeader();
+        assert.ok(sessionHeader);
+        expectedSessionId = sessionHeader.id;
+        child.stdout.emit("data", Buffer.from(`${JSON.stringify(sessionHeader)}\n`));
+        const sessionFileName = `${sessionHeader.timestamp.replace(/[:.]/g, "-")}_${sessionHeader.id}.jsonl`;
+        writeFileSync(join(sessionDir, sessionFileName), "not-json\n");
+        const finalMessage = {
+          role: "assistant",
+          content: [{ type: "text", text: "child report" }],
+          stopReason: "stop",
+          timestamp: Date.now(),
+        };
+        child.stdout.emit(
+          "data",
+          Buffer.from(`${JSON.stringify({ type: "message_end", message: finalMessage })}\n`),
+        );
+        child.emit("close", 0);
+      });
+
+      await currentExtension.sessionStart();
+      const result = await currentExtension.executeSubagent({ agent: "worker", task: "work" });
+      assert.equal(result.details, undefined);
+      assert.equal(result.content[0].text, `child report\n\nsession: ${expectedSessionId}`);
+      assert.equal(result.isError, undefined);
+    } finally {
+      extension?.restore();
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      rmSync(temporaryAgentDir, { recursive: true, force: true });
+    }
+  });
+
+  for (const referenceFailure of [
+    "header-id-mismatch",
+    "overlapping-range",
+    "message-mismatch",
+    "duplicate-tool-call-id",
+    "missing-tool-call-id",
+  ] as const) {
+    it(`omits details when the child session reference has ${referenceFailure}`, async () => {
+      const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+      const temporaryAgentDir = mkdtempSync(join(tmpdir(), "agents-session-reference-invalid-"));
+      let extension: ReturnType<typeof captureAgentsExtension> | undefined;
+      try {
+        process.env.PI_CODING_AGENT_DIR = temporaryAgentDir;
+        const sessionDir = join(parentSessionDir(), "subagents");
+        mkdirSync(sessionDir, { recursive: true });
+        const manager = SessionManager.create("/parent", sessionDir);
+        const sessionHeader = manager.getHeader();
+        assert.ok(sessionHeader);
+        const sessionFileName = `${sessionHeader.timestamp.replace(/[:.]/g, "-")}_${sessionHeader.id}.jsonl`;
+        const sessionFile = join(sessionDir, sessionFileName);
+        const overlappingBranch =
+          referenceFailure === "overlapping-range"
+            ? ([
+                {
+                  type: "custom",
+                  id: "previous-start",
+                  parentId: null,
+                  timestamp: new Date(Date.now() - 60_000).toISOString(),
+                  customType: "agents.subagent-session",
+                  data: {
+                    invocationId: "previous-run",
+                    sessionFile,
+                    phase: "start",
+                    startedAtMs: Date.now() - 60_000,
+                  },
+                },
+                {
+                  type: "custom",
+                  id: "previous-end",
+                  parentId: "previous-start",
+                  timestamp: new Date(Date.now() + 60_000).toISOString(),
+                  customType: "agents.subagent-session",
+                  data: {
+                    invocationId: "previous-run",
+                    sessionFile,
+                    phase: "end",
+                    endedAtMs: Date.now() + 60_000,
+                  },
+                },
+              ] as ReturnType<SessionManager["getBranch"]>)
+            : undefined;
+        const currentExtension = captureAgentsExtension(undefined, { branch: overlappingBranch });
+        extension = currentExtension;
+        currentExtension.respondToChild((child) => {
+          child.stdout.emit("data", Buffer.from(`${JSON.stringify(sessionHeader)}\n`));
+          const userMessage = {
+            role: "user",
+            content: "Task: work",
+            timestamp: Date.now(),
+          } as unknown as Parameters<typeof manager.appendMessage>[0];
+          const toolCallMessage = {
+            role: "assistant",
+            content: [
+              {
+                type: "toolCall",
+                id: "child-tool-call",
+                name: "bash",
+                arguments: { command: "printf output" },
+              },
+            ],
+            stopReason: "toolUse",
+            timestamp: Date.now(),
+          } as unknown as Parameters<typeof manager.appendMessage>[0];
+          const toolResultMessage = {
+            role: "toolResult",
+            toolCallId: "child-tool-call",
+            toolName: "bash",
+            content: [{ type: "text", text: "output" }],
+            isError: false,
+            timestamp: Date.now(),
+          } as unknown as Parameters<typeof manager.appendMessage>[0];
+          const finalMessage = {
+            role: "assistant",
+            content: [{ type: "text", text: "completed" }],
+            stopReason: "stop",
+            timestamp: Date.now(),
+          } as unknown as Parameters<typeof manager.appendMessage>[0];
+          const messages = [userMessage, toolCallMessage, toolResultMessage, finalMessage];
+          messages.forEach((message) => manager.appendMessage(message));
+
+          if (
+            referenceFailure === "header-id-mismatch" ||
+            referenceFailure === "message-mismatch"
+          ) {
+            const records = readFileSync(sessionFile, "utf8")
+              .trim()
+              .split("\n")
+              .map((line) => JSON.parse(line) as Record<string, any>);
+            if (referenceFailure === "header-id-mismatch") records[0]!.id = "another-session";
+            else records.at(-1)!.message.content[0].text = "tampered output";
+            writeFileSync(
+              sessionFile,
+              `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
+            );
+          }
+
+          const toolStart = {
+            type: "tool_execution_start",
+            ...(referenceFailure === "missing-tool-call-id"
+              ? {}
+              : { toolCallId: "child-tool-call" }),
+            toolName: "bash",
+            args: { command: "printf output" },
+          };
+          const events = [
+            { type: "message_end", message: userMessage },
+            { type: "message_end", message: toolCallMessage },
+            toolStart,
+            ...(referenceFailure === "duplicate-tool-call-id" ? [toolStart] : []),
+            {
+              type: "tool_execution_end",
+              toolCallId: "child-tool-call",
+              toolName: "bash",
+              result: { content: [{ type: "text", text: "output" }] },
+              isError: false,
+            },
+            { type: "message_end", message: toolResultMessage },
+            { type: "message_end", message: finalMessage },
+          ];
+          child.stdout.emit(
+            "data",
+            Buffer.from(`${events.map((event) => JSON.stringify(event)).join("\n")}\n`),
+          );
+          child.emit("close", 0);
+        });
+
+        await currentExtension.sessionStart();
+        const result = await currentExtension.executeSubagent({ agent: "worker", task: "work" });
+        assert.equal(result.details, undefined);
+        assert.match(result.content[0]!.text, /completed/);
+        assert.equal(result.isError, undefined);
+      } finally {
+        extension?.restore();
+        if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+        rmSync(temporaryAgentDir, { recursive: true, force: true });
+      }
+    });
+  }
 
   for (const failure of [
     "nonzero",

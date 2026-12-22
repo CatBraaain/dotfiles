@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "bun:test";
 import { Container, stripTerminalSequences, Text, visibleWidth } from "@earendil-works/pi-tui";
 import type { AgentToolDetails } from "../agents/extension.ts";
-import toolRendererExtension, { renderersOf, type ToolRenderers } from "./extension.ts";
+import toolRendererExtension, {
+  renderersOf,
+  restoreSubagentSession,
+  type ToolRenderers,
+} from "./extension.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const plainTheme = {
@@ -10,6 +17,22 @@ const plainTheme = {
   bold: (text: string) => text,
 };
 const collapsed = { expanded: false, isPartial: false };
+
+async function setParentSessionFile(parentFile: string) {
+  const handlers = new Map<string, (event: any, context: any) => unknown>();
+  toolRendererExtension({
+    on: (event: string, handler: (event: any, context: any) => unknown) =>
+      handlers.set(event, handler),
+  } as unknown as ExtensionAPI);
+  await handlers.get("session_start")?.(
+    {},
+    {
+      mode: "headless",
+      sessionManager: { getSessionFile: () => parentFile },
+    },
+  );
+  return () => handlers.get("session_shutdown")?.({}, {});
+}
 
 const KNOWN_TOOLS = [
   "bash",
@@ -239,7 +262,7 @@ describe("shared text renderers", () => {
   }
 });
 
-type SubagentAction = AgentToolDetails["results"][number]["actions"][number];
+type SubagentAction = NonNullable<AgentToolDetails["results"][number]["actions"]>[number];
 const childEndedAt = new Date(2026, 0, 2, 3, 4, 5).getTime();
 
 function renderChildActions(actions: SubagentAction[], theme = plainTheme) {
@@ -397,6 +420,284 @@ describe("subagent action rows", () => {
         width >= 10,
         `width: ${width}`,
       );
+    }
+  });
+});
+
+const referenceStartMs = Date.parse("2026-01-02T03:04:00.000Z");
+const sessionReference = {
+  version: 1 as const,
+  invocationId: "parent-call",
+  sessionId: "child-session",
+  fileName: "child-session.jsonl",
+  startedAtMs: referenceStartMs,
+  endedAtMs: referenceStartMs + 10_000,
+  toolCallTimings: [
+    {
+      toolCallId: "child-tool-call",
+      startedAtMs: referenceStartMs + 1_000,
+      endedAtMs: referenceStartMs + 2_000,
+    },
+  ],
+};
+
+function childSessionRecords(finalOutput = "restored child output") {
+  return [
+    {
+      type: "session",
+      version: 3,
+      id: sessionReference.sessionId,
+      timestamp: "2026-01-02T03:00:00.000Z",
+      cwd: "/child",
+    },
+    {
+      type: "message",
+      id: "entry-call",
+      parentId: null,
+      timestamp: new Date(referenceStartMs + 1_000).toISOString(),
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "child-tool-call",
+            name: "bash",
+            arguments: { command: "echo child" },
+          },
+        ],
+      },
+    },
+    {
+      type: "message",
+      id: "entry-result",
+      parentId: "entry-call",
+      timestamp: new Date(referenceStartMs + 2_000).toISOString(),
+      message: {
+        role: "toolResult",
+        toolCallId: "child-tool-call",
+        toolName: "bash",
+        content: [{ type: "text", text: "shell output" }],
+        isError: false,
+      },
+    },
+    {
+      type: "message",
+      id: "entry-final",
+      parentId: "entry-result",
+      timestamp: new Date(referenceStartMs + 3_000).toISOString(),
+      message: { role: "assistant", content: [{ type: "text", text: finalOutput }] },
+    },
+  ];
+}
+
+describe("referenced subagent results", () => {
+  it("restores Actions and Output from the child session file", async () => {
+    const root = mkdtempSync(join(tmpdir(), "chat-renderer-subagent-"));
+    const parentFile = join(root, "parent.jsonl");
+    const childDirectory = join(root, "subagents");
+    mkdirSync(childDirectory);
+    writeFileSync(
+      join(childDirectory, sessionReference.fileName),
+      childSessionRecords()
+        .map((record) => JSON.stringify(record))
+        .join("\n"),
+    );
+    const dispose = await setParentSessionFile(parentFile);
+    try {
+      const result = {
+        content: [{ type: "text", text: "parent fallback" }],
+        details: {
+          results: [
+            {
+              agent: "worker",
+              task: "inspect child work",
+              cwd: "/child",
+              pending: false,
+              sessionId: sessionReference.sessionId,
+              sessionReference,
+            },
+          ],
+        },
+      };
+      const component = renderersOf("subagent")!.renderResult!(
+        result,
+        { ...collapsed, expanded: true },
+        plainTheme,
+        { toolCallId: "parent-call" },
+      );
+      const rendered = component.render(120).join("\n");
+      assert.match(rendered, /inspect child work/);
+      assert.match(rendered, /Actions/);
+      assert.match(rendered, /\$ echo child/);
+      assert.match(rendered, /restored child output/);
+      assert.doesNotMatch(rendered, /parent fallback/);
+    } finally {
+      dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the parent output and omits Actions when the referenced log is invalid", async () => {
+    const root = mkdtempSync(join(tmpdir(), "chat-renderer-subagent-invalid-"));
+    const parentFile = join(root, "parent.jsonl");
+    const childDirectory = join(root, "subagents");
+    mkdirSync(childDirectory);
+    writeFileSync(join(childDirectory, sessionReference.fileName), "not-json\n");
+    const dispose = await setParentSessionFile(parentFile);
+    try {
+      const result = {
+        content: [{ type: "text", text: "parent fallback\n\nsession: child-session" }],
+        details: {
+          results: [
+            {
+              agent: "worker",
+              task: "inspect child work",
+              cwd: "/child",
+              pending: false,
+              sessionId: sessionReference.sessionId,
+              sessionReference,
+            },
+          ],
+        },
+      };
+      const component = renderersOf("subagent")!.renderResult!(
+        result,
+        { ...collapsed, expanded: true },
+        plainTheme,
+        { toolCallId: "parent-call" },
+      );
+      const rendered = component.render(120).join("\n");
+      assert.match(rendered, /parent fallback/);
+      assert.doesNotMatch(rendered, /Actions/);
+      assert.doesNotMatch(rendered, /restored child output/);
+      assert.match(rendered, /session: child-session/);
+    } finally {
+      dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps restored Actions when the child has no final assistant text", async () => {
+    const root = mkdtempSync(join(tmpdir(), "chat-renderer-subagent-empty-output-"));
+    const parentFile = join(root, "parent.jsonl");
+    const childDirectory = join(root, "subagents");
+    mkdirSync(childDirectory);
+    writeFileSync(
+      join(childDirectory, sessionReference.fileName),
+      childSessionRecords("")
+        .map((record) => JSON.stringify(record))
+        .join("\n"),
+    );
+    const dispose = await setParentSessionFile(parentFile);
+    try {
+      const component = renderersOf("subagent")!.renderResult!(
+        {
+          content: [{ type: "text", text: "parent failure report" }],
+          details: {
+            results: [
+              {
+                agent: "worker",
+                task: "inspect failed child",
+                cwd: "/child",
+                pending: false,
+                sessionId: sessionReference.sessionId,
+                sessionReference,
+              },
+            ],
+          },
+        },
+        { ...collapsed, expanded: true },
+        plainTheme,
+        { toolCallId: "parent-call" },
+      );
+      const rendered = component.render(120).join("\n");
+      assert.match(rendered, /\$ echo child/);
+      assert.match(rendered, /parent failure report/);
+    } finally {
+      dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("renders the task and parent output when completed details are absent", () => {
+    const component = renderersOf("subagent")!.renderResult!(
+      {
+        content: [{ type: "text", text: "parent report\n\nsession: child-session" }],
+      },
+      { ...collapsed, expanded: true },
+      plainTheme,
+      { args: { agent: "worker", task: "inspect child work" }, cwd: "/parent" },
+    );
+    const rendered = component.render(120).join("\n");
+    assert.match(rendered, /inspect child work/);
+    assert.match(rendered, /parent report/);
+    assert.match(rendered, /session: child-session/);
+    assert.doesNotMatch(rendered, /Actions/);
+  });
+
+  it("keeps legacy inline output absent when no final child text was saved", () => {
+    const component = renderersOf("subagent")!.renderResult!(
+      {
+        content: [{ type: "text", text: "legacy parent error" }],
+        details: {
+          results: [
+            {
+              agent: "worker",
+              task: "failed child task",
+              cwd: "/child",
+              pending: false,
+              messages: [{ role: "assistant", content: [] }],
+              actions: [],
+            },
+          ],
+        },
+      },
+      { ...collapsed, expanded: true },
+      plainTheme,
+      {},
+    );
+    const rendered = component.render(120).join("\n");
+    assert.match(rendered, /failed child task/);
+    assert.doesNotMatch(rendered, /Output/);
+    assert.doesNotMatch(rendered, /legacy parent error/);
+  });
+
+  it("resolves child files from cwd, archive, and subagents session locations", () => {
+    const root = mkdtempSync(join(tmpdir(), "chat-renderer-subagent-paths-"));
+    const layouts = [
+      { parent: join(root, "parent.jsonl"), childDirectory: join(root, "subagents") },
+      {
+        parent: join(root, "archive", "parent.jsonl"),
+        childDirectory: join(root, "subagents"),
+      },
+      {
+        parent: join(root, "subagents", "parent.jsonl"),
+        childDirectory: join(root, "subagents"),
+      },
+    ];
+    try {
+      for (const { parent, childDirectory } of layouts) {
+        mkdirSync(childDirectory, { recursive: true });
+        writeFileSync(
+          join(childDirectory, sessionReference.fileName),
+          childSessionRecords()
+            .map((record) => JSON.stringify(record))
+            .join("\n"),
+        );
+        assert.equal(
+          restoreSubagentSession(sessionReference, parent)?.finalOutput,
+          "restored child output",
+        );
+      }
+      assert.equal(
+        restoreSubagentSession(
+          { ...sessionReference, fileName: "../outside.jsonl" },
+          layouts[0]!.parent,
+        ),
+        undefined,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

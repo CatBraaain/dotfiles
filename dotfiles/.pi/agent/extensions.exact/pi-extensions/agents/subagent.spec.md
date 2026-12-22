@@ -59,13 +59,32 @@ subagentツールで起動した子エージェントには、指定されたage
 | 子の起動引数 | `--session-dir <保存先>` を指定し、通常の新規セッションとして起動する。resume・fork時はさらに `--session <path>` または `--fork <path>` を渡す。`--no-session` は渡さない |
 | 子の識別 | piが生成するUUIDと時刻によるファイル名を使う。同じagent・taskの並行実行や拡張のreloadをまたぐ実行でも独立する |
 | 親の記録 | `customType: agents.subagent-session` の `custom` entry に参照メタデータだけを記録する。全履歴・reasoning・usageの複製は含めない |
+| 実行中の詳細 | 子のメッセージとツール実行を親の `details.results` に一時保持し、進行中表示へ渡す。完了結果の保存には複製しない |
+| 完了後の詳細 | これから完了するsubagent呼び出しでは、子ファイルが有効なJSONLとして読み取れ、ヘッダーのIDが取得した `sessionId` と一致し、同じファイルを参照する別の実行と時間範囲が重ならず、今回取得した全メッセージとツール呼び出し・結果をその範囲から一意に復元でき、すべてのactionに一意なtoolCall IDがある場合に限り、親の `details.results` に [`sessionReference`](#親ログの詳細参照) と必要な結果メタデータを保存する。参照形式の完了結果に `messages`・`actions` は含めない。条件を満たさない場合は親の `details` を保存しない。どちらの場合も親の `content` と `isError` は変更しない |
 | 共通フィールド | `data.invocationId`・`source`・`agent`・`task`・`cwd`・`sessionDir`・`mode`・`phase`。`source` は `subagent`。`mode` は `new`・`resume`・`fork`。resume・fork時は `resumedFrom` に解決済みのセッションファイルパスを含める。`invocationId` はsubagentツールのtoolCallId |
 | 子header受信時 | `phase: start` を1件記録する。headerの `id` を `sessionId` とし、headerの `timestamp` の `:`・`.` を `-` に置換した値とIDから `<timestamp>_<id>.jsonl` を組み立て `sessionFile` とする。このパスは実ファイル作成前の予定パスであり、存在を保証しない |
-| 子終了時 | 成功・失敗・abort・stallに関わらず `phase: end` を1件記録する。同じ `invocationId` と取得済みの `sessionId`・`sessionFile` を使い、`exitCode`・取得できた `stopReason`・`errorMessage` と、終了時にファイルが存在するかの `sessionFileExists` を含める |
+| 子終了時 | 成功・失敗・abort・stallに関わらず `phase: end` を1件記録する。同じ `invocationId` と取得済みの `sessionId`・`sessionFile` を使い、`endedAtMs`・`exitCode`・取得できた `stopReason`・`errorMessage` と、終了時にファイルが存在するかの `sessionFileExists` を含める |
+| 開始時刻 | `phase: start` の `startedAtMs` は子プロセスの起動直前に記録する。 `endedAtMs` は子プロセスの終了と出力読み取りの確定後に記録する |
 | header前の失敗 | `end` に保存先を残し、未取得の `sessionId`・`sessionFile` は省略し、`sessionFileExists` は `false` とする。起動していない待機中abortでは参照entryを作らない |
 | コンテキストと最終報告 | 参照の `custom` entry はLLMコンテキストに参加しない。subagentツールの最終報告は、成功・失敗を問わず子のsessionId を取得できていれば `session: <sessionId>` を末尾に添えて返し、後続の呼び出しがそのID を `session` に指定できるようにする |
 
-親が終了記録前に停止しても、保存済みの開始参照と子JSONLは独立して残る。親自身が未保存の場合の耐久性は親の保存状態に従う。子JSONLの作成時機はpiの通常保存に従い、header受信後でも最初の会話メッセージ保存前にはファイルが存在しない場合がある。子headerへの親リンクの追記は行わない。保存済みの `agents.subagent-log` entryを含む過去ログは、そのまま保持する。
+親が終了記録前に停止しても、保存済みの開始参照と子JSONLは独立して残る。親自身が未保存の場合の耐久性は親の保存状態に従う。子JSONLの作成時機はpiの通常保存に従い、header受信後でも最初の会話メッセージ保存前にはファイルが存在しない場合がある。子headerへの親リンクの追記は行わない。既存ログは変換せず、保存済みのインライン詳細はそのまま保持する。
+
+#### 親ログの詳細参照
+
+`details.results[n].sessionReference` は子のJSONL内で今回の実行に属する記録を特定する。
+
+| フィールド | 値 |
+| --- | --- |
+| `version` | `1` |
+| `invocationId` | subagentツール呼び出しのtoolCall ID |
+| `sessionId` | 子セッションのID |
+| `fileName` | 子JSONLのファイル名 |
+| `startedAtMs` | 子プロセス起動直前のepoch milliseconds |
+| `endedAtMs` | 子プロセス終了と出力読み取りの確定後のepoch milliseconds |
+| `toolCallTimings` | `[{toolCallId, startedAtMs?, endedAtMs?}, ...]`。各 `actions` と同じ順序で1件を持ち、一意な `toolCallId` でツール呼び出しを識別する。記録された開始・終了時刻を保つ。子ツールの引数・結果は含めない |
+
+参照には絶対パスを含めない。renderer は子JSONLの各entryのtimestamp（ISO 8601）をepoch millisecondsへ変換し、範囲内のentryから今回の記録を復元する。範囲外の履歴entryは参照に含めない。
 
 ### 同時実行数の制限
 
