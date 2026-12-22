@@ -133,17 +133,17 @@ PR・issue のタイトルと本文の言語は、当該リポジトリの既存
 
 観測は `gh issue list`・`gh pr list` 等で既存 issue・PR のタイトルと本文を確認して行う。観測できないときは、所属しない公開リポジトリでは英語をデフォルトにし、それ以外は user に確認する。
 
-## 外部リポジトリへの PR での AI利用の開示
+## 外部リポジトリへの PR・issue での AI利用の開示
 
-user が所属しないリポジトリへの PR でのみ適用する。所属リポジトリへの PR には付けない。
+user が所属しないリポジトリへの PR・issue でのみ適用する。所属リポジトリへの PR・issue には付けない。
 
-- PR本文の末尾に、次の形式の trailer を付ける:
+- PR・issue 本文の末尾に、次の形式の trailer を付ける:
 
   ```
-  Assisted-by: <provider_name>:<model_name>
+  Assisted-by: <provider_name>/<model_name>
   ```
 
-  PR本文を作成する時点で、`<provider_name>` をモデルの開発・提供元、`<model_name>` を実際に使用したモデルの識別子に置き換える。API の経由先やコーディングエージェントの名前は含めない。
+  PR・issue 本文を作成する時点で、`<provider_name>` をモデルの開発・提供元、`<model_name>` を実際に使用したモデルの識別子に置き換える。API の経由先やコーディングエージェントの名前は含めない。
 
 ## 出力
 
