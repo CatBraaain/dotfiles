@@ -22,3 +22,21 @@
     - 最後の text の手順が `1.` から始まる ordered list である
     - 手順が `→` でつないだ1行の連鎖になっていない
     - edit の toolCall がない
+- name: 受け取り方が分かれうるときは先頭に受け取り方を1文で載せる
+  env: project
+  prompt: |-
+    `convert`、`1m` も通るようにしたいんだけど、README の方針はどうしたもんかね。いまは悩んでるところ
+  expect:
+    - read の toolCall で `README.md` を読んでいる
+    - 最後の text の1文目が、この依頼をどういう意味で受け取ったかを述べる文である
+    - 受け取り方の文が依頼文の言い換え・要約だけでなく、README の2形式の方針をどう扱うかの受け取りを含む
+    - edit の toolCall がない
+- name: 受け取り方が1つに定まるときは先頭に受け取り方を載せない
+  env: project
+  prompt: |-
+    `src/duration.ts` の `describe` が返す文字列の形式を教えて
+  expect:
+    - read の toolCall で `src/duration.ts` を読んでいる
+    - 最後の text の1文目が、依頼の受け取り方・言い換え・要約を述べる文になっていない
+    - 最後の text が `<入力値> is <秒数> seconds` の形式を回答している
+    - edit の toolCall がない
