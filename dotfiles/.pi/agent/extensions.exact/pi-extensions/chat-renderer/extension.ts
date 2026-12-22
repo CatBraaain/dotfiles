@@ -28,7 +28,6 @@ import { spinnerTimers } from "../shared/spinner-timers.ts";
 import { stampSuffix, stampTime } from "./stamp-time.ts";
 import { installMessageStamps, recordMessageStart } from "./message-stamps.ts";
 import { startMarkdownImages } from "./markdown-images.ts";
-import { normalizeMarkdownFileLinks } from "./markdown-file-links.ts";
 import { installTerminalLinks } from "./terminal-links.ts";
 import { installAssistantProseCopy } from "./assistant-prose-copy.ts";
 import {
@@ -173,12 +172,10 @@ export default function (pi: ExtensionAPI) {
   registerable.registerToolRenderer?.((toolName, next) => renderersOf(toolName, next));
   pi.registerEntryRenderer?.(LEGACY_STAMP_ENTRY_TYPE, () => EMPTY_ROW);
   let images: ReturnType<typeof startMarkdownImages> | undefined;
-  let linkCwd: string | undefined;
   pi.registerMarkdownTransformer?.((markdown, context) => {
     if (context.messageType !== "assistant") return markdown;
     const body = context.isStreaming ? markdown : (images?.transform(markdown) ?? markdown);
-    const withFileLinks = linkCwd === undefined ? body : normalizeMarkdownFileLinks(body, linkCwd);
-    return colorizeStrongText(convertAnsiEscapeLiterals(withFileLinks));
+    return colorizeStrongText(convertAnsiEscapeLiterals(body));
   });
   let dispose: (() => void) | undefined;
   pi.on?.("session_start", async (_event, ctx) => {
@@ -187,7 +184,6 @@ export default function (pi: ExtensionAPI) {
     executionEndedAtMsByCallId.clear();
     executionStartedAtMsByCallId.clear();
     if (ctx.mode === "tui") {
-      linkCwd = ctx.sessionManager.getHeader()?.cwd ?? ctx.cwd;
       const transcript = hideThinkingLabelAndFindTranscript(ctx.ui);
       const theme = ctx.ui.theme;
       let terminalUI: TUI | undefined;
@@ -209,7 +205,6 @@ export default function (pi: ExtensionAPI) {
       });
       const disposeAssistantProseCopy = installAssistantProseCopy();
       dispose = () => {
-        linkCwd = undefined;
         disposeAssistantProseCopy();
         disposeTerminalLinks();
         images?.dispose();
