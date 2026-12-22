@@ -966,6 +966,35 @@ describe("consecutive tool groups", () => {
     assert.deepEqual(plainLines(chat, 24), [" ▸ 1 step · 3 tools"]);
   });
 
+  it("describes the folded rows to pi-tui's mouse dispatch with one child-lines entry per child", () => {
+    const { chat } = toolGroup();
+    chat.handleMouse(clickEvent(0));
+    const lines = chat.render(80);
+    const { childLines } = chat as unknown as { childLines: { entries: unknown[] } };
+    const readRows = lines.slice(0, 2);
+    const grepRows = lines.slice(2, 3);
+    const lsRows = lines.slice(3);
+    assert.deepEqual(childLines.entries, [
+      { kind: "lines", lines: readRows },
+      { kind: "lines", lines: grepRows },
+      { kind: "lines", lines: lsRows },
+    ]);
+  });
+
+  it("rebuilds the layout instead of reusing the child lines pi-tui's own render left behind", () => {
+    const { chat } = toolGroup();
+    assert.deepEqual(plainLines(chat), [" ▸ 1 step · 3 tools"]);
+    const host = chat as unknown as { childLines: unknown };
+    const foreignLayout = {
+      width: 80,
+      children: [...chat.children],
+      entries: chat.children.map(() => ({ kind: "lines", lines: ["stale"] })),
+    };
+    host.childLines = foreignLayout;
+    assert.deepEqual(plainLines(chat), [" ▸ 1 step · 3 tools"]);
+    assert.notEqual(host.childLines, foreignLayout);
+  });
+
   it("shows pending, running and done groups as tools start, report progress and finish", () => {
     const { chat, read, grep, ls } = toolGroup();
     assert.deepEqual(plainLines(chat), [" ▸ 1 step · 3 tools"]);

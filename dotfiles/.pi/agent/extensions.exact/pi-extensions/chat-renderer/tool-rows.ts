@@ -48,10 +48,13 @@ type SummaryCache = {
   lines: string[];
 };
 
+type ChildLinesEntry = { readonly kind: "lines"; readonly lines: readonly string[] };
+
 type ChildLinesLayout = {
   readonly width: number;
   readonly children: readonly Component[];
-  readonly parts: readonly (readonly string[])[];
+  readonly parts?: readonly (readonly string[])[];
+  readonly entries: readonly ChildLinesEntry[];
   readonly lines: string[];
 };
 
@@ -196,7 +199,7 @@ export function installToolRowFolding(
         layout === transcriptLayout &&
         layout.width === event.width &&
         layout.children.length === this.children.length &&
-        layout.parts.length === this.children.length &&
+        layout.parts?.length === this.children.length &&
         this.children.every((child, index) => child === layout.children[index]);
       if (!isCurrentLayout) return undefined;
     }
@@ -401,13 +404,15 @@ export function installToolRowFolding(
     const host = childLinesHost(container);
     const { children } = container;
     const previous = host.childLines;
+    const previousParts = previous?.parts;
     if (
+      previousParts !== undefined &&
       previous?.width === width &&
       previous.children.length === children.length &&
       children.every((child, index) => {
         if (child !== previous.children[index]) return false;
         const part = parts[index]!;
-        const oldPart = previous.parts[index]!;
+        const oldPart = previousParts[index]!;
         return (
           part === oldPart ||
           (part.length === oldPart.length && part.every((line, row) => line === oldPart[row]))
@@ -420,7 +425,13 @@ export function installToolRowFolding(
     for (const part of parts) {
       for (const line of part) lines.push(line);
     }
-    host.childLines = { width, children: [...children], parts, lines };
+    host.childLines = {
+      width,
+      children: [...children],
+      parts,
+      entries: parts.map((part) => ({ kind: "lines", lines: part })),
+      lines,
+    };
     return lines;
   }
 
@@ -455,7 +466,7 @@ export function installToolRowFolding(
     return true;
   }
 
-  function renderSpacer(this: Spacer, width: number): string[] {
+  function renderSpacer(this: Spacer, width: number): readonly string[] {
     const position = positions.get(this);
     if (active && position) {
       const siblings = position.parent.children;
