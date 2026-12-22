@@ -96,7 +96,7 @@ chat.addChild(visible);
 const originalRender = host.ToolExecutionComponent.prototype.render;
 const originalSetHiddenThinkingLabel = mode.setHiddenThinkingLabel;
 let endedStamps = [];
-handlers.get("session_start")({}, { mode: "tui", ui, sessionManager: { getHeader: () => ({ cwd: "/project" }) } });
+handlers.get("session_start")({}, { mode: "tui", ui, sessionManager: { getHeader: () => ({ cwd: "/project" }), getSessionFile: () => undefined } });
 try {
   assert.equal(mode.setHiddenThinkingLabel, originalSetHiddenThinkingLabel);
   assert.notEqual(host.ToolExecutionComponent.prototype.render, originalRender);

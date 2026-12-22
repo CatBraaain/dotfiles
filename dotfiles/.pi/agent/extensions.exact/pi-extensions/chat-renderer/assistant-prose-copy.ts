@@ -40,9 +40,14 @@ type ClipboardHost = {
 type ChildLayout = {
   width: number;
   children: readonly Component[];
-  parts: readonly (readonly string[])[];
-  lines: readonly string[];
+  parts?: readonly (readonly string[])[];
+  entries?: readonly ChildLayoutEntry[];
+  lines?: readonly string[];
+  joinLines?(): readonly string[];
 };
+type ChildLayoutEntry =
+  | { kind: "lines"; lines: readonly string[] }
+  | { kind: "nested"; childLines: Required<Pick<ChildLayout, "joinLines">> };
 type RenderPart = { component: Component; lines: readonly string[]; firstRow: number };
 type AssistantHost = {
   contentContainer?: Container;
@@ -271,10 +276,12 @@ function findAssistantBody(
     } = component as unknown as AssistantHost;
     if (!layout || !content || layout.children.length !== 1 || layout.children[0] !== content)
       return;
+    const nativeLines = joinedLines(layout);
+    if (!nativeLines) return;
     const assistantLines =
-      !hasToolCalls && zoneLines?.source === layout.lines ? zoneLines.lines : layout.lines;
+      !hasToolCalls && zoneLines?.source === nativeLines ? zoneLines.lines : nativeLines;
     if (!matchesAssistantRender(assistantLines, part.lines)) return;
-    const contentPart = { component: content, firstRow: part.firstRow, lines: layout.parts[0]! };
+    const contentPart = { component: content, firstRow: part.firstRow, lines: nativeLines };
     return childAtSelection(contentPart, width, first, last);
   }
   const child = childAtSelection(part, width, first, last);
@@ -288,6 +295,18 @@ function childLayout(component: Container, width: number): ChildLayout | undefin
   return layout;
 }
 
+function childPartLines(layout: ChildLayout, index: number): readonly string[] | undefined {
+  const part = layout.parts?.[index];
+  if (part) return part;
+  const entry = layout.entries?.[index];
+  if (!entry) return undefined;
+  return entry.kind === "lines" ? entry.lines : entry.childLines.joinLines();
+}
+
+function joinedLines(layout: ChildLayout): readonly string[] | undefined {
+  return layout.lines ?? layout.joinLines?.();
+}
+
 function childAtSelection(
   part: RenderPart,
   width: number,
@@ -296,10 +315,12 @@ function childAtSelection(
 ): RenderPart | undefined {
   if (!(part.component instanceof Container)) return;
   const layout = childLayout(part.component, width);
-  if (!layout || !equalLines(layout.lines, part.lines)) return;
+  const joined = layout && joinedLines(layout);
+  if (!layout || !joined || !equalLines(joined, part.lines)) return;
   let row = part.firstRow;
   for (const [index, component] of layout.children.entries()) {
-    const lines = layout.parts[index]!;
+    const lines = childPartLines(layout, index);
+    if (!lines) return;
     const next = row + lines.length;
     if (first >= row && first < next) {
       if (last < next) return { component, lines, firstRow: row };

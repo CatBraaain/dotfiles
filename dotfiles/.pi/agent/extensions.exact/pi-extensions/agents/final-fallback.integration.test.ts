@@ -386,7 +386,20 @@ describe("SDK final model selection after quota exhaustion", () => {
     assert.deepEqual(triggers, ["user", "custom"]);
     assert.equal(restartMarkers.length, 1);
     assert.ok(initialPrompt);
-    assert.equal(retainedPrompt, initialPrompt);
+    assert.ok(retainedPrompt);
+    assert.doesNotMatch(retainedPrompt, /Do not record this canceled fallback/);
+    assert.match(
+      retainedPrompt,
+      /<model>\nYou are powered by the model Memory model \(id: final, provider: memory-final-fallback\)\.\n<\/model>/,
+    );
+    const withoutModelSection = (prompt: string) =>
+      prompt.replace(/<model>[\s\S]*?<\/model>\n\n/, "");
+    const nextSection =
+      "<test_section>\nDo not apply a canceled fallback to this ordinary prompt.\n</test_section>";
+    assert.equal(
+      withoutModelSection(retainedPrompt).replace(`\n\n${nextSection}`, ""),
+      withoutModelSection(initialPrompt),
+    );
   });
 
   it.each([

@@ -99,6 +99,7 @@ const tinyPng =
 function codemodeDefinition(): ToolRenderers {
   let definition: ToolRenderers | undefined;
   createCodemodeExtension()({
+    on() {},
     registerTool(tool: ToolRenderers) {
       definition = tool;
     },
@@ -1322,7 +1323,10 @@ describe("consecutive tool groups", () => {
     };
     const context = {
       mode: "tui",
-      sessionManager: { getHeader: () => ({ cwd: "/project" }) },
+      sessionManager: {
+        getHeader: () => ({ cwd: "/project" }),
+        getSessionFile: () => undefined,
+      },
       ui,
     };
     handlers.get("session_start")!({}, context);
@@ -2011,7 +2015,10 @@ describe("single tool rows", () => {
     const labels: Array<string | undefined> = [];
     const context = {
       mode: "tui",
-      sessionManager: { getHeader: () => ({ cwd: "/project" }) },
+      sessionManager: {
+        getHeader: () => ({ cwd: "/project" }),
+        getSessionFile: () => undefined,
+      },
       ui: {
         theme: plainTheme,
         setWidget() {},
@@ -2036,7 +2043,10 @@ describe("single tool rows", () => {
     assert.ok(restored.render(80).length > 1);
     assert.deepEqual(labels, ["", undefined, "", undefined]);
     for (const mode of ["rpc", "json", "print"]) {
-      handlers.get("session_start")!({}, { mode });
+      handlers.get("session_start")!(
+        {},
+        { mode, sessionManager: { getSessionFile: () => undefined } },
+      );
       handlers.get("session_shutdown")!({}, { mode });
     }
     assert.deepEqual(labels, ["", undefined, "", undefined]);

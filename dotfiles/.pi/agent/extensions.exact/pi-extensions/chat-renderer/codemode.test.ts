@@ -229,6 +229,7 @@ describe("codemode display formatting", () => {
     initTheme("dark", false);
     let inner: ToolRenderers | undefined;
     createCodemodeExtension()({
+      on() {},
       registerTool(tool: ToolRenderers) {
         inner = tool;
       },

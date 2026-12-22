@@ -55,6 +55,8 @@ const successfulCalls: CodemodeToolDetails["calls"] = [
 function standardDefinition(api: Partial<ExtensionAPI> = {}): CodemodeDefinition {
   const definitions: CodemodeDefinition[] = [];
   createCodemodeExtension()({
+    on() {},
+    getPendingNamespaces: () => [],
     ...api,
     registerTool: (tool) => definitions.push(tool as unknown as CodemodeDefinition),
   } as ExtensionAPI);
@@ -152,12 +154,14 @@ describe("codemode renderer and settings", () => {
       getNamespace: () => undefined,
       getPromptGuidelines: () => [],
     };
-    assert.deepEqual(definition.prepareLoadout!(loadout)?.hiddenDeclarations, []);
+    assert.deepEqual(definition.prepareLoadout!(loadout), { descriptions: {} });
     mode = "only";
-    const prepared = definition.prepareLoadout!(loadout)!;
-    assert.deepEqual(prepared.hiddenDeclarations, ["fake_tool"]);
-    assert.match(prepared.descriptions!.codemode!, /models/);
-    assert.ok(settingsReads >= 4);
+    assert.deepEqual(definition.prepareLoadout!(loadout), {
+      hiddenDeclarations: ["fake_tool"],
+    });
+    mode = "on";
+    assert.deepEqual(definition.prepareLoadout!(loadout), { descriptions: {} });
+    assert.ok(settingsReads >= 2);
   });
 });
 

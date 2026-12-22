@@ -45,6 +45,7 @@ const emptyModelRuntime = {
   getAvailableSnapshot: () => [],
   getModels: () => [],
   getModelsOfType: () => [],
+  getProviders: () => [],
   getError: () => undefined,
   streamSimple: () => {
     throw new Error("Model requests are forbidden in this test");
@@ -239,7 +240,7 @@ function observeNestedCalls(
 
 describe("codemode resource ownership through the standard loader", () => {
   it(
-    "appends guidance after builtin codemode prepares the dynamic tool declarations",
+    "appends guidance to the fixed builtin codemode declaration without touching the prompt section",
     withTemporarySession(async (directory, sessions) => {
       const settings = SettingsManager.inMemory({ codemode: { mode: "only" } });
       const config = join(directory, "guardrails.yaml");
@@ -253,7 +254,24 @@ describe("codemode resource ownership through the standard loader", () => {
         session.setActiveToolsByName(names);
         const toolsAdded = session.agent.state.tools.map(toToolDeclaration);
         const builtin = toolsAdded.find((tool) => tool.name === "codemode")!;
-        assert.equal(builtin.description.includes("### `read`"), names.includes("read"));
+        assert.doesNotMatch(builtin.description, /### `/);
+        const start = await session.extensionRunner.emitBeforeAgentStart(
+          { messageType: "user", prompt: "fixture" },
+          {
+            customPrompt: undefined,
+            selectedTools: session.getActiveToolNames(),
+            hiddenTools: [],
+            toolSnippets: {},
+            toolGuidelines: {},
+            promptGuidelines: [],
+            appendSystemPrompt: "",
+            sections: {},
+            cwd: directory,
+          },
+        );
+        const section = start.systemPromptOptions.sections.codemode ?? "";
+        assert.equal(section.includes("### `read`"), names.includes("read"));
+        assert.doesNotMatch(section, /結果を加工せずツールを1回呼ぶだけで足りる場合/);
         const messages = await session.extensionRunner.emitContext([
           { role: "system", content: "", timestamp: 0, toolsAdded },
         ]);
@@ -615,10 +633,11 @@ describe("codemode nested AgentSession pipeline without a model request", () => 
 function createStandardDefinition(): ToolDefinition {
   let definition: ToolDefinition | undefined;
   createCodemodeExtension()({
-    registerTool: (tool) => {
-      definition = tool as ToolDefinition;
+    on() {},
+    registerTool: (tool: ToolDefinition) => {
+      definition = tool;
     },
-  } as ExtensionAPI);
+  } as unknown as ExtensionAPI);
   assert.ok(definition);
   return definition;
 }

@@ -8302,6 +8302,9 @@ describe("independent child session storage", () => {
   });
 
   it("rejects fork without a session and unresolvable sessions before spawning", async () => {
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const temporaryAgentDir = mkdtempSync(join(tmpdir(), "agents-unknown-session-"));
+    process.env.PI_CODING_AGENT_DIR = temporaryAgentDir;
     const extension = captureAgentsExtension();
     try {
       await extension.sessionStart();
@@ -8313,16 +8316,29 @@ describe("independent child session storage", () => {
       assert.equal(forkOnly.isError, true);
       assert.match(forkOnly.content[0].text, /fork requires a session/);
 
+      const missingDirectory = await extension.executeSubagent({
+        agent: "worker",
+        task: "work",
+        session: "missing-id",
+      });
+      assert.equal(missingDirectory.isError, true);
+      assert.match(missingDirectory.content[0].text, /child session directory not found/);
+
+      const sessionDir = join(parentSessionDir(), "subagents");
+      mkdirSync(sessionDir, { recursive: true });
       const unknown = await extension.executeSubagent({
         agent: "worker",
         task: "work",
         session: "missing-id",
       });
       assert.equal(unknown.isError, true);
-      assert.match(unknown.content[0].text, /child session directory not found/);
+      assert.match(unknown.content[0].text, /child session not found/);
       assert.equal(extension.children.length, 0);
     } finally {
       extension.restore();
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      rmSync(temporaryAgentDir, { recursive: true, force: true });
     }
   });
 

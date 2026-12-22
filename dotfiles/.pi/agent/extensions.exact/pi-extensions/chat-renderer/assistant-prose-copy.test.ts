@@ -411,7 +411,7 @@ await test("session shutdown restores native copy and removes the Markdown hook"
   const source = "**abc** def";
   const ctx = {
     mode: "tui", cwd: directory,
-    sessionManager: { getHeader: () => undefined },
+    sessionManager: { getHeader: () => undefined, getSessionFile: () => undefined },
     ui: { theme: agent.theme, setWidget() {}, setHiddenThinkingLabel() {} },
   };
   const [start] = handlers.get("session_start");

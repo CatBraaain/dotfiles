@@ -257,8 +257,7 @@ describe("real SDK session with a free in-process provider", () => {
             assert.match(finalMessage?.errorMessage ?? "", reasonPattern);
             const parentResult = await consumeParentResult(finalMessage!);
             assert.equal(parentResult.isError, true);
-            assert.equal(parentResult.details.results[0].stopReason, "aborted");
-            assert.equal(parentResult.details.results[0].errorMessage, finalMessage?.errorMessage);
+            assert.equal(parentResult.details, undefined);
             assert.match(parentResult.content[0].text, reasonPattern);
           }
           assert.ok(!events.includes("auto_retry_start"));
