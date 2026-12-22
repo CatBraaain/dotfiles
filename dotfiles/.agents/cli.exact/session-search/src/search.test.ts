@@ -107,6 +107,43 @@ describe("runSearch", () => {
     );
   });
 
+  it("finds hits in archived session files under archive/", async () => {
+    const root = createSessionTree();
+    writeSession(root, "00000000-0000-0000-0000-000000000001", [
+      userLineWithText("needle live"),
+    ]);
+    const archiveDir = join(root, "--proj--", "archive");
+    mkdirSync(archiveDir);
+    writeFileSync(
+      join(archiveDir, "2026-10-01T00-00-00-000Z_00000000-0000-0000-0000-000000000002.jsonl"),
+      `${userLineWithText("needle archived")}\n`,
+    );
+
+    const hits = await runSearch(listSessionFiles(root), "needle");
+
+    assert.deepEqual(hits.map((hit) => hit.text).sort(), ["needle archived", "needle live"]);
+    assert.equal(hits.find((hit) => hit.text === "needle archived")?.project, "--proj--");
+  });
+
+  it("applies the same-day date filter to archived files", async () => {
+    const root = createSessionTree();
+    const archiveDir = join(root, "--proj--", "archive");
+    mkdirSync(archiveDir, { recursive: true });
+    writeFileSync(
+      join(archiveDir, "2026-10-21T00-00-00-000Z_00000000-0000-0000-0000-000000000001.jsonl"),
+      `${userLineWithText("needle on the day")}\n`,
+    );
+    writeFileSync(
+      join(archiveDir, "2026-10-20T00-00-00-000Z_00000000-0000-0000-0000-000000000002.jsonl"),
+      `${userLineWithText("needle another day")}\n`,
+    );
+    const files = listSessionFiles(root, { since: "2026-10-21", until: "2026-10-21" });
+
+    const hits = await runSearch(files, "needle", { scanDay: "2026-10-21" });
+
+    assert.deepEqual(hits.map((hit) => hit.text), ["needle on the day"]);
+  });
+
   it.skipIf(process.platform === "win32")(
     "gives rg the project directories instead of every session file",
     async () => {
@@ -274,6 +311,7 @@ describe("parseRgOutputLine", () => {
     sessionId: "00000000-0000-0000-0000-000000000001",
     startedAt: "2026-10-21T00:00:00.000Z",
     path: "/sessions/--proj--/a.jsonl",
+    archived: false,
   };
   const filesByPath = new Map([[file.path, file]]);
 

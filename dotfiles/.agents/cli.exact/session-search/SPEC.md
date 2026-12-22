@@ -17,10 +17,10 @@ usage: session-search search <query> [--json] [--project <pattern>] [--since <da
 
 ## 対象ファイル
 
-対象は `~/.pi/agent/sessions/<project-dir>/<timestamp>_<uuid>.jsonl` のみである。
+対象は `~/.pi/agent/sessions/<project-dir>/<timestamp>_<uuid>.jsonl` と、その `archive/` 直下にある同じファイル名形式のファイルである。
 
 - `<timestamp>` は `YYYY-MM-DDTHH-MM-SS-mmmZ` 形式の開始時刻。
-- プロジェクトディレクトリの直下にあるファイルだけを対象とし、`subagents/` や `archive/` 等のサブディレクトリは対象外である。
+- プロジェクトディレクトリの直下と、その `archive/` 直下にあるファイルを対象とする。`archive/` 直下は退避済みのセッションで、ファイル名の形式は直下と同じである。
 - 1 行目は session ヘッダー `{"type":"session","cwd","id","timestamp","version"}`。
 - 主な entry type は次のとおり。閲覧対象のtypeと子イベントは `show` の表で定める。
 
@@ -45,7 +45,7 @@ usage: session-search search <query> [--json] [--project <pattern>] [--since <da
 
 ## search
 
-`session-search search <query>` は、絞り込み後のファイル集合が属するプロジェクトディレクトリを対象に ripgrep (`rg`) で全文検索する。各ディレクトリは1回だけ引数に渡し、`rg` は直下のファイルだけを走査する (`--max-depth 1 --no-ignore`)。ファイルを個別に列挙しない (Windows のコマンドラインは 32,767 文字まで)。`agents.subagent-log` の子ログを含む custom 行も検索する。
+`session-search search <query>` は、絞り込み後のファイル集合が属するディレクトリ (プロジェクトディレクトリとその `archive/`) を対象に ripgrep (`rg`) で全文検索する。各ディレクトリは1回だけ引数に渡し、`rg` はそれぞれの直下のファイルだけを走査する (`--max-depth 1 --no-ignore`)。ファイルを個別に列挙しない (Windows のコマンドラインは 32,767 文字まで)。`agents.subagent-log` の子ログを含む custom 行も検索する。
 
 `--since` と `--until` が同じ日付で、`RIPGREP_CONFIG_PATH` が未設定または空の場合、対象日付を `rg` に渡し、走査するファイルを、ファイル名がその日付で始まるものに限定する。それ以外の場合は、CLI から `rg` に日付条件を渡さない。どちらの場合も、日付・プロジェクトで絞り込んだファイル集合に含まれないヒットは検索結果に含めない。
 
@@ -70,7 +70,7 @@ usage: session-search search <query> [--json] [--project <pattern>] [--since <da
 
 ## show
 
-`session-search show <id>` は1セッションを閲覧する。`<id>` はセッションid（uuid）の前方一致で、0件ならエラー、複数候補ならエラーと候補一覧（最大20件）を出す。
+`session-search show <id>` は1セッションを閲覧する。`<id>` はセッションid（uuid）の前方一致で、0件ならエラー、複数候補ならエラーと候補一覧（最大20件）を出す。同じセッションid のファイルがプロジェクトディレクトリの直下と `archive/` の両方にある場合は、直下だけを候補として扱う。
 
 ### 閲覧レコード
 

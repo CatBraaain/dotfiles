@@ -11,7 +11,7 @@ const tempHomes: string[] = [];
 function createFixtureHome(): { homeDir: string; cwd: string } {
   const homeDir = mkdtempSync(join(tmpdir(), "session-search-home-"));
   tempHomes.push(homeDir);
-  const projectDir = join(homeDir, ".pi", "agent", "sessions", "--home-username-projects-demo--");
+  const projectDir = fixtureSessionDir(homeDir);
   mkdirSync(projectDir, { recursive: true });
   writeFileSync(
     join(projectDir, "2026-10-21T00-00-00-000Z_01a15c51-58c7-701d-9567-a445a2f76fa7.jsonl"),
@@ -92,6 +92,23 @@ describe("run", () => {
     assert.equal(await run(["show", "ffffffff"], { cwd, homeDir }), 1);
   });
 
+  it("searches archived sessions under archive/", async () => {
+    const { homeDir, cwd } = createFixtureHome();
+    archiveFixtureSession(homeDir);
+    const lines = await captureStdout(() => run(["search", "archived"], { cwd, homeDir }));
+    assert.equal(
+      lines[0],
+      "00000000 --home-username-projects-demo-- message 2026-10-01 00:01:00 line 2",
+    );
+  });
+
+  it("shows an archived session by id", async () => {
+    const { homeDir, cwd } = createFixtureHome();
+    archiveFixtureSession(homeDir);
+    const lines = await captureStdout(() => run(["show", "00000000", "--json"], { cwd, homeDir }));
+    assert.equal(JSON.parse(lines[0]!).sessionId, "00000000-0000-0000-0000-000000000002");
+  });
+
   it("exits 1 for an invalid date option", async () => {
     const { homeDir, cwd } = createFixtureHome();
     assert.equal(await run(["list", "--since", "2026/10/21"], { cwd, homeDir }), 1);
@@ -113,16 +130,28 @@ async function captureStdout(action: () => Promise<number>): Promise<string[]> {
   }
 }
 
+function fixtureSessionDir(homeDir: string): string {
+  return join(homeDir, ".pi", "agent", "sessions", "--home-username-projects-demo--");
+}
+
 function appendFixture(homeDir: string, entries: unknown[]): void {
   const path = join(
-    homeDir,
-    ".pi",
-    "agent",
-    "sessions",
-    "--home-username-projects-demo--",
+    fixtureSessionDir(homeDir),
     "2026-10-21T00-00-00-000Z_01a15c51-58c7-701d-9567-a445a2f76fa7.jsonl",
   );
   appendFileSync(path, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+}
+
+function archiveFixtureSession(homeDir: string): void {
+  const archiveDir = join(fixtureSessionDir(homeDir), "archive");
+  mkdirSync(archiveDir);
+  writeFileSync(
+    join(archiveDir, "2026-10-01T00-00-00-000Z_00000000-0000-0000-0000-000000000002.jsonl"),
+    [
+      '{"type":"session","version":3,"id":"00000000-0000-0000-0000-000000000002","timestamp":"2026-10-01T00:00:00.000Z","cwd":"/home/username/projects/demo"}',
+      '{"type":"message","timestamp":"2026-10-01T00:01:00.000Z","message":{"role":"user","content":[{"type":"text","text":"archived worktree"}]}}',
+    ].join("\n") + "\n",
+  );
 }
 
 describe("reading and role options", () => {

@@ -154,6 +154,7 @@ describe("formatListRow", () => {
       sessionId: "01a15c51-58c7-701d-9567-a445a2f76fa7",
       startedAt: "2026-10-21T02:36:37.448Z",
       path: "/sessions/a.jsonl",
+      archived: false,
       updatedAt: new Date("2026-10-21T04:10:00.000Z"),
       sizeBytes: 2048,
     };

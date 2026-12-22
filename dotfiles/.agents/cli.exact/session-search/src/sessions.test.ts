@@ -85,7 +85,7 @@ describe("isWithinDateRange", () => {
 });
 
 describe("listSessionFiles", () => {
-  it("lists only session files directly under project directories, newest first", () => {
+  it("lists live session files directly under project directories, newest first, and skips subagents/", () => {
     const root = createSessionTree();
     writeSession(
       root,
@@ -117,6 +117,31 @@ describe("listSessionFiles", () => {
       files.map((file) => `${file.project}/${file.sessionId.slice(-1)}`),
       ["--proj-a--/2", "--proj-b--/4", "--proj-a--/1"],
     );
+  });
+
+  it("lists archived session files under archive/ with their project", () => {
+    const root = createSessionTree();
+    writeSession(
+      root,
+      "--proj-a--",
+      "2026-10-21T00-00-00-000Z_00000000-0000-0000-0000-000000000001.jsonl",
+      [],
+    );
+    const archiveDir = join(root, "--proj-a--", "archive");
+    mkdirSync(archiveDir);
+    const archivedPath = join(
+      archiveDir,
+      "2026-10-01T00-00-00-000Z_00000000-0000-0000-0000-000000000002.jsonl",
+    );
+    writeFileSync(archivedPath, "\n");
+
+    const files = listSessionFiles(root);
+
+    assert.deepEqual(
+      files.map((file) => `${file.project}/${file.sessionId.slice(-1)} archived=${file.archived}`),
+      ["--proj-a--/1 archived=false", "--proj-a--/2 archived=true"],
+    );
+    assert.equal(files[1]!.path, archivedPath);
   });
 
   it("filters projects by partial name match", () => {
@@ -167,12 +192,14 @@ describe("resolveSessionById", () => {
       sessionId: "01a15c51-58c7-701d-9567-a445a2f76fa7",
       startedAt: "2026-10-21T02:36:37.448Z",
       path: "/a",
+      archived: false,
     },
     {
       project: "p",
       sessionId: "01a15ca4-78c1-725d-958d-0b8eae80973d",
       startedAt: "2026-10-21T04:07:25.123Z",
       path: "/b",
+      archived: false,
     },
   ];
 
@@ -180,6 +207,24 @@ describe("resolveSessionById", () => {
     const resolution = resolveSessionById(files, "01a15c51");
     assert.equal(resolution.status, "unique");
     assert.equal(resolution.status === "unique" && resolution.file.path, "/a");
+  });
+
+  it("prefers the live file when the same session id is also archived", () => {
+    const archived = { ...files[0]!, path: "/archive/a", archived: true };
+
+    const resolution = resolveSessionById([archived, files[0]!], "01a15c51");
+
+    assert.equal(resolution.status, "unique");
+    assert.equal(resolution.status === "unique" && resolution.file.path, "/a");
+  });
+
+  it("counts an archived copy of a session once in the ambiguity candidates", () => {
+    const archived = { ...files[0]!, path: "/archive/a", archived: true };
+
+    const resolution = resolveSessionById([files[0]!, archived, files[1]!], "01a15c");
+
+    assert.equal(resolution.status, "ambiguous");
+    assert.equal(resolution.status === "ambiguous" && resolution.candidates.length, 2);
   });
 
   it("reports ambiguity with the candidates", () => {

@@ -66,7 +66,7 @@ export async function runSearch(
   const limit = options.limit ?? Number.POSITIVE_INFINITY;
   const filesByPath = new Map(files.map((file) => [file.path, file]));
   // rg receives directories, not each file: Windows caps a command line at 32,767 characters (https://learn.microsoft.com/cpp/windows/command-line-parameters).
-  const projectDirs = [...new Set(files.map((file) => dirname(file.path)))];
+  const searchDirs = [...new Set(files.map((file) => dirname(file.path)))];
   const hasCustomRgConfig = Boolean(process.env.RIPGREP_CONFIG_PATH);
   const { scanDay } = options;
   const dayArgs =
@@ -87,7 +87,7 @@ export async function runSearch(
       ...dayArgs,
       "--",
       query,
-      ...projectDirs,
+      ...searchDirs,
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
