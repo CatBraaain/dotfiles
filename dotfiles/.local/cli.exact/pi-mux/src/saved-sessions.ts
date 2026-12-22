@@ -56,6 +56,28 @@ function sessionGroupName(cwd: string): string {
     .replace(/[/\\:]/g, "-")}--`;
 }
 
+function sessionGroups(config: Config, cwds: readonly string[]) {
+  return [...new Set(cwds.map((cwd) => join(config.agentDir, "sessions", sessionGroupName(cwd))))];
+}
+
+export function registeredArchives(config: Config): string[] {
+  const groups = sessionGroups(config, readSnapshot(config)?.cwds ?? []);
+  return defaultSessionLayers(groups)[1].directories;
+}
+
+export async function archivedFiles(config: Config): Promise<string[]> {
+  const files: string[] = [];
+  for (const directory of registeredArchives(config)) {
+    if (
+      !lstatSync(dirname(directory), { throwIfNoEntry: false })?.isDirectory() ||
+      !lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()
+    )
+      continue;
+    files.push(...(await sessionFiles(directory)));
+  }
+  return files;
+}
+
 export async function historySessions(
   config: Config,
   summaries: HistorySummaryCache,
@@ -71,9 +93,7 @@ export async function historySessions(
   const cwds = cwdFilter === undefined ? registered : registered.filter((cwd) => cwd === cwdFilter);
   if (cwds.length === 0) return { entries: [] };
   const targetCwds = new Set(cwds);
-  const groups = [
-    ...new Set(cwds.map((cwd) => join(config.agentDir, "sessions", sessionGroupName(cwd)))),
-  ];
+  const groups = sessionGroups(config, cwds);
   const { customRoot, layers } = await savedSessionLayers(config, groups);
   if (selection.scope === "gc" && customRoot !== undefined) return { entries: [] };
   const enumeratedLayers =

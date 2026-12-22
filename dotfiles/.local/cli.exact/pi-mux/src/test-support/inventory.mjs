@@ -3,8 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as mux from "../mux-client";
 
-const { TEST_INVENTORY_ERROR, TEST_CUSTOM_SESSION_DIR, PI_CODING_AGENT_DIR, TEST_SESSIONS } =
-  process.env;
+const { TEST_INVENTORY_ERROR, TEST_CUSTOM_SESSION_DIR, PI_CODING_AGENT_DIR } = process.env;
 const publication = join(PI_CODING_AGENT_DIR, "..", "published.json");
 spyOn(mux, "findMux").mockResolvedValue({
   [Symbol.dispose]() {},
@@ -17,7 +16,7 @@ spyOn(mux, "findMux").mockResolvedValue({
         JSON.stringify({ sessionDir: TEST_CUSTOM_SESSION_DIR }),
       );
     const published = existsSync(publication) ? JSON.parse(readFileSync(publication, "utf8")) : {};
-    const sessions = JSON.parse(TEST_SESSIONS ?? "[]").map(({ id, cwd, file }) => ({
+    const sessions = JSON.parse(process.env.TEST_SESSIONS ?? "[]").map(({ id, cwd, file }) => ({
       id,
       cwd,
       metadata: { cwd, file, startup: "ready" },

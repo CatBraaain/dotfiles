@@ -41,6 +41,7 @@ export type Operation =
   | { kind: "close"; id: string; ifTemporary: boolean; force: boolean }
   | ListOperation
   | GcOperation
+  | { kind: "compact-archives"; dryRun: boolean }
   | { kind: "switch"; id: string; clientPid: number | undefined }
   | { kind: "workspace"; action: "register" | "unregister"; cwd: string }
   | { kind: "snapshot"; generation?: string }
@@ -287,6 +288,11 @@ export function parseOperation(argv: string[]): Operation {
     const listing = parseListOperation(argv.slice(1));
     if (listing) return listing;
   }
+  if (
+    argv[0] === "compact-archives" &&
+    (argv.length === 1 || (argv.length === 2 && argv[1] === "--dry-run"))
+  )
+    return { kind: "compact-archives", dryRun: argv.length === 2 };
   if (argv[0] === "gc") {
     const archiving = parseGcOperation(argv.slice(1));
     if (archiving) return archiving;
@@ -320,7 +326,7 @@ export function parseOperation(argv: string[]): Operation {
   if ((argv.length === 1 || argv.length === 2) && argv[0] === "snapshot")
     return { kind: "snapshot", generation: argv[1] };
   throw new Error(
-    "usage: pi-mux [new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [--group-id <group-id>] [initial-request] | open [--temporary] [--detached] <session-id> | open --detached --expect-file <absolute-jsonl-path> <session-id> | inspect <session-id> | inspect --paths | metadata <session-id> | state <session-id> <state> --source <JSON> --title <JSON> | state <session-id> --clear --source <JSON> | state <session-id> --send-delay <JSON> --source <JSON> | send [--wait <seconds>] <session-id> <text...> | close [--if-temporary | --force] <session-id> | list [--json] | list --active [--json] | list --all [--cwd <absolute-cwd>] [--json] | list --displayed [--client-pid <pid>] [--json] | gc [--exclude <session-id>]... [--json] | switch <session-id> [--client-pid <pid>] | workspace register|unregister <cwd> | snapshot [server-generation] | restore | restore --dry-run [--json] | stop [--force] | reload [<session-id>] | restart [--force]]",
+    "usage: pi-mux [new [--detached] [--max] [--client-pid <pid>] [--cwd <absolute-cwd>] [--group-id <group-id>] [initial-request] | open [--temporary] [--detached] <session-id> | open --detached --expect-file <absolute-jsonl-path> <session-id> | inspect <session-id> | inspect --paths | metadata <session-id> | state <session-id> <state> --source <JSON> --title <JSON> | state <session-id> --clear --source <JSON> | state <session-id> --send-delay <JSON> --source <JSON> | send [--wait <seconds>] <session-id> <text...> | close [--if-temporary | --force] <session-id> | list [--json] | list --active [--json] | list --all [--cwd <absolute-cwd>] [--json] | list --displayed [--client-pid <pid>] [--json] | gc [--exclude <session-id>]... [--json] | compact-archives [--dry-run] | switch <session-id> [--client-pid <pid>] | workspace register|unregister <cwd> | snapshot [server-generation] | restore | restore --dry-run [--json] | stop [--force] | reload [<session-id>] | restart [--force]]",
   );
 }
 

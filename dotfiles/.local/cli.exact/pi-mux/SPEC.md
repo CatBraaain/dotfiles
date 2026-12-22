@@ -90,7 +90,8 @@ frontmatter に許可するキーは `cron` と `cwd` のみ。定期タスク�
 | `pi-mux list --active [--json]` | 稼働中のpiを列挙する。JSONには空workspaceの登録も含める |
 | `pi-mux list --all [--cwd <absolute-cwd>] [--json]` | 保存済み会話を列挙する |
 | `pi-mux list --displayed [--client-pid <pid>] [--json]` | 表示中のpi会話をクライアントごとに列挙する |
-| `pi-mux gc [--exclude <session-id>]... [--json]` | 登録済みworkspaceの通常側の保存会話のうち、稼働中でない古いものをarchive側へ退避する |
+| `pi-mux gc [--exclude <session-id>]... [--json]` | 登録済みworkspaceの通常側の保存会話のうち、稼働中でない古いものをarchive側へ退避して圧縮する |
+| `pi-mux compact-archives [--dry-run]` | 登録済みworkspaceのarchive側の保存会話を圧縮する |
 | `pi-mux switch <session-id> [--client-pid <pid>]` | 接続クライアント1つの表示先を、指定した会話IDのpi実体へ切り替える |
 | `pi-mux workspace register <cwd>` | piを起動せずworkspaceを登録する |
 | `pi-mux workspace unregister <cwd>` | 対象workspaceの稼働piを終了し、登録と復元対象を除く。保存会話ファイルは保持する |
@@ -653,7 +654,7 @@ JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?
 
 通常終了した会話は復元記録から外れるため、以後は退避対象になり得る。
 
-退避先は、対象の会話ファイルと同じcwdグループの `archive/` 直下に同じファイル名で置いたパスとする。`archive/` がなければ作る。退避先に同じファイル名のファイルがある会話は移動失敗として扱う。移動は同じファイルシステム内の `rename` で、ファイルの内容は変えない。
+退避先は、対象の会話ファイルと同じcwdグループの `archive/` 直下に同じファイル名で置いたパスとする。`archive/` がなければ作る。退避先に同じファイル名のファイルがある会話は移動失敗として扱う。移動は同じファイルシステム内の `rename` で行い、今回移動した会話だけに[アーカイブの圧縮](#アーカイブの圧縮)を適用する。圧縮の失敗は退避の成否や終了コードを変えない。
 
 1件の移動に失敗したときは理由をstderrへ出し、残りの対象を続ける。退避対象の選定後に移動元が消えた場合（`ENOENT`）は、成功にも失敗にも数えず、stderrにも出さない。終了コードは0とする。
 
@@ -664,6 +665,19 @@ JSONは `[{cwd,sessions:[{id,file,state,title,publishPending,lastRun?,temporary?
 `--json` を付けないときは、移動が成功した件数を `archived N sessions to archive/` とstdoutへ出す。N は移動が成功した会話の件数で、0件のときも出す。
 
 workspace登録、復元記録、piの起動、serverの起動・TUIへの接続、archive側の既存ファイルの変更は行わない。タイトル・`btime`・`mtime` の解決には[再取得とキャッシュ](#再取得とキャッシュ)と同じキャッシュを使う。保存会話の列挙に失敗した場合は部分結果を出力せず、理由をstderrへ出して非0で終了する。
+
+### アーカイブの圧縮
+
+`compact-archives [--dry-run]` は、既定の保存先で、登録済みworkspaceの各cwdグループの `archive/` 直下にある通常ファイル（`*.jsonl`）を調べる。保存先を環境変数・settings で指定した場合は対象0件とする。通常側の会話や子セッションのファイルは書き換えない。
+
+`gc` と `compact-archives` は、稼働一覧と復元記録にある会話を除き、次の順で同じ圧縮を行う。変換済みの記録はそのままにし、サイズの増減で変換の可否を決めない。
+
+1. 親の `subagent` 完了結果が1件のインライン詳細を持つ場合、呼び出しIDと開始・終了記録から子の実行を一意に特定する。両端の実行時刻がない場合は両記録の時刻を使う。同じcwdグループの `subagents/` 直下にある子のJSONLから、その範囲の全メッセージとツール実行を情報の欠落なく復元できる場合だけ、`messages` と `actions` を`sessionReference` に置き換える。参照の生成処理はsubagentツールの完了時と共用する。親の回答・エラー状態と他のメタデータは保つ。
+2. 会話と残ったインライン詳細（入れ子のメッセージ・ツール実行を含む）で、成功した `read` の画像を固定のテキスト `[Image omitted: archived session.]` に置き換える。置き換えの判定には元ファイルのパスを使い、パスは呼び出しIDで一意に対応する引数、またはそのツール実行自身の引数から取得する。元画像を読み込まない。パスが特定できない画像やユーザーが添付した画像は保持する。
+
+変換できない記録は保持し、理由をstderrへ出す。他の記録は変換できる。変更のある会話だけ、一時ファイルを検証し、元の会話が変わっていないことを確認してから置き換える。バックアップは残さない。会話ファイルが壊れている場合や置換に失敗した場合は元ファイルを保持し、対象と理由をstderrへ出して次の会話を処理する。
+
+`compact-archives` は変更する会話数、画像と子の詳細の変換件数、削減バイト数、失敗した会話数をstdoutへ出す。`--dry-run` は会話を書き換えずに同じ判定で見込みを出す。会話ファイルの処理に失敗した場合は非0、変換できない記録が残るだけなら0で終了する。
 
 ### switch
 

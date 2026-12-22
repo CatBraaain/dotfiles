@@ -2,7 +2,19 @@ import { describe, it } from "bun:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { activeSessionIds, selectArchiveTargets } from "./gc";
@@ -124,7 +136,11 @@ spyOn(fs, "renameSync").mockImplementation((from, to) => {
   }
 
   run(args: string[], env: Record<string, string> = {}) {
-    return spawnSync(process.execPath, ["run", ...this.preloads, source, "gc", ...args], {
+    return this.command(["gc", ...args], env);
+  }
+
+  command(args: string[], env: Record<string, string> = {}) {
+    return spawnSync(process.execPath, ["run", ...this.preloads, source, ...args], {
       cwd: this.cwd,
       env: { ...this.env, ...env },
       encoding: "utf8",
@@ -275,6 +291,211 @@ describe("activeSessionIds", () => {
       },
     ];
     assert.deepEqual(activeSessionIds(workspaces), new Set(["saved", "unsaved", "unsaved-2"]));
+  });
+});
+
+function addImage(file: string, path: string) {
+  const timestamp = new Date(newestActivityMs - KEEP_COUNT * 1000).toISOString();
+  const call = { type: "toolCall", id: "read", name: "read", arguments: { path } };
+  const image = { type: "image", mimeType: "image/png", data: "ABCD".repeat(100) };
+  const messages = [
+    { role: "assistant", content: [call] },
+    { role: "toolResult", toolName: "read", toolCallId: "read", isError: false, content: [image] },
+  ];
+  for (const [index, message] of messages.entries()) {
+    appendFileSync(
+      file,
+      JSON.stringify({
+        type: "message",
+        id: `e${index + 3}`,
+        parentId: `e${index + 2}`,
+        timestamp,
+        message,
+      }) + "\n",
+    );
+  }
+}
+
+function existingArchive(fixture: GcFixture, cwd = fixture.cwd) {
+  const { file, id } = fixture.writeSession(cwd, KEEP_COUNT);
+  const target = archivedPath(file);
+  mkdirSync(dirname(target), { recursive: true });
+  renameSync(file, target);
+  addImage(target, join(cwd, "missing.png"));
+  return { file: target, id, cwd };
+}
+
+describe("archive compaction", () => {
+  it("compacts only newly moved sessions and keeps the gc output contract", () => {
+    const fixture = new GcFixture();
+    try {
+      const existing = existingArchive(fixture);
+      const before = readFileSync(existing.file);
+      fixture.writeSessions(fixture.cwd, KEEP_COUNT);
+      const old = fixture.writeSession(fixture.cwd, KEEP_COUNT);
+      const path = join(fixture.cwd, "image.png");
+      addImage(old.file, path);
+      const result = fixture.run(["--json"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), { moved: moves([old]), failed: [] });
+      assert.deepEqual(readFileSync(existing.file), before);
+      const last = JSON.parse(
+        readFileSync(archivedPath(old.file), "utf8").trimEnd().split("\n").at(-1)!,
+      );
+      assert.deepEqual(last.message.content, [
+        { type: "text", text: "[Image omitted: archived session.]" },
+      ]);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("previews then replaces only inactive registered archives, once", () => {
+    const fixture = new GcFixture();
+    try {
+      const target = existingArchive(fixture);
+      const live = existingArchive(fixture);
+      const restored = existingArchive(fixture);
+      const outside = existingArchive(fixture, join(fixture.directory, "unregistered"));
+      const normal = fixture.writeSession(fixture.cwd, 0);
+      addImage(normal.file, join(fixture.cwd, "other.png"));
+      const child = join(fixture.groupDirectory(fixture.cwd), "subagents", "child.jsonl");
+      mkdirSync(dirname(child));
+      writeFileSync(child, readFileSync(normal.file));
+      fixture.writeSessionsInInventory([live]);
+      fixture.writeRestoreState([restored.id]);
+      const unchanged = [live.file, restored.file, outside.file, normal.file, child].map(
+        (file) => ({ file, bytes: readFileSync(file) }),
+      );
+      const before = readFileSync(target.file);
+      const custom = fixture.command(["compact-archives"], {
+        PI_CODING_AGENT_SESSION_DIR: fixture.directory,
+      });
+      assert.equal(custom.status, 0, custom.stderr);
+      assert.match(custom.stdout, /compacted: sessions=0/);
+      const preview = fixture.command(["compact-archives", "--dry-run"]);
+      assert.equal(preview.status, 0, preview.stderr);
+      assert.match(preview.stdout, /dry run: sessions=1 images=1 subagent-references=0/);
+      assert.deepEqual(readFileSync(target.file), before);
+      const applied = fixture.command(["compact-archives"]);
+      assert.equal(applied.status, 0, applied.stderr);
+      const after = readFileSync(target.file);
+      assert.equal(
+        applied.stdout,
+        `compacted: sessions=1 images=1 subagent-references=0 saved-bytes=${before.length - after.length} failed=0\n`,
+      );
+      assert.equal(preview.stdout, applied.stdout.replace("compacted", "dry run"));
+      assert.ok(after.length < before.length);
+      const inode = lstatSync(target.file).ino;
+      const again = fixture.command(["compact-archives"]);
+      assert.equal(again.status, 0, again.stderr);
+      assert.match(again.stdout, /compacted: sessions=0/);
+      assert.equal(lstatSync(target.file).ino, inode);
+      assert.deepEqual(readFileSync(target.file), after);
+      for (const { file, bytes } of unchanged) assert.deepEqual(readFileSync(file), bytes);
+      assert.deepEqual(
+        readdirSync(dirname(target.file)).sort(),
+        [target, live, restored].map(({ file }) => basename(file)).sort(),
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it.each(["changed", "corrupt temp", "resumed"])(
+    "does not replace an archive after a concurrent change: %s",
+    (scenario) => {
+      const fixture = new GcFixture();
+      try {
+        const target = existingArchive(fixture);
+        const before = readFileSync(target.file, "utf8");
+        const preload = join(fixture.directory, "concurrent-change.ts");
+        writeFileSync(
+          preload,
+          `import { spyOn } from "bun:test";
+import * as fs from "node:fs";
+const sync = fs.fsyncSync;
+spyOn(fs, "fsyncSync").mockImplementation((fd) => {
+  sync(fd);
+  const scenario = ${JSON.stringify(scenario)};
+  if (scenario === "resumed") process.env.TEST_SESSIONS = ${JSON.stringify(JSON.stringify([target]))};
+  if (scenario === "changed") fs.appendFileSync(${JSON.stringify(target.file)}, "\\n");
+  if (scenario === "corrupt temp") fs.ftruncateSync(fd, 1);
+});`,
+        );
+        fixture.preloads.push("--preload", preload);
+        const result = fixture.command(["compact-archives"]);
+        assert.equal(result.status, scenario === "resumed" ? 0 : 1, result.stderr);
+        if (scenario === "changed") assert.match(result.stderr, /changed during compaction/);
+        if (scenario === "corrupt temp") assert.match(result.stderr, /verification failed/);
+        assert.equal(
+          readFileSync(target.file, "utf8"),
+          scenario === "changed" ? before + "\n" : before,
+        );
+        assert.deepEqual(readdirSync(dirname(target.file)), [basename(target.file)]);
+      } finally {
+        fixture.cleanup();
+      }
+    },
+  );
+
+  it("does not follow symlink archives or files", () => {
+    const fixture = new GcFixture();
+    try {
+      const target = existingArchive(fixture);
+      const bytes = readFileSync(target.file);
+      const directory = dirname(target.file);
+      const outside = join(fixture.directory, "outside");
+      renameSync(directory, outside);
+      symlinkSync(outside, directory, process.platform === "win32" ? "junction" : "dir");
+      const result = fixture.command(["compact-archives"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(readFileSync(target.file), bytes);
+      if (process.platform !== "win32") {
+        const group = fixture.groupDirectory(fixture.otherCwd);
+        mkdirSync(join(group, "archive"), { recursive: true });
+        const link = join(group, "archive", "alias.jsonl");
+        symlinkSync(target.file, link);
+        const again = fixture.command(["compact-archives"]);
+        assert.equal(again.status, 0, again.stderr);
+        assert.ok(lstatSync(link).isSymbolicLink());
+        assert.deepEqual(readFileSync(target.file), bytes);
+      }
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("retains a corrupt archive and continues with other files", () => {
+    const fixture = new GcFixture();
+    try {
+      const broken = existingArchive(fixture);
+      appendFileSync(broken.file, "{");
+      const bytes = readFileSync(broken.file);
+      const ok = existingArchive(fixture, fixture.otherCwd);
+      const result = fixture.command(["compact-archives"]);
+      assert.equal(result.status, 1);
+      assert.ok(result.stderr.includes(broken.file));
+      assert.match(result.stderr, /Invalid JSON/);
+      assert.match(result.stdout, /compacted: sessions=1 .*failed=1/);
+      assert.deepEqual(readFileSync(broken.file), bytes);
+      assert.ok(!readFileSync(ok.file).includes('"type":"image"'));
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("rejects unsupported or repeated options", () => {
+    const fixture = new GcFixture();
+    try {
+      for (const args of [["--dry-run", "--dry-run"], ["--all"], ["extra"]]) {
+        const result = fixture.command(["compact-archives", ...args]);
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, /usage: pi-mux/);
+      }
+    } finally {
+      fixture.cleanup();
+    }
   });
 });
 

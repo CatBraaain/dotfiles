@@ -68,7 +68,7 @@ subagentツールで起動した子エージェントには、指定されたage
 | header前の失敗 | `end` に保存先を残し、未取得の `sessionId`・`sessionFile` は省略し、`sessionFileExists` は `false` とする。起動していない待機中abortでは参照entryを作らない |
 | コンテキストと最終報告 | 参照の `custom` entry はLLMコンテキストに参加しない。subagentツールの最終報告は、成功・失敗を問わず子のsessionId を取得できていれば `session: <sessionId>` を末尾に添えて返し、後続の呼び出しがそのID を `session` に指定できるようにする |
 
-親が終了記録前に停止しても、保存済みの開始参照と子JSONLは独立して残る。親自身が未保存の場合の耐久性は親の保存状態に従う。子JSONLの作成時機はpiの通常保存に従い、header受信後でも最初の会話メッセージ保存前にはファイルが存在しない場合がある。子headerへの親リンクの追記は行わない。既存ログは変換せず、保存済みのインライン詳細はそのまま保持する。
+親が終了記録前に停止しても、保存済みの開始参照と子JSONLは独立して残る。親自身が未保存の場合の耐久性は親の保存状態に従う。子JSONLの作成時機はpiの通常保存に従い、header受信後でも最初の会話メッセージ保存前にはファイルが存在しない場合がある。子headerへの親リンクの追記は行わない。subagentツール自身は既存ログを書き換えない。
 
 #### 親ログの詳細参照
 
@@ -84,7 +84,7 @@ subagentツールで起動した子エージェントには、指定されたage
 | `endedAtMs` | 子プロセス終了と出力読み取りの確定後のepoch milliseconds |
 | `toolCallTimings` | `[{toolCallId, startedAtMs?, endedAtMs?}, ...]`。各 `actions` と同じ順序で1件を持ち、一意な `toolCallId` でツール呼び出しを識別する。記録された開始・終了時刻を保つ。子ツールの引数・結果は含めない |
 
-参照には絶対パスを含めない。renderer は子JSONLの各entryのtimestamp（ISO 8601）をepoch millisecondsへ変換し、範囲内のentryから今回の記録を復元する。範囲外の履歴entryは参照に含めない。
+アーカイブの圧縮時に両端の実行時刻が記録されていない場合、開始・終了の `custom` entry の `timestamp` をそれぞれ `startedAtMs`・`endedAtMs` に使う。参照には絶対パスを含めない。renderer は子JSONLの各entryのtimestamp（ISO 8601）をepoch millisecondsへ変換し、範囲内のentryから今回の記録を復元する。範囲外の履歴entryは参照に含めない。
 
 ### 同時実行数の制限
 

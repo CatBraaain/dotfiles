@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, isAbsolute, join, posix, resolve, sep, win32 } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { isAbsolute, join, posix, resolve, sep, win32 } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
 import {
@@ -22,6 +22,11 @@ import {
   type ModelCandidate,
   type ProviderSettings,
 } from "./routing.ts";
+import {
+  CHILD_SESSION_CUSTOM_TYPE,
+  createSessionReference,
+  type SubagentSessionReference,
+} from "../../../shared/subagent-reference.ts";
 import { compileScore, type Score } from "./score.ts";
 import { subagentSessionDir } from "./session-path.ts";
 import { registerAgentTool } from "./agent.ts";
@@ -584,19 +589,7 @@ interface ChildRun {
   sessionReference?: SubagentSessionReference;
 }
 
-export interface SubagentSessionReference {
-  version: 1;
-  invocationId: string;
-  sessionId: string;
-  fileName: string;
-  startedAtMs: number;
-  endedAtMs: number;
-  toolCallTimings: Array<{
-    toolCallId: string;
-    startedAtMs?: number;
-    endedAtMs?: number;
-  }>;
-}
+export type { SubagentSessionReference };
 
 export interface AgentToolDetails {
   results: ChildRun[];
@@ -622,200 +615,6 @@ function getFinalOutput(messages: Message[]): string {
     }
   }
   return "";
-}
-
-function createSessionReference(
-  execution: ChildRunExecution,
-  invocationId: string,
-  branchEntries: unknown[],
-): SubagentSessionReference | undefined {
-  const { result, sessionFile, startedAtMs, endedAtMs } = execution;
-  if (
-    !sessionFile ||
-    !result.sessionId ||
-    !Number.isFinite(startedAtMs) ||
-    !Number.isFinite(endedAtMs) ||
-    startedAtMs! > endedAtMs!
-  ) {
-    return undefined;
-  }
-
-  try {
-    if (!lstatSync(sessionFile).isFile()) return undefined;
-    const lines = readFileSync(sessionFile, "utf8")
-      .split(/\r?\n/)
-      .filter((line) => line.trim());
-    if (lines.length === 0) return undefined;
-    const records = lines.map((line) => JSON.parse(line) as unknown);
-    const [header, ...entries] = records;
-    if (
-      !isRecord(header) ||
-      header.type !== "session" ||
-      header.id !== result.sessionId ||
-      typeof header.timestamp !== "string" ||
-      !Number.isFinite(Date.parse(header.timestamp))
-    ) {
-      return undefined;
-    }
-
-    const timestampedEntries: Array<{ entry: Record<string, unknown>; timestampMs: number }> = [];
-    for (const entry of entries) {
-      if (
-        !isRecord(entry) ||
-        typeof entry.type !== "string" ||
-        typeof entry.id !== "string" ||
-        !(entry.parentId === null || typeof entry.parentId === "string") ||
-        typeof entry.timestamp !== "string" ||
-        !Number.isFinite(Date.parse(entry.timestamp))
-      ) {
-        return undefined;
-      }
-      timestampedEntries.push({ entry, timestampMs: Date.parse(entry.timestamp) });
-    }
-
-    const inRangeEntries = timestampedEntries.filter(
-      (entry) => entry.timestampMs >= startedAtMs! && entry.timestampMs <= endedAtMs!,
-    );
-    const recordedMessages = inRangeEntries
-      .filter((entry) => entry.entry.type === "message")
-      .map((entry) => entry.entry.message);
-    if (!sameJsonValue(recordedMessages, result.messages)) return undefined;
-
-    const toolCallTimings = validateRecordedActions(inRangeEntries, result.actions);
-    if (!toolCallTimings) return undefined;
-    if (
-      !hasUniqueReferenceRange(branchEntries, sessionFile, invocationId, startedAtMs!, endedAtMs!)
-    ) {
-      return undefined;
-    }
-
-    return {
-      version: 1,
-      invocationId,
-      sessionId: result.sessionId,
-      fileName: basename(sessionFile),
-      startedAtMs: startedAtMs!,
-      endedAtMs: endedAtMs!,
-      toolCallTimings,
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-function validateRecordedActions(
-  entries: Array<{ entry: Record<string, unknown>; timestampMs: number }>,
-  actions: ChildAction[],
-): SubagentSessionReference["toolCallTimings"] | undefined {
-  const recordedToolCalls = new Map<string, { name: string; args: Record<string, unknown> }>();
-  const recordedToolResults = new Map<string, Record<string, unknown>>();
-  for (const { entry } of entries) {
-    if (entry.type !== "message" || !isRecord(entry.message)) continue;
-    const message = entry.message;
-    if (message.role === "assistant" && Array.isArray(message.content)) {
-      for (const part of message.content) {
-        if (!isRecord(part) || part.type !== "toolCall") continue;
-        if (
-          typeof part.id !== "string" ||
-          part.id === "" ||
-          typeof part.name !== "string" ||
-          !isRecord(part.arguments) ||
-          recordedToolCalls.has(part.id)
-        ) {
-          return undefined;
-        }
-        recordedToolCalls.set(part.id, { name: part.name, args: part.arguments });
-      }
-    }
-    if (message.role === "toolResult") {
-      if (
-        typeof message.toolCallId !== "string" ||
-        message.toolCallId === "" ||
-        !Array.isArray(message.content) ||
-        recordedToolResults.has(message.toolCallId)
-      ) {
-        return undefined;
-      }
-      recordedToolResults.set(message.toolCallId, message);
-    }
-  }
-
-  const actionIds = new Set<string>();
-  const timings: SubagentSessionReference["toolCallTimings"] = [];
-  for (const action of actions) {
-    const toolCallId = action.toolCallId;
-    if (
-      !toolCallId ||
-      actionIds.has(toolCallId) ||
-      action.result === undefined ||
-      action.startedAt === undefined ||
-      action.endedAt === undefined
-    ) {
-      return undefined;
-    }
-    const recordedCall = recordedToolCalls.get(toolCallId);
-    const recordedResult = recordedToolResults.get(toolCallId);
-    if (
-      !recordedCall ||
-      !recordedResult ||
-      recordedCall.name !== action.name ||
-      !sameJsonValue(recordedCall.args, action.args) ||
-      recordedResult.toolName !== action.name ||
-      !sameJsonValue(recordedResult.content, action.result.content) ||
-      !sameJsonValue(recordedResult.details, action.result.details) ||
-      (recordedResult.isError === true) !== (action.isError === true)
-    ) {
-      return undefined;
-    }
-    actionIds.add(toolCallId);
-    timings.push({ toolCallId, startedAtMs: action.startedAt, endedAtMs: action.endedAt });
-  }
-  if (recordedToolCalls.size !== actions.length || recordedToolResults.size !== actions.length) {
-    return undefined;
-  }
-  return timings;
-}
-
-function hasUniqueReferenceRange(
-  branchEntries: unknown[],
-  sessionFile: string,
-  invocationId: string,
-  startedAtMs: number,
-  endedAtMs: number,
-): boolean {
-  const ranges = new Map<string, { startedAtMs?: number; endedAtMs?: number }>();
-  for (const entry of branchEntries) {
-    if (
-      !isRecord(entry) ||
-      entry.type !== "custom" ||
-      entry.customType !== CHILD_SESSION_CUSTOM_TYPE
-    ) {
-      continue;
-    }
-    if (!isRecord(entry.data) || entry.data.sessionFile !== sessionFile) continue;
-    if (entry.data.invocationId === invocationId) continue;
-    if (typeof entry.data.invocationId !== "string") return false;
-    const range = ranges.get(entry.data.invocationId) ?? {};
-    if (entry.data.phase === "start") {
-      if (range.startedAtMs !== undefined || !Number.isFinite(entry.data.startedAtMs)) return false;
-      range.startedAtMs = entry.data.startedAtMs as number;
-    } else if (entry.data.phase === "end") {
-      if (range.endedAtMs !== undefined || !Number.isFinite(entry.data.endedAtMs)) return false;
-      range.endedAtMs = entry.data.endedAtMs as number;
-    }
-    ranges.set(entry.data.invocationId, range);
-  }
-
-  for (const range of ranges.values()) {
-    if (range.startedAtMs === undefined || range.endedAtMs === undefined) return false;
-    const isOverlapping = range.startedAtMs <= endedAtMs && startedAtMs <= range.endedAtMs;
-    if (isOverlapping) return false;
-  }
-  return true;
-}
-
-function sameJsonValue(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
 }
 
 function completedChildResult(
@@ -926,8 +725,6 @@ function stopWindowsProcessTree(pid: number): Promise<string | undefined> {
 }
 
 type OnUpdateCallback = (partialResult: AgentToolResult<AgentToolDetails>) => void;
-
-const CHILD_SESSION_CUSTOM_TYPE = "agents.subagent-session";
 
 interface ChildSessionRecorder extends ChildLaunchReporter {
   invocationId: string;

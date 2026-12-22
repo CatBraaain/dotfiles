@@ -2,7 +2,7 @@ import { realpathSync, statSync } from "node:fs";
 import { parseOperation } from "./cli-arguments";
 import { configuration, prepareDirectory, resolveAgentDirectory } from "./configuration";
 import { inspect, resolveDispatchTarget } from "./dispatch-lifecycle";
-import { archiveStaleSessions } from "./gc";
+import { archiveStaleSessions, compactArchives } from "./gc";
 import { HistorySummaryCache } from "./history-summary";
 import {
   mergeSessionLists,
@@ -74,6 +74,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   pi-mux list --all [--cwd <absolute-cwd>] [--json]
   pi-mux list --displayed [--client-pid <pid>] [--json]
   pi-mux gc [--exclude <session-id>]... [--json]
+  pi-mux compact-archives [--dry-run]
   pi-mux switch <session-id> [--client-pid <pid>]
   pi-mux workspace register <cwd>
   pi-mux workspace unregister <cwd>
@@ -199,9 +200,20 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       );
       return 0;
     }
+    if (operation.kind === "compact-archives") {
+      const { files, images, references, savedBytes, failed } = await compactArchives(
+        config,
+        operation.dryRun,
+      );
+      console.log(
+        `${operation.dryRun ? "dry run" : "compacted"}: sessions=${files} images=${images} subagent-references=${references} saved-bytes=${savedBytes} failed=${failed}`,
+      );
+      return failed ? 1 : 0;
+    }
     if (operation.kind === "gc") {
       prepareDirectory(config.stateDirectory);
       const result = await withLock(config, () => archiveStaleSessions(config, operation.excludes));
+      await compactArchives(config, false, result.moved);
       console.log(
         operation.json
           ? JSON.stringify(result)

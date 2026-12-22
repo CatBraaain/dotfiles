@@ -107,7 +107,7 @@ fullscreen では見出しの左クリックでグループを開閉する。開
 | `bash` | `$ <command> — <秒数>s` | stdout/stderr。秒数サマリーは詳細に追加しない |
 | `write` | `write <path> — wrote <size>` | 書き込んだ内容 |
 | `edit` | `edit <path> — edited <N> block(s)` | diff。diff がない結果は結果テキスト |
-| `read` | `read <path> — <N> lines`。`SKILL.md` は `[skill] <name> — <N> lines`、画像は `read <path> — image input` | ファイル内容または画像 |
+| `read` | `read <path> — <N> lines`。`SKILL.md` は `[skill] <name> — <N> lines`、画像は `read <path> — image input` | ファイル内容または画像。アーカイブの圧縮でテキストになった画像は、そのテキストをそのまま表示する |
 | `grep` | `grep <pattern> in <path> — <N> matches` | context行を含むマッチ結果。`N` は context行を含まない純マッチ数 |
 | `find` | `find <pattern> in <path> — <N> files` | パス一覧 |
 | `ls` | `ls <path> — <N> entries`（path未指定は `.`） | エントリ一覧 |

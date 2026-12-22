@@ -113,6 +113,20 @@ describe("chat-renderer registry", () => {
 });
 
 describe("shared text renderers", () => {
+  it("shows the archived image placeholder as plain text without the original file", () => {
+    const path = join(tmpdir(), "missing archived image.png");
+    const placeholder = "[Image omitted: archived session.]";
+    const result = { content: [{ type: "text", text: placeholder }] };
+    const context = { cwd: tmpdir(), args: { path }, state: {}, isError: false };
+    const row = renderersOf("read")!.renderResult!(
+      result,
+      { expanded: true, isPartial: false },
+      plainTheme,
+      context,
+    );
+    assert.equal(row.render(240).join("\n").trimEnd(), placeholder);
+  });
+
   const cases = [
     { name: "read", args: { path: "a.ts" }, call: "read ./a.ts", summary: "2 lines" },
     {
