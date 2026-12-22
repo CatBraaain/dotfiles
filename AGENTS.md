@@ -60,7 +60,7 @@
 
 `dotfiles/.pi/` 配下の TSスクリプトを追加・変更する場合は、原則として隣に `.test.ts` を置き、自動テストできるようにすること。それ以外の TSスクリプト（`dotfiles-manager/src/` 配下のエンジン本体）にはテストファイルを作成しないこと。テストを書かないこれらのスクリプトの検証は `bunx tsc --noEmit` で代用する。
 
-テストは `bun:test` で書く: `import { describe, it } from "bun:test"`。実行は `cd dotfiles/.pi/agent && bun test`。`bun test` は Bun の auto-install対象外のため、テストが importする依存は配置先パッケージの `package.json` に明示し、インストールで解決しておくこと。
+テストは `bun:test` で書く: `import { describe, it } from "bun:test"`。実行は `cd dotfiles/.pi/agent && bun run test`。`bun run test` は `bun install --frozen-lockfile` を前置してから `bun test` を走らせるので、`node_modules` は常に `bun.lock` に合う。`dotfiles/.pi/agent` の型チェックは `bun run deps` 実行後に `bunx tsc --noEmit` でする。`bun test` は Bun の auto-install対象外で、単独で実行すると install が前置されない。テストが importする依存は配置先パッケージの `package.json` に明示すること。
 assertion は自作helper を作らず、`node:assert/strict` を使うこと。読みやすさは説明変数やテスト名で担保し、assertion の再発明では担保しない。
 
 ## skill の編集先と読み込み先

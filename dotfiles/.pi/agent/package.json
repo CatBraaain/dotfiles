@@ -2,6 +2,10 @@
   "name": "pi-agent-extensions",
   "private": true,
   "type": "module",
+  "scripts": {
+    "deps": "bun install --frozen-lockfile",
+    "test": "bun run deps && bun test"
+  },
   "dependencies": {
     "@marcbachmann/cel-js": "8.0.0",
     "oxfmt": "0.74.0",

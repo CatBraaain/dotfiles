@@ -34,10 +34,10 @@ cd ~/.pi/agent && bun install --omit=dev
 
 依存を増やす場合はこの package.json を更新し、`dotfiles/` で `bun install` する。`dotfiles/.pi/agent` は `dotfiles/` の workspaces に参加しているため、lockfile は `dotfiles/bun.lock` に集約されている。`dotfiles/package.json`・`bun.lock`・`node_modules` は `dotfiles/remap.data.md` で配布から除外している。
 
-`devDependencies` はテスト用。pi を更新したら `@earendil-works/pi-*` のバージョンを合わせる。テストはワークスペース側で実行する:
+`devDependencies` はテスト用。pi を更新したら `@earendil-works/pi-*` のバージョンを合わせる。テストは `agent/package.json` の scripts で実行する。`bun run test` は `bun install --frozen-lockfile` を前置してから `bun test` を走らせる。依存の更新だけは `bun run deps` でする:
 
 ```sh
-cd dotfiles/.pi/agent && bun install && bun test
+cd dotfiles/.pi/agent && bun run test
 ```
 
 pi-mux をソースから起動するテストは、`devDependencies` の `pi-mux-cli` (`workspace:*`) を名前で import する。
