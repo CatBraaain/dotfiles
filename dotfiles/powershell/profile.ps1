@@ -2,7 +2,7 @@
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-Set-PSReadLineOption -PredictionSource None
+if (Get-Module PSReadLine) { Set-PSReadLineOption -PredictionSource None }
 
 Remove-Item -Force "Alias:where"
 Remove-Item -Force "Alias:cp"
